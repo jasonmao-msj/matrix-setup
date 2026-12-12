@@ -34,7 +34,7 @@ pub async fn attempt_codex_repair(
     doctor_model: &str,
     log: &Diagnostics,
 ) -> Result<(), String> {
-    let codex_src = bundle.verify_artifact(ComponentId::Codex)?;
+    let codex_src = bundle.ensure_artifact(ComponentId::Codex, |_| {}).await?;
 
     let sandbox = tempfile::Builder::new()
         .prefix("tm-codex-doctor-")

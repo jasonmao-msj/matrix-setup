@@ -220,6 +220,12 @@ body {
   color: var(--text-muted);
 }
 
+.pill.downloading {
+  background: var(--surface);
+  border: 1px solid var(--accent);
+  color: var(--text);
+}
+
 .pill.ready {
   background: var(--ok-bg);
   color: var(--ok);

@@ -61,6 +61,24 @@ async function verifyEmbeddedOfflineBundle(executablePath) {
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.stub, false, "正式安装包严禁携带 --stub 开发占位清单");
 
+  if (manifest.mode === "thin") {
+    assert.ok(
+      !existsSync(join(bundleDir, "payload")),
+      "瘦安装器 (mode=thin) 不应内嵌 payload 大体积二进制目录"
+    );
+    for (const id of ["ccswitch", "orca", "codex", "claude", "agy"]) {
+      const comp = manifest.components[id];
+      assert.ok(comp, `瘦安装器清单缺少核心组件: ${id}`);
+      assert.match(comp.sha256, /^[0-9a-f]{64}$/, `${id} 缺少有效 SHA-256 校验值`);
+      assert.ok(comp.size > 1024 * 1024, `${id} 清单原始体积异常 (${comp.size} bytes)`);
+      assert.ok(comp.filename && comp.filename.length > 0, `${id} 缺少目标文件名`);
+      console.log(
+        `[e2e] 已核验瘦安装器组件清单 ${id.padEnd(9)} v${comp.version} (raw=${(comp.size / 1048576).toFixed(1)} MB, wire=${((comp.compressedSize || comp.size) / 1048576).toFixed(1)} MB, compression=${comp.compression || "none"})`
+      );
+    }
+    return;
+  }
+
   for (const id of ["ccswitch", "orca", "codex", "claude", "agy"]) {
     const comp = manifest.components[id];
     assert.ok(comp, `离线清单缺少核心组件: ${id}`);
