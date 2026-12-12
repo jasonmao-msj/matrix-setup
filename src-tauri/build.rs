@@ -9,6 +9,8 @@ fn main() {
             "setup_disconnect_key",
             "setup_start_install",
             "setup_open_app",
+            "setup_submit_feedback",
+            "setup_restore_configs",
         ])),
     )
     .expect("failed to build tauri application permissions");

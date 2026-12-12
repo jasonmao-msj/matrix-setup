@@ -2,12 +2,19 @@ pub mod bundle;
 pub mod credential;
 pub mod diagnostics;
 pub mod doctor;
+pub mod feedback;
 pub mod installer;
+pub mod models;
 
 use bundle::{ComponentId, OfflineBundle};
-use installer::{SetupCoordinator, SetupSnapshot};
+use diagnostics::Diagnostics;
+use feedback::{FeedbackReceipt, FeedbackRequest};
+use installer::{SetupCoordinator, SetupSnapshot, StepStatus};
+use serde_json::json;
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Instant;
 use tauri::{Manager, State};
 use tauri_plugin_deep_link::DeepLinkExt;
 
@@ -17,22 +24,16 @@ fn setup_snapshot(coord: State<'_, Arc<SetupCoordinator>>) -> SetupSnapshot {
 }
 
 #[tauri::command]
-fn setup_connect_key(
+async fn setup_connect_key(
     api_key: String,
     coord: State<'_, Arc<SetupCoordinator>>,
 ) -> Result<SetupSnapshot, String> {
-    credential::save_api_key(&api_key)?;
-    coord
-        .log
-        .record("API Key 已加密保存至系统凭据存储", Some(&api_key));
-    Ok(coord.snapshot())
+    coord.connect_and_plan_key(&api_key).await
 }
 
 #[tauri::command]
 fn setup_disconnect_key(coord: State<'_, Arc<SetupCoordinator>>) -> Result<SetupSnapshot, String> {
-    credential::delete_api_key()?;
-    coord.log.record("已从系统凭据存储移除当前密钥", None);
-    Ok(coord.snapshot())
+    coord.disconnect_key()
 }
 
 #[tauri::command]
@@ -55,11 +56,25 @@ fn setup_open_app(
     coord.open_desktop_app(id)
 }
 
-fn try_ingest_deeplink_urls<I, S>(urls: I, coord: &SetupCoordinator)
+#[tauri::command]
+async fn setup_submit_feedback(
+    request: FeedbackRequest,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<FeedbackReceipt, String> {
+    coord.submit_feedback(request).await
+}
+
+#[tauri::command]
+fn setup_restore_configs(coord: State<'_, Arc<SetupCoordinator>>) -> Result<SetupSnapshot, String> {
+    coord.restore_original_configs()
+}
+
+fn try_ingest_deeplink_urls<I, S>(urls: I, coord: &Arc<SetupCoordinator>)
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    let mut imported = false;
     for raw in urls {
         if let Ok(parsed) = reqwest::Url::parse(raw.as_ref()) {
             if parsed.scheme() == "tokenmatrix" && parsed.host_str() == Some("connect") {
@@ -68,10 +83,17 @@ where
                         coord
                             .log
                             .record("已通过 tokenmatrix:// 唤起链接自动导入密钥", Some(&key));
+                        imported = true;
                     }
                 }
             }
         }
+    }
+    if imported {
+        let coord_bg = Arc::clone(coord);
+        tauri::async_runtime::spawn(async move {
+            coord_bg.refresh_stored_key_plan().await;
+        });
     }
 }
 
@@ -83,6 +105,123 @@ fn resolve_bundle_root(app: &tauri::AppHandle) -> PathBuf {
         }
     }
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/bundle")
+}
+
+/// 面向一次性 CI 运行机端到端验收的自动执行通道：
+/// 仅当显式传入 `MATRIX_SETUP_AUTORUN_RESULT` 结果文件路径时激活，
+/// 从标准输入管道安全读取测试密钥，完整执行“网关鉴权与动态规划 -> 全量离线静默安装 -> CC Switch 零弹窗落盘 -> 三路并发探针”，
+/// 并将脱敏验收回执原子写入结果文件后退出进程。
+fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoordinator>) -> bool {
+    let Some(result_path_os) = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT") else {
+        return false;
+    };
+    let result_path = PathBuf::from(result_path_os);
+    if result_path.as_os_str().is_empty() {
+        return false;
+    }
+
+    let read_from_stdin = std::env::var("MATRIX_SETUP_E2E_KEY_STDIN").as_deref() == Ok("1");
+    let test_feedback =
+        std::env::var("MATRIX_SETUP_AUTORUN_TEST_FEEDBACK").as_deref() == Ok("1");
+
+    tauri::async_runtime::spawn(async move {
+        let wall_start = Instant::now();
+        let raw_key = if read_from_stdin {
+            tokio::task::spawn_blocking(|| {
+                let mut buf = String::new();
+                let _ = std::io::stdin().take(4096).read_to_string(&mut buf);
+                buf.trim().to_owned()
+            })
+            .await
+            .unwrap_or_default()
+        } else {
+            String::new()
+        };
+
+        let mut error_msg: Option<String> = None;
+        let mut feedback_id: Option<String> = None;
+
+        if raw_key.is_empty() {
+            error_msg = Some("未从标准输入管道收到 E2E 测试密钥".into());
+        } else if let Err(e) = coord.connect_and_plan_key(&raw_key).await {
+            error_msg = Some(format!("connect_and_plan_key failed: {e}"));
+        } else if let Err(e) = coord.run_full_install().await {
+            error_msg = Some(format!("run_full_install failed: {e}"));
+        }
+
+        if test_feedback && !raw_key.is_empty() {
+            match coord
+                .submit_feedback(FeedbackRequest {
+                    platform: Some("orca".into()),
+                    categories: vec!["e2eSmoke".into()],
+                    description: "Automated E2E feedback smoke check".into(),
+                    api_key_override: Some(raw_key.clone()),
+                })
+                .await
+            {
+                Ok(receipt) => feedback_id = Some(receipt.id),
+                Err(e) if error_msg.is_none() => {
+                    error_msg = Some(format!("submit_feedback failed: {e}"));
+                }
+                Err(_) => {}
+            }
+        }
+
+        let total_elapsed_ms = wall_start.elapsed().as_millis() as u64;
+        let snap = coord.snapshot();
+        let all_ready = error_msg.is_none()
+            && snap.rows.iter().any(|r| r.status == StepStatus::Ready)
+            && snap
+                .rows
+                .iter()
+                .all(|r| matches!(r.status, StepStatus::Ready | StepStatus::Skipped));
+
+        let authorized_agents: Vec<&str> = snap
+            .rows
+            .iter()
+            .filter(|r| r.kind == "cli" && r.status != StepStatus::Skipped)
+            .map(|r| r.id.as_str())
+            .collect();
+        let skipped_agents: Vec<&str> = snap
+            .rows
+            .iter()
+            .filter(|r| r.kind == "cli" && r.status == StepStatus::Skipped)
+            .map(|r| r.id.as_str())
+            .collect();
+
+        let disk_log_path = coord
+            .log
+            .log_file_path()
+            .map(|p| p.to_string_lossy().into_owned());
+
+        let report = json!({
+            "ready": all_ready,
+            "stubBundle": snap.stub_bundle,
+            "target": snap.target,
+            "elapsedMs": total_elapsed_ms,
+            "authorizedAgents": authorized_agents,
+            "skippedAgents": skipped_agents,
+            "rows": snap.rows,
+            "logFilePath": disk_log_path,
+            "feedbackReceiptId": feedback_id,
+            "error": error_msg.map(|e| Diagnostics::redact(&e, Some(&raw_key))),
+        });
+
+        if let Some(parent) = result_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let tmp_path = result_path.with_extension("json.tmp");
+        if let Ok(bytes) = serde_json::to_vec_pretty(&report) {
+            if std::fs::write(&tmp_path, bytes).is_ok() {
+                let _ = std::fs::rename(&tmp_path, &result_path);
+            }
+        }
+
+        let _ = credential::delete_api_key();
+        app_handle.exit(0);
+    });
+
+    true
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -108,15 +247,36 @@ pub fn run() {
             let bundle_root = resolve_bundle_root(app.handle());
             let bundle = OfflineBundle::load(bundle_root)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
-            let coordinator = Arc::new(SetupCoordinator::new(bundle));
 
-            if let Ok(Some(urls)) = app.deep_link().get_current() {
-                try_ingest_deeplink_urls(urls.iter().map(|u| u.as_str()), &coordinator);
+            let diagnostics = match app.path().app_data_dir() {
+                Ok(app_data) => Diagnostics::with_app_data(&app_data),
+                Err(_) => Diagnostics::in_memory(),
+            };
+            let coordinator = Arc::new(SetupCoordinator::with_diagnostics(bundle, diagnostics));
+
+            let autorun = spawn_autorun_if_requested(app.handle().clone(), Arc::clone(&coordinator));
+            if !autorun {
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    let _ = app.deep_link().register_all();
+                }
+
+                if let Ok(Some(urls)) = app.deep_link().get_current() {
+                    try_ingest_deeplink_urls(urls.iter().map(|u| u.as_str()), &coordinator);
+                }
+                let coord_for_events = Arc::clone(&coordinator);
+                app.deep_link().on_open_url(move |event| {
+                    try_ingest_deeplink_urls(
+                        event.urls().iter().map(|u| u.as_str()),
+                        &coord_for_events,
+                    );
+                });
+
+                let coord_initial_plan = Arc::clone(&coordinator);
+                tauri::async_runtime::spawn(async move {
+                    coord_initial_plan.refresh_stored_key_plan().await;
+                });
             }
-            let coord_for_events = Arc::clone(&coordinator);
-            app.deep_link().on_open_url(move |event| {
-                try_ingest_deeplink_urls(event.urls().iter().map(|u| u.as_str()), &coord_for_events);
-            });
 
             app.manage(coordinator);
             Ok(())
@@ -127,6 +287,8 @@ pub fn run() {
             setup_disconnect_key,
             setup_start_install,
             setup_open_app,
+            setup_submit_feedback,
+            setup_restore_configs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Token Matrix Setup");

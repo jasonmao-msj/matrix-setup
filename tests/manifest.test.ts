@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
@@ -6,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
-test("bundle-catalog.json 覆盖全部 6 个目标平台与 5 大核心原生组件", async () => {
+test("bundle-catalog.json 覆盖全部 6 个目标平台与 5 大核心原生组件且归档成员配置有效", async () => {
   const raw = await readFile(join(root, "scripts/bundle-catalog.json"), "utf8");
   const catalog = JSON.parse(raw);
   const expectedTargets = [
@@ -27,6 +29,50 @@ test("bundle-catalog.json 覆盖全部 6 个目标平台与 5 大核心原生组
       assert.ok(entry, `缺少 ${compId} -> ${target}`);
       assert.match(entry.sha256, /^[0-9a-f]{64}$/, `${compId} (${target}) SHA-256 格式无效`);
       assert.match(entry.url, /^https:\/\//, `${compId} (${target}) 必须使用 HTTPS 地址`);
+      if (entry.format === "archive_binary") {
+        assert.ok(
+          typeof entry.archiveMember === "string" && entry.archiveMember.length > 0,
+          `${compId} (${target}) archive_binary 必须指定 archiveMember`
+        );
+      }
     }
   }
+
+  // 防回归：Antigravity CLI 在 macOS / Linux tar.gz 中的归档成员名为 antigravity，落盘名为 agy
+  for (const unixTarget of ["macos-arm64", "macos-x64", "linux-x64", "linux-arm64"]) {
+    assert.equal(catalog.components.agy.targets[unixTarget].archiveMember, "antigravity");
+    assert.equal(catalog.components.agy.targets[unixTarget].filename, "agy");
+  }
+
+  // 防回归：Windows Codex CLI 随包提取沙箱辅助运行时
+  for (const winTarget of ["windows-x64", "windows-arm64"]) {
+    assert.deepEqual(catalog.components.codex.targets[winTarget].extraMembers, [
+      "codex-command-runner.exe",
+      "codex-windows-sandbox-setup.exe",
+    ]);
+  }
+});
+
+test("prepare-bundle.mjs --stub 可为 Windows x64 生成完整离线清单", async () => {
+  const res = spawnSync(
+    process.execPath,
+    [join(root, "scripts/prepare-bundle.mjs"), "--stub", "--target", "windows-x64"],
+    { encoding: "utf8" }
+  );
+  assert.equal(res.status, 0, res.stderr);
+
+  const manifestPath = join(root, "src-tauri/resources/bundle/bundle-manifest.json");
+  assert.ok(existsSync(manifestPath));
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  assert.equal(manifest.target, "windows-x64");
+  assert.equal(manifest.stub, true);
+  assert.equal(manifest.components.ccswitch.format, "msi");
+  assert.equal(manifest.components.orca.format, "nsis");
+  assert.equal(manifest.components.codex.format, "binary");
+
+  // 恢复当前宿主平台的 stub 清单，避免影响后续 cargo test
+  const restore = spawnSync(process.execPath, [join(root, "scripts/prepare-bundle.mjs"), "--stub"], {
+    encoding: "utf8",
+  });
+  assert.equal(restore.status, 0, restore.stderr);
 });

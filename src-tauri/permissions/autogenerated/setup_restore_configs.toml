@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-restore-configs"
+description = "Enables the setup_restore_configs command without any pre-configured scope."
+commands.allow = ["setup_restore_configs"]
+
+[[permission]]
+identifier = "deny-setup-restore-configs"
+description = "Denies the setup_restore_configs command without any pre-configured scope."
+commands.deny = ["setup_restore_configs"]

@@ -1,0 +1,950 @@
+//! Token Matrix 模型网关确定性鉴权与动态模型规划引擎
+//!
+//! 对照线上 `GET /v1/models` 协议，使用纯确定性 Rust 逻辑（零 AI 调用）完成：
+//! 1. API Key 真实网关鉴权与细粒度状态码诊断（401/403/402/400 额度耗尽/429/空列表）。
+//! 2. 按当前密钥实际授权的 `(family, tools)` 自动规划本次要激活的编程 Agent，未授权 Agent 自动标记跳过。
+//! 3. 按确定性版本与旗舰等级规则为每个已授权 Agent 选出首选模型，并为 5% 自愈层选出 `doctor_model`。
+
+use crate::bundle::ComponentId;
+use crate::credential::{key_fingerprint, validate_api_key};
+use crate::diagnostics::Diagnostics;
+use crate::installer::ccswitch::{AgentSelection, GATEWAY_OPENAI_V1, GATEWAY_ROOT};
+use reqwest::Client;
+use serde::Serialize;
+use serde_json::Value;
+use std::cmp::Reverse;
+use std::time::{Duration, Instant};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_CATALOG_BYTES: usize = 1024 * 1024;
+const MAX_ERROR_BODY_BYTES: usize = 8192;
+
+const SPECIALIZED_TOKENS: &[&str] = &[
+    "embedding",
+    "embeddings",
+    "rerank",
+    "image",
+    "imagen",
+    "tts",
+    "whisper",
+    "transcribe",
+    "audio",
+    "video",
+    "veo",
+    "realtime",
+];
+
+const TOOL_CAPABILITIES: &[&str] = &[
+    "tools",
+    "tool_use",
+    "tool_calling",
+    "function_calling",
+    "tool-calling",
+    "function-calling",
+];
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentModelPlan {
+    pub authorized: bool,
+    pub preferred_model: Option<String>,
+    pub candidate_count: usize,
+}
+
+impl AgentModelPlan {
+    pub fn skipped() -> Self {
+        Self {
+            authorized: false,
+            preferred_model: None,
+            candidate_count: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelPlan {
+    pub key_fingerprint: String,
+    pub total_models: usize,
+    pub families: Vec<String>,
+    pub codex: AgentModelPlan,
+    pub claude: AgentModelPlan,
+    pub agy: AgentModelPlan,
+    pub doctor_model: Option<String>,
+}
+
+impl ModelPlan {
+    pub fn to_agent_selection(&self) -> AgentSelection {
+        AgentSelection {
+            codex_model: self.codex.preferred_model.clone(),
+            claude_model: self.claude.preferred_model.clone(),
+            agy_model: self.agy.preferred_model.clone(),
+        }
+    }
+
+    pub fn plan_for(&self, id: ComponentId) -> Option<&AgentModelPlan> {
+        match id {
+            ComponentId::Codex => Some(&self.codex),
+            ComponentId::Claude => Some(&self.claude),
+            ComponentId::Agy => Some(&self.agy),
+            _ => None,
+        }
+    }
+
+    pub fn is_agent_authorized(&self, id: ComponentId) -> bool {
+        self.plan_for(id).is_some_and(|p| p.authorized)
+    }
+
+    pub fn authorized_agents(&self) -> Vec<ComponentId> {
+        [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy]
+            .into_iter()
+            .filter(|&id| self.is_agent_authorized(id))
+            .collect()
+    }
+}
+
+/// 解析生效的网关根地址：生产环境固定为 `https://token-matrix.com`；
+/// 仅当 `TOKEN_MATRIX_GATEWAY_URL` 指向本机回环地址 (`127.0.0.1` / `localhost` / `::1`) 时允许本地集成测试覆盖。
+pub fn effective_gateway_root() -> String {
+    if let Ok(raw) = std::env::var("TOKEN_MATRIX_GATEWAY_URL") {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            let is_http = matches!(parsed.scheme(), "http" | "https");
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            );
+            if is_http && is_loopback {
+                let mut base = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap());
+                if let Some(port) = parsed.port() {
+                    base.push_str(&format!(":{port}"));
+                }
+                return base;
+            }
+        }
+    }
+    GATEWAY_ROOT.to_owned()
+}
+
+pub fn effective_gateway_openai_v1() -> String {
+    let root = effective_gateway_root();
+    if root == GATEWAY_ROOT {
+        GATEWAY_OPENAI_V1.to_owned()
+    } else {
+        format!("{root}/v1")
+    }
+}
+
+/// 请求 Token Matrix `/v1/models` 校验 API Key 并生成动态模型激活计划。
+pub async fn verify_key_and_plan(api_key: &str, log: &Diagnostics) -> Result<ModelPlan, String> {
+    let gateway_v1 = effective_gateway_openai_v1();
+    verify_key_and_plan_with_base(api_key, &gateway_v1, log).await
+}
+
+pub async fn verify_key_and_plan_with_base(
+    api_key: &str,
+    gateway_v1_url: &str,
+    log: &Diagnostics,
+) -> Result<ModelPlan, String> {
+    let validated = validate_api_key(api_key)?;
+    let url = format!("{}/models", gateway_v1_url.trim_end_matches('/'));
+
+    let is_loopback_target = reqwest::Url::parse(&url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false);
+
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT);
+    if is_loopback_target {
+        builder = builder.no_proxy();
+    }
+    let client = builder
+        .build()
+        .map_err(|e| format!("初始化网关校验客户端失败: {e}"))?;
+
+    let started = Instant::now();
+    let mut response = client
+        .get(&url)
+        .bearer_auth(&*validated)
+        .send()
+        .await
+        .map_err(|e| {
+            let reason = if e.is_timeout() {
+                "连接或响应超时"
+            } else if e.is_redirect() {
+                "网关返回了不受信任的重定向"
+            } else if e.is_connect() {
+                "无法建立网络连接"
+            } else {
+                "网络传输异常"
+            };
+            log.record(
+                format!(
+                    "[模型网关] GET /v1/models 请求失败 ({reason}，耗时 {}ms)",
+                    started.elapsed().as_millis()
+                ),
+                Some(&validated),
+            );
+            format!("暂时无法连接 Token Matrix 模型网关（{reason}），请检查网络后重试")
+        })?;
+
+    let status = response.status();
+    let code = status.as_u16();
+    if status.is_redirection() {
+        log.record(
+            format!("[模型网关] GET /v1/models 拒绝重定向状态 HTTP {code}"),
+            Some(&validated),
+        );
+        return Err("模型网关返回了异常重定向响应，已安全中止鉴权".into());
+    }
+
+    if !status.is_success() && code != 400 {
+        log.record(
+            format!(
+                "[模型网关] GET /v1/models 鉴权未通过 -> HTTP {code} ({}ms)",
+                started.elapsed().as_millis()
+            ),
+            Some(&validated),
+        );
+        return Err(classify_gateway_error(code, ""));
+    }
+
+    let max_bytes = if status.is_success() {
+        MAX_CATALOG_BYTES
+    } else {
+        MAX_ERROR_BODY_BYTES
+    };
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| {
+        "读取 Token Matrix 模型列表响应超时或中断，请检查网络后重试".to_string()
+    })? {
+        if body.len() + chunk.len() > max_bytes {
+            return Err(if status.is_success() {
+                "模型网关返回的列表体积超出安全上限".into()
+            } else {
+                classify_gateway_error(code, "")
+            });
+        }
+        body.extend_from_slice(&chunk);
+    }
+
+    log.record(
+        format!(
+            "[模型网关] GET /v1/models -> HTTP {code}，耗时 {}ms，大小 {}B",
+            started.elapsed().as_millis(),
+            body.len()
+        ),
+        Some(&validated),
+    );
+
+    if !status.is_success() {
+        let text = String::from_utf8_lossy(&body);
+        return Err(classify_gateway_error(code, &text));
+    }
+
+    let doc: Value = serde_json::from_slice(&body)
+        .map_err(|_| "模型网关返回的 JSON 格式无效，请稍后重试".to_string())?;
+
+    let mut plan = plan_models_from_catalog(&doc)?;
+    plan.key_fingerprint = key_fingerprint(&validated);
+
+    let active_summary: Vec<String> = [
+        (ComponentId::Codex, &plan.codex),
+        (ComponentId::Claude, &plan.claude),
+        (ComponentId::Agy, &plan.agy),
+    ]
+    .into_iter()
+    .filter_map(|(id, p)| {
+        p.preferred_model
+            .as_ref()
+            .map(|m| format!("{} -> {}", id.title(), sanitize_model_for_log(m, &validated)))
+    })
+    .collect();
+
+    log.record(
+        format!(
+            "[模型规划] 鉴权通过（共 {} 个模型，已激活 {}）",
+            plan.total_models,
+            active_summary.join(" / ")
+        ),
+        Some(&validated),
+    );
+
+    Ok(plan)
+}
+
+pub fn classify_gateway_error(status: u16, body: &str) -> String {
+    if status == 402 || (status == 400 && is_quota_exhausted_body(body)) {
+        return "当前 API Key 的可用额度不足，请充值或更换密钥后再试".into();
+    }
+    match status {
+        401 => "API Key 无效或已失效，请核对后重新输入".into(),
+        403 => "Token Matrix 拒绝了读取模型列表的请求，请检查该密钥的访问权限".into(),
+        429 => "网关请求过于频繁（HTTP 429），请稍后重试".into(),
+        _ => format!("Token Matrix 模型网关暂时不可用（HTTP {status}），请稍后重试"),
+    }
+}
+
+fn is_quota_exhausted_body(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("insufficient_quota")
+        || body.contains("额度已用完")
+        || body.contains("额度不足")
+        || body.contains("额度已耗尽")
+        || body.contains("余额不足")
+}
+
+#[derive(Debug, Clone)]
+struct CatalogModel {
+    model: String,
+    family: String,
+    tools: Vec<String>,
+    endpoints: Option<Vec<String>>,
+    protocols: Option<Vec<String>>,
+    engines: Option<Vec<String>>,
+    capabilities: Option<Vec<String>>,
+    created: Option<i64>,
+}
+
+/// 纯确定性函数：解析 `/v1/models` 响应体并生成各 Agent 激活与首选模型规划。
+pub fn plan_models_from_catalog(doc: &Value) -> Result<ModelPlan, String> {
+    let rows = doc
+        .get("data")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "模型网关响应缺少有效的 data 数组".to_string())?;
+
+    if rows.is_empty() {
+        return Err("当前 API Key 的模型列表为空，请检查账号是否已开通模型".into());
+    }
+
+    let mut catalog = Vec::with_capacity(rows.len());
+    for row in rows {
+        catalog.push(parse_single_row(row)?);
+    }
+
+    let usable: Vec<&CatalogModel> = catalog
+        .iter()
+        .filter(|m| !m.family.is_empty() && is_usable_text_model(m))
+        .collect();
+
+    let mut families = Vec::new();
+    for m in &usable {
+        if !families.contains(&m.family) {
+            families.push(m.family.clone());
+        }
+    }
+
+    let codex = build_agent_plan(ComponentId::Codex, "gpt", &["codex", "codex cli"], &usable);
+    let claude = build_agent_plan(
+        ComponentId::Claude,
+        "claude",
+        &["claude code", "claude-code"],
+        &usable,
+    );
+    let agy = build_agent_plan(
+        ComponentId::Agy,
+        "gemini",
+        &["antigravity cli", "antigravity-cli", "agy"],
+        &usable,
+    );
+
+    if !codex.authorized && !claude.authorized && !agy.authorized {
+        return Err(
+            "当前 API Key 未包含 Codex CLI、Claude Code 或 Antigravity CLI 可用的授权模型，请检查密钥权限"
+                .into(),
+        );
+    }
+
+    let doctor_model = select_doctor_model(&usable);
+
+    Ok(ModelPlan {
+        key_fingerprint: String::new(),
+        total_models: catalog.len(),
+        families,
+        codex,
+        claude,
+        agy,
+        doctor_model,
+    })
+}
+
+fn parse_single_row(row: &Value) -> Result<CatalogModel, String> {
+    let id = row
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "模型网关列表中存在缺少 id 的无效条目".to_string())?
+        .to_owned();
+
+    let alias = row
+        .get("model")
+        .or_else(|| row.get("runtime_model"))
+        .or_else(|| row.get("call_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_model_name(s));
+
+    let model = alias.unwrap_or(&id).to_owned();
+    let family = row
+        .get("family")
+        .and_then(Value::as_str)
+        .map(normalize_tag)
+        .unwrap_or_default();
+
+    let tools = parse_optional_string_list(row.get("tools"))?.unwrap_or_default();
+    let endpoints = parse_optional_string_list(row.get("endpoints"))?;
+    let engines = parse_optional_string_list(
+        row.get("compatible_engines").or_else(|| row.get("engines")),
+    )?;
+    let protocols = parse_optional_string_list(
+        row.get("api_protocols")
+            .or_else(|| row.get("supported_protocols"))
+            .or_else(|| row.get("protocols")),
+    )?;
+    let capabilities = parse_optional_string_list(row.get("capabilities"))?;
+    let created = parse_created_timestamp(row);
+
+    Ok(CatalogModel {
+        model,
+        family,
+        tools,
+        endpoints,
+        protocols,
+        engines,
+        capabilities,
+        created,
+    })
+}
+
+fn parse_optional_string_list(val: Option<&Value>) -> Result<Option<Vec<String>>, String> {
+    let Some(v) = val else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let arr = v
+        .as_array()
+        .ok_or_else(|| "模型网关元数据字段格式无效".to_string())?;
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let s = item
+            .as_str()
+            .ok_or_else(|| "模型网关元数据数组包含非字符串元素".to_string())?;
+        out.push(s.to_owned());
+    }
+    Ok(Some(out))
+}
+
+fn parse_created_timestamp(row: &Value) -> Option<i64> {
+    if let Some(n) = row.get("created").and_then(Value::as_i64) {
+        if (1..10_000_000_000).contains(&n) {
+            return Some(n);
+        }
+        if (1_000_000_000_000..10_000_000_000_000).contains(&n) {
+            return Some(n / 1000);
+        }
+    }
+    row.get("created_at")
+        .and_then(Value::as_str)
+        .and_then(parse_iso8601_unix_secs)
+}
+
+fn parse_iso8601_unix_secs(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    if bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let year: i64 = s.get(0..4)?.parse().ok()?;
+    let month: i64 = s.get(5..7)?.parse().ok()?;
+    let day: i64 = s.get(8..10)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let (mut hour, mut min, mut sec) = (0i64, 0i64, 0i64);
+    if s.len() >= 19 && matches!(bytes[10], b'T' | b't' | b' ') && bytes[13] == b':' && bytes[16] == b':' {
+        hour = s.get(11..13)?.parse().ok()?;
+        min = s.get(14..16)?.parse().ok()?;
+        sec = s.get(17..19)?.parse().ok()?;
+    }
+
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146097 + doe - 719468;
+    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+}
+
+fn normalize_tag(raw: &str) -> String {
+    raw.trim().to_ascii_lowercase().replace('_', "-")
+}
+
+pub fn is_valid_model_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 256
+        && name
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphanumeric)
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-._/:".contains(&c))
+}
+
+fn has_specialized_token(text: &str) -> bool {
+    text.split(['-', '/', '.', '_'])
+        .filter(|seg| !seg.is_empty())
+        .any(|seg| {
+            SPECIALIZED_TOKENS
+                .iter()
+                .any(|sp| seg.eq_ignore_ascii_case(sp))
+        })
+}
+
+fn is_usable_text_model(m: &CatalogModel) -> bool {
+    if !is_valid_model_name(&m.model) || has_specialized_token(&m.model) {
+        return false;
+    }
+    match &m.capabilities {
+        Some(caps) if !caps.is_empty() => caps.iter().any(|c| !has_specialized_token(c)),
+        _ => true,
+    }
+}
+
+fn build_agent_plan(
+    agent: ComponentId,
+    expected_family: &str,
+    accepted_tools: &[&str],
+    usable: &[&CatalogModel],
+) -> AgentModelPlan {
+    let candidates: Vec<&CatalogModel> = usable
+        .iter()
+        .copied()
+        .filter(|m| {
+            m.family == expected_family
+                && m.tools.iter().any(|t| {
+                    let norm = t.trim().to_ascii_lowercase();
+                    accepted_tools.iter().any(|expected| norm == *expected)
+                })
+        })
+        .collect();
+
+    if candidates.is_empty() {
+        return AgentModelPlan::skipped();
+    }
+
+    let preferred = select_best_candidate(agent, &candidates);
+    AgentModelPlan {
+        authorized: true,
+        preferred_model: preferred,
+        candidate_count: candidates.len(),
+    }
+}
+
+fn select_doctor_model(usable: &[&CatalogModel]) -> Option<String> {
+    let pool: Vec<&CatalogModel> = usable
+        .iter()
+        .copied()
+        .filter(|m| m.family == "gpt" && supports_openai_responses(m))
+        .collect();
+    if pool.is_empty() {
+        return None;
+    }
+    select_best_candidate(ComponentId::Codex, &pool)
+}
+
+fn supports_openai_responses(m: &CatalogModel) -> bool {
+    if let Some(endpoints) = &m.endpoints {
+        return endpoints.iter().any(|e| e.trim() == "POST /v1/responses");
+    }
+    if let Some(protocols) = &m.protocols {
+        return protocols.iter().any(|p| {
+            matches!(
+                normalize_tag(p).as_str(),
+                "responses" | "openai-responses"
+            )
+        });
+    }
+    if let Some(engines) = &m.engines {
+        if engines
+            .iter()
+            .any(|e| normalize_tag(e).trim_end_matches("-cli") == "codex")
+        {
+            return true;
+        }
+    }
+    let base = model_basename(&m.model);
+    base.starts_with("gpt-")
+        || base == "o1"
+        || base == "o3"
+        || base == "o4"
+        || base.starts_with("o1-")
+        || base.starts_with("o3-")
+        || base.starts_with("o4-")
+}
+
+fn model_basename(model: &str) -> String {
+    model
+        .rsplit('/')
+        .next()
+        .unwrap_or(model)
+        .to_ascii_lowercase()
+}
+
+fn select_best_candidate(agent: ComponentId, candidates: &[&CatalogModel]) -> Option<String> {
+    candidates
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, m)| candidate_rank_key(agent, m, *idx))
+        .map(|(_, m)| m.model.clone())
+}
+
+fn candidate_rank_key(
+    agent: ComponentId,
+    m: &CatalogModel,
+    original_index: usize,
+) -> (bool, (u32, u32, u32), u8, u32, i64, u8, Reverse<usize>) {
+    let base = model_basename(&m.model);
+    let tokens: Vec<&str> = base
+        .split(['-', '.', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let has_token = |target: &str| tokens.iter().any(|t| *t == target);
+    let is_common_light =
+        has_token("mini") || has_token("nano") || has_token("lite") || has_token("micro");
+
+    let (is_full_tier, role_affinity) = match agent {
+        ComponentId::Codex => {
+            let full = !is_common_light && !has_token("flash");
+            let affinity = if has_token("codex") { 2 } else { 1 };
+            (full, affinity)
+        }
+        ComponentId::Claude => {
+            let full = !is_common_light && !has_token("haiku");
+            let affinity = if has_token("sonnet") {
+                3
+            } else if has_token("opus") {
+                2
+            } else if !has_token("haiku") {
+                1
+            } else {
+                0
+            };
+            (full, affinity)
+        }
+        ComponentId::Agy => {
+            let full = !is_common_light && !has_token("flash");
+            let affinity = if has_token("pro") {
+                3
+            } else if !has_token("flash") && !has_token("lite") {
+                2
+            } else if has_token("flash") && !has_token("lite") {
+                1
+            } else {
+                0
+            };
+            (full, affinity)
+        }
+        _ => (!is_common_light, 1),
+    };
+
+    let (ver, date_stamp) = extract_model_version_and_date(&base);
+    let cap_score = {
+        let has_tools = m
+            .capabilities
+            .as_ref()
+            .is_some_and(|caps| {
+                caps.iter()
+                    .any(|c| TOOL_CAPABILITIES.contains(&c.to_ascii_lowercase().as_str()))
+            });
+        let has_proto = m.protocols.is_some() || m.endpoints.is_some();
+        (u8::from(has_tools) * 2) + u8::from(has_proto)
+    };
+
+    (
+        is_full_tier,
+        ver,
+        role_affinity,
+        date_stamp,
+        m.created.unwrap_or(0),
+        cap_score,
+        Reverse(original_index),
+    )
+}
+
+/// 从模型 basename 提取代数版本号 `(major, minor, patch)` 与尾部日期戳 `YYYYMMDD`。
+/// 支持 `gpt-5.10`、`gpt-4o`、`claude-sonnet-4-6`、`claude-3-7-sonnet-20250219`、`gemini-2.5-pro`、`o3` 等格式。
+fn extract_model_version_and_date(base: &str) -> ((u32, u32, u32), u32) {
+    let mut date_stamp = 0u32;
+    let mut trimmed = base;
+
+    // 识别尾部 -YYYYMMDD 或 -YYYY-MM-DD
+    if trimmed.len() >= 9 {
+        let tail8 = &trimmed[trimmed.len() - 8..];
+        if tail8.starts_with("20") && tail8.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(d) = tail8.parse::<u32>() {
+                date_stamp = d;
+                trimmed = trimmed[..trimmed.len() - 8].trim_end_matches(['-', '.', '_']);
+            }
+        }
+    }
+    if date_stamp == 0 && trimmed.len() >= 11 {
+        let tail10 = &trimmed[trimmed.len() - 10..];
+        let tb = tail10.as_bytes();
+        if tail10.starts_with("20")
+            && tb[4] == b'-'
+            && tb[7] == b'-'
+            && tb[0..4].iter().all(u8::is_ascii_digit)
+            && tb[5..7].iter().all(u8::is_ascii_digit)
+            && tb[8..10].iter().all(u8::is_ascii_digit)
+        {
+            let compact = format!("{}{}{}", &tail10[0..4], &tail10[5..7], &tail10[8..10]);
+            if let Ok(d) = compact.parse::<u32>() {
+                date_stamp = d;
+                trimmed = trimmed[..trimmed.len() - 10].trim_end_matches(['-', '.', '_']);
+            }
+        }
+    }
+
+    let rest = if let Some(r) = trimmed.strip_prefix("gpt-") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("claude-") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("gemini-") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix('o') {
+        if r.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
+            r
+        } else {
+            return ((0, 0, 0), date_stamp);
+        }
+    } else {
+        return ((0, 0, 0), date_stamp);
+    };
+
+    let parts: Vec<&str> = rest.split(['-', '.']).filter(|s| !s.is_empty()).collect();
+    let Some(first_num_idx) = parts.iter().position(|p| parse_short_version_num(p).is_some()) else {
+        return ((0, 0, 0), date_stamp);
+    };
+
+    // 非 claude 模型要求首个 token 即为版本号（如 gpt-5.2、gemini-2.5），claude 允许 claude-sonnet-4-6
+    if first_num_idx != 0 && !trimmed.starts_with("claude-") {
+        return ((0, 0, 0), date_stamp);
+    }
+
+    let major = parse_short_version_num(parts[first_num_idx]).unwrap_or(0);
+    let minor = parts
+        .get(first_num_idx + 1)
+        .and_then(|p| parse_strict_digits(p))
+        .unwrap_or(0);
+    let patch = parts
+        .get(first_num_idx + 2)
+        .and_then(|p| parse_strict_digits(p))
+        .unwrap_or(0);
+
+    ((major, minor, patch), date_stamp)
+}
+
+fn parse_short_version_num(part: &str) -> Option<u32> {
+    let digits = part.strip_suffix('o').unwrap_or(part);
+    parse_strict_digits(digits)
+}
+
+fn parse_strict_digits(part: &str) -> Option<u32> {
+    if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    part.parse::<u32>().ok()
+}
+
+fn sanitize_model_for_log<'a>(name: &'a str, key: &str) -> &'a str {
+    if !is_valid_model_name(name)
+        || name.contains("//")
+        || name.contains(key)
+        || name
+            .split('/')
+            .any(|s| s.to_ascii_lowercase().starts_with("sk-"))
+    {
+        "[REDACTED_MODEL]"
+    } else {
+        name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn plans_mixed_catalog_matching_legacy_gateway_semantics() {
+        let catalog = json!({
+            "data": [
+                { "id": "gpt-5.9", "family": "gpt", "family_name": "GPT", "tools": ["Codex"], "endpoints": ["POST /v1/responses"] },
+                { "id": "alias", "model": "vendor/GPT-5.10", "family": "gpt", "tools": ["Codex", "Claude Code"] },
+                { "id": "opaque", "family": "gemini", "tools": ["Antigravity CLI"], "created_at": "2024-01-01T00:00:00Z" },
+                { "id": "other", "family": "gemini", "tools": ["Claude Code", "Future CLI"] },
+                { "id": "claude-a", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "gpt-image-1", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-privileged", "protocols": ["responses"], "compatible_engines": ["codex"] }
+            ]
+        });
+
+        let plan = plan_models_from_catalog(&catalog).unwrap();
+        assert_eq!(plan.families, vec!["gpt", "gemini", "claude"]);
+        assert!(plan.codex.authorized);
+        assert_eq!(plan.codex.preferred_model.as_deref(), Some("vendor/GPT-5.10"));
+        assert_eq!(plan.codex.candidate_count, 2); // gpt-image-1 与无 family 的 gpt-privileged 已被过滤
+
+        assert!(plan.claude.authorized);
+        assert_eq!(plan.claude.preferred_model.as_deref(), Some("claude-a"));
+
+        assert!(plan.agy.authorized);
+        assert_eq!(plan.agy.preferred_model.as_deref(), Some("opaque"));
+
+        assert_eq!(plan.doctor_model.as_deref(), Some("vendor/GPT-5.10"));
+        assert_eq!(parse_iso8601_unix_secs("2024-01-01T00:00:00Z"), Some(1_704_067_200));
+    }
+
+    #[test]
+    fn marks_unauthorized_agents_as_skipped_and_ranks_flagship_models() {
+        let catalog = json!({
+            "data": [
+                { "id": "claude-haiku-4-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-opus-4-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-sonnet-4-5-20250929", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-sonnet-4-6", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "gemini-2.0-flash", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "gemini-2.5-flash", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "gemini-2.5-pro", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "gpt-other", "family": "gpt", "tools": ["Other Tool"] }
+            ]
+        });
+
+        let plan = plan_models_from_catalog(&catalog).unwrap();
+        // Codex 未被授权（虽然有 gpt family，但 tools 为 Other Tool）
+        assert!(!plan.codex.authorized);
+        assert_eq!(plan.codex.preferred_model, None);
+        assert_eq!(
+            plan.authorized_agents(),
+            vec![ComponentId::Claude, ComponentId::Agy]
+        );
+
+        // Claude 首选最新 Sonnet 4.6，Gemini 首选 2.5 Pro
+        assert_eq!(
+            plan.claude.preferred_model.as_deref(),
+            Some("claude-sonnet-4-6")
+        );
+        assert_eq!(plan.agy.preferred_model.as_deref(), Some("gemini-2.5-pro"));
+        // gpt-other 仍可作为 Codex Doctor 的 responses 模型兜底
+        assert_eq!(plan.doctor_model.as_deref(), Some("gpt-other"));
+    }
+
+    #[test]
+    fn prefers_codex_tuned_flagship_over_mini_or_plain_same_version() {
+        let catalog = json!({
+            "data": [
+                { "id": "gpt-5.4-mini", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-5.2", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-5.2-codex", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-5.3-codex", "family": "gpt", "tools": ["Codex"] }
+            ]
+        });
+        let plan = plan_models_from_catalog(&catalog).unwrap();
+        assert_eq!(plan.codex.preferred_model.as_deref(), Some("gpt-5.3-codex"));
+    }
+
+    #[test]
+    fn distinguishes_quota_exhaustion_and_empty_catalog() {
+        assert!(classify_gateway_error(400, "当前 API Key 额度已用完").contains("额度不足"));
+        assert!(classify_gateway_error(402, "").contains("额度不足"));
+        assert!(classify_gateway_error(401, "").contains("无效"));
+        assert!(plan_models_from_catalog(&json!({ "data": [] }))
+            .unwrap_err()
+            .contains("为空"));
+        assert!(plan_models_from_catalog(&json!({
+            "data": [{ "id": "gpt-5", "family": "gpt", "tools": ["Other"] }]
+        }))
+        .unwrap_err()
+        .contains("未包含"));
+    }
+
+    #[tokio::test]
+    async fn authenticates_against_http_gateway_and_redacts_secret_in_logs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let valid_key = "sk-tm-live-secret-123456";
+
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let req_lower = req.to_ascii_lowercase();
+                let resp = if req_lower.contains("authorization: bearer sk-tm-live-secret-123456") {
+                    let body = r#"{"data":[{"id":"gpt-5.2-codex","family":"gpt","tools":["Codex"]}]}"#;
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else if req_lower.contains("authorization: bearer sk-tm-quota-empty-0000") {
+                    let body = r#"{"error":{"message":"当前密钥额度已用完"}}"#;
+                    format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    )
+                } else {
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}".to_owned()
+                };
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let base = format!("http://{addr}/v1");
+        let log = Diagnostics::default();
+
+        let err_401 = verify_key_and_plan_with_base("sk-tm-wrong-key-9999", &base, &log)
+            .await
+            .unwrap_err();
+        assert!(err_401.contains("无效"));
+
+        let err_quota = verify_key_and_plan_with_base("sk-tm-quota-empty-0000", &base, &log)
+            .await
+            .unwrap_err();
+        assert!(err_quota.contains("额度不足"));
+
+        let plan = verify_key_and_plan_with_base(valid_key, &base, &log)
+            .await
+            .unwrap();
+        assert!(plan.codex.authorized);
+        assert!(!plan.claude.authorized);
+        assert!(!plan.agy.authorized);
+        assert_eq!(plan.codex.preferred_model.as_deref(), Some("gpt-5.2-codex"));
+
+        let logs = log.snapshot().join("\n");
+        assert!(!logs.contains(valid_key));
+
+        server.await.unwrap();
+    }
+}

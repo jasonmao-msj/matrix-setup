@@ -95,6 +95,24 @@ pub fn install_cli_binary(
         }
     }
 
+    if id == ComponentId::Codex {
+        if let Some(src_dir) = verified_source.parent() {
+            for helper in ["codex-command-runner.exe", "codex-windows-sandbox-setup.exe"] {
+                let helper_src = src_dir.join(helper);
+                if helper_src.is_file() {
+                    let helper_dst = bin_dir.join(helper);
+                    if let Ok(mut helper_stage) = tempfile::NamedTempFile::new_in(bin_dir) {
+                        if let Ok(mut hs) = fs::File::open(&helper_src) {
+                            if io::copy(&mut hs, &mut helper_stage).is_ok() {
+                                let _ = helper_stage.persist(&helper_dst);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(InstalledCli {
         id,
         binary_path: target_path,

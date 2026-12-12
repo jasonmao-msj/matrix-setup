@@ -9,9 +9,12 @@
     "preview": "vite preview",
     "bundle:stub": "node scripts/prepare-bundle.mjs --stub",
     "bundle:prepare": "node scripts/prepare-bundle.mjs",
+    "bundle:update-catalog": "node scripts/update-catalog.mjs",
+    "e2e:verify": "node scripts/e2e-verify-installer.mjs",
     "tauri": "tauri",
     "check": "vue-tsc --noEmit",
-    "test": "node --experimental-strip-types --test tests/*.test.ts"
+    "test": "node --experimental-strip-types --test tests/*.test.ts",
+    "test:ui": "playwright test"
   },
   "dependencies": {
     "@tauri-apps/api": "~2.9.0",
