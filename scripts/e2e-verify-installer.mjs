@@ -35,10 +35,16 @@ function resolveInstalledBundleDir(executablePath) {
     // .../Token Matrix.app/Contents/MacOS/matrix-setup -> .../Contents/Resources/bundle
     return join(dirname(executablePath), "..", "Resources", "bundle");
   }
-  // Windows NSIS & Linux: <install_dir>/resources/bundle or <install_dir>/bundle
+  // Windows NSIS & Linux DEB (/usr/lib/Token Matrix/bundle)
   const candidates = [
     join(dirname(executablePath), "resources", "bundle"),
     join(dirname(executablePath), "bundle"),
+    "/usr/lib/Token Matrix/bundle",
+    "/usr/lib/Token Matrix/resources/bundle",
+    "/usr/lib/token-matrix/bundle",
+    "/usr/lib/token-matrix/resources/bundle",
+    "/usr/lib/matrix-setup/bundle",
+    "/usr/lib/matrix-setup/resources/bundle",
   ];
   for (const c of candidates) {
     if (existsSync(join(c, "bundle-manifest.json"))) return c;
@@ -170,6 +176,16 @@ function verifyDesktopInstalledOnDisk() {
       existsSync("/Applications/CC Switch.app") ||
         existsSync(join(home, "Applications/CC Switch.app")),
       "未在 macOS Applications 目录检测到静默部署后的 CC Switch.app"
+    );
+  } else if (process.platform === "linux") {
+    const appsDir = join(homedir(), ".local", "share", "token-matrix", "apps");
+    assert.ok(
+      existsSync(join(appsDir, "orca.AppImage")),
+      "未在 Linux 用户应用目录检测到静默部署后的 orca.AppImage"
+    );
+    assert.ok(
+      existsSync(join(appsDir, "ccswitch.AppImage")),
+      "未在 Linux 用户应用目录检测到静默部署后的 ccswitch.AppImage"
     );
   }
 }
