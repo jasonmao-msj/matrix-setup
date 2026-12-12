@@ -119,14 +119,26 @@ jobs:
         run: npm run bundle:prepare -- --target ${{ matrix.bundle_target }}
 
       - name: 构建选项 A 单文件全量离线安装包 (${{ matrix.bundle_kind }})
+        shell: bash
         env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_ID: ${{ secrets.APPLE_ID }}
-          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
-          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: npm run tauri -- build --ci --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundle_kind }} -- --locked
+          RAW_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERT_PWD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PWD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ -n "$RAW_APPLE_CERT" ]]; then
+            export APPLE_CERTIFICATE="$RAW_APPLE_CERT"
+            export APPLE_CERTIFICATE_PASSWORD="$RAW_APPLE_CERT_PWD"
+            export APPLE_SIGNING_IDENTITY="$RAW_APPLE_IDENTITY"
+          fi
+          if [[ -n "$RAW_APPLE_ID" && -n "$RAW_APPLE_PWD" && -n "$RAW_APPLE_TEAM_ID" ]]; then
+            export APPLE_ID="$RAW_APPLE_ID"
+            export APPLE_PASSWORD="$RAW_APPLE_PWD"
+            export APPLE_TEAM_ID="$RAW_APPLE_TEAM_ID"
+          fi
+          npm run tauri -- build --ci --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundle_kind }} -- --locked
 
       - name: Windows 单文件安装包条件数字签名 (配置证书 Secret 后自动启用)
         if: runner.os == 'Windows'

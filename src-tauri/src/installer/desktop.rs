@@ -784,12 +784,29 @@ async fn install_windows_msi(id: ComponentId, msi_path: &Path) -> Result<(), Str
     #[cfg(windows)]
     windows_impl::wait_for_msi_execute_mutex().await;
 
+    // 将已校验 SHA-256 的 MSI 暂存到无 `\\?\` 前缀、无特殊字符的标准系统临时目录，
+    // 确保 `NT AUTHORITY\SYSTEM` 身份的 Windows Installer 服务可无障碍打开（彻底避免 1619）。
+    let staging_dir = tempfile::Builder::new()
+        .prefix("tm-msi-")
+        .tempdir()
+        .map_err(|e| format!("创建 MSI 临时目录失败: {e}"))?;
+    let staged_msi = crate::bundle::strip_windows_verbatim_prefix(
+        &staging_dir.path().join(format!("{}.msi", id.as_str())),
+    );
+    let msi_log = crate::bundle::strip_windows_verbatim_prefix(
+        &staging_dir.path().join("msi-install.log"),
+    );
+    std::fs::copy(msi_path, &staged_msi)
+        .map_err(|e| format!("准备 {} MSI 安装包失败 ({}): {e}", id.title(), msi_path.display()))?;
+
     // 最多重试 4 次以自动消化 Windows Installer 1618（后台其它 MSI 占用互斥体）错误。
     for attempt in 1..=4 {
         let mut cmd = Command::new("msiexec.exe");
         cmd.arg("/i")
-            .arg(msi_path)
-            .args(["/qn", "/norestart"]);
+            .arg(&staged_msi)
+            .args(["/qn", "/norestart", "/l*v"])
+            .arg(&msi_log)
+            .stdin(std::process::Stdio::null());
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
 
@@ -805,19 +822,55 @@ async fn install_windows_msi(id: ComponentId, msi_path: &Path) -> Result<(), Str
             tokio::time::sleep(Duration::from_secs(4 * attempt)).await;
             continue;
         }
+        let log_tail = std::fs::read(&msi_log)
+            .ok()
+            .map(|bytes| {
+                // msiexec /l*v 默认可能输出 UTF-16LE 或 ANSI/UTF-8
+                if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+                    let u16s: Vec<u16> = bytes[2..]
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .collect();
+                    String::from_utf16_lossy(&u16s)
+                } else {
+                    String::from_utf8_lossy(&bytes).into_owned()
+                }
+            })
+            .map(|s| {
+                let tail: Vec<&str> = s
+                    .lines()
+                    .rev()
+                    .filter(|l| {
+                        let lower = l.to_ascii_lowercase();
+                        lower.contains("error")
+                            || lower.contains("return value 3")
+                            || lower.contains("installation failed")
+                    })
+                    .take(4)
+                    .collect();
+                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+            })
+            .unwrap_or_default();
+        let detail = if !log_tail.is_empty() {
+            log_tail
+        } else {
+            String::from_utf8_lossy(&out.stderr).trim().to_owned()
+        };
         return Err(format!(
             "{} MSI 安装失败，退出码 {:?}: {}",
             id.title(),
             out.status.code(),
-            String::from_utf8_lossy(&out.stderr).trim()
+            detail
         ));
     }
     Err(format!("{} MSI 服务繁忙 (1618)，等待超时", id.title()))
 }
 
 async fn install_windows_nsis(id: ComponentId, exe_path: &Path) -> Result<(), String> {
-    let mut cmd = Command::new(exe_path);
-    cmd.arg("/S");
+    let clean_exe = crate::bundle::strip_windows_verbatim_prefix(exe_path);
+    let mut cmd = Command::new(&clean_exe);
+    cmd.arg("/S")
+        .stdin(std::process::Stdio::null());
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
 

@@ -66,7 +66,7 @@ pub async fn attempt_codex_repair(
 
     let base_url = models::effective_gateway_openai_v1();
     let config_toml = format!(
-        "model_provider = \"token_matrix\"\nmodel = \"{doctor_model}\"\n\n[model_providers.token_matrix]\nname = \"Token Matrix\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\n"
+        "model_provider = \"token_matrix\"\nmodel = \"{doctor_model}\"\n\n[model_providers.token_matrix]\nname = \"Token Matrix\"\nbase_url = \"{base_url}\"\nwire_api = \"responses\"\nrequires_openai_auth = true\n"
     );
     fs::write(codex_home.join("config.toml"), config_toml)
         .map_err(|e| format!("写入自愈沙箱 config.toml 失败: {e}"))?;
@@ -114,6 +114,7 @@ pub async fn attempt_codex_repair(
     cmd.current_dir(sandbox.path())
         .env("CODEX_HOME", &codex_home)
         .env("OPENAI_API_KEY", api_key)
+        .stdin(std::process::Stdio::null())
         .args([
             "exec",
             "--skip-git-repo-check",
@@ -186,11 +187,11 @@ pub async fn attempt_codex_repair(
                 Some(api_key),
             );
             let detail = if !stderr.trim().is_empty() {
-                Diagnostics::redact(stderr.trim(), Some(api_key))
+                stderr.trim()
             } else {
-                Diagnostics::redact(stdout.trim(), Some(api_key))
+                stdout.trim()
             };
-            let brief: String = detail.chars().take(240).collect();
+            let brief = Diagnostics::excerpt(detail, Some(api_key), 320);
             Err(format!(
                 "Codex 自愈进程退出码 {:?}: {}",
                 out.status.code(),
