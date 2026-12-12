@@ -1,107 +1,789 @@
 use crate::bundle::ComponentId;
+use semver::Version;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::process::Command;
 
-/// 查找本机已安装的桌面组件主程序入口。
-pub fn detect_installed_desktop(id: ComponentId) -> Option<PathBuf> {
-    let candidates: Vec<PathBuf> = match id {
-        ComponentId::Ccswitch => platform_ccswitch_candidates(),
-        ComponentId::Orca => platform_orca_candidates(),
-        _ => Vec::new(),
-    };
-    candidates.into_iter().find(|p| p.is_file())
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetectedDesktopApp {
+    pub executable: PathBuf,
+    pub version: Option<Version>,
+    pub raw_version: Option<String>,
+    pub source: &'static str,
 }
 
-fn platform_ccswitch_candidates() -> Vec<PathBuf> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DesktopInspection {
+    /// 已检测到兼容安装（实测版本 >= minimum_version），直接复用且不降级。
+    Satisfied(DetectedDesktopApp),
+    /// 已检测到旧版或无法确认版本的安装，需使用内置离线包覆盖升级。
+    NeedsUpgrade {
+        app: DetectedDesktopApp,
+        minimum: Version,
+        reason: String,
+    },
+    /// 本机尚未安装该桌面组件。
+    Missing,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct UninstallRecord {
+    pub display_name: String,
+    pub display_version: Option<String>,
+    pub publisher: Option<String>,
+    pub install_location: Option<String>,
+    pub display_icon: Option<String>,
+}
+
+/// 将 Windows 4 段版本号（如 `1.4.299.0`）、带 `v` 前缀或尾部架构说明的版本字符串归一化解析为 SemVer。
+pub fn parse_normalized_semver(raw: &str) -> Option<Version> {
+    let token = raw
+        .trim_matches(|c: char| c.is_whitespace() || c == '\0')
+        .split_whitespace()
+        .next()?;
+    let clean = token
+        .strip_prefix('v')
+        .or_else(|| token.strip_prefix('V'))
+        .unwrap_or(token);
+    if clean.is_empty() {
+        return None;
+    }
+    if let Ok(v) = Version::parse(clean) {
+        return Some(v);
+    }
+
+    // 处理 Windows PE / MSI 常见的 4 段纯数字版本号 a.b.c.d
+    let segs: Vec<&str> = clean.split('.').collect();
+    if segs.len() == 4 && segs.iter().all(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())) {
+        let fourth: u64 = segs[3].parse().ok()?;
+        let normalized = if fourth == 0 {
+            format!("{}.{}.{}", segs[0], segs[1], segs[2])
+        } else {
+            format!("{}.{}.{}+build.{}", segs[0], segs[1], segs[2], fourth)
+        };
+        return Version::parse(&normalized).ok();
+    }
+    None
+}
+
+/// 校验实测版本是否满足最低版本下限（无版本上限，高于内置离线包版本时保留复用）。
+pub fn evaluate_version_floor(
+    actual_raw: Option<&str>,
+    minimum_raw: &str,
+) -> Result<Version, String> {
+    let minimum = parse_normalized_semver(minimum_raw)
+        .ok_or_else(|| format!("清单最低版本号格式无效: {minimum_raw}"))?;
+    let Some(raw) = actual_raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Err(format!("未能读取已装程序版本号（最低要求 v{minimum}）"));
+    };
+    let actual = parse_normalized_semver(raw)
+        .ok_or_else(|| format!("无法解析已装版本号 '{raw}'（最低要求 v{minimum}）"))?;
+    if actual.cmp_precedence(&minimum).is_lt() {
+        return Err(format!("已装版本 v{actual} 低于最低要求 v{minimum}"));
+    }
+    Ok(actual)
+}
+
+/// 校验可执行文件名是否为真实桌面主程序（拦截安装器、卸载器与通用 Shell）。
+pub fn is_valid_desktop_exe_name(id: ComponentId, filename: &str) -> bool {
+    let lower = filename.trim().to_ascii_lowercase();
+    if lower.contains("setup")
+        || lower.contains("install")
+        || lower.contains("unins")
+        || matches!(lower.as_str(), "powershell.exe" | "cmd.exe" | "msiexec.exe")
+    {
+        return false;
+    }
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    match id {
+        ComponentId::Ccswitch => {
+            matches!(stem, "cc-switch" | "cc switch" | "apprun")
+                || lower.ends_with(".appimage") && lower.contains("cc")
+        }
+        ComponentId::Orca => {
+            matches!(stem, "orca" | "orca-ide" | "apprun")
+                || lower.ends_with(".appimage") && lower.contains("orca")
+        }
+        _ => false,
+    }
+}
+
+/// 从注册表 `DisplayIcon`（如 `"\"C:\\Program Files\\CC Switch\\CC Switch.exe\",0"`）提取可执行文件路径。
+pub fn extract_exe_from_icon_spec(icon_raw: &str) -> Option<PathBuf> {
+    let mut s = icon_raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some((before_comma, after_comma)) = s.rsplit_once(',') {
+        let idx = after_comma.trim().trim_start_matches('-');
+        if !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()) {
+            s = before_comma.trim();
+        }
+    }
+    let unquoted = s.trim_matches('"').trim();
+    if unquoted.is_empty() {
+        return None;
+    }
+    Some(PathBuf::from(unquoted))
+}
+
+/// 纯函数：判断一条 Windows 注册表卸载记录是否匹配目标组件，并推导出候选主程序路径。
+pub fn candidates_from_uninstall_record(id: ComponentId, rec: &UninstallRecord) -> Vec<PathBuf> {
+    let name = rec.display_name.trim().to_ascii_lowercase();
+    if name.is_empty() {
+        return Vec::new();
+    }
+
+    // 关键保护：Windows SDK 自带名为 "Orca" 的 MSI 数据库表编辑器（Publisher 为 Microsoft Corporation），必须严格排除。
+    if id == ComponentId::Orca
+        && rec
+            .publisher
+            .as_deref()
+            .is_some_and(|p| p.to_ascii_lowercase().contains("microsoft"))
+    {
+        return Vec::new();
+    }
+
+    let matched = match id {
+        ComponentId::Ccswitch => {
+            name == "cc switch"
+                || name == "cc-switch"
+                || name.starts_with("cc switch ")
+                || name.starts_with("cc-switch ")
+        }
+        ComponentId::Orca => {
+            name == "orca" || name == "orca ide" || name.starts_with("orca ")
+        }
+        _ => false,
+    };
+    if !matched {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    if let Some(icon) = rec.display_icon.as_deref().and_then(extract_exe_from_icon_spec) {
+        let basename = icon
+            .to_string_lossy()
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        if is_valid_desktop_exe_name(id, &basename) {
+            out.push(icon);
+        }
+    }
+
+    if let Some(loc) = rec
+        .install_location
+        .as_deref()
+        .map(|s| s.trim().trim_matches('"'))
+        .filter(|s| !s.is_empty())
+    {
+        let dir = PathBuf::from(loc);
+        match id {
+            ComponentId::Ccswitch => {
+                out.push(dir.join("CC Switch.exe"));
+                out.push(dir.join("cc-switch.exe"));
+            }
+            ComponentId::Orca => {
+                out.push(dir.join("Orca.exe"));
+            }
+            _ => {}
+        }
+    }
+
+    out
+}
+
+/// 查找本机已安装的桌面组件主程序入口（兼容快速启动查找）。
+pub fn detect_installed_desktop(id: ComponentId) -> Option<PathBuf> {
+    detect_desktop_with_version(id).map(|app| app.executable)
+}
+
+/// 检测本机已安装桌面组件并结合 `minimum_version` 判定可直接复用还是需覆盖升级。
+pub fn inspect_installed_desktop(id: ComponentId, minimum_version: &str) -> DesktopInspection {
+    let Some(mut detected) = detect_desktop_with_version(id) else {
+        return DesktopInspection::Missing;
+    };
+    let minimum = parse_normalized_semver(minimum_version)
+        .unwrap_or_else(|| Version::new(0, 0, 0));
+
+    match evaluate_version_floor(detected.raw_version.as_deref(), minimum_version) {
+        Ok(ver) => {
+            detected.version = Some(ver);
+            DesktopInspection::Satisfied(detected)
+        }
+        Err(reason) => DesktopInspection::NeedsUpgrade {
+            app: detected,
+            minimum,
+            reason,
+        },
+    }
+}
+
+/// 检测目标桌面组件当前是否有正在运行的进程实例。
+pub fn is_desktop_process_running(id: ComponentId) -> bool {
     #[cfg(windows)]
     {
-        let mut out = Vec::new();
-        if let Some(local) = dirs::data_local_dir() {
-            out.push(local.join("Programs").join("CC Switch").join("CC Switch.exe"));
-            out.push(local.join("Programs").join("cc-switch").join("cc-switch.exe"));
-            out.push(local.join("CC Switch").join("cc-switch.exe"));
+        return windows_impl::is_process_running(id);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let proc_name = match id {
+            ComponentId::Ccswitch => "cc-switch",
+            ComponentId::Orca => "Orca",
+            _ => return false,
+        };
+        return std::process::Command::new("/usr/bin/pgrep")
+            .args(["-xi", proc_name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let target = match id {
+            ComponentId::Ccswitch => "cc-switch",
+            ComponentId::Orca => "orca",
+            _ => return false,
+        };
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                if name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                        if comm.trim().eq_ignore_ascii_case(target) {
+                            return true;
+                        }
+                    }
+                }
+            }
         }
-        if let Ok(pf) = std::env::var("ProgramFiles") {
+        false
+    }
+}
+
+fn detect_desktop_with_version(id: ComponentId) -> Option<DetectedDesktopApp> {
+    #[cfg(windows)]
+    {
+        return windows_impl::detect_windows_desktop(id);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let candidates = platform_macos_candidates(id);
+        for exe in candidates {
+            if !exe.is_file() {
+                continue;
+            }
+            let raw_version = read_macos_bundle_version(&exe);
+            let version = raw_version.as_deref().and_then(parse_normalized_semver);
+            return Some(DetectedDesktopApp {
+                executable: exe,
+                version,
+                raw_version,
+                source: "macos_bundle",
+            });
+        }
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let candidates = platform_linux_candidates(id);
+        for exe in candidates {
+            if !exe.is_file() {
+                continue;
+            }
+            let raw_version = read_linux_recorded_version(id, &exe);
+            let version = raw_version.as_deref().and_then(parse_normalized_semver);
+            return Some(DetectedDesktopApp {
+                executable: exe,
+                version,
+                raw_version,
+                source: "linux_app",
+            });
+        }
+        None
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn platform_ccswitch_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = dirs::data_local_dir() {
+        out.push(local.join("Programs").join("CC Switch").join("CC Switch.exe"));
+        out.push(local.join("Programs").join("CC Switch").join("cc-switch.exe"));
+        out.push(local.join("Programs").join("cc-switch").join("cc-switch.exe"));
+        out.push(local.join("CC Switch").join("CC Switch.exe"));
+        out.push(local.join("CC Switch").join("cc-switch.exe"));
+    }
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(env_key) {
             out.push(PathBuf::from(&pf).join("CC Switch").join("CC Switch.exe"));
             out.push(PathBuf::from(pf).join("CC Switch").join("cc-switch.exe"));
         }
-        out
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut out = vec![PathBuf::from("/Applications/CC Switch.app/Contents/MacOS/cc-switch")];
-        if let Some(home) = dirs::home_dir() {
-            out.push(home.join("Applications/CC Switch.app/Contents/MacOS/cc-switch"));
-        }
-        out
+    out
+}
+
+#[cfg(windows)]
+pub(crate) fn platform_orca_candidates() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(local) = dirs::data_local_dir() {
+        out.push(local.join("Programs").join("Orca").join("Orca.exe"));
+        out.push(local.join("Programs").join("orca").join("Orca.exe"));
     }
-    #[cfg(target_os = "linux")]
-    {
-        let mut out = vec![PathBuf::from("/usr/bin/cc-switch")];
-        if let Some(home) = dirs::home_dir() {
-            out.push(home.join(".local/share/token-matrix/apps/ccswitch/AppRun"));
-            out.push(home.join(".local/share/token-matrix/apps/CC-Switch.AppImage"));
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        out.push(PathBuf::from(pf).join("Orca").join("Orca.exe"));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn platform_macos_candidates(id: ComponentId) -> Vec<PathBuf> {
+    let rel = match id {
+        ComponentId::Ccswitch => "CC Switch.app/Contents/MacOS/cc-switch",
+        ComponentId::Orca => "Orca.app/Contents/MacOS/Orca",
+        _ => return Vec::new(),
+    };
+    let mut out = vec![PathBuf::from("/Applications").join(rel)];
+    if let Some(home) = dirs::home_dir() {
+        out.push(home.join("Applications").join(rel));
+    }
+    out
+}
+
+#[cfg(target_os = "macos")]
+fn read_macos_bundle_version(exe: &Path) -> Option<String> {
+    let app_bundle = exe
+        .ancestors()
+        .find(|p| p.extension().is_some_and(|ext| ext == "app"))?;
+    let plist = app_bundle.join("Contents/Info.plist");
+    if !plist.is_file() {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/plutil")
+        .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+        .arg(&plist)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!text.is_empty()).then_some(text)
+}
+
+#[cfg(target_os = "linux")]
+fn platform_linux_candidates(id: ComponentId) -> Vec<PathBuf> {
+    match id {
+        ComponentId::Ccswitch => {
+            let mut out = vec![PathBuf::from("/usr/bin/cc-switch")];
+            if let Some(home) = dirs::home_dir() {
+                out.push(home.join(".local/share/token-matrix/apps/ccswitch-unpacked/squashfs-root/AppRun"));
+                out.push(home.join(".local/share/token-matrix/apps/ccswitch/AppRun"));
+                out.push(home.join(".local/share/token-matrix/apps/ccswitch.AppImage"));
+                out.push(home.join(".local/share/token-matrix/apps/CC-Switch.AppImage"));
+            }
+            out
         }
-        out
+        ComponentId::Orca => {
+            let mut out = vec![PathBuf::from("/usr/bin/orca")];
+            if let Some(home) = dirs::home_dir() {
+                out.push(home.join(".local/share/token-matrix/apps/orca-unpacked/squashfs-root/AppRun"));
+                out.push(home.join(".local/share/token-matrix/apps/orca/AppRun"));
+                out.push(home.join(".local/share/token-matrix/apps/orca.AppImage"));
+                out.push(home.join(".local/share/token-matrix/apps/Orca.AppImage"));
+            }
+            out
+        }
+        _ => Vec::new(),
     }
 }
 
-fn platform_orca_candidates() -> Vec<PathBuf> {
-    #[cfg(windows)]
-    {
-        let mut out = Vec::new();
-        if let Some(local) = dirs::data_local_dir() {
-            out.push(local.join("Programs").join("Orca").join("Orca.exe"));
-            out.push(local.join("Programs").join("orca").join("Orca.exe"));
+#[cfg(target_os = "linux")]
+fn read_linux_recorded_version(id: ComponentId, exe: &Path) -> Option<String> {
+    if let Some(home) = dirs::home_dir() {
+        let ver_file = home
+            .join(".local/share/token-matrix/apps")
+            .join(format!("{}.version", id.as_str()));
+        if exe.starts_with(home.join(".local/share/token-matrix/apps")) {
+            if let Ok(v) = std::fs::read_to_string(ver_file) {
+                let trimmed = v.trim().to_owned();
+                if !trimmed.is_empty() {
+                    return Some(trimmed);
+                }
+            }
         }
-        if let Ok(pf) = std::env::var("ProgramFiles") {
-            out.push(PathBuf::from(pf).join("Orca").join("Orca.exe"));
-        }
-        out
     }
-    #[cfg(target_os = "macos")]
-    {
-        let mut out = vec![PathBuf::from("/Applications/Orca.app/Contents/MacOS/Orca")];
-        if let Some(home) = dirs::home_dir() {
-            out.push(home.join("Applications/Orca.app/Contents/MacOS/Orca"));
-        }
-        out
+    let out = std::process::Command::new(exe)
+        .arg("--version")
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
     }
-    #[cfg(target_os = "linux")]
-    {
-        let mut out = vec![PathBuf::from("/usr/bin/orca")];
-        if let Some(home) = dirs::home_dir() {
-            out.push(home.join(".local/share/token-matrix/apps/orca/AppRun"));
-            out.push(home.join(".local/share/token-matrix/apps/Orca.AppImage"));
+    let line = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()?
+        .trim()
+        .to_owned();
+    line.split_whitespace()
+        .find_map(|tok| parse_normalized_semver(tok).map(|v| v.to_string()))
+}
+
+#[cfg(windows)]
+mod windows_impl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VS_FIXEDFILEINFO, VerQueryValueW,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenMutexW, ReleaseMutex, SYNCHRONIZATION_SYNCHRONIZE, WaitForSingleObject,
+    };
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+    #[derive(Debug, Default)]
+    struct PeMetadata {
+        version: Option<String>,
+        company_name: Option<String>,
+    }
+
+    pub fn detect_windows_desktop(id: ComponentId) -> Option<DetectedDesktopApp> {
+        // 1. 优先从注册表卸载项定位产品实例（同时提取 DisplayVersion 作为回退参考）
+        for (candidate, reg_version) in scan_uninstall_registry(id) {
+            if let Some(app) = verify_windows_candidate(id, candidate, reg_version.as_deref(), "registry") {
+                return Some(app);
+            }
         }
-        out
+
+        // 2. 回退检查已知标准安装目录并核验 PE 版本资源
+        let fallbacks = match id {
+            ComponentId::Ccswitch => platform_ccswitch_candidates(),
+            ComponentId::Orca => platform_orca_candidates(),
+            _ => Vec::new(),
+        };
+        for candidate in fallbacks {
+            if let Some(app) = verify_windows_candidate(id, candidate, None, "filesystem") {
+                return Some(app);
+            }
+        }
+        None
+    }
+
+    fn verify_windows_candidate(
+        id: ComponentId,
+        candidate: PathBuf,
+        registry_version: Option<&str>,
+        source: &'static str,
+    ) -> Option<DetectedDesktopApp> {
+        if !candidate.is_file() {
+            return None;
+        }
+        let filename = candidate.file_name()?.to_str()?;
+        if !is_valid_desktop_exe_name(id, filename) {
+            return None;
+        }
+
+        let pe = read_pe_metadata(&candidate);
+        // 双重拦截：若磁盘上存在 Microsoft 签发/出品的同名 Orca.exe（MSI 表编辑器），予以排除。
+        if id == ComponentId::Orca
+            && pe
+                .company_name
+                .as_deref()
+                .is_some_and(|c| c.to_ascii_lowercase().contains("microsoft"))
+        {
+            return None;
+        }
+
+        let raw_version = pe
+            .version
+            .clone()
+            .filter(|v| parse_normalized_semver(v).is_some())
+            .or_else(|| {
+                registry_version
+                    .filter(|v| parse_normalized_semver(v).is_some())
+                    .map(str::to_owned)
+            })
+            .or(pe.version)
+            .or_else(|| registry_version.map(str::to_owned));
+
+        let version = raw_version.as_deref().and_then(parse_normalized_semver);
+        Some(DetectedDesktopApp {
+            executable: candidate,
+            version,
+            raw_version,
+            source,
+        })
+    }
+
+    fn scan_uninstall_registry(id: ComponentId) -> Vec<(PathBuf, Option<String>)> {
+        const UNINSTALL_PATHS: &[&str] = &[
+            r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+            r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        ];
+
+        let mut results = Vec::new();
+        for root_hkey in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let root = RegKey::predef(root_hkey);
+            for sub_path in UNINSTALL_PATHS {
+                let Ok(uninstall_key) = root.open_subkey_with_flags(sub_path, KEY_READ) else {
+                    continue;
+                };
+                for subkey_name in uninstall_key.enum_keys().flatten() {
+                    let Ok(item) = uninstall_key.open_subkey_with_flags(&subkey_name, KEY_READ) else {
+                        continue;
+                    };
+                    let display_name: String = item.get_value("DisplayName").unwrap_or_default();
+                    if display_name.trim().is_empty() {
+                        continue;
+                    }
+                    let rec = UninstallRecord {
+                        display_name,
+                        display_version: item.get_value("DisplayVersion").ok(),
+                        publisher: item.get_value("Publisher").ok(),
+                        install_location: item.get_value("InstallLocation").ok(),
+                        display_icon: item.get_value("DisplayIcon").ok(),
+                    };
+                    for path in candidates_from_uninstall_record(id, &rec) {
+                        if path.is_file() {
+                            results.push((path, rec.display_version.clone()));
+                        }
+                    }
+                }
+            }
+        }
+        results
+    }
+
+    fn read_pe_metadata(exe_path: &Path) -> PeMetadata {
+        let mut wide: Vec<u16> = exe_path.as_os_str().encode_wide().collect();
+        wide.push(0);
+
+        let mut dummy_handle: u32 = 0;
+        let size = unsafe { GetFileVersionInfoSizeW(wide.as_ptr(), &mut dummy_handle) };
+        if size == 0 {
+            return PeMetadata::default();
+        }
+
+        let mut buffer = vec![0u8; size as usize];
+        let ok = unsafe {
+            GetFileVersionInfoW(wide.as_ptr(), 0, size, buffer.as_mut_ptr().cast::<c_void>())
+        };
+        if ok == 0 {
+            return PeMetadata::default();
+        }
+
+        let mut lang_pairs: Vec<(u16, u16)> = Vec::new();
+        if let Some((ptr, byte_len)) = query_ver_block(&buffer, r"\VarFileInfo\Translation") {
+            let count = (byte_len as usize) / 4;
+            let words = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count * 2) };
+            for pair in words.chunks_exact(2) {
+                lang_pairs.push((pair[0], pair[1]));
+            }
+        }
+        for fallback in [(0x0409, 0x04B0), (0x0409, 0x04E4), (0x0000, 0x04B0)] {
+            if !lang_pairs.contains(&fallback) {
+                lang_pairs.push(fallback);
+            }
+        }
+
+        let company_name = query_pe_string(&buffer, &lang_pairs, "CompanyName");
+        let str_product_ver = query_pe_string(&buffer, &lang_pairs, "ProductVersion")
+            .or_else(|| query_pe_string(&buffer, &lang_pairs, "FileVersion"));
+
+        let fixed_ver = query_ver_block(&buffer, r"\").and_then(|(ptr, len)| {
+            if (len as usize) < std::mem::size_of::<VS_FIXEDFILEINFO>() {
+                return None;
+            }
+            let info = unsafe { ptr.cast::<VS_FIXEDFILEINFO>().read_unaligned() };
+            if info.dwSignature != 0xFEEF_04BD {
+                return None;
+            }
+            let (ms, ls) = if info.dwProductVersionMS != 0 || info.dwProductVersionLS != 0 {
+                (info.dwProductVersionMS, info.dwProductVersionLS)
+            } else if info.dwFileVersionMS != 0 || info.dwFileVersionLS != 0 {
+                (info.dwFileVersionMS, info.dwFileVersionLS)
+            } else {
+                return None;
+            };
+            let major = (ms >> 16) & 0xFFFF;
+            let minor = ms & 0xFFFF;
+            let patch = (ls >> 16) & 0xFFFF;
+            let build = ls & 0xFFFF;
+            Some(if build == 0 {
+                format!("{major}.{minor}.{patch}")
+            } else {
+                format!("{major}.{minor}.{patch}.{build}")
+            })
+        });
+
+        let version = str_product_ver
+            .filter(|v| parse_normalized_semver(v).is_some())
+            .or(fixed_ver);
+
+        PeMetadata {
+            version,
+            company_name,
+        }
+    }
+
+    fn query_ver_block(buffer: &[u8], sub_block: &str) -> Option<(*const c_void, u32)> {
+        let mut wide: Vec<u16> = sub_block.encode_utf16().collect();
+        wide.push(0);
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let mut len: u32 = 0;
+        let ok = unsafe {
+            VerQueryValueW(
+                buffer.as_ptr().cast::<c_void>(),
+                wide.as_ptr(),
+                &mut ptr,
+                &mut len,
+            )
+        };
+        if ok != 0 && !ptr.is_null() && len > 0 {
+            Some((ptr.cast_const(), len))
+        } else {
+            None
+        }
+    }
+
+    fn query_pe_string(buffer: &[u8], langs: &[(u16, u16)], field: &str) -> Option<String> {
+        for &(lang, cp) in langs {
+            let path = format!(r"\StringFileInfo\{lang:04x}{cp:04x}\{field}");
+            if let Some((ptr, cch)) = query_ver_block(buffer, &path) {
+                let slice = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), cch as usize) };
+                let nul_pos = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let text = String::from_utf16_lossy(&slice[..nul_pos]).trim().to_owned();
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_process_running(id: ComponentId) -> bool {
+        let targets: &[&str] = match id {
+            ComponentId::Ccswitch => &["cc-switch.exe", "cc switch.exe"],
+            ComponentId::Orca => &["orca.exe"],
+            _ => return false,
+        };
+
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+
+        let mut found = false;
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+        unsafe {
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                    if targets.iter().any(|t| exe_name.eq_ignore_ascii_case(t)) {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+        found
+    }
+
+    /// 探测并等待 Windows Installer 全局执行互斥锁 (`Global\_MSIExecute`)，避免后台系统更新占用直接抛 1618。
+    pub async fn wait_for_msi_execute_mutex() {
+        let name: Vec<u16> = "Global\\_MSIExecute\0".encode_utf16().collect();
+        for delay_secs in [1u64, 2, 4, 8, 10, 10, 10] {
+            let busy = unsafe {
+                let handle = OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, 0, name.as_ptr());
+                if handle.is_null() {
+                    // 互斥体尚未创建，说明没有任何 MSI 正在执行
+                    false
+                } else {
+                    let wait_res = WaitForSingleObject(handle, 0);
+                    if wait_res == WAIT_OBJECT_0 || wait_res == WAIT_ABANDONED {
+                        let _ = ReleaseMutex(handle);
+                        let _ = CloseHandle(handle);
+                        false
+                    } else {
+                        let _ = CloseHandle(handle);
+                        true
+                    }
+                }
+            };
+            if !busy {
+                return;
+            }
+            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+        }
     }
 }
 
-/// 确定性静默安装桌面应用，成功后返回实际可执行入口路径。
+/// 确定性静默安装或覆盖升级桌面应用，成功后复验实测版本不低于 `minimum_version` 并返回应用信息。
 pub async fn install_desktop_artifact(
     id: ComponentId,
     artifact_path: &Path,
     format: &str,
-) -> Result<PathBuf, String> {
+    bundled_version: &str,
+    minimum_version: &str,
+) -> Result<DetectedDesktopApp, String> {
     match format {
         "msi" => install_windows_msi(id, artifact_path).await?,
         "nsis" | "exe" => install_windows_nsis(id, artifact_path).await?,
         "dmg" => install_macos_dmg(id, artifact_path).await?,
-        "appimage" => return install_linux_appimage(id, artifact_path).await,
+        "appimage" => {
+            let exe = install_linux_appimage(id, artifact_path, bundled_version).await?;
+            let ver = parse_normalized_semver(bundled_version);
+            return Ok(DetectedDesktopApp {
+                executable: exe,
+                version: ver,
+                raw_version: Some(bundled_version.to_owned()),
+                source: "linux_app",
+            });
+        }
         other => return Err(format!("不支持的桌面制品格式: {other}")),
     }
 
-    detect_installed_desktop(id).ok_or_else(|| {
-        format!(
-            "{} 静默安装命令已退出，但在标准应用目录未检测到可执行文件",
+    match inspect_installed_desktop(id, minimum_version) {
+        DesktopInspection::Satisfied(app) => Ok(app),
+        DesktopInspection::NeedsUpgrade { reason, .. } => Err(format!(
+            "{} 覆盖升级命令已执行，但版本复验未达标: {reason}",
             id.title()
-        )
-    })
+        )),
+        DesktopInspection::Missing => Err(format!(
+            "{} 静默安装命令已退出，但在注册表及标准应用目录未检测到有效主程序",
+            id.title()
+        )),
+    }
 }
 
 async fn install_windows_msi(id: ComponentId, msi_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    windows_impl::wait_for_msi_execute_mutex().await;
+
     // 最多重试 4 次以自动消化 Windows Installer 1618（后台其它 MSI 占用互斥体）错误。
     for attempt in 1..=4 {
         let mut cmd = Command::new("msiexec.exe");
@@ -239,7 +921,11 @@ async fn install_macos_dmg(id: ComponentId, dmg_path: &Path) -> Result<(), Strin
     result
 }
 
-async fn install_linux_appimage(id: ComponentId, src_path: &Path) -> Result<PathBuf, String> {
+async fn install_linux_appimage(
+    id: ComponentId,
+    src_path: &Path,
+    bundled_version: &str,
+) -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
     let apps_root = home.join(".local/share/token-matrix/apps");
     std::fs::create_dir_all(&apps_root)
@@ -254,6 +940,11 @@ async fn install_linux_appimage(id: ComponentId, src_path: &Path) -> Result<Path
         std::fs::set_permissions(&dest_image, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("设置 AppImage 执行权限失败: {e}"))?;
     }
+
+    let _ = std::fs::write(
+        apps_root.join(format!("{}.version", id.as_str())),
+        format!("{bundled_version}\n"),
+    );
 
     // Ubuntu 22.04/24.04 默认不含 libfuse.so.2；若缺失则直接静态解包运行，无需 sudo apt。
     let has_fuse2 = [
@@ -288,5 +979,69 @@ async fn install_linux_appimage(id: ComponentId, src_path: &Path) -> Result<Path
         Ok(apprun)
     } else {
         Ok(dest_image)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_windows_four_part_versions_and_enforces_minimum_floor() {
+        assert_eq!(
+            parse_normalized_semver("v1.4.299.0"),
+            Some(Version::new(1, 4, 299))
+        );
+        assert!(evaluate_version_floor(Some("4.0.51.0"), "4.0.50").is_ok());
+        assert!(evaluate_version_floor(Some("4.0.50"), "4.0.50").is_ok());
+        assert!(evaluate_version_floor(Some("20.1.0"), "1.4.298").is_ok());
+        assert!(evaluate_version_floor(Some("4.0.49"), "4.0.50").is_err());
+        assert!(evaluate_version_floor(Some("4.0.50-rc.1"), "4.0.50").is_err());
+        assert!(evaluate_version_floor(None, "1.4.298").is_err());
+    }
+
+    #[test]
+    fn parses_registry_uninstall_records_and_rejects_microsoft_msi_orca_and_installers() {
+        // 1. 排除 Microsoft Windows SDK 自带的 Orca MSI 编辑器
+        let ms_orca = UninstallRecord {
+            display_name: "Orca".into(),
+            publisher: Some("Microsoft Corporation".into()),
+            install_location: Some(r"C:\Program Files (x86)\Orca".into()),
+            display_icon: Some(r#""C:\Program Files (x86)\Orca\Orca.exe",0"#.into()),
+            display_version: Some("5.0.10011.0".into()),
+        };
+        assert!(candidates_from_uninstall_record(ComponentId::Orca, &ms_orca).is_empty());
+
+        // 2. 正常识别 Stably Orca 及带图标索引的 DisplayIcon
+        let stably_orca = UninstallRecord {
+            display_name: "Orca 1.4.299".into(),
+            publisher: Some("Stably AI".into()),
+            install_location: Some(r"C:\Users\Alice\AppData\Local\Programs\Orca".into()),
+            display_icon: Some(r#""C:\Users\Alice\AppData\Local\Programs\Orca\Orca.exe",0"#.into()),
+            display_version: Some("1.4.299".into()),
+        };
+        let orca_paths = candidates_from_uninstall_record(ComponentId::Orca, &stably_orca);
+        assert_eq!(
+            orca_paths[0],
+            PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Orca\Orca.exe")
+        );
+
+        // 3. 拦截 DisplayIcon 指向卸载器 unins000.exe 或安装器 orca-windows-setup.exe 的记录
+        assert!(!is_valid_desktop_exe_name(
+            ComponentId::Orca,
+            "orca-windows-setup.exe"
+        ));
+        assert!(!is_valid_desktop_exe_name(
+            ComponentId::Ccswitch,
+            "unins000.exe"
+        ));
+        assert!(is_valid_desktop_exe_name(
+            ComponentId::Ccswitch,
+            "CC Switch.exe"
+        ));
+        assert!(is_valid_desktop_exe_name(
+            ComponentId::Ccswitch,
+            "cc-switch.exe"
+        ));
     }
 }

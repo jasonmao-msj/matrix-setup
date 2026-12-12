@@ -6,11 +6,14 @@
   "permissions": [
     "core:default",
     "clipboard-manager:allow-read-text",
+    "clipboard-manager:allow-write-text",
     "deep-link:allow-get-current",
     "allow-setup-snapshot",
     "allow-setup-connect-key",
     "allow-setup-disconnect-key",
     "allow-setup-start-install",
-    "allow-setup-open-app"
+    "allow-setup-open-app",
+    "allow-setup-submit-feedback",
+    "allow-setup-restore-configs"
   ]
 }

@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import BrandLogo from "./BrandLogo.vue";
 import PlatformMark from "./PlatformMark.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
@@ -9,6 +10,17 @@ const state = ref<SetupSnapshot | null>(null);
 const keyInput = ref("");
 const busy = ref(false);
 const errorText = ref("");
+
+const showFeedback = ref(false);
+const feedbackPlatform = ref<string>("");
+const feedbackCategories = ref<string[]>([]);
+const feedbackDesc = ref("");
+const feedbackBusy = ref(false);
+const feedbackReceiptId = ref("");
+const feedbackError = ref("");
+const copiedHint = ref("");
+const confirmingRestore = ref(false);
+
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 
 const statusLabels: Record<StepStatus, string> = {
@@ -17,12 +29,26 @@ const statusLabels: Record<StepStatus, string> = {
   healing: "Codex 自愈中",
   verifying: "并发验证中",
   ready: "已就绪",
+  skipped: "未授权跳过",
   failed: "未完成",
 };
 
+const categoryOptions = [
+  { id: "installFailed", label: "安装受阻" },
+  { id: "authOrQuota", label: "密钥或额度" },
+  { id: "ccswitchSync", label: "CC Switch 配置" },
+  { id: "probeTimeout", label: "模型探针异常" },
+  { id: "doctorFailed", label: "自动自愈未完成" },
+  { id: "other", label: "其他问题" },
+];
+
 const allReady = computed(() => {
   const rows = state.value?.rows ?? [];
-  return rows.length > 0 && rows.every((r) => r.status === "ready");
+  return (
+    rows.length > 0 &&
+    rows.some((r) => r.status === "ready") &&
+    rows.every((r) => r.status === "ready" || r.status === "skipped")
+  );
 });
 
 const orcaReady = computed(() =>
@@ -45,6 +71,39 @@ onMounted(() => {
 onUnmounted(() => {
   if (pollTimer) clearTimeout(pollTimer);
 });
+
+async function pasteFromClipboard() {
+  if (busy.value) return;
+  try {
+    const clip = (await readText())?.trim() ?? "";
+    if (clip) {
+      keyInput.value = clip;
+    }
+  } catch {
+    // 忽略空剪贴板或权限限制
+  }
+}
+
+async function restoreConfigs() {
+  if (busy.value || state.value?.running) return;
+  if (!confirmingRestore.value) {
+    confirmingRestore.value = true;
+    setTimeout(() => {
+      confirmingRestore.value = false;
+    }, 4000);
+    return;
+  }
+  confirmingRestore.value = false;
+  busy.value = true;
+  errorText.value = "";
+  try {
+    state.value = await api.restoreConfigs();
+  } catch (err) {
+    errorText.value = formatError(err);
+  } finally {
+    busy.value = false;
+  }
+}
 
 async function connect() {
   if (!keyInput.value.trim() || busy.value) return;
@@ -94,6 +153,62 @@ async function openTarget(app: "orca" | "ccswitch") {
     errorText.value = formatError(err);
   }
 }
+
+function toggleCategory(id: string) {
+  const idx = feedbackCategories.value.indexOf(id);
+  if (idx >= 0) {
+    feedbackCategories.value.splice(idx, 1);
+  } else {
+    feedbackCategories.value.push(id);
+  }
+}
+
+function openFeedbackPanel() {
+  showFeedback.value = true;
+  feedbackError.value = "";
+  if (!feedbackPlatform.value && state.value) {
+    const failedRow = state.value.rows.find((r) => r.status === "failed");
+    if (failedRow) {
+      feedbackPlatform.value = failedRow.id;
+    }
+  }
+  if (feedbackCategories.value.length === 0 && (state.value?.hasFailure || errorText.value)) {
+    feedbackCategories.value = ["installFailed"];
+  }
+}
+
+async function sendFeedback() {
+  if (feedbackBusy.value) return;
+  feedbackBusy.value = true;
+  feedbackError.value = "";
+  feedbackReceiptId.value = "";
+  try {
+    const receipt = await api.submitFeedback({
+      platform: feedbackPlatform.value || null,
+      categories: feedbackCategories.value,
+      description: feedbackDesc.value.trim(),
+      apiKeyOverride: !state.value?.connected && keyInput.value.trim() ? keyInput.value.trim() : null,
+    });
+    feedbackReceiptId.value = receipt.id;
+    feedbackDesc.value = "";
+  } catch (err) {
+    feedbackError.value = formatError(err);
+  } finally {
+    feedbackBusy.value = false;
+  }
+}
+
+async function copyText(text: string, label: string) {
+  try {
+    await writeText(text);
+    copiedHint.value = label;
+    setTimeout(() => {
+      if (copiedHint.value === label) copiedHint.value = "";
+    }, 2000);
+  } catch {
+    // 忽略剪贴板权限异常
+  }
+}
 </script>
 
 <template>
@@ -105,10 +220,20 @@ async function openTarget(app: "orca" | "ccswitch") {
         <span v-if="state" class="badge">{{ state.target }}</span>
         <span v-if="state?.stubBundle" class="badge warn">开发占位离线包</span>
       </div>
-      <ThemeSwitch />
+      <div style="display: flex; align-items: center; gap: 8px">
+        <button class="btn ghost" @click="showFeedback ? (showFeedback = false) : openFeedbackPanel()">
+          {{ showFeedback ? "收起反馈" : "问题反馈" }}
+        </button>
+        <ThemeSwitch />
+      </div>
     </header>
 
-    <div v-if="errorText" class="error-banner">{{ errorText }}</div>
+    <div v-if="errorText" class="error-banner">
+      <span>{{ errorText }}</span>
+      <button v-if="!showFeedback" class="btn-inline" @click="openFeedbackPanel">
+        上报诊断反馈
+      </button>
+    </div>
 
     <section class="card">
       <div v-if="!state?.connected" class="key-row">
@@ -119,18 +244,99 @@ async function openTarget(app: "orca" | "ccswitch") {
           placeholder="粘贴 Token Matrix API Key（支持网页一键唤起带入）"
           @keydown.enter="connect"
         />
+        <button class="btn" type="button" :disabled="busy" @click="pasteFromClipboard">
+          粘贴
+        </button>
         <button class="btn primary" :disabled="busy || !keyInput.trim()" @click="connect">
-          保存并继续
+          {{ busy ? "正在校验..." : "验证并连接" }}
         </button>
       </div>
       <div v-else class="key-row" style="justify-content: space-between">
         <div>
           <div style="font-size: 14px; font-weight: 600">已连接 Token Matrix 密钥</div>
           <div style="font-size: 12.5px; color: var(--text-muted); margin-top: 2px">
-            当前凭据：{{ state.maskedKey }} · 供应商配置将静默落盘至 CC Switch
+            当前凭据：{{ state.maskedKey }} ·
+            <template v-if="state.planReady">
+              已授权激活 {{ state.authorizedAgentCount }} 个编程 Agent，配置将静默落盘至 CC Switch
+            </template>
+            <template v-else>供应商配置将静默落盘至 CC Switch</template>
           </div>
         </div>
-        <button class="btn" :disabled="busy || state.running" @click="disconnect">更换密钥</button>
+        <div style="display: flex; gap: 8px">
+          <button
+            class="btn ghost"
+            type="button"
+            :disabled="busy || state.running"
+            @click="restoreConfigs"
+          >
+            {{ confirmingRestore ? "确认恢复原配置" : "恢复原配置" }}
+          </button>
+          <button class="btn" :disabled="busy || state.running" @click="disconnect">更换密钥</button>
+        </div>
+      </div>
+    </section>
+
+    <section v-if="showFeedback" class="card feedback-card">
+      <div style="display: flex; justify-content: space-between; align-items: center">
+        <div style="font-weight: 600; font-size: 14px">提交脱敏诊断反馈</div>
+        <span style="font-size: 12px; color: var(--text-muted)">
+          自动附带当前进程脱敏日志与自愈排障摘要（密钥与个人路径已隐藏）
+        </span>
+      </div>
+
+      <div class="feedback-controls">
+        <select v-model="feedbackPlatform" class="feedback-select">
+          <option value="">自动关联异常组件</option>
+          <option value="ccswitch">CC Switch</option>
+          <option value="orca">Orca</option>
+          <option value="codex">Codex CLI</option>
+          <option value="claude">Claude Code</option>
+          <option value="agy">Antigravity CLI</option>
+        </select>
+
+        <div class="chip-row">
+          <button
+            v-for="cat in categoryOptions"
+            :key="cat.id"
+            type="button"
+            class="chip"
+            :class="{ active: feedbackCategories.includes(cat.id) }"
+            @click="toggleCategory(cat.id)"
+          >
+            {{ cat.label }}
+          </button>
+        </div>
+      </div>
+
+      <textarea
+        v-model="feedbackDesc"
+        class="feedback-textarea"
+        maxlength="1000"
+        rows="3"
+        placeholder="选填：补充您遇到的现象或网络/杀毒软件环境（最多 1000 字，切勿粘贴明文密钥）"
+      />
+
+      <div v-if="feedbackError" class="error-banner" style="margin: 0">
+        <span>{{ feedbackError }}</span>
+      </div>
+
+      <div v-if="feedbackReceiptId" class="receipt-banner">
+        <span>诊断反馈已提交，回执单号：<code>{{ feedbackReceiptId }}</code></span>
+        <button class="btn-inline" @click="copyText(feedbackReceiptId, '已复制单号')">
+          {{ copiedHint === "已复制单号" ? "已复制" : "复制单号" }}
+        </button>
+      </div>
+
+      <div style="display: flex; justify-content: space-between; align-items: center">
+        <span style="font-size: 12px; color: var(--text-muted)">
+          {{ feedbackDesc.length }} / 1000
+        </span>
+        <div style="display: flex; gap: 8px">
+          <button class="btn" :disabled="feedbackBusy" @click="showFeedback = false">关闭</button>
+          <button class="btn primary" :disabled="feedbackBusy" @click="sendFeedback">
+            {{ feedbackBusy ? "正在加密上报..." : "提交诊断反馈" }}
+          </button>
+        </div>
       </div>
     </section>
 
@@ -143,7 +349,12 @@ async function openTarget(app: "orca" | "ccswitch") {
       </div>
 
       <div class="rows">
-        <div v-for="row in state.rows" :key="row.id" class="comp-row">
+        <div
+          v-for="row in state.rows"
+          :key="row.id"
+          class="comp-row"
+          :class="{ skipped: row.status === 'skipped' }"
+        >
           <div class="comp-left">
             <PlatformMark :platform="row.id" />
             <div>
@@ -152,6 +363,7 @@ async function openTarget(app: "orca" | "ccswitch") {
                 <span v-if="row.version" style="font-weight: 400; font-size: 12px; color: var(--text-muted)">
                   v{{ row.version }}
                 </span>
+                <span v-if="row.selectedModel" class="model-tag">{{ row.selectedModel }}</span>
               </div>
               <div class="comp-detail">{{ row.detail }}</div>
             </div>
@@ -170,6 +382,13 @@ async function openTarget(app: "orca" | "ccswitch") {
         </button>
 
         <div style="display: flex; gap: 8px">
+          <button
+            v-if="state.hasFailure && !showFeedback"
+            class="btn"
+            @click="openFeedbackPanel"
+          >
+            上报诊断反馈
+          </button>
           <button class="btn" :disabled="state.running" @click="openTarget('ccswitch')">
             管理 CC Switch
           </button>
@@ -186,7 +405,20 @@ async function openTarget(app: "orca" | "ccswitch") {
     </section>
 
     <section v-if="state && state.events.length" class="card">
-      <div style="font-size: 12.5px; font-weight: 600; margin-bottom: 8px">实时诊断流水</div>
+      <div class="diag-header">
+        <div>
+          <span style="font-size: 12.5px; font-weight: 600">实时诊断流水</span>
+          <span v-if="state.logFilePath" class="log-path-hint">
+            · 已脱敏落盘 {{ state.logFilePath }}
+          </span>
+        </div>
+        <button
+          class="btn-inline"
+          @click="copyText(state.events.join('\n'), '已复制日志')"
+        >
+          {{ copiedHint === "已复制日志" ? "已复制" : "复制摘要" }}
+        </button>
+      </div>
       <div class="log-box">
         <div v-for="(line, idx) in state.events" :key="idx">{{ line }}</div>
       </div>

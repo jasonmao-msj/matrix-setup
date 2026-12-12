@@ -1,0 +1,65 @@
+name: 自动巡检上游 5 大制品清单
+
+on:
+  schedule:
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      bump_minimum:
+        description: 同步将 minimumVersion 下限推进至最新上游版本
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  sync_catalog:
+    name: 巡检并更新 bundle-catalog.json
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - run: npm ci
+
+      - name: 拉取 5 大官方上游最新版本与 SHA-256 摘要
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          extra=""
+          if [[ "${{ inputs.bump_minimum }}" == "true" ]]; then
+            extra="--bump-minimum"
+          fi
+          node scripts/update-catalog.mjs $extra
+
+      - name: 校验清单完整性测试
+        run: npm test
+
+      - name: 创建或更新离线制品清单升级 PR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet scripts/bundle-catalog.json; then
+            echo "上游制品无版本变更，无需创建 PR"
+            exit 0
+          fi
+          branch="chore/update-bundle-catalog"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add scripts/bundle-catalog.json
+          git commit -m "chore(bundle): 同步上游 5 大原生制品最新版本与 SHA-256"
+          git push --force-with-lease origin "$branch"
+          if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
+            gh pr create \
+              --title "chore(bundle): 同步上游 5 大原生制品最新版本与 SHA-256" \
+              --body "自动巡检检测到上游原生制品发布新版本，已完成全 6 平台 SHA-256 摘要校验与清单更新。" \
+              --base main \
+              --head "$branch"
+          fi

@@ -1,7 +1,14 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type ComponentId = "ccswitch" | "orca" | "codex" | "claude" | "agy";
-export type StepStatus = "pending" | "installing" | "healing" | "verifying" | "ready" | "failed";
+export type StepStatus =
+  | "pending"
+  | "installing"
+  | "healing"
+  | "verifying"
+  | "ready"
+  | "skipped"
+  | "failed";
 
 export interface ComponentRow {
   id: ComponentId;
@@ -9,19 +16,35 @@ export interface ComponentRow {
   kind: "desktop" | "cli";
   status: StepStatus;
   version: string | null;
+  selectedModel: string | null;
   detail: string;
 }
 
 export interface SetupSnapshot {
   connected: boolean;
   maskedKey: string | null;
+  planReady: boolean;
+  authorizedAgentCount: number;
   target: string;
   stubBundle: boolean;
   running: boolean;
+  hasFailure: boolean;
+  logFilePath: string | null;
   startedAt: number;
   elapsedMs: number;
   rows: ComponentRow[];
   events: string[];
+}
+
+export interface FeedbackInput {
+  platform: string | null;
+  categories: string[];
+  description: string;
+  apiKeyOverride?: string | null;
+}
+
+export interface FeedbackReceipt {
+  id: string;
 }
 
 export const api = {
@@ -30,12 +53,13 @@ export const api = {
   disconnectKey: () => invoke<SetupSnapshot>("setup_disconnect_key"),
   startInstall: () => invoke<SetupSnapshot>("setup_start_install"),
   openApp: (app: "orca" | "ccswitch") => invoke<void>("setup_open_app", { app }),
+  submitFeedback: (request: FeedbackInput) =>
+    invoke<FeedbackReceipt>("setup_submit_feedback", { request }),
+  restoreConfigs: () => invoke<SetupSnapshot>("setup_restore_configs"),
 };
 
 export function formatError(err: unknown): string {
   if (typeof err === "string") return err;
-  if (err && typeof err === "object" && "message" in err) {
-    return String((err as { message: unknown }).message);
-  }
-  return "操作未完成，请查看诊断日志或重试";
+  if (err instanceof Error) return err.message;
+  return String(err);
 }

@@ -1,9 +1,10 @@
-use std::path::Path;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 
 const BLOCK_START: &str = "# >>> token-matrix setup >>>";
 const BLOCK_END: &str = "# <<< token-matrix setup <<<";
 
-/// 将受管 CLI 目录置顶注入用户持久 PATH，并同步更新当前进程环境。
+/// 将受管 CLI 目录置顶注入用户持久 PATH，并同步更新当前进程及桌面会话环境。
 pub fn ensure_user_path(bin_dir: &Path) -> Result<(), String> {
     prepend_current_process_path(bin_dir)?;
 
@@ -17,18 +18,150 @@ pub fn ensure_user_path(bin_dir: &Path) -> Result<(), String> {
         ensure_unix_shell_profiles(bin_dir)?;
     }
 
+    #[cfg(target_os = "macos")]
+    if let Ok(fresh) = build_desktop_launch_path(bin_dir, &[]) {
+        sync_macos_launchctl_path(&fresh);
+    }
+
     Ok(())
 }
 
-fn prepend_current_process_path(bin_dir: &Path) -> Result<(), String> {
-    let current = std::env::var_os("PATH").unwrap_or_default();
-    let mut paths = vec![bin_dir.to_path_buf()];
-    for existing in std::env::split_paths(&current) {
-        if existing != bin_dir {
-            paths.push(existing);
+/// 构造启动桌面工作台（尤其是 Orca 与 CC Switch）时的最新完整 `PATH`：
+/// 1. 受管 `bin_dir` 与所有新装 CLI 父目录最高优先级置顶；
+/// 2. Windows 下实时读取并展开 `HKCU` + `HKLM` 注册表持久 `Path`，消除旧父进程（如浏览器/旧 Explorer）缓存的陈旧环境；
+/// 3. 与当前进程继承的 `PATH` 大小写不敏感去重合并，确保 Orca 启动瞬间即可发现 `codex` / `claude` / `agy`。
+pub fn build_desktop_launch_path(
+    bin_dir: &Path,
+    extra_cli_dirs: &[PathBuf],
+) -> Result<OsString, String> {
+    let mut priority = vec![bin_dir.to_path_buf()];
+    for dir in extra_cli_dirs {
+        priority.push(dir.clone());
+    }
+
+    #[cfg(windows)]
+    {
+        if bin_dir.is_dir() {
+            let _ = ensure_windows_user_path(bin_dir);
+        }
+        let reg_dirs = read_windows_registry_paths();
+        return compose_launch_path(
+            &priority,
+            &reg_dirs,
+            std::env::var_os("PATH").as_deref(),
+            true,
+        );
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut standard = Vec::new();
+        if let Some(home) = dirs::home_dir() {
+            standard.push(home.join(".local/bin"));
+        }
+        for sys in ["/opt/homebrew/bin", "/usr/local/bin"] {
+            let p = PathBuf::from(sys);
+            if p.is_dir() {
+                standard.push(p);
+            }
+        }
+        let joined = compose_launch_path(
+            &priority,
+            &standard,
+            std::env::var_os("PATH").as_deref(),
+            false,
+        )?;
+        #[cfg(target_os = "macos")]
+        sync_macos_launchctl_path(&joined);
+        Ok(joined)
+    }
+}
+
+/// 纯函数：按优先级合并并去重多路 `PATH` 目录列表。
+pub fn compose_launch_path(
+    priority_dirs: &[PathBuf],
+    supplemental_dirs: &[PathBuf],
+    inherited_path: Option<&OsStr>,
+    case_insensitive: bool,
+) -> Result<OsString, String> {
+    let mut merged: Vec<PathBuf> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    let mut push_unique = |p: PathBuf| {
+        let raw = p.to_string_lossy();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let key = if case_insensitive {
+            trimmed
+                .trim_end_matches(['\\', '/'])
+                .to_ascii_lowercase()
+        } else {
+            trimmed.trim_end_matches('/').to_owned()
+        };
+        if !key.is_empty() && !seen.contains(&key) {
+            seen.push(key);
+            merged.push(PathBuf::from(trimmed));
+        }
+    };
+
+    for d in priority_dirs {
+        push_unique(d.clone());
+    }
+    for d in supplemental_dirs {
+        push_unique(d.clone());
+    }
+    if let Some(raw_env) = inherited_path {
+        for d in std::env::split_paths(raw_env) {
+            push_unique(d);
         }
     }
-    let joined = std::env::join_paths(paths).map_err(|e| format!("拼装进程 PATH 失败: {e}"))?;
+
+    std::env::join_paths(merged).map_err(|e| format!("拼装桌面启动 PATH 失败: {e}"))
+}
+
+/// 纯函数：展开 Windows `REG_EXPAND_SZ` 路径中的 `%VAR%` 占位符。
+pub fn expand_windows_vars_with<F>(input: &str, lookup: F) -> String
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find('%') {
+        out.push_str(&rest[..start]);
+        let after_first = &rest[start + 1..];
+        if let Some(end) = after_first.find('%') {
+            let var_name = &after_first[..end];
+            if !var_name.is_empty()
+                && var_name.len() <= 128
+                && !var_name.contains(['\\', '/', ' '])
+            {
+                if let Some(resolved) = lookup(var_name) {
+                    out.push_str(&resolved);
+                } else {
+                    out.push('%');
+                    out.push_str(var_name);
+                    out.push('%');
+                }
+                rest = &after_first[end + 1..];
+                continue;
+            }
+        }
+        out.push('%');
+        rest = after_first;
+    }
+    out.push_str(rest);
+    out
+}
+
+fn prepend_current_process_path(bin_dir: &Path) -> Result<(), String> {
+    let joined = compose_launch_path(
+        &[bin_dir.to_path_buf()],
+        &[],
+        std::env::var_os("PATH").as_deref(),
+        cfg!(windows),
+    )?;
     // SAFETY: 安装编排器在单门控协程内更新自身子进程继承环境。
     unsafe {
         std::env::set_var("PATH", joined);
@@ -53,6 +186,48 @@ pub fn merge_semicolon_path(existing: &str, target_dir: &str) -> String {
         }
     }
     parts.join(";")
+}
+
+#[cfg(windows)]
+fn read_windows_registry_paths() -> Vec<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+    let env_snapshot: Vec<(String, String)> = std::env::vars().collect();
+    let lookup = |name: &str| -> Option<String> {
+        env_snapshot
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+
+    let mut dirs = Vec::new();
+    let sources = [
+        (HKEY_CURRENT_USER, "Environment"),
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+    ];
+
+    for (hkey, subkey) in sources {
+        if let Ok(key) = RegKey::predef(hkey).open_subkey_with_flags(subkey, KEY_READ) {
+            let raw: String = key
+                .get_value("Path")
+                .or_else(|_| key.get_value("PATH"))
+                .unwrap_or_default();
+            if !raw.trim().is_empty() {
+                let expanded = expand_windows_vars_with(&raw, lookup);
+                for part in expanded.split(';') {
+                    let clean = part.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        dirs.push(PathBuf::from(clean));
+                    }
+                }
+            }
+        }
+    }
+    dirs
 }
 
 #[cfg(windows)]
@@ -119,11 +294,20 @@ fn broadcast_windows_env_change() {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn sync_macos_launchctl_path(joined_path: &OsStr) {
+    if let Some(s) = joined_path.to_str() {
+        let _ = std::process::Command::new("/bin/launchctl")
+            .args(["setenv", "PATH", s])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
 pub fn upsert_posix_profile_block(existing: &str, bin_dir: &Path) -> String {
     let escaped = bin_dir.display().to_string().replace('"', "\\\"");
-    let block = format!(
-        "{BLOCK_START}\nexport PATH=\"{escaped}:$PATH\"\n{BLOCK_END}"
-    );
+    let block = format!("{BLOCK_START}\nexport PATH=\"{escaped}:$PATH\"\n{BLOCK_END}");
     if let (Some(start), Some(end_rel)) = (existing.find(BLOCK_START), existing.find(BLOCK_END)) {
         if end_rel >= start {
             let end = end_rel + BLOCK_END.len();
@@ -171,6 +355,37 @@ mod tests {
         assert_eq!(
             merged,
             r"C:\Users\Alice\AppData\Local\TokenMatrix\bin;C:\Windows\System32;C:\Git\cmd"
+        );
+    }
+
+    #[test]
+    fn expands_windows_registry_percent_variables_and_preserves_unknowns() {
+        let raw = r"%LOCALAPPDATA%\TokenMatrix\bin;%SystemRoot%\system32;%UNKNOWN_VAR%\tools";
+        let expanded = expand_windows_vars_with(raw, |k| match k.to_ascii_lowercase().as_str() {
+            "localappdata" => Some(r"C:\Users\Alice\AppData\Local".into()),
+            "systemroot" => Some(r"C:\Windows".into()),
+            _ => None,
+        });
+        assert_eq!(
+            expanded,
+            r"C:\Users\Alice\AppData\Local\TokenMatrix\bin;C:\Windows\system32;%UNKNOWN_VAR%\tools"
+        );
+    }
+
+    #[test]
+    fn compose_launch_path_puts_managed_cli_dir_first_and_deduplicates() {
+        let priority = vec![PathBuf::from("/tmp/tm-bin")];
+        let supp = vec![PathBuf::from("/usr/local/bin"), PathBuf::from("/tmp/tm-bin/")];
+        let inherited = std::env::join_paths(["/usr/bin", "/usr/local/bin"]).unwrap();
+        let out = compose_launch_path(&priority, &supp, Some(&inherited), false).unwrap();
+        let parts: Vec<PathBuf> = std::env::split_paths(&out).collect();
+        assert_eq!(
+            parts,
+            vec![
+                PathBuf::from("/tmp/tm-bin"),
+                PathBuf::from("/usr/local/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
         );
     }
 

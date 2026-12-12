@@ -108,6 +108,10 @@
           "version": "0.177.3",
           "format": "archive_binary",
           "archiveMember": "codex-x86_64-pc-windows-msvc.exe",
+          "extraMembers": [
+            "codex-command-runner.exe",
+            "codex-windows-sandbox-setup.exe"
+          ],
           "filename": "codex.exe",
           "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-pc-windows-msvc.exe.zip",
           "sha256": "b1719f2d356f3202c5c75bc28a8d1a94862b1e7169e5705b8b4891f3a8cf5aca"
@@ -116,6 +120,10 @@
           "version": "0.177.3",
           "format": "archive_binary",
           "archiveMember": "codex-aarch64-pc-windows-msvc.exe",
+          "extraMembers": [
+            "codex-command-runner.exe",
+            "codex-windows-sandbox-setup.exe"
+          ],
           "filename": "codex.exe",
           "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-pc-windows-msvc.exe.zip",
           "sha256": "3ac1fb130d46220467238ce5daa597f815c999e84b5be6886c419880408175f8"

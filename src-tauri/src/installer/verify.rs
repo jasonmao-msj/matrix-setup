@@ -1,4 +1,5 @@
 use crate::bundle::ComponentId;
+use crate::diagnostics::Diagnostics;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -97,7 +98,18 @@ pub async fn probe_agent_connection(id: ComponentId, binary: &Path) -> Result<()
         .map_err(|e| format!("启动 {} 验证进程失败: {e}", id.title()))?;
 
     if !out.status.success() {
-        return Err(format!("{} 连接验证进程返回非零状态", id.title()));
+        let raw_err = if !out.stderr.is_empty() {
+            String::from_utf8_lossy(&out.stderr)
+        } else {
+            String::from_utf8_lossy(&out.stdout)
+        };
+        let brief = Diagnostics::excerpt(raw_err.trim(), None, 220);
+        return Err(format!(
+            "{} 连接验证进程返回非零状态 ({:?}): {}",
+            id.title(),
+            out.status.code(),
+            brief
+        ));
     }
 
     let reply = match id {
@@ -106,6 +118,10 @@ pub async fn probe_agent_connection(id: ComponentId, binary: &Path) -> Result<()
         ComponentId::Agy => {
             let doc: Value = serde_json::from_slice(&out.stdout)
                 .map_err(|_| "解析 Antigravity JSON 响应失败".to_string())?;
+            if !doc["error"].is_null() {
+                let err_brief = Diagnostics::excerpt(&doc["error"].to_string(), None, 220);
+                return Err(format!("Antigravity 返回接口错误: {err_brief}"));
+            }
             doc["response"]
                 .as_str()
                 .ok_or_else(|| "Antigravity 响应缺少文本内容".to_string())?
