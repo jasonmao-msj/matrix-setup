@@ -1,0 +1,260 @@
+{
+  "schemaVersion": 1,
+  "components": {
+    "ccswitch": {
+      "title": "CC Switch",
+      "kind": "desktop",
+      "minimumVersion": "4.0.50",
+      "targets": {
+        "windows-x64": {
+          "version": "4.0.51",
+          "format": "msi",
+          "filename": "ccswitch.msi",
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Windows.msi",
+          "sha256": "01e4872affe99a504bd04cc48205c36de296f7de6aee23cece5ce5cf14caad75"
+        },
+        "windows-arm64": {
+          "version": "4.0.51",
+          "format": "msi",
+          "filename": "ccswitch.msi",
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Windows-arm64.msi",
+          "sha256": "be760a200642c2d00fbf1a6e578273ede3c8c7992b3f9a52159132937346b453"
+        },
+        "macos-arm64": {
+          "version": "4.0.51",
+          "format": "dmg",
+          "filename": "ccswitch.dmg",
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-macOS.dmg",
+          "sha256": "3cdab9f340c132f02fe54ebf9cbf2ba713d8ec2e0823e15b1c39ef5e52a61d86"
+        },
+        "macos-x64": {
+          "version": "4.0.51",
+          "format": "dmg",
+          "filename": "ccswitch.dmg",
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-macOS.dmg",
+          "sha256": "3cdab9f340c132f02fe54ebf9cbf2ba713d8ec2e0823e15b1c39ef5e52a61d86"
+        },
+        "linux-x64": {
+          "version": "4.0.51",
+          "format": "appimage",
+          "filename": "CC-Switch.AppImage",
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Linux-x86_64.AppImage",
+          "sha256": "3fe6aa461ae0f7a4be777eceaca737dc2531713d06b423aa27128d0c1c66126d"
+        },
+        "linux-arm64": {
+          "version": "4.0.51",
+          "format": "appimage",
+          "filename": "CC-Switch.AppImage",
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Linux-arm64.AppImage",
+          "sha256": "3d26496e999c5e79a33c3b140b91eda0f9a14167b6f10c1f5c7cddc17ebf44b0"
+        }
+      }
+    },
+    "orca": {
+      "title": "Orca",
+      "kind": "desktop",
+      "minimumVersion": "1.4.298",
+      "targets": {
+        "windows-x64": {
+          "version": "1.4.299",
+          "format": "nsis",
+          "filename": "orca-setup.exe",
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-windows-setup.exe",
+          "sha256": "103b4cbf9929b3ecb3715a805fced8103af104a5000ce0ce5c62177815dcbdda"
+        },
+        "windows-arm64": {
+          "version": "1.4.299",
+          "format": "nsis",
+          "filename": "orca-setup.exe",
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-windows-setup-arm64.exe",
+          "sha256": "ae5cae8c858f8c000f72affe7eca9e8fe0fc1f430c986b15b829663e05eb5c60"
+        },
+        "macos-arm64": {
+          "version": "1.4.299",
+          "format": "dmg",
+          "filename": "orca.dmg",
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-macos-arm64.dmg",
+          "sha256": "cb7d274e953344a2ffa96e130ef496b4b3099d8f36fb4b921bacf41fbdcfeead"
+        },
+        "macos-x64": {
+          "version": "1.4.299",
+          "format": "dmg",
+          "filename": "orca.dmg",
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-macos-x64.dmg",
+          "sha256": "b4844ab53d56ecc7478d13bf06a66371aa497e1899f60a640d32786e6d1854f4"
+        },
+        "linux-x64": {
+          "version": "1.4.299",
+          "format": "appimage",
+          "filename": "Orca.AppImage",
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-linux.AppImage",
+          "sha256": "b76cd27a8de4d1e7f6976ee6b1ff015e1288b917dcf0f5c87c64a24619441814"
+        },
+        "linux-arm64": {
+          "version": "1.4.299",
+          "format": "appimage",
+          "filename": "Orca.AppImage",
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-linux-arm64.AppImage",
+          "sha256": "d89ef677ad91f42f1ba8caba2cc4249d6dcd9d6621c41e09f177686b77a25bdf"
+        }
+      }
+    },
+    "codex": {
+      "title": "Codex CLI",
+      "kind": "cli",
+      "minimumVersion": "0.177.0",
+      "targets": {
+        "windows-x64": {
+          "version": "0.177.3",
+          "format": "archive_binary",
+          "archiveMember": "codex-x86_64-pc-windows-msvc.exe",
+          "filename": "codex.exe",
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-pc-windows-msvc.exe.zip",
+          "sha256": "b1719f2d356f3202c5c75bc28a8d1a94862b1e7169e5705b8b4891f3a8cf5aca"
+        },
+        "windows-arm64": {
+          "version": "0.177.3",
+          "format": "archive_binary",
+          "archiveMember": "codex-aarch64-pc-windows-msvc.exe",
+          "filename": "codex.exe",
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-pc-windows-msvc.exe.zip",
+          "sha256": "3ac1fb130d46220467238ce5daa597f815c999e84b5be6886c419880408175f8"
+        },
+        "macos-arm64": {
+          "version": "0.177.3",
+          "format": "archive_binary",
+          "archiveMember": "codex-aarch64-apple-darwin",
+          "filename": "codex",
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-apple-darwin.tar.gz",
+          "sha256": "f6b0aa9a547a3e51c160103e7bc75d5070842e8986d9b134b52d25ee4b70ba34"
+        },
+        "macos-x64": {
+          "version": "0.177.3",
+          "format": "archive_binary",
+          "archiveMember": "codex-x86_64-apple-darwin",
+          "filename": "codex",
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-apple-darwin.tar.gz",
+          "sha256": "01a5ec94887b2ae908799de10a68f9f7e5555e725a970e7b255f3eb74adcbef4"
+        },
+        "linux-x64": {
+          "version": "0.177.3",
+          "format": "archive_binary",
+          "archiveMember": "codex-x86_64-unknown-linux-musl",
+          "filename": "codex",
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a"
+        },
+        "linux-arm64": {
+          "version": "0.177.3",
+          "format": "archive_binary",
+          "archiveMember": "codex-aarch64-unknown-linux-musl",
+          "filename": "codex",
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "88db59695c8cf9637ae9ac9978e037d969d11c1d862f7e26847af44803746080"
+        }
+      }
+    },
+    "claude": {
+      "title": "Claude Code",
+      "kind": "cli",
+      "minimumVersion": "2.1.334",
+      "targets": {
+        "windows-x64": {
+          "version": "2.1.334",
+          "format": "binary",
+          "filename": "claude.exe",
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/win32-x64/claude.exe",
+          "sha256": "2d475c75332dfeb351a5b3596afdef2d9c9a221364b8c975c52bf350a3f62886"
+        },
+        "windows-arm64": {
+          "version": "2.1.334",
+          "format": "binary",
+          "filename": "claude.exe",
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/win32-arm64/claude.exe",
+          "sha256": "311d82699465cbc7f3e3ac1e6696290526164079bcf039a376a4f3c19fd67c63"
+        },
+        "macos-arm64": {
+          "version": "2.1.334",
+          "format": "binary",
+          "filename": "claude",
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/darwin-arm64/claude",
+          "sha256": "99400f510692e6ff7ce1a5b816c2e88ad5ac8f67e4aac6dfca57d3ac6f6a127d"
+        },
+        "macos-x64": {
+          "version": "2.1.334",
+          "format": "binary",
+          "filename": "claude",
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/darwin-x64/claude",
+          "sha256": "43556d67d6755a222191954ea4f76c8059a0f39b18b62b80f556da469c4809a1"
+        },
+        "linux-x64": {
+          "version": "2.1.334",
+          "format": "binary",
+          "filename": "claude",
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/linux-x64/claude",
+          "sha256": "38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05"
+        },
+        "linux-arm64": {
+          "version": "2.1.334",
+          "format": "binary",
+          "filename": "claude",
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/linux-arm64/claude",
+          "sha256": "a15c00ae43f61525d9820ba3b7c723093228dcb5ed26c1285ca9760f7c95adf9"
+        }
+      }
+    },
+    "agy": {
+      "title": "Antigravity CLI",
+      "kind": "cli",
+      "minimumVersion": "1.5.23",
+      "targets": {
+        "windows-x64": {
+          "version": "1.5.23",
+          "format": "binary",
+          "filename": "agy.exe",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/windows-x64/cli_windows_x64.exe",
+          "sha256": "02707ffb00b92c98e1dcfc86b3e0617fa8bc524b6860a4a79d5e93470ea78e9b"
+        },
+        "windows-arm64": {
+          "version": "1.5.23",
+          "format": "binary",
+          "filename": "agy.exe",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/windows-arm/cli_windows_arm64.exe",
+          "sha256": "9e1ab0875c5eb5f5746b974ac546d58c8db267c7da83f8b9d63eeefaa5b7cc23"
+        },
+        "macos-arm64": {
+          "version": "1.5.23",
+          "format": "archive_binary",
+          "archiveMember": "antigravity",
+          "filename": "agy",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-arm/cli_mac_arm64.tar.gz",
+          "sha256": "98bd322ad95bb05f874082d401d6948ccc1cf653333b4c3e9e0235f4f51da407"
+        },
+        "macos-x64": {
+          "version": "1.5.23",
+          "format": "archive_binary",
+          "archiveMember": "antigravity",
+          "filename": "agy",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/darwin-x64/cli_mac_x64.tar.gz",
+          "sha256": "c71caa59a73d76a3fe06062dfed8ed3772366f76716d70f3933aadc109a7650f"
+        },
+        "linux-x64": {
+          "version": "1.5.23",
+          "format": "archive_binary",
+          "archiveMember": "antigravity",
+          "filename": "agy",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-x64/cli_linux_x64.tar.gz",
+          "sha256": "c393f8dbcfc97c1b240b7475500ae18779e84036169b388fabd13f19e29f955c"
+        },
+        "linux-arm64": {
+          "version": "1.5.23",
+          "format": "archive_binary",
+          "archiveMember": "antigravity",
+          "filename": "agy",
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.23-4790387785728000/linux-arm/cli_linux_arm64.tar.gz",
+          "sha256": "ddfafac9ff4370d5d47b62ce941c54489c2baa3d9dfce941807abe98102e9bd9"
+        }
+      }
+    }
+  }
+}

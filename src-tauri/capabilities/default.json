@@ -1,0 +1,16 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Minimal capabilities for Token Matrix Setup main window",
+  "windows": ["main"],
+  "permissions": [
+    "core:default",
+    "clipboard-manager:allow-read-text",
+    "deep-link:allow-get-current",
+    "allow-setup-snapshot",
+    "allow-setup-connect-key",
+    "allow-setup-disconnect-key",
+    "allow-setup-start-install",
+    "allow-setup-open-app"
+  ]
+}

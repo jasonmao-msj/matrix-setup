@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-start-install"
+description = "Enables the setup_start_install command without any pre-configured scope."
+commands.allow = ["setup_start_install"]
+
+[[permission]]
+identifier = "deny-setup-start-install"
+description = "Denies the setup_start_install command without any pre-configured scope."
+commands.deny = ["setup_start_install"]
