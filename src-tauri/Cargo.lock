@@ -2407,7 +2407,7 @@ dependencies = [
 
 [[package]]
 name = "matrix-setup"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "dirs 6.0.0",
  "flate2",
