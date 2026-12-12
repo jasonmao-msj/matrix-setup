@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import http from "node:http";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildReleaseArtifacts } from "../scripts/generate-release-manifest.mjs";
+import { putFile } from "../scripts/sync-release-to-cos.mjs";
 
 test("generate-release-manifest.mjs 将带空格的各平台安装包规范化并输出标准 release-manifest.json", async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-release-manifest-"));
@@ -146,6 +148,110 @@ test("generate-release-manifest.mjs 支持 thin 模式合并预压缩组件生�
     const sums = await fs.readFile(path.join(outputDir, "SHA256SUMS.txt"), "utf8");
     assert.ok(sums.includes(`${gzSha}  component-claude-2.1.334-windows-x64-claude.exe.gz`));
   } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("sync-release-to-cos.mjs 支持 UserNetworkTooSlow 自动重试及大文件分片并发上传", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-cos-mpu-"));
+  const uploadedParts = new Map<number, Buffer>();
+  let singleAttempts = 0;
+  let completedXml = "";
+
+  const server = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const body = Buffer.concat(chunks);
+    const url = new URL(req.url || "/", "http://127.0.0.1");
+
+    if (req.method === "PUT" && url.pathname.endsWith("/small.bin") && !url.searchParams.has("partNumber")) {
+      singleAttempts += 1;
+      if (singleAttempts === 1) {
+        res.writeHead(400, { "content-type": "application/xml" });
+        res.end("<Error><Code>UserNetworkTooSlow</Code></Error>");
+        return;
+      }
+      res.writeHead(200);
+      res.end();
+      return;
+    }
+
+    if (req.method === "POST" && url.searchParams.has("uploads")) {
+      res.writeHead(200, { "content-type": "application/xml" });
+      res.end("<InitiateMultipartUploadResult><UploadId>mpu-test-1</UploadId></InitiateMultipartUploadResult>");
+      return;
+    }
+
+    if (req.method === "PUT" && url.searchParams.get("uploadId") === "mpu-test-1") {
+      const partNo = Number(url.searchParams.get("partNumber"));
+      uploadedParts.set(partNo, body);
+      res.writeHead(200, { etag: `"etag-${partNo}"` });
+      res.end();
+      return;
+    }
+
+    if (req.method === "POST" && url.searchParams.get("uploadId") === "mpu-test-1") {
+      completedXml = body.toString("utf8");
+      res.writeHead(200, { "content-type": "application/xml" });
+      res.end("<CompleteMultipartUploadResult><Key>large.bin</Key></CompleteMultipartUploadResult>");
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  const { promise: listenReady, resolve: onListen } = Promise.withResolvers<void>();
+  server.listen(0, "127.0.0.1", () => onListen());
+  await listenReady;
+  const addr = server.address();
+  const port = typeof addr === "object" && addr ? addr.port : 0;
+
+  try {
+    const cfg = {
+      bucket: "test-bucket",
+      region: "ap-shanghai",
+      endpoint: `http://127.0.0.1:${port}`,
+      secretId: "ak-test",
+      secretKey: "sk-test",
+      forcePathStyle: true,
+    };
+
+    const smallFile = path.join(tmpRoot, "small.bin");
+    const smallBuf = Buffer.from("retryable-cos-payload");
+    await fs.writeFile(smallFile, smallBuf);
+    await putFile(
+      cfg,
+      "installers/small.bin",
+      smallFile,
+      smallBuf.length,
+      createHash("sha256").update(smallBuf).digest("hex"),
+      "application/octet-stream",
+      { multipartThreshold: 1024 },
+    );
+    assert.equal(singleAttempts, 2, "遇到 UserNetworkTooSlow 后应自动重试并成功");
+
+    const largeFile = path.join(tmpRoot, "large.bin");
+    const largeBuf = Buffer.alloc(2500, 0x5a);
+    await fs.writeFile(largeFile, largeBuf);
+    await putFile(
+      cfg,
+      "installers/large.bin",
+      largeFile,
+      largeBuf.length,
+      createHash("sha256").update(largeBuf).digest("hex"),
+      "application/octet-stream",
+      { multipartThreshold: 1024, partSize: 1000, partConcurrency: 2 },
+    );
+    assert.equal(uploadedParts.size, 3);
+    assert.equal(
+      Buffer.concat([uploadedParts.get(1)!, uploadedParts.get(2)!, uploadedParts.get(3)!]).length,
+      2500,
+    );
+    assert.ok(completedXml.includes("<PartNumber>1</PartNumber><ETag>\"etag-1\"</ETag>"));
+    assert.ok(completedXml.includes("<PartNumber>3</PartNumber><ETag>\"etag-3\"</ETag>"));
+  } finally {
+    server.close();
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
