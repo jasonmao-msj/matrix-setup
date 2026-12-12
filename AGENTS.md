@@ -11,3 +11,9 @@
 - 前端修改运行 `npm run build`；Rust 修改运行 `cargo check --manifest-path src-tauri/Cargo.toml`。
 - 按改动的影响范围选择测试，具体遵循 [测试规则](./TESTING.md)。
 - 更新依赖时维护 `package-lock.json` 和 `src-tauri/Cargo.lock`，禁止提交 `node_modules`、`dist`、`target`、离线大体积 `payload` 或密钥。
+
+## 协作与 worktree
+
+- 每个会话用自己的 worktree：`git worktree add ../matrix-setup-wt-<名字> -b <分支> origin/main`。主目录是所有会话共用的，里面可能有别的会话没提交的改动：不要在主目录里切分支、提交或丢弃别人的改动。
+- worktree 用完就删：改动合入 `main` 后 `git worktree remove ../matrix-setup-wt-<名字> && git branch -D <分支>`；要补修从 `origin/main` 新开。每个 worktree 带着 `node_modules` 和 `target`，有上千 MB，不删就会越积越多。
+- 会话中途退出留下的 worktree 用 `scripts/worktree-clean.sh` 清理：默认只列出哪些能删、哪些留着以及原因，加 `--apply` 才删。只删 `matrix-setup-wt-*` 里没有未提交改动、HEAD 已在 `origin/main`、没有进程在里面、12 小时没有 git 动作的。别的会话的 worktree 只通过这个脚本删。
