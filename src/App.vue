@@ -25,11 +25,12 @@ let pollTimer: ReturnType<typeof setTimeout> | undefined;
 
 const statusLabels: Record<StepStatus, string> = {
   pending: "待部署",
-  installing: "离线安装中",
+  downloading: "极速下载中",
+  installing: "静默安装中",
   healing: "Codex 自愈中",
   verifying: "并发验证中",
   ready: "已就绪",
-  skipped: "未授权跳过",
+  skipped: "已跳过",
   failed: "未完成",
 };
 
@@ -145,6 +146,17 @@ async function startInstall() {
   }
 }
 
+async function toggleInstallOrca(ev: Event) {
+  if (busy.value || state.value?.running) return;
+  const checked = (ev.target as HTMLInputElement).checked;
+  errorText.value = "";
+  try {
+    state.value = await api.setInstallOrca(checked);
+  } catch (err) {
+    errorText.value = formatError(err);
+  }
+}
+
 async function openTarget(app: "orca" | "ccswitch") {
   errorText.value = "";
   try {
@@ -218,7 +230,8 @@ async function copyText(text: string, label: string) {
         <BrandLogo />
         <span>Token Matrix 安装助手</span>
         <span v-if="state" class="badge">{{ state.target }}</span>
-        <span v-if="state?.stubBundle" class="badge warn">开发占位离线包</span>
+        <span v-if="state?.bundleMode === 'thin'" class="badge">按需极速版</span>
+        <span v-if="state?.stubBundle" class="badge warn">开发占位包</span>
       </div>
       <div style="display: flex; align-items: center; gap: 8px">
         <button class="btn ghost" @click="showFeedback ? (showFeedback = false) : openFeedbackPanel()">
@@ -341,11 +354,26 @@ async function copyText(text: string, label: string) {
     </section>
 
     <section v-if="state" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center">
-        <div style="font-weight: 600; font-size: 15px">全量离线工作环境</div>
-        <span v-if="state.elapsedMs > 0" class="badge">
-          耗时 {{ (state.elapsedMs / 1000).toFixed(1) }}s
-        </span>
+      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
+        <div style="font-weight: 600; font-size: 15px">
+          {{ state.bundleMode === "thin" ? "按需极速工作环境" : "全量离线工作环境" }}
+        </div>
+        <div style="display: flex; align-items: center; gap: 10px">
+          <label
+            style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-muted); cursor: pointer"
+          >
+            <input
+              type="checkbox"
+              :checked="state.installOrca"
+              :disabled="state.running || busy"
+              @change="toggleInstallOrca"
+            />
+            <span>安装 Orca 桌面工作台（约 216 MB）</span>
+          </label>
+          <span v-if="state.elapsedMs > 0" class="badge">
+            耗时 {{ (state.elapsedMs / 1000).toFixed(1) }}s
+          </span>
+        </div>
       </div>
 
       <div class="rows">
@@ -368,7 +396,15 @@ async function copyText(text: string, label: string) {
               <div class="comp-detail">{{ row.detail }}</div>
             </div>
           </div>
-          <span class="pill" :class="row.status">{{ statusLabels[row.status] }}</span>
+          <span class="pill" :class="row.status">
+            {{
+              row.status === "downloading" && row.progressPercent != null
+                ? `下载 ${row.progressPercent}%`
+                : row.status === "skipped" && row.kind === "cli"
+                  ? "未授权跳过"
+                  : statusLabels[row.status]
+            }}
+          </span>
         </div>
       </div>
 
@@ -378,7 +414,15 @@ async function copyText(text: string, label: string) {
           :disabled="!state.connected || state.running || busy"
           @click="startInstall"
         >
-          {{ state.running ? "正在极速部署..." : allReady ? "重新核验环境" : "一键极速离线安装" }}
+          {{
+            state.running
+              ? "正在极速部署..."
+              : allReady
+                ? "重新核验环境"
+                : state.bundleMode === "thin"
+                  ? "一键按需极速安装"
+                  : "一键极速离线安装"
+          }}
         </button>
 
         <div style="display: flex; gap: 8px">

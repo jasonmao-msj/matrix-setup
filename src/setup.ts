@@ -1,8 +1,11 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type ComponentId = "ccswitch" | "orca" | "codex" | "claude" | "agy";
+export type BundleMode = "offline" | "thin";
+
 export type StepStatus =
   | "pending"
+  | "downloading"
   | "installing"
   | "healing"
   | "verifying"
@@ -17,6 +20,7 @@ export interface ComponentRow {
   status: StepStatus;
   version: string | null;
   selectedModel: string | null;
+  progressPercent: number | null;
   detail: string;
 }
 
@@ -26,6 +30,8 @@ export interface SetupSnapshot {
   planReady: boolean;
   authorizedAgentCount: number;
   target: string;
+  bundleMode: BundleMode;
+  installOrca: boolean;
   stubBundle: boolean;
   running: boolean;
   hasFailure: boolean;
@@ -56,6 +62,8 @@ export const api = {
   submitFeedback: (request: FeedbackInput) =>
     invoke<FeedbackReceipt>("setup_submit_feedback", { request }),
   restoreConfigs: () => invoke<SetupSnapshot>("setup_restore_configs"),
+  setInstallOrca: (enabled: boolean) =>
+    invoke<SetupSnapshot>("setup_set_install_orca", { enabled }),
 };
 
 export function formatError(err: unknown): string {

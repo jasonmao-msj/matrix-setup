@@ -85,3 +85,67 @@ test("generate-release-manifest.mjs 自动识别 rc/beta 预发布版本标签",
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("generate-release-manifest.mjs 支持 thin 模式合并预压缩组件生成 components-manifest.json", async () => {
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-release-thin-"));
+  try {
+    const inputDir = path.join(tmpRoot, "raw");
+    const compDir = path.join(tmpRoot, "components");
+    const outputDir = path.join(tmpRoot, "dist");
+
+    const winDir = path.join(inputDir, "thin-installer-windows-x64");
+    const winCompDir = path.join(compDir, "thin-components-windows-x64", "windows-x64");
+    await fs.mkdir(winDir, { recursive: true });
+    await fs.mkdir(winCompDir, { recursive: true });
+
+    await fs.writeFile(path.join(winDir, "Token Matrix_0.2.0_x64-setup.exe"), Buffer.from("thin-exe"));
+    const gzBytes = Buffer.from("gzipped-claude-payload");
+    const gzSha = createHash("sha256").update(gzBytes).digest("hex");
+    await fs.writeFile(
+      path.join(winCompDir, "component-claude-2.1.334-windows-x64-claude.exe.gz"),
+      gzBytes,
+    );
+    await fs.writeFile(
+      path.join(winCompDir, "target-components.json"),
+      JSON.stringify({
+        target: "windows-x64",
+        components: {
+          claude: {
+            id: "claude",
+            title: "Claude Code",
+            kind: "cli",
+            version: "2.1.334",
+            minimumVersion: "2.1.334",
+            format: "binary",
+            filename: "claude.exe",
+            assetName: "component-claude-2.1.334-windows-x64-claude.exe.gz",
+            sha256: "a".repeat(64),
+            size: 1024,
+            compression: "gzip",
+            compressedSha256: gzSha,
+            compressedSize: gzBytes.length,
+            upstreamUrl: "https://example.com/claude.exe",
+          },
+        },
+      }),
+    );
+
+    const { manifest, componentsManifest } = await buildReleaseArtifacts({
+      inputDir,
+      outputDir,
+      componentsDir: compDir,
+      bundleMode: "thin",
+      repo: "jasonmao-msj/matrix-setup",
+      tag: "v0.2.0",
+    });
+
+    assert.equal(manifest.bundleMode, "thin");
+    assert.equal(manifest.componentsManifest, "components-manifest.json");
+    assert.ok(componentsManifest?.targets["windows-x64"]?.claude);
+
+    const sums = await fs.readFile(path.join(outputDir, "SHA256SUMS.txt"), "utf8");
+    assert.ok(sums.includes(`${gzSha}  component-claude-2.1.334-windows-x64-claude.exe.gz`));
+  } finally {
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

@@ -10,6 +10,8 @@ test("前端完整交互闭环：剪贴板粘贴连接、动态模型规划与�
       planReady: false,
       authorizedAgentCount: 0,
       target: "windows-x64",
+      bundleMode: "offline" as "offline" | "thin",
+      installOrca: true,
       stubBundle: false,
       running: false,
       hasFailure: false,
@@ -81,6 +83,11 @@ test("前端完整交互闭环：剪贴板粘贴连接、动态模型规划与�
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
         calls.push({ cmd, args });
         if (cmd === "setup_snapshot") {
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_set_install_orca") {
+          mockState.installOrca = Boolean(args.enabled);
+          mockState.rows[1].status = mockState.installOrca ? "pending" : "skipped";
           return structuredClone(mockState);
         }
         if (cmd === "plugin:clipboard-manager|read_text") {

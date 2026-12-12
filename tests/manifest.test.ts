@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
@@ -75,4 +76,47 @@ test("prepare-bundle.mjs --stub 可为 Windows x64 生成完整离线清单", as
     encoding: "utf8",
   });
   assert.equal(restore.status, 0, restore.stderr);
+});
+
+test("prepare-bundle.mjs --mode thin --stub 生成瘦安装器清单并导出预压缩组件", async () => {
+  const exportDir = await mkdtemp(join(tmpdir(), "tm-thin-export-"));
+  try {
+    const res = spawnSync(
+      process.execPath,
+      [
+        join(root, "scripts/prepare-bundle.mjs"),
+        "--stub",
+        "--mode",
+        "thin",
+        "--target",
+        "windows-x64",
+        "--export-components",
+        exportDir,
+      ],
+      { encoding: "utf8" }
+    );
+    assert.equal(res.status, 0, res.stderr);
+
+    const manifestPath = join(root, "src-tauri/resources/bundle/bundle-manifest.json");
+    const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+    assert.equal(manifest.mode, "thin");
+    assert.equal(manifest.components.claude.compression, "gzip");
+    assert.equal(manifest.components.orca.compression, "none");
+    assert.equal(manifest.components.claude.relativePath, "");
+    assert.ok(!existsSync(join(root, "src-tauri/resources/bundle/payload")));
+
+    const targetMeta = JSON.parse(
+      await readFile(join(exportDir, "windows-x64", "target-components.json"), "utf8")
+    );
+    assert.equal(targetMeta.target, "windows-x64");
+    assert.ok(targetMeta.components.claude.assetName.endsWith(".gz"));
+    assert.ok(existsSync(join(exportDir, "windows-x64", targetMeta.components.claude.assetName)));
+  } finally {
+    await rm(exportDir, { recursive: true, force: true });
+    // 恢复当前宿主平台的默认 stub 清单，避免影响后续 cargo test
+    const restore = spawnSync(process.execPath, [join(root, "scripts/prepare-bundle.mjs"), "--stub"], {
+      encoding: "utf8",
+    });
+    assert.equal(restore.status, 0, restore.stderr);
+  }
 });

@@ -1,3 +1,5 @@
+pub mod downloader;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -49,6 +51,14 @@ impl ComponentId {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BundleMode {
+    #[default]
+    Offline,
+    Thin,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BundledArtifact {
@@ -58,8 +68,35 @@ pub struct BundledArtifact {
     pub version: String,
     pub minimum_version: String,
     pub format: String,
+    #[serde(default)]
     pub relative_path: String,
+    #[serde(default)]
+    pub filename: String,
     pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub compression: String,
+    #[serde(default)]
+    pub compressed_sha256: String,
+    #[serde(default)]
+    pub compressed_size: u64,
+    #[serde(default)]
+    pub upstream_url: String,
+}
+
+impl BundledArtifact {
+    pub fn effective_filename(&self) -> String {
+        if !self.filename.is_empty() {
+            return self.filename.clone();
+        }
+        self.relative_path
+            .rsplit(['/', '\\'])
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.id)
+            .to_owned()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,7 +105,11 @@ pub struct BundleManifest {
     pub schema_version: u32,
     pub target: String,
     #[serde(default)]
+    pub mode: BundleMode,
+    #[serde(default)]
     pub stub: bool,
+    #[serde(default)]
+    pub download_base_url: Option<String>,
     pub components: BTreeMap<ComponentId, BundledArtifact>,
 }
 
@@ -99,16 +140,20 @@ impl OfflineBundle {
         let manifest_path = clean_root.join("bundle-manifest.json");
         let raw = fs::read_to_string(&manifest_path).map_err(|e| {
             format!(
-                "未找到内置离线包清单 ({})，请先运行 npm run bundle:stub 或 bundle:prepare: {e}",
+                "未找到内置包清单 ({})，请先运行 npm run bundle:stub 或 bundle:prepare: {e}",
                 manifest_path.display()
             )
         })?;
         let manifest: BundleManifest =
-            serde_json::from_str(&raw).map_err(|e| format!("离线包清单解析失败: {e}"))?;
+            serde_json::from_str(&raw).map_err(|e| format!("包清单解析失败: {e}"))?;
         Ok(Self {
             root: clean_root,
             manifest,
         })
+    }
+
+    pub fn is_thin(&self) -> bool {
+        self.manifest.mode == BundleMode::Thin
     }
 
     fn resolve_relative_path(&self, rel: &str) -> PathBuf {
@@ -122,7 +167,13 @@ impl OfflineBundle {
             .manifest
             .components
             .get(&id)
-            .ok_or_else(|| format!("离线包缺少组件 {}", id.as_str()))?;
+            .ok_or_else(|| format!("包清单缺少组件 {}", id.as_str()))?;
+        if item.relative_path.is_empty() {
+            return Err(format!(
+                "当前为按需精简安装包，组件 {} 需先下载至本地缓存",
+                id.title()
+            ));
+        }
         Ok(self.resolve_relative_path(&item.relative_path))
     }
 
@@ -145,6 +196,45 @@ impl OfflineBundle {
             ));
         }
         Ok(path)
+    }
+
+    /// 确保目标组件的已验签制品在本地可用：
+    /// 1. 若安装包内已内嵌匹配 SHA-256 的离线制品，直接复用（零网络）；
+    /// 2. 否则在瘦安装器模式下优先命中本机校验缓存，再按「国内 COS 加速源 -> 兜底 CDN -> 上游直链」
+    ///    执行多线程 Range 并发/断点续传下载与 SHA-256 + 流式解压核验。
+    pub async fn ensure_artifact<F>(
+        &self,
+        id: ComponentId,
+        on_progress: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: Fn(downloader::DownloadProgress) + Send + Sync + 'static,
+    {
+        let item = self
+            .manifest
+            .components
+            .get(&id)
+            .ok_or_else(|| format!("包清单缺少组件 {}", id.as_str()))?;
+
+        // 优先使用内嵌离线制品（全量离线包与 stub 模式走这里，零网络请求）
+        if !item.relative_path.is_empty() {
+            let embedded = self.resolve_relative_path(&item.relative_path);
+            if embedded.is_file() {
+                return self.verify_artifact(id);
+            }
+            if !self.is_thin() {
+                return self.verify_artifact(id);
+            }
+        }
+
+        downloader::ensure_component(
+            &self.manifest,
+            id,
+            item,
+            None,
+            std::sync::Arc::new(on_progress),
+        )
+        .await
     }
 
     /// 获取内置免安装的原生 Codex CLI 急救二进制路径（即使受管目录尚未就绪亦可原地运行）。

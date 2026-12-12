@@ -5,7 +5,8 @@ pub mod env;
 pub mod preflight;
 pub mod verify;
 
-use crate::bundle::{ComponentId, OfflineBundle};
+use crate::bundle::downloader::DownloadProgress;
+use crate::bundle::{sha256_file, BundleMode, ComponentId, OfflineBundle};
 use crate::credential;
 use crate::diagnostics::{Diagnostics, DoctorTaskRecord};
 use crate::doctor::{self, FaultContext};
@@ -22,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 #[serde(rename_all = "lowercase")]
 pub enum StepStatus {
     Pending,
+    Downloading,
     Installing,
     Healing,
     Verifying,
@@ -39,6 +41,7 @@ pub struct ComponentRow {
     pub status: StepStatus,
     pub version: Option<String>,
     pub selected_model: Option<String>,
+    pub progress_percent: Option<u8>,
     pub detail: String,
 }
 
@@ -50,6 +53,8 @@ pub struct SetupSnapshot {
     pub plan_ready: bool,
     pub authorized_agent_count: usize,
     pub target: String,
+    pub bundle_mode: BundleMode,
+    pub install_orca: bool,
     pub stub_bundle: bool,
     pub running: bool,
     pub has_failure: bool,
@@ -62,6 +67,7 @@ pub struct SetupSnapshot {
 
 struct InnerState {
     running: bool,
+    install_orca: bool,
     started_at: u64,
     finished_at: u64,
     active_plan: Option<ModelPlan>,
@@ -89,6 +95,7 @@ impl SetupCoordinator {
             gate: tokio::sync::Mutex::new(()),
             state: Arc::new(Mutex::new(InnerState {
                 running: false,
+                install_orca: true,
                 started_at: 0,
                 finished_at: 0,
                 active_plan: None,
@@ -106,6 +113,7 @@ impl SetupCoordinator {
                 .components
                 .get(&id)
                 .map(|c| c.version.clone());
+            let is_thin = bundle.is_thin();
             rows.insert(
                 id,
                 ComponentRow {
@@ -115,8 +123,11 @@ impl SetupCoordinator {
                     status: StepStatus::Pending,
                     version,
                     selected_model: None,
+                    progress_percent: None,
                     detail: if id.is_cli() {
                         "等待连接密钥后规划授权模型与激活状态".into()
+                    } else if is_thin {
+                        "自动检测本机版本；缺失或需升级时按需高速下载并静默部署".into()
                     } else {
                         "官方离线安装包，自动检测版本并按需静默部署/升级".into()
                     },
@@ -158,6 +169,8 @@ impl SetupCoordinator {
             plan_ready,
             authorized_agent_count,
             target: self.bundle.manifest.target.clone(),
+            bundle_mode: self.bundle.manifest.mode,
+            install_orca: guard.install_orca,
             stub_bundle: self.bundle.manifest.stub,
             running: guard.running,
             has_failure,
@@ -167,6 +180,33 @@ impl SetupCoordinator {
             rows: rows_vec,
             events: self.log.snapshot(),
         }
+    }
+
+    /// 切换是否安装可选的 Orca 桌面工作台（取消勾选可为纯 CLI 用户省去约 216 MB 下载流量）。
+    pub fn set_install_orca(&self, enabled: bool) -> Result<SetupSnapshot, String> {
+        {
+            let mut guard = self.state.lock().unwrap();
+            if guard.running {
+                return Err("安装流程正在执行中，无法切换 Orca 安装选项".into());
+            }
+            guard.install_orca = enabled;
+            if let Some(row) = guard.rows.get_mut(&ComponentId::Orca) {
+                if !enabled {
+                    row.status = StepStatus::Skipped;
+                    row.progress_percent = None;
+                    row.detail = "已取消勾选，跳过下载与安装（节省约 216 MB）".into();
+                } else {
+                    row.status = StepStatus::Pending;
+                    row.progress_percent = None;
+                    row.detail = if self.bundle.is_thin() {
+                        "自动检测本机版本；缺失或需升级时按需高速下载并静默部署".into()
+                    } else {
+                        "官方离线安装包，自动检测版本并按需静默部署/升级".into()
+                    };
+                }
+            }
+        }
+        Ok(self.snapshot())
     }
 
     /// 校验用户输入的 API Key，向网关查询授权模型列表并生成激活规划，通过后再安全存入系统凭据库。
@@ -286,10 +326,17 @@ impl SetupCoordinator {
         }
 
         let mut guard = self.state.lock().unwrap();
+        let install_orca = guard.install_orca;
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
             if let Some(row) = guard.rows.get_mut(&id) {
-                row.status = StepStatus::Pending;
                 row.selected_model = None;
+                row.progress_percent = None;
+                if id == ComponentId::Orca && !install_orca {
+                    row.status = StepStatus::Skipped;
+                    row.detail = "已取消勾选，跳过下载与安装（节省约 216 MB）".into();
+                    continue;
+                }
+                row.status = StepStatus::Pending;
                 if let Some((ver, detail)) = desktop_hints.remove(&id) {
                     row.version = ver;
                     row.detail = detail;
@@ -356,7 +403,43 @@ impl SetupCoordinator {
         let mut guard = self.state.lock().unwrap();
         if let Some(row) = guard.rows.get_mut(&id) {
             row.status = status;
+            if status != StepStatus::Downloading {
+                row.progress_percent = None;
+            }
             row.detail = detail.into();
+        }
+    }
+
+    fn make_progress_cb(&self, id: ComponentId) -> impl Fn(DownloadProgress) + Send + Sync + 'static {
+        let state = Arc::clone(&self.state);
+        move |p: DownloadProgress| {
+            let mut guard = state.lock().unwrap();
+            if let Some(row) = guard.rows.get_mut(&id) {
+                row.status = StepStatus::Downloading;
+                let pct = if p.total_bytes > 0 {
+                    Some(((p.downloaded_bytes.saturating_mul(100)) / p.total_bytes).min(100) as u8)
+                } else {
+                    None
+                };
+                row.progress_percent = pct;
+                row.detail = match p.phase {
+                    "decompressing" => format!("正在流式解压并校验 SHA-256（{}）...", p.source_label),
+                    "verifying" => format!("正在校验 SHA-256（{}）...", p.source_label),
+                    _ => {
+                        let done_mb = p.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        let speed_mb = p.speed_bps as f64 / (1024.0 * 1024.0);
+                        if p.total_bytes > 0 {
+                            let total_mb = p.total_bytes as f64 / (1024.0 * 1024.0);
+                            format!(
+                                "正在从{}下载 {done_mb:.1} / {total_mb:.1} MB · {speed_mb:.1} MB/s",
+                                p.source_label
+                            )
+                        } else {
+                            format!("正在从{}下载 {done_mb:.1} MB · {speed_mb:.1} MB/s", p.source_label)
+                        }
+                    }
+                };
+            }
         }
     }
 
@@ -370,6 +453,7 @@ impl SetupCoordinator {
         let mut guard = self.state.lock().unwrap();
         if let Some(row) = guard.rows.get_mut(&id) {
             row.status = status;
+            row.progress_percent = None;
             if version.is_some() {
                 row.version = version;
             }
@@ -578,19 +662,26 @@ impl SetupCoordinator {
             Some(api_key),
         );
 
-        // 开发占位包模式：按实际授权规划核验离线清单 SHA-256 流水线，未授权 Agent 保持 Skipped。
+        // 开发占位包模式：按实际授权规划核验清单 SHA-256 流水线，未授权 Agent 与取消勾选的 Orca 保持 Skipped。
         if self.bundle.manifest.stub {
+            let install_orca = self.state.lock().unwrap().install_orca;
             self.log.record(
-                "当前为开发占位离线包 (--stub)，按模型授权规划执行清单 SHA-256 校验",
+                "当前为开发占位包 (--stub)，按模型授权规划执行清单校验",
                 Some(api_key),
             );
             for id in ComponentId::ALL {
+                if id == ComponentId::Orca && !install_orca {
+                    self.update_row(id, StepStatus::Skipped, "已取消勾选，跳过下载与安装（节省约 216 MB）");
+                    continue;
+                }
                 if id.is_cli() && !plan.is_agent_authorized(id) {
                     self.update_row(id, StepStatus::Skipped, "当前密钥未授权该平台模型，自动跳过");
                     continue;
                 }
-                self.update_row(id, StepStatus::Installing, "校验内置离线包摘要...");
-                self.bundle.verify_artifact(id)?;
+                self.update_row(id, StepStatus::Installing, "校验内置清单摘要...");
+                if !self.bundle.is_thin() {
+                    self.bundle.verify_artifact(id)?;
+                }
                 let detail = match plan.plan_for(id).and_then(|p| p.preferred_model.as_deref()) {
                     Some(model) => format!("开发占位校验通过 · 首选模型 {model}"),
                     None => "开发占位校验通过".into(),
@@ -649,8 +740,19 @@ impl SetupCoordinator {
         self.log
             .record("已完成用户 PATH 持久化注入与环境广播", Some(api_key));
 
-        // 阶段 3：检测已有版本并按需静默部署/覆盖升级桌面工作台（CC Switch & Orca）
+        // 阶段 3：检测已有版本并按需静默部署/覆盖升级桌面工作台（CC Switch 必装；Orca 支持按需取消勾选省流量）
+        let install_orca = self.state.lock().unwrap().install_orca;
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
+            if id == ComponentId::Orca && !install_orca {
+                self.update_row(
+                    id,
+                    StepStatus::Skipped,
+                    "已取消勾选，跳过下载与安装（节省约 216 MB）",
+                );
+                self.log
+                    .record("已按用户选择跳过 Orca 桌面工作台下载与安装", Some(api_key));
+                continue;
+            }
             self.install_or_heal_desktop(id, &bin_dir, api_key, doctor_model)
                 .await?;
         }
@@ -772,7 +874,30 @@ impl SetupCoordinator {
             .components
             .get(&id)
             .ok_or_else(|| format!("清单缺少 {}", id.as_str()))?;
-        let src = self.bundle.verify_artifact(id)?;
+
+        // 零流量复用：受管目录中已存在完全同 SHA-256 且可正常运行的二进制时直接跳过下载与重装
+        let existing_bin = bin_dir.join(cli::binary_filename(id));
+        if existing_bin.is_file() {
+            if let Ok(actual) = sha256_file(&existing_bin) {
+                if actual.eq_ignore_ascii_case(&meta.sha256)
+                    && verify::verify_cli_version(id, &existing_bin).await.is_ok()
+                {
+                    self.record_path(id, existing_bin.clone());
+                    self.update_row(id, StepStatus::Installing, "已命中本机最新受管二进制，零下载复用");
+                    return Ok(existing_bin);
+                }
+            }
+        }
+
+        let src = self
+            .bundle
+            .ensure_artifact(id, self.make_progress_cb(id))
+            .await
+            .map_err(|err| {
+                self.update_row(id, StepStatus::Failed, format!("下载/校验失败: {err}"));
+                err
+            })?;
+        self.update_row(id, StepStatus::Installing, "校验通过，正在写入受管目录...");
 
         let first_try = async {
             let installed = cli::install_cli_binary(id, &src, bin_dir, &meta.version)?;
@@ -924,7 +1049,23 @@ impl SetupCoordinator {
             }
         };
 
-        let src = self.bundle.verify_artifact(id)?;
+        let src = self
+            .bundle
+            .ensure_artifact(id, self.make_progress_cb(id))
+            .await
+            .map_err(|err| {
+                self.update_row(id, StepStatus::Failed, format!("下载/校验失败: {err}"));
+                err
+            })?;
+        self.update_row(
+            id,
+            StepStatus::Installing,
+            if upgrading {
+                "校验通过，正在静默覆盖升级..."
+            } else {
+                "校验通过，正在静默部署..."
+            },
+        );
 
         match desktop::install_desktop_artifact(
             id,
@@ -1125,5 +1266,12 @@ mod tests {
         // Agy 未被当前 Key 授权，必须自动标记为 Skipped
         assert_eq!(guard.rows[&ComponentId::Agy].status, StepStatus::Skipped);
         assert_eq!(guard.rows[&ComponentId::Agy].selected_model, None);
+        drop(guard);
+
+        // 取消勾选 Orca 后应立即标记为 Skipped，避免下载 216 MB 桌面端
+        let snap = coord.set_install_orca(false).unwrap();
+        assert!(!snap.install_orca);
+        let orca_row = snap.rows.iter().find(|r| r.id == ComponentId::Orca).unwrap();
+        assert_eq!(orca_row.status, StepStatus::Skipped);
     }
 }

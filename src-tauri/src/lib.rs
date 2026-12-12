@@ -69,6 +69,14 @@ fn setup_restore_configs(coord: State<'_, Arc<SetupCoordinator>>) -> Result<Setu
     coord.restore_original_configs()
 }
 
+#[tauri::command]
+fn setup_set_install_orca(
+    enabled: bool,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.set_install_orca(enabled)
+}
+
 fn try_ingest_deeplink_urls<I, S>(urls: I, coord: &Arc<SetupCoordinator>)
 where
     I: IntoIterator<Item = S>,
@@ -289,6 +297,7 @@ pub fn run() {
             setup_open_app,
             setup_submit_feedback,
             setup_restore_configs,
+            setup_set_install_orca,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Token Matrix Setup");
