@@ -61,7 +61,12 @@ test("bundle-catalog.json 覆盖全部 6 个目标平台与 5 大核心原生组
     assert.equal(extras[0].id, "codex-code-mode-host");
     assert.equal(extras[0].filename, "codex-code-mode-host");
     assert.match(extras[0].sha256, /^[0-9a-f]{64}$/);
-    assert.match(extras[0].url, /^https:\/\//);
+    assert.match(extras[0].url, /^https:\/\/.*codex-code-mode-host-/);
+    assert.notEqual(
+      extras[0].url,
+      catalog.components.codex.targets[unixTarget].url,
+      `${unixTarget} extraArchive URL 不能复用主包地址`
+    );
   }
 });
 

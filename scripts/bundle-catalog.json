@@ -190,7 +190,7 @@
               "id": "codex-code-mode-host",
               "archiveMember": "codex-code-mode-host-aarch64-unknown-linux-musl",
               "filename": "codex-code-mode-host",
-              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-unknown-linux-musl.tar.gz",
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
               "sha256": "2e90adae0a2d48c4527bb0d66a6cd7cf7d9597ec6c84141777370033cd014dbe"
             }
           ],
