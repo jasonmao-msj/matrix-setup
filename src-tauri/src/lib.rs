@@ -161,11 +161,12 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
             match coord
                 .submit_feedback(FeedbackRequest {
                     platform: Some("orca".into()),
-                    categories: vec!["e2eSmoke".into()],
+                    categories: vec!["其他".into()],
                     description: "Automated E2E feedback smoke check".into(),
                     api_key_override: Some(raw_key.clone()),
                 })
                 .await
+
             {
                 Ok(receipt) => feedback_id = Some(receipt.id),
                 Err(e) if error_msg.is_none() => {
@@ -302,3 +303,68 @@ pub fn run() {
         .run(tauri::generate_context!())
         .expect("error while running Token Matrix Setup");
 }
+
+#[cfg(test)]
+mod acl_consistency_tests {
+    use serde_json::Value;
+    use std::collections::BTreeSet;
+
+    fn extract_tauri_command_names(lib_rs: &str) -> BTreeSet<String> {
+        let mut names = BTreeSet::new();
+        let lines: Vec<&str> = lib_rs.lines().collect();
+        for i in 0..lines.len() {
+            if lines[i].trim() == "#[tauri::command]" {
+                for next in lines.iter().skip(i + 1) {
+                    let trimmed = next.trim();
+                    if let Some(after_fn) = trimmed
+                        .strip_prefix("async fn ")
+                        .or_else(|| trimmed.strip_prefix("fn "))
+                    {
+                        if let Some(name) = after_fn.split('(').next() {
+                            names.insert(name.trim().to_owned());
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        names
+    }
+
+    #[test]
+    fn every_tauri_command_is_registered_in_build_rs_and_capabilities_acl() {
+        let lib_rs = include_str!("lib.rs");
+        let build_rs = include_str!("../build.rs");
+        let cap_json = include_str!("../capabilities/default.json");
+
+        let commands = extract_tauri_command_names(lib_rs);
+        assert!(
+            commands.contains("setup_set_install_orca"),
+            "未解析到 setup_set_install_orca 命令"
+        );
+        assert!(commands.len() >= 8, "命令数量异常: {commands:?}");
+
+        let cap: Value = serde_json::from_str(cap_json).expect("解析 capabilities/default.json 失败");
+        let perms: BTreeSet<String> = cap["permissions"]
+            .as_array()
+            .expect("capabilities.permissions 应为数组")
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+
+        for cmd in &commands {
+            let quoted = format!("\"{cmd}\"");
+            assert!(
+                build_rs.contains(&quoted),
+                "命令 {cmd} 缺少在 src-tauri/build.rs 的 AppManifest::commands 中的注册"
+            );
+            let expected_perm = format!("allow-{}", cmd.replace('_', "-"));
+            assert!(
+                perms.contains(&expected_perm),
+                "命令 {cmd} 缺少在 src-tauri/capabilities/default.json 中的权限 {expected_perm}"
+            );
+        }
+    }
+}
+

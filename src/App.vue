@@ -34,14 +34,15 @@ const statusLabels: Record<StepStatus, string> = {
   failed: "未完成",
 };
 
+// 与网关 POST /v1/feedback 分类白名单保持严格一致
 const categoryOptions = [
-  { id: "installFailed", label: "安装受阻" },
-  { id: "authOrQuota", label: "密钥或额度" },
-  { id: "ccswitchSync", label: "CC Switch 配置" },
-  { id: "probeTimeout", label: "模型探针异常" },
-  { id: "doctorFailed", label: "自动自愈未完成" },
-  { id: "other", label: "其他问题" },
+  { id: "下载与安装", label: "下载与安装" },
+  { id: "客户端连接", label: "客户端连接" },
+  { id: "密钥与权限", label: "密钥与权限" },
+  { id: "平台识别", label: "平台识别" },
+  { id: "其他", label: "其他" },
 ];
+
 
 const allReady = computed(() => {
   const rows = state.value?.rows ?? [];
@@ -178,16 +179,18 @@ function toggleCategory(id: string) {
 function openFeedbackPanel() {
   showFeedback.value = true;
   feedbackError.value = "";
-  if (!feedbackPlatform.value && state.value) {
-    const failedRow = state.value.rows.find((r) => r.status === "failed");
-    if (failedRow) {
-      feedbackPlatform.value = failedRow.id;
-    }
+  const failedRow = state.value?.rows.find((r) => r.status === "failed");
+  if (!feedbackPlatform.value && failedRow) {
+    feedbackPlatform.value = failedRow.id;
   }
   if (feedbackCategories.value.length === 0 && (state.value?.hasFailure || errorText.value)) {
-    feedbackCategories.value = ["installFailed"];
+    const isConnectFailure = Boolean(
+      failedRow && /(模型验证|探针|连接)/.test(failedRow.detail)
+    );
+    feedbackCategories.value = [isConnectFailure ? "客户端连接" : "下载与安装"];
   }
 }
+
 
 async function sendFeedback() {
   if (feedbackBusy.value) return;

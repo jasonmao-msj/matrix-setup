@@ -141,13 +141,19 @@ test("前端完整交互闭环：剪贴板粘贴连接、动态模型规划与�
   await page.getByRole("button", { name: "粘贴" }).click();
   await page.getByRole("button", { name: "验证并连接" }).click();
 
-  // 2. 验证已授权 2 个 Agent、旗舰模型标签以及未授权自动跳过展示
+  // 2. 验证已授权 2 个 Agent、旗舰模型标签、未授权自动跳过以及取消/恢复 Orca 勾选
   await expect(page.getByText("已授权激活 2 个编程 Agent")).toBeVisible();
   await expect(page.getByText("gpt-5.3-codex").first()).toBeVisible();
   await expect(page.getByText("claude-sonnet-4-6").first()).toBeVisible();
   await expect(page.getByText("未授权跳过")).toBeVisible();
+  const orcaCheckbox = page.getByLabel("安装 Orca 桌面工作台（约 216 MB）");
+  await orcaCheckbox.uncheck();
+  await expect(orcaCheckbox).not.toBeChecked();
+  await orcaCheckbox.check();
+  await expect(orcaCheckbox).toBeChecked();
 
   // 3. 点击一键极速离线安装 -> 全部就绪（含未授权 Skipped 组件也不阻塞打开 Orca）
+
   await page.getByRole("button", { name: "一键极速离线安装" }).click();
   await expect(page.getByRole("button", { name: "打开 Orca 开始使用" })).toBeVisible();
   await expect(page.getByText("耗时 42.3s")).toBeVisible();
@@ -167,6 +173,17 @@ test("前端完整交互闭环：剪贴板粘贴连接、动态模型规划与�
   await page.locator("textarea.feedback-textarea").fill("Windows 防火墙环境下探针超时测试");
   await page.getByRole("button", { name: "提交诊断反馈" }).click();
   await expect(page.getByText("550e8400-e29b-41d4-a716-446655440000")).toBeVisible();
+  const feedbackCategories = await page.evaluate(() => {
+    const w = window as unknown as { __MOCK_CALLS__?: Array<{ cmd: string; args: Record<string, unknown> }> };
+    const call = w.__MOCK_CALLS__?.find((c) => c.cmd === "setup_submit_feedback");
+    const req = call?.args?.request;
+    if (req && typeof req === "object" && "categories" in req && Array.isArray(req.categories)) {
+      return req.categories;
+    }
+    return null;
+  });
+  expect(feedbackCategories).toEqual(["客户端连接"]);
+
   await page.getByRole("button", { name: "复制单号" }).click();
   await expect(page.getByRole("button", { name: "已复制" })).toBeVisible();
 });

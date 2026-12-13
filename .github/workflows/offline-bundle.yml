@@ -320,7 +320,8 @@ jobs:
           path: release-components
           merge-multiple: false
 
-      - name: 原子发布 GitHub Release、release-manifest.json 与 components-manifest.json
+      - name: 生成清单并上传至 GitHub Release 草稿
+        id: draft_release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -359,7 +360,7 @@ jobs:
             done
           }
 
-          # 先以草稿态上传全部大体积安装包与 release-manifest.json，全部就绪后再原子转正，杜绝官网/后台读到半成品 Release
+          # 先以草稿态上传全部安装包与清单，待 COS 同步就绪后再原子转正，杜绝官网轮询读到半成品或跨洋拉取
           if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             created=false
             for attempt in 1 2 3 4; do
@@ -380,11 +381,8 @@ jobs:
           retry_cmd gh release upload "$tag" "${assets[@]}" --repo "$GH_REPO" --clobber
 
           is_prerelease="$(jq -r '.prerelease' release-dist/release-manifest.json)"
-          if [[ "$is_prerelease" == "true" ]]; then
-            retry_cmd gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease
-          else
-            retry_cmd gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=false
-          fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "is_prerelease=$is_prerelease" >> "$GITHUB_OUTPUT"
 
       - name: 直推安装包与预压缩组件至腾讯云 COS / S3（配置 Secret 后自动启用）
         shell: bash
@@ -397,6 +395,30 @@ jobs:
           COS_SECRET_ID: ${{ secrets.COS_SECRET_ID }}
           COS_SECRET_KEY: ${{ secrets.COS_SECRET_KEY }}
         run: node scripts/sync-release-to-cos.mjs --release-dir release-dist
+
+      - name: 原子转正 GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.draft_release.outputs.tag }}
+          IS_PRERELEASE: ${{ steps.draft_release.outputs.is_prerelease }}
+        run: |
+          retry_cmd() {
+            local max=4 delay=2 attempt=1 rc=0
+            while :; do
+              if "$@"; then return 0; else rc=$?; fi
+              ((attempt >= max)) && return "$rc"
+              echo "::warning::[release-net] attempt $attempt/$max failed (exit $rc), retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+          if [[ "$IS_PRERELEASE" == "true" ]]; then
+            retry_cmd gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --prerelease
+          else
+            retry_cmd gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --prerelease=false
+          fi
 
       - name: 主动推送 Release 清单至管理后台 Webhook（可选）
         shell: bash

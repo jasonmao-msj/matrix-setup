@@ -799,19 +799,46 @@ impl SetupCoordinator {
 
         let probe_codex = async {
             match &codex_bin {
-                Some(bin) => Some(verify::probe_agent_connection(ComponentId::Codex, bin).await),
+                Some(bin) => Some(
+                    verify::probe_agent_connection(
+                        ComponentId::Codex,
+                        bin,
+                        Some(api_key),
+                        plan.codex.preferred_model.as_deref(),
+                        &home,
+                    )
+                    .await,
+                ),
                 None => None,
             }
         };
         let probe_claude = async {
             match &claude_bin {
-                Some(bin) => Some(verify::probe_agent_connection(ComponentId::Claude, bin).await),
+                Some(bin) => Some(
+                    verify::probe_agent_connection(
+                        ComponentId::Claude,
+                        bin,
+                        Some(api_key),
+                        plan.claude.preferred_model.as_deref(),
+                        &home,
+                    )
+                    .await,
+                ),
                 None => None,
             }
         };
         let probe_agy = async {
             match &agy_bin {
-                Some(bin) => Some(verify::probe_agent_connection(ComponentId::Agy, bin).await),
+                Some(bin) => Some(
+                    verify::probe_agent_connection(
+                        ComponentId::Agy,
+                        bin,
+                        Some(api_key),
+                        plan.agy.preferred_model.as_deref(),
+                        &home,
+                    )
+                    .await,
+                ),
                 None => None,
             }
         };
@@ -831,32 +858,59 @@ impl SetupCoordinator {
                 .and_then(|p| p.preferred_model.as_deref())
                 .unwrap_or("已授权模型");
             match res {
-                Ok(()) => self.update_row(
-                    id,
-                    StepStatus::Ready,
-                    format!("离线部署与实时模型探针验证通过（{model_label}）"),
-                ),
-                Err(e) => {
+                Ok(outcome) => {
+                    self.log.write_stage(
+                        "INFO",
+                        "verify.probe",
+                        format!(
+                            "component={} model={} outcome=ok elapsedMs={} stdoutB={} stderrB={}",
+                            id.as_str(),
+                            model_label,
+                            outcome.elapsed_ms,
+                            outcome.stdout_bytes,
+                            outcome.stderr_bytes
+                        ),
+                        Some(api_key),
+                    );
+                    self.update_row(
+                        id,
+                        StepStatus::Ready,
+                        format!("离线部署与实时模型探针验证通过（{model_label}）"),
+                    );
+                }
+                Err(failure) => {
                     self.log.record_task_summary(
                         DoctorTaskRecord {
                             component: id.as_str().to_owned(),
                             stage: "verify_probe".into(),
-                            deterministic_error: e.clone(),
+                            deterministic_error: failure.user_message.clone(),
                             doctor_triggered: false,
                             doctor_model: plan.doctor_model.clone(),
                             outcome: "probe_failed".into(),
-                            exit_code: None,
-                            elapsed_ms: 0,
-                            summary: format!("{} 实时模型连接探针未通过: {e}", id.title()),
+                            exit_code: failure.exit_code,
+                            elapsed_ms: failure.elapsed_ms,
+                            summary: failure.diagnostic_detail.clone(),
                         },
                         Some(api_key),
                     );
-                    self.update_row(id, StepStatus::Failed, format!("模型验证未通过: {e}"));
-                    self.log
-                        .record(format!("[验证提示] {}: {e}", id.title()), Some(api_key));
+                    self.update_row(
+                        id,
+                        StepStatus::Failed,
+                        format!("模型验证未通过: {}", failure.user_message),
+                    );
+                    self.log.record(
+                        format!(
+                            "[验证提示] {} ({}ms): {}",
+                            id.title(),
+                            failure.elapsed_ms,
+                            failure.user_message
+                        ),
+                        Some(api_key),
+                    );
                 }
             }
         }
+
 
         Ok(())
     }

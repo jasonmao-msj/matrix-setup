@@ -8,9 +8,26 @@ use std::time::Duration;
 
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
-const MAX_CATEGORIES: usize = 8;
+const MAX_CATEGORIES: usize = 5;
+const MAX_APP_VERSION_UTF16: usize = 64;
+const MAX_HOST_ARCH_UTF16: usize = 32;
+const MAX_PLATFORM_UTF16: usize = 64;
+const MAX_MODEL_UTF16: usize = 256;
+const MAX_TASK_PHASE_UTF16: usize = 32;
+const MAX_TASK_STATUS_UTF16: usize = 32;
+const MAX_TASK_MESSAGE_UTF16: usize = 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// 与网关 `POST /v1/feedback`（`install_feedback.go`）严格对齐的分类白名单
+pub const ALLOWED_CATEGORIES: &[&str] = &[
+    "密钥与权限",
+    "平台识别",
+    "下载与安装",
+    "客户端连接",
+    "其他",
+];
+
 
 /// 与 `server/feedback-api.md` 完全一致的阶段枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -59,14 +76,46 @@ fn is_valid_slug(s: &str) -> bool {
 }
 
 fn is_valid_category(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 48
-        && s.as_bytes()[0].is_ascii_lowercase()
-        && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    ALLOWED_CATEGORIES.contains(&s)
+}
+
+/// 按 UTF-16 码元上限安全截断字符串，满足服务端 `utf16.Encode` 字段限长校验。
+fn truncate_utf16(input: &str, max_units: usize) -> String {
+    let mut out = String::new();
+    let mut units = 0usize;
+    for ch in input.chars() {
+        let len = ch.len_utf16();
+        if units + len > max_units {
+            break;
+        }
+        out.push(ch);
+        units += len;
+    }
+    out
+}
+
+fn format_task_for_gateway(task: &crate::diagnostics::DoctorTaskRecord, active_key: &str) -> Value {
+    let phase = truncate_utf16(task.stage.trim(), MAX_TASK_PHASE_UTF16);
+    let status = truncate_utf16(task.outcome.trim(), MAX_TASK_STATUS_UTF16);
+    let err_part = Diagnostics::redact(task.deterministic_error.trim(), Some(active_key));
+    let summary_part = Diagnostics::redact(task.summary.trim(), Some(active_key));
+    let raw_msg = if summary_part.is_empty() {
+        format!("[{}] {}", task.component, err_part)
+    } else if err_part.is_empty() || summary_part.contains(&err_part) {
+        format!("[{}] {}", task.component, summary_part)
+    } else {
+        format!("[{}] {} | {}", task.component, err_part, summary_part)
+    };
+    let message = truncate_utf16(raw_msg.trim(), MAX_TASK_MESSAGE_UTF16);
+    json!({
+        "phase": if phase.is_empty() { "unknown".to_owned() } else { phase },
+        "status": if status.is_empty() { "failed".to_owned() } else { status },
+        "message": message,
+    })
 }
 
 fn is_valid_uuid(id: &str) -> bool {
+
     id.len() == 36
         && id.bytes().enumerate().all(|(idx, b)| {
             if matches!(idx, 8 | 13 | 18 | 23) {
@@ -120,29 +169,37 @@ pub fn build_feedback_payload(
     let (resolved_platform, family, doctor_model, client_model, last_task) =
         log.resolve_feedback_context(requested_platform);
 
-    let safe_platform = resolved_platform.filter(|p| is_valid_slug(p));
+    let safe_platform = resolved_platform
+        .filter(|p| is_valid_slug(p))
+        .map(|p| truncate_utf16(&p, MAX_PLATFORM_UTF16));
     let safe_family = family.filter(|f| f.encode_utf16().count() <= 64);
+    let safe_doctor_model = doctor_model.map(|m| truncate_utf16(&m, MAX_MODEL_UTF16));
+    let safe_client_model = client_model.map(|m| truncate_utf16(&m, MAX_MODEL_UTF16));
+    let safe_task = last_task
+        .as_ref()
+        .map(|t| format_task_for_gateway(t, active_key));
     let safe_description = Diagnostics::redact(req.description.trim(), Some(active_key));
     let safe_logs = log.report_logs(Some(active_key));
 
     let payload = json!({
         "schemaVersion": 1,
-        "appVersion": env!("CARGO_PKG_VERSION"),
+        "appVersion": truncate_utf16(env!("CARGO_PKG_VERSION"), MAX_APP_VERSION_UTF16),
         "host": {
             "os": std::env::consts::OS,
-            "arch": std::env::consts::ARCH,
+            "arch": truncate_utf16(std::env::consts::ARCH, MAX_HOST_ARCH_UTF16),
         },
         "platform": safe_platform,
         "family": safe_family,
         "stage": stage,
         "elapsedSeconds": elapsed_seconds,
-        "task": last_task,
-        "piModel": doctor_model,
-        "clientModel": client_model,
+        "task": safe_task,
+        "piModel": safe_doctor_model,
+        "clientModel": safe_client_model,
         "categories": categories,
         "description": safe_description,
         "logs": safe_logs,
     });
+
 
     let encoded = serde_json::to_vec(&payload)
         .map_err(|e| format!("序列化诊断反馈失败: {e}"))?;
@@ -222,8 +279,14 @@ pub async fn post_feedback_payload(
 
     match resp.status().as_u16() {
         201 => {}
+        400 => {
+            return Err("诊断反馈格式校验未通过（HTTP 400），请升级安装助手或精简内容后重试".into());
+        }
         401 | 403 => {
             return Err("当前 API Key 无效或无权提交诊断反馈，请核对密钥后重试".into());
+        }
+        413 => {
+            return Err("诊断反馈包体超出服务端 256 KiB 限制，请精简补充说明后重试".into());
         }
         429 => {
             return Err("反馈提交过于频繁，请稍候片刻再试".into());
@@ -232,6 +295,7 @@ pub async fn post_feedback_payload(
             return Err(format!("反馈服务暂时不可用（HTTP {code}），请稍后重试"));
         }
     }
+
 
     let mut bytes = Vec::new();
     while let Some(chunk) = resp
@@ -293,7 +357,7 @@ mod tests {
 
         let req = FeedbackRequest {
             platform: None,
-            categories: vec!["installFailed".into(), "doctorFailed".into()],
+            categories: vec!["下载与安装".into(), "客户端连接".into(), "下载与安装".into()],
             description: format!("升级 Orca 时报错，我的密钥是 {secret}"),
             api_key_override: None,
         };
@@ -308,8 +372,15 @@ mod tests {
         assert_eq!(payload["stage"], "failed");
         assert_eq!(payload["elapsedSeconds"], 37);
         assert_eq!(payload["piModel"], "gpt-5.2-codex");
-        assert_eq!(payload["task"]["doctorTriggered"], true);
-        assert_eq!(payload["task"]["outcome"], "failed");
+        assert_eq!(payload["categories"], json!(["下载与安装", "客户端连接"]));
+        // 严格对齐服务端 install_feedback.go 的 task 契约：{ phase, status, message }
+        assert_eq!(payload["task"]["phase"], "upgrade_desktop");
+        assert_eq!(payload["task"]["status"], "failed");
+        let task_msg = payload["task"]["message"].as_str().unwrap();
+        assert!(task_msg.contains("NSIS 退出码 1"));
+        assert!(!task_msg.contains(secret));
+        assert!(task_msg.encode_utf16().count() <= MAX_TASK_MESSAGE_UTF16);
+
 
         let client = Client::builder().no_proxy().build().unwrap();
         let expected_uuid = "f46ebee7-9be9-49b2-bd70-f92807ac1b5f";
@@ -321,9 +392,11 @@ mod tests {
                 Some(expected_uuid),
             ),
             ("201 Created", "{}".to_string(), None),
+            ("400 Bad Request", "{}".to_string(), None),
             ("401 Unauthorized", "{}".to_string(), None),
             ("429 Too Many Requests", "{}".to_string(), None),
         ] {
+
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/v1/feedback", listener.local_addr().unwrap());
 
@@ -354,4 +427,49 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn rejects_unknown_categories_and_truncates_utf16_task_fields() {
+        let log = Diagnostics::in_memory();
+        let bad_req = FeedbackRequest {
+            platform: Some("agy".into()),
+            categories: vec!["installFailed".into()],
+            description: "old english category should fail locally".into(),
+            api_key_override: None,
+        };
+        assert!(
+            build_feedback_payload(&bad_req, FeedbackStage::Failed, None, "sk-test-12345678", &log)
+                .is_err()
+        );
+
+        log.record_task_summary(
+            DoctorTaskRecord {
+                component: "agy".into(),
+                stage: "a".repeat(80),
+                deterministic_error: "😀".repeat(600),
+                doctor_triggered: false,
+                doctor_model: Some("m".repeat(300)),
+                outcome: "probe_failed_extra_long_status_string_over_32_units".into(),
+                exit_code: Some(1),
+                elapsed_ms: 1234,
+                summary: "详情".repeat(800),
+            },
+            None,
+        );
+
+        let ok_req = FeedbackRequest {
+            platform: Some("agy".into()),
+            categories: vec!["客户端连接".into()],
+            description: "probe failed".into(),
+            api_key_override: None,
+        };
+        let payload =
+            build_feedback_payload(&ok_req, FeedbackStage::Failed, Some(12), "sk-test-12345678", &log)
+                .unwrap();
+        assert!(payload["task"]["phase"].as_str().unwrap().encode_utf16().count() <= 32);
+        assert!(payload["task"]["status"].as_str().unwrap().encode_utf16().count() <= 32);
+        assert!(payload["task"]["message"].as_str().unwrap().encode_utf16().count() <= 1024);
+        assert!(payload["piModel"].as_str().unwrap().encode_utf16().count() <= 256);
+    }
 }
+
