@@ -235,6 +235,7 @@ pub async fn probe_agent_connection(
     let challenge = format!("OK-{}", dir.path().file_name().unwrap().to_string_lossy());
     let prompt = format!("Reply with only {challenge}");
 
+    let explicit_model = model_hint.map(str::trim).filter(|m| !m.is_empty());
     let mut cmd = Command::new(binary);
     let outer_timeout = match id {
         ComponentId::Codex => {
@@ -245,8 +246,11 @@ pub async fn probe_agent_connection(
                 "read-only",
                 "--output-last-message",
                 "reply.txt",
-                &prompt,
             ]);
+            if let Some(model) = explicit_model {
+                cmd.args(["--model", model]);
+            }
+            cmd.arg(&prompt);
             Duration::from_secs(65)
         }
         ComponentId::Claude => {
@@ -260,6 +264,9 @@ pub async fn probe_agent_connection(
                 "--no-session-persistence",
                 "--strict-mcp-config",
             ]);
+            if let Some(model) = explicit_model {
+                cmd.args(["--model", model]);
+            }
             Duration::from_secs(65)
         }
         ComponentId::Agy => {
@@ -272,6 +279,10 @@ pub async fn probe_agent_connection(
                 "--print-timeout",
                 "60s",
             ]);
+            // 显式指定规划模型，避免 agy 忽略 gateway.model 并自动落到未配置 checkpoint 的模型
+            if let Some(model) = explicit_model {
+                cmd.args(["--model", model]);
+            }
             // 为 agy 自身的 60s --print-timeout 预留 15s 刷新 JSON 错误与 stderr 的缓冲时间
             Duration::from_secs(75)
         }
@@ -378,6 +389,56 @@ pub async fn probe_agent_connection(
     }
 }
 
+/// 判断本次连接检查失败是否属于「特定模型暂不可用 / 上游无可用账号」，适合自动切换至下一个候选模型复验。
+/// 认证失败（401）、客户端策略拒绝（403）、额度耗尽或进程超时等全局错误直接返回 false，避免无效重试。
+pub fn should_try_fallback_model(failure: &ProbeFailure) -> bool {
+    let combined = format!(
+        "{}\n{}",
+        failure.user_message.to_ascii_lowercase(),
+        failure.diagnostic_detail.to_ascii_lowercase()
+    );
+
+    const HARD_STOP_MARKERS: &[&str] = &[
+        "401",
+        "unauthorized",
+        "invalid api key",
+        "authentication failed",
+        "403",
+        "permission_denied",
+        "只能在",
+        "请在",
+        "额度",
+        "insufficient_quota",
+        "验证超时",
+        "timeout=",
+    ];
+    if HARD_STOP_MARKERS.iter().any(|m| combined.contains(m)) {
+        return false;
+    }
+
+    const MODEL_UNAVAILABLE_MARKERS: &[&str] = &[
+        "503",
+        "service unavailable",
+        "no available",
+        "model not found",
+        "model_not_found",
+        "unknown model",
+        "not recognized as a known model",
+        "invalid model",
+        "not supported",
+        "unsupported model",
+        "404",
+        "502",
+        "504",
+        "overloaded",
+        "resource_exhausted",
+        "429",
+    ];
+    MODEL_UNAVAILABLE_MARKERS
+        .iter()
+        .any(|m| combined.contains(m))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -407,6 +468,41 @@ mod tests {
         let status_err = br#"{"status":"ERROR","response":""}"#;
         let err2 = parse_agy_probe_json(status_err).unwrap_err();
         assert!(err2.contains("ERROR"));
+    }
+
+    #[test]
+    fn classifies_model_availability_failures_for_fallback() {
+        let codex_503 = ProbeFailure {
+            user_message: "Codex CLI 连接验证进程返回非零状态 (Some(1)): unexpected status 503 Service Unavailable".into(),
+            diagnostic_detail: "model=gpt-6.3-astra | stderr=\"ERROR: unexpected status 503 Service Unavailable\"".into(),
+            exit_code: Some(1),
+            elapsed_ms: 53978,
+        };
+        assert!(should_try_fallback_model(&codex_503));
+
+        let agy_m50 = ProbeFailure {
+            user_message: "Antigravity CLI 连接验证进程返回非零状态 (Some(3)): unknown model key MODEL_PLACEHOLDER_M50: model not found".into(),
+            diagnostic_detail: "model=gemini-4-carbon".into(),
+            exit_code: Some(3),
+            elapsed_ms: 1781,
+        };
+        assert!(should_try_fallback_model(&agy_m50));
+
+        let auth_403 = ProbeFailure {
+            user_message: "403 Gemini 模型只能在 Antigravity CLI 中使用".into(),
+            diagnostic_detail: "status=PERMISSION_DENIED".into(),
+            exit_code: Some(1),
+            elapsed_ms: 500,
+        };
+        assert!(!should_try_fallback_model(&auth_403));
+
+        let timeout_err = ProbeFailure {
+            user_message: "Codex CLI 模型连接验证超时".into(),
+            diagnostic_detail: "timeout=65s".into(),
+            exit_code: None,
+            elapsed_ms: 65000,
+        };
+        assert!(!should_try_fallback_model(&timeout_err));
     }
 }
 

@@ -21,26 +21,6 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
       elapsedMs: 0,
       rows: [
         {
-          id: "ccswitch",
-          title: "CC Switch",
-          kind: "desktop",
-          status: "pending",
-          version: "4.0.51",
-          selectedModel: null,
-          installPath: null as string | null,
-          detail: "准备就绪",
-        },
-        {
-          id: "orca",
-          title: "Orca",
-          kind: "desktop",
-          status: "pending",
-          version: "1.4.299",
-          selectedModel: null,
-          installPath: null as string | null,
-          detail: "准备就绪",
-        },
-        {
           id: "codex",
           title: "Codex CLI",
           kind: "cli",
@@ -70,6 +50,26 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
           installPath: null as string | null,
           detail: "连接密钥后自动配置",
         },
+        {
+          id: "ccswitch",
+          title: "CC Switch",
+          kind: "desktop",
+          status: "pending",
+          version: "4.0.51",
+          selectedModel: null,
+          installPath: null as string | null,
+          detail: "准备就绪",
+        },
+        {
+          id: "orca",
+          title: "Orca",
+          kind: "desktop",
+          status: "pending",
+          version: "1.4.299",
+          selectedModel: null,
+          installPath: null as string | null,
+          detail: "准备就绪",
+        },
       ],
       events: ["[12:00:00] Token Matrix 安装助手已启动"],
     };
@@ -80,8 +80,8 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
     (window as unknown as Record<string, unknown>).__MOCK_CALLS__ = calls;
     (window as unknown as Record<string, unknown>).__SET_FAILURE__ = () => {
       mockState.hasFailure = true;
-      mockState.rows[2].status = "failed";
-      mockState.rows[2].detail = "安装已完成，连接检查未通过（可展开日志或提交反馈）";
+      mockState.rows[0].status = "failed";
+      mockState.rows[0].detail = "安装已完成，连接检查未通过（可展开日志或提交反馈）";
     };
 
     (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
@@ -93,8 +93,8 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
         }
         if (cmd === "setup_set_install_orca") {
           mockState.installOrca = Boolean(args.enabled);
-          mockState.rows[1].status = mockState.installOrca ? "pending" : "skipped";
-          mockState.rows[1].detail = mockState.installOrca ? "准备就绪" : "已跳过安装";
+          mockState.rows[4].status = mockState.installOrca ? "pending" : "skipped";
+          mockState.rows[4].detail = mockState.installOrca ? "准备就绪" : "已跳过安装";
           return structuredClone(mockState);
         }
         if (cmd === "plugin:clipboard-manager|read_text") {
@@ -109,30 +109,31 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
           mockState.maskedKey = "sk-t••••3456";
           mockState.planReady = true;
           mockState.authorizedAgentCount = 2;
-          mockState.rows[2].selectedModel = "gpt-5.3-codex";
-          mockState.rows[2].detail = "已开通（5 个可用模型）";
-          mockState.rows[3].selectedModel = "claude-sonnet-4-6";
-          mockState.rows[3].detail = "已开通（4 个可用模型）";
-          mockState.rows[4].status = "skipped";
-          mockState.rows[4].detail = "当前密钥未包含，已跳过";
+          mockState.rows[0].selectedModel = "gpt-5.3-codex";
+          mockState.rows[0].detail = "已开通（5 个可用模型）";
+          mockState.rows[1].selectedModel = "claude-sonnet-4-6";
+          mockState.rows[1].detail = "已开通（4 个可用模型）";
+          mockState.rows[2].status = "skipped";
+          mockState.rows[2].detail = "当前密钥未包含，已跳过";
           return structuredClone(mockState);
         }
         if (cmd === "setup_start_install") {
           mockState.startedAt = 1000;
           mockState.elapsedMs = 42300;
           mockState.rows[0].status = "ready";
-          mockState.rows[0].detail = "安装完成";
-          mockState.rows[0].installPath = "C:\\Users\\demo\\AppData\\Local\\CC Switch";
+          mockState.rows[0].detail = "已完成，可直接使用";
           mockState.rows[1].status = "ready";
-          mockState.rows[1].detail = "安装完成";
-          mockState.rows[1].installPath = "C:\\Users\\demo\\AppData\\Local\\Programs\\Orca";
-          mockState.rows[2].status = "ready";
-          mockState.rows[2].detail = "已完成，可直接使用";
+          mockState.rows[1].detail = "已完成，可直接使用";
           mockState.rows[3].status = "ready";
-          mockState.rows[3].detail = "已完成，可直接使用";
+          mockState.rows[3].detail = "安装完成";
+          mockState.rows[3].installPath = "C:\\Users\\demo\\AppData\\Local\\CC Switch";
+          mockState.rows[4].status = "ready";
+          mockState.rows[4].detail = "安装完成";
+          mockState.rows[4].installPath = "C:\\Users\\demo\\AppData\\Local\\Programs\\Orca";
           mockState.events.push("[12:00:42] 安装与连接检查全部完成");
           return structuredClone(mockState);
         }
+
         if (cmd === "setup_restore_configs") {
           mockState.events.push("[12:01:00] 已恢复客户端原始配置备份（共还原 3 项）");
           return structuredClone(mockState);
