@@ -61,6 +61,24 @@ pub enum BundleMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct BundledCompanion {
+    pub id: String,
+    pub filename: String,
+    #[serde(default)]
+    pub relative_path: String,
+    pub sha256: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub compression: String,
+    #[serde(default)]
+    pub compressed_sha256: String,
+    #[serde(default)]
+    pub compressed_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct BundledArtifact {
     pub id: String,
     pub title: String,
@@ -83,6 +101,8 @@ pub struct BundledArtifact {
     pub compressed_size: u64,
     #[serde(default)]
     pub upstream_url: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub companions: Vec<BundledCompanion>,
 }
 
 impl BundledArtifact {
@@ -177,7 +197,7 @@ impl OfflineBundle {
         Ok(self.resolve_relative_path(&item.relative_path))
     }
 
-    /// 核验本地离线制品的 SHA-256 完整性，成功后返回绝对路径。
+    /// 核验本地离线制品（含其伴随运行库）的 SHA-256 完整性，成功后返回主文件绝对路径。
     pub fn verify_artifact(&self, id: ComponentId) -> Result<PathBuf, String> {
         let item = self
             .manifest
@@ -195,10 +215,24 @@ impl OfflineBundle {
                 actual
             ));
         }
+        for companion in &item.companions {
+            if companion.relative_path.is_empty() {
+                continue;
+            }
+            let comp_path = self.resolve_relative_path(&companion.relative_path);
+            let comp_actual = sha256_file(&comp_path)
+                .map_err(|e| format!("读取离线伴随文件 {} 失败: {e}", comp_path.display()))?;
+            if !comp_actual.eq_ignore_ascii_case(&companion.sha256) {
+                return Err(format!(
+                    "离线伴随文件 {} SHA-256 不匹配（期望 {}，实际 {}）",
+                    companion.filename, companion.sha256, comp_actual
+                ));
+            }
+        }
         Ok(path)
     }
 
-    /// 确保目标组件的已验签制品在本地可用：
+    /// 确保目标组件的已验签制品（含伴随运行库）在本地可用：
     /// 1. 若安装包内已内嵌匹配 SHA-256 的离线制品，直接复用（零网络）；
     /// 2. 否则在瘦安装器模式下优先命中本机校验缓存，再按「国内 COS 加速源 -> 兜底 CDN -> 上游直链」
     ///    执行多线程 Range 并发/断点续传下载与 SHA-256 + 流式解压核验。
@@ -219,7 +253,10 @@ impl OfflineBundle {
         // 优先使用内嵌离线制品（全量离线包与 stub 模式走这里，零网络请求）
         if !item.relative_path.is_empty() {
             let embedded = self.resolve_relative_path(&item.relative_path);
-            if embedded.is_file() {
+            let companions_present = item.companions.iter().all(|c| {
+                c.relative_path.is_empty() || self.resolve_relative_path(&c.relative_path).is_file()
+            });
+            if embedded.is_file() && companions_present {
                 return self.verify_artifact(id);
             }
             if !self.is_thin() {
@@ -231,6 +268,36 @@ impl OfflineBundle {
             &self.manifest,
             id,
             item,
+            None,
+            std::sync::Arc::new(on_progress),
+        )
+        .await
+    }
+
+    /// 按显式指定的制品元数据（例如动态跟踪远端最新版的 Orca）拉取并双重校验制品。
+    pub async fn ensure_artifact_with_meta<F>(
+        &self,
+        id: ComponentId,
+        artifact: &BundledArtifact,
+        on_progress: F,
+    ) -> Result<PathBuf, String>
+    where
+        F: Fn(downloader::DownloadProgress) + Send + Sync + 'static,
+    {
+        if !artifact.relative_path.is_empty() {
+            let embedded = self.resolve_relative_path(&artifact.relative_path);
+            if embedded.is_file() {
+                if let Ok(actual) = sha256_file(&embedded) {
+                    if actual.eq_ignore_ascii_case(&artifact.sha256) {
+                        return Ok(embedded);
+                    }
+                }
+            }
+        }
+        downloader::ensure_component(
+            &self.manifest,
+            id,
+            artifact,
             None,
             std::sync::Arc::new(on_progress),
         )

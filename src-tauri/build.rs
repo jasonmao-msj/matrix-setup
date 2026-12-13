@@ -5,6 +5,8 @@ fn main() {
     tauri_build::try_build(
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "setup_snapshot",
+            "setup_login_email",
+            "setup_open_website",
             "setup_connect_key",
             "setup_disconnect_key",
             "setup_start_install",

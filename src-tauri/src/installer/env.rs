@@ -169,6 +169,130 @@ fn prepend_current_process_path(bin_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShadowedCli {
+    pub binary_name: String,
+    pub shadowing_path: PathBuf,
+}
+
+/// 纯函数：检测给定 `search_dirs` 中排在 `managed_dir` 之前、存在同名可执行文件的阴影旧版 CLI。
+pub fn detect_shadowed_clis_in_dirs(
+    managed_dir: &Path,
+    search_dirs: &[PathBuf],
+    binary_names: &[&str],
+    case_insensitive: bool,
+) -> Vec<ShadowedCli> {
+    let norm = |p: &Path| -> String {
+        let s = p.to_string_lossy().trim().to_owned();
+        if case_insensitive {
+            s.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+        } else {
+            s.trim_end_matches('/').to_owned()
+        }
+    };
+    let managed_key = norm(managed_dir);
+    let mut found = Vec::new();
+
+    for dir in search_dirs {
+        let key = norm(dir);
+        if key.is_empty() {
+            continue;
+        }
+        if key == managed_key {
+            // 已经到达受管目录，其后的目录不会遮蔽受管目录
+            break;
+        }
+        for &base in binary_names {
+            let candidates: Vec<String> = if case_insensitive {
+                vec![
+                    format!("{base}.exe"),
+                    format!("{base}.cmd"),
+                    format!("{base}.bat"),
+                    base.to_owned(),
+                ]
+            } else {
+                vec![base.to_owned()]
+            };
+            for fname in candidates {
+                let p = dir.join(&fname);
+                if p.is_file() {
+                    found.push(ShadowedCli {
+                        binary_name: base.to_owned(),
+                        shadowing_path: p,
+                    });
+                    break;
+                }
+            }
+        }
+    }
+    found
+}
+
+/// 扫描当前系统 PATH（Windows 下含 HKLM 系统 PATH 在前的真实解析顺序），检测可能遮蔽受管目录的外部旧版 CLI。
+pub fn detect_shadowed_cli_binaries(bin_dir: &Path) -> Vec<ShadowedCli> {
+    #[cfg(windows)]
+    let search_dirs = {
+        // Windows 真实解析顺序：系统 HKLM Path 在前，用户 HKCU Path 在后
+        let mut dirs = read_windows_registry_paths_system_first();
+        if dirs.is_empty() {
+            if let Some(raw) = std::env::var_os("PATH") {
+                dirs = std::env::split_paths(&raw).collect();
+            }
+        }
+        dirs
+    };
+    #[cfg(not(windows))]
+    let search_dirs: Vec<PathBuf> = std::env::var_os("PATH")
+        .map(|raw| std::env::split_paths(&raw).collect())
+        .unwrap_or_default();
+
+    detect_shadowed_clis_in_dirs(
+        bin_dir,
+        &search_dirs,
+        &["codex", "claude", "agy"],
+        cfg!(windows),
+    )
+}
+
+#[cfg(windows)]
+fn read_windows_registry_paths_system_first() -> Vec<PathBuf> {
+    use winreg::RegKey;
+    use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+
+    let env_snapshot: Vec<(String, String)> = std::env::vars().collect();
+    let lookup = |name: &str| -> Option<String> {
+        env_snapshot
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    };
+    let mut dirs = Vec::new();
+    for (hkey, subkey) in [
+        (
+            HKEY_LOCAL_MACHINE,
+            r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+        ),
+        (HKEY_CURRENT_USER, "Environment"),
+    ] {
+        if let Ok(key) = RegKey::predef(hkey).open_subkey_with_flags(subkey, KEY_READ) {
+            let raw: String = key
+                .get_value("Path")
+                .or_else(|_| key.get_value("PATH"))
+                .unwrap_or_default();
+            if !raw.trim().is_empty() {
+                let expanded = expand_windows_vars_with(&raw, lookup);
+                for part in expanded.split(';') {
+                    let clean = part.trim().trim_matches('"');
+                    if !clean.is_empty() {
+                        dirs.push(PathBuf::from(clean));
+                    }
+                }
+            }
+        }
+    }
+    dirs
+}
+
 /// 纯函数：合并 Windows 分号分隔 PATH，置顶受管目录并去重（大小写不敏感比较，保留原写法）。
 pub fn merge_semicolon_path(existing: &str, target_dir: &str) -> String {
     let trimmed_target = target_dir.trim().trim_end_matches('\\');
@@ -396,5 +520,29 @@ mod tests {
         let twice = upsert_posix_profile_block(&once, p);
         assert_eq!(once, twice);
         assert!(twice.contains("export FOO=1"));
+    }
+
+    #[test]
+    fn detects_shadowed_cli_binaries_before_managed_dir_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let old_dir = tmp.path().join("old-npm");
+        let managed = tmp.path().join("managed");
+        let after_dir = tmp.path().join("after");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::create_dir_all(&after_dir).unwrap();
+        std::fs::write(old_dir.join("codex"), b"old").unwrap();
+        std::fs::write(managed.join("codex"), b"managed").unwrap();
+        std::fs::write(after_dir.join("claude"), b"ignored-after").unwrap();
+
+        let shadowed = detect_shadowed_clis_in_dirs(
+            &managed,
+            &[old_dir.clone(), managed.clone(), after_dir],
+            &["codex", "claude", "agy"],
+            false,
+        );
+        assert_eq!(shadowed.len(), 1);
+        assert_eq!(shadowed[0].binary_name, "codex");
+        assert_eq!(shadowed[0].shadowing_path, old_dir.join("codex"));
     }
 }

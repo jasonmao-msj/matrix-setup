@@ -1,0 +1,807 @@
+//! Token Matrix C 端官网账号认证与官网跳转模块
+//!
+//! 职责：
+//! 1. 通过 C 端官网 `POST /api/auth/login` 校验邮箱与密码（按需支持 6 位 TOTP 两步验证）；
+//! 2. 携带登录态 Cookie 依次查询 `GET /api/console/home` 与 `POST /api/console/key/reveal` 获取用户专属 API Key；
+//! 3. 获取 Key 后立即调用 `POST /api/auth/logout` 主动销毁临时网页会话，本地绝不保存用户密码或网页 Cookie；
+//! 4. 提供受白名单约束的跨平台默认浏览器打开官网能力。
+
+use crate::credential::{mask_email, validate_api_key};
+use crate::diagnostics::Diagnostics;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::fmt;
+use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
+
+pub const WEBSITE_ROOT: &str = "https://www.token-matrix.com";
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_BODY_BYTES: usize = 256 * 1024;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmailLoginRequest {
+    pub email: String,
+    pub password: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct LoginErrorPayload {
+    pub code: String,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub action_path: Option<String>,
+}
+
+impl LoginErrorPayload {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            action_path: None,
+        }
+    }
+
+    pub fn with_action(
+        code: impl Into<String>,
+        message: impl Into<String>,
+        action_path: impl Into<String>,
+    ) -> Self {
+        Self {
+            code: code.into(),
+            message: message.into(),
+            action_path: Some(action_path.into()),
+        }
+    }
+}
+
+impl fmt::Display for LoginErrorPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct WebsiteAuthResult {
+    pub email: String,
+    pub nickname: Option<String>,
+    pub api_key: Zeroizing<String>,
+}
+
+/// 解析生效的 C 端官网根地址：生产固定为 `https://www.token-matrix.com`；
+/// 仅当 `TOKEN_MATRIX_SITE_URL` 指向本机回环地址时允许本地测试覆盖。
+pub fn effective_website_root() -> String {
+    if let Ok(raw) = std::env::var("TOKEN_MATRIX_SITE_URL") {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if let Ok(parsed) = reqwest::Url::parse(trimmed) {
+            let is_http = matches!(parsed.scheme(), "http" | "https");
+            let is_loopback = matches!(
+                parsed.host_str(),
+                Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+            );
+            if is_http && is_loopback {
+                let mut base = format!("{}://{}", parsed.scheme(), parsed.host_str().unwrap());
+                if let Some(port) = parsed.port() {
+                    base.push_str(&format!(":{port}"));
+                }
+                return base;
+            }
+        }
+    }
+    WEBSITE_ROOT.to_owned()
+}
+
+/// 按白名单解析允许打开的官网目标页面 URL，禁止任意路径或外部域名跳转。
+pub fn resolve_website_url(path: Option<&str>) -> Result<String, String> {
+    resolve_website_url_with_root(&effective_website_root(), path)
+}
+
+pub fn resolve_website_url_with_root(site_root: &str, path: Option<&str>) -> Result<String, String> {
+    let base = site_root.trim().trim_end_matches('/');
+    let raw = path.unwrap_or("").trim();
+    let suffix = match raw {
+        "" | "/" | "home" => "",
+        "/login" | "login" => "/login",
+        "/register" | "register" => "/register",
+        "/forgot" | "forgot" => "/forgot",
+        "/console" | "console" => "/console",
+        "/console/center" | "console/center" | "center" => "/console/center",
+        "/console/wallet" | "console/wallet" | "wallet" => "/console/wallet",
+        _ => return Err("不支持打开该页面地址".into()),
+    };
+    Ok(format!("{base}{suffix}"))
+}
+
+/// 使用系统默认浏览器打开白名单内的 C 端官网页面。
+pub fn open_website(path: Option<&str>) -> Result<(), String> {
+    let url = resolve_website_url(path)?;
+    spawn_external_url(&url)
+}
+
+fn spawn_external_url(url: &str) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("无法打开系统浏览器: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("rundll32.exe")
+            .args(["url.dll,FileProtocolHandler", url])
+            .creation_flags(0x08000000) // CREATE_NO_WINDOW
+            .spawn()
+            .map_err(|e| format!("无法打开系统浏览器: {e}"))?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .map_err(|e| format!("无法打开系统浏览器: {e}"))?;
+        Ok(())
+    }
+}
+
+fn normalize_email(raw: &str) -> Result<String, LoginErrorPayload> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return Err(LoginErrorPayload::new("INVALID_INPUT", "请输入邮箱"));
+    }
+    if trimmed.len() > 254 || trimmed.bytes().any(|b| !b.is_ascii_graphic()) {
+        return Err(LoginErrorPayload::new("INVALID_INPUT", "邮箱格式不对"));
+    }
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return Err(LoginErrorPayload::new("INVALID_INPUT", "邮箱格式不对"));
+    };
+    if local.is_empty()
+        || domain.is_empty()
+        || domain.contains('@')
+        || !domain.contains('.')
+        || domain.starts_with('.')
+        || domain.ends_with('.')
+    {
+        return Err(LoginErrorPayload::new("INVALID_INPUT", "邮箱格式不对"));
+    }
+    Ok(trimmed)
+}
+
+fn extract_origin(site_root: &str) -> Result<String, LoginErrorPayload> {
+    let parsed = reqwest::Url::parse(site_root)
+        .map_err(|_| LoginErrorPayload::new("OTHER", "官网地址配置无效"))?;
+    let host = parsed
+        .host_str()
+        .ok_or_else(|| LoginErrorPayload::new("OTHER", "官网地址配置无效"))?;
+    let mut origin = format!("{}://{host}", parsed.scheme());
+    if let Some(port) = parsed.port() {
+        let is_default = (parsed.scheme() == "https" && port == 443)
+            || (parsed.scheme() == "http" && port == 80);
+        if !is_default {
+            origin.push_str(&format!(":{port}"));
+        }
+    }
+    Ok(origin)
+}
+
+fn build_auth_client(site_root: &str, force_direct: bool) -> Result<Client, LoginErrorPayload> {
+    let is_loopback = reqwest::Url::parse(site_root)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false);
+
+    let mut builder = Client::builder()
+        .cookie_store(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(format!("TokenMatrixSetup/{}", env!("CARGO_PKG_VERSION")));
+    if is_loopback || force_direct {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| LoginErrorPayload::new("NETWORK", format!("初始化登录客户端失败: {e}")))
+}
+
+async fn read_bounded_body(mut response: reqwest::Response) -> Result<Vec<u8>, LoginErrorPayload> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| LoginErrorPayload::new("NETWORK", "读取官网响应超时或中断，请稍后重试"))?
+    {
+        if body.len() + chunk.len() > MAX_BODY_BYTES {
+            return Err(LoginErrorPayload::new("OTHER", "官网响应体积超出限制"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    Ok(body)
+}
+
+fn parse_error_reason_and_message(body: &[u8]) -> (Option<String>, Option<String>) {
+    let Ok(doc) = serde_json::from_slice::<Value>(body) else {
+        return (None, None);
+    };
+    let reason = doc
+        .pointer("/data/reason")
+        .or_else(|| doc.pointer("/data/data/reason"))
+        .or_else(|| doc.get("reason"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let message = doc
+        .get("message")
+        .or_else(|| doc.pointer("/data/message"))
+        .or_else(|| doc.get("statusMessage"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (reason, message)
+}
+
+fn classify_login_error(status: u16, body: &[u8], password_secret: &str) -> LoginErrorPayload {
+    let (reason, raw_msg) = parse_error_reason_and_message(body);
+    let safe_msg = raw_msg.map(|m| Diagnostics::redact(&m, Some(password_secret)));
+
+    if let Some(r) = reason.as_deref() {
+        return match r {
+            "TOTP_REQUIRED" => LoginErrorPayload::new(
+                "TOTP_REQUIRED",
+                safe_msg.unwrap_or_else(|| "请输入两步验证码".into()),
+            ),
+            "TOTP_INVALID" => LoginErrorPayload::new(
+                "TOTP_INVALID",
+                safe_msg.unwrap_or_else(|| "两步验证码不对".into()),
+            ),
+            "INVALID_CREDENTIALS" => LoginErrorPayload::new(
+                "INVALID_CREDENTIALS",
+                safe_msg.unwrap_or_else(|| "邮箱或密码不对".into()),
+            ),
+            "USER_LOCKED" => LoginErrorPayload::new(
+                "USER_LOCKED",
+                safe_msg.unwrap_or_else(|| "密码错误次数太多，请 15 分钟后再试或找回密码".into()),
+            ),
+            "USER_DISABLED" => LoginErrorPayload::new(
+                "USER_DISABLED",
+                safe_msg.unwrap_or_else(|| "账号已停用，请联系客服".into()),
+            ),
+            "PRIVILEGED_ACCOUNT" => LoginErrorPayload::new(
+                "PRIVILEGED_ACCOUNT",
+                safe_msg.unwrap_or_else(|| "这个账号不能登录官网".into()),
+            ),
+            other => LoginErrorPayload::new(
+                other,
+                safe_msg.unwrap_or_else(|| format!("登录失败（HTTP {status}）")),
+            ),
+        };
+    }
+
+    match status {
+        400 => LoginErrorPayload::new(
+            "INVALID_CREDENTIALS",
+            safe_msg.unwrap_or_else(|| "邮箱或密码不对".into()),
+        ),
+        401 => LoginErrorPayload::new(
+            "INVALID_CREDENTIALS",
+            safe_msg.unwrap_or_else(|| "登录已失效，请重新登录".into()),
+        ),
+        403 => LoginErrorPayload::new(
+            "FORBIDDEN",
+            safe_msg.unwrap_or_else(|| "该账号无法登录".into()),
+        ),
+        429 => LoginErrorPayload::new(
+            "RATE_LIMITED",
+            safe_msg.unwrap_or_else(|| "尝试过于频繁，请稍后再试".into()),
+        ),
+        _ => LoginErrorPayload::new(
+            "OTHER",
+            safe_msg.unwrap_or_else(|| format!("官网服务暂时不可用（HTTP {status}），请稍后重试")),
+        ),
+    }
+}
+
+async fn best_effort_logout(client: &Client, site_root: &str, origin: &str) {
+    let url = format!("{}/api/auth/logout", site_root.trim_end_matches('/'));
+    let _ = client
+        .post(url)
+        .header("Origin", origin)
+        .json(&json!({}))
+        .send()
+        .await;
+}
+
+/// 通过 C 端官网邮箱+密码登录并自动拉取用户专属 API Key，完成后立即注销临时网页会话。
+pub async fn login_and_fetch_api_key(
+    req: &EmailLoginRequest,
+    log: &Diagnostics,
+) -> Result<WebsiteAuthResult, LoginErrorPayload> {
+    let site_root = effective_website_root();
+    login_and_fetch_api_key_with_base(req, &site_root, log).await
+}
+
+pub async fn login_and_fetch_api_key_with_base(
+    req: &EmailLoginRequest,
+    site_root: &str,
+    log: &Diagnostics,
+) -> Result<WebsiteAuthResult, LoginErrorPayload> {
+    let email = normalize_email(&req.email)?;
+    let password = Zeroizing::new(req.password.clone());
+    if password.is_empty() {
+        return Err(LoginErrorPayload::new("INVALID_INPUT", "请输入密码"));
+    }
+    let totp = req
+        .totp_code
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let base = site_root.trim().trim_end_matches('/');
+    let origin = extract_origin(base)?;
+    let mut client = build_auth_client(base, false)?;
+    let masked_account = mask_email(&email);
+    let started = Instant::now();
+
+    // 1. POST /api/auth/login
+    let login_url = format!("{base}/api/auth/login");
+    let mut payload = json!({
+        "email": email,
+        "password": &*password,
+        "remember": false,
+    });
+    if let Some(code) = &totp {
+        payload["totpCode"] = json!(code);
+    }
+
+    let login_resp = match client
+        .post(&login_url)
+        .header("Origin", &origin)
+        .json(&payload)
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(first_err) => {
+            // 国内网络若残留失效系统代理导致连接官网失败，自动切直连客户端重试一次
+            let direct_res = match build_auth_client(base, true) {
+                Ok(direct_client) => {
+                    match direct_client
+                        .post(&login_url)
+                        .header("Origin", &origin)
+                        .json(&payload)
+                        .send()
+                        .await
+                    {
+                        Ok(resp) => {
+                            client = direct_client;
+                            Ok(resp)
+                        }
+                        Err(_) => Err(first_err),
+                    }
+                }
+                Err(_) => Err(first_err),
+            };
+            direct_res.map_err(|e| {
+                let reason = if e.is_timeout() {
+                    "连接超时"
+                } else if e.is_connect() {
+                    "无法连接服务器"
+                } else {
+                    "网络异常"
+                };
+                log.record(
+                    format!(
+                        "[账号登录] POST /api/auth/login 失败 ({masked_account}, {reason}, {}ms)",
+                        started.elapsed().as_millis()
+                    ),
+                    Some(&password),
+                );
+                LoginErrorPayload::new("NETWORK", format!("无法连接官网（{reason}），请检查网络后重试"))
+            })?
+        }
+    };
+
+    let login_status = login_resp.status();
+    let login_code = login_status.as_u16();
+    if login_status.is_redirection() {
+        return Err(LoginErrorPayload::new(
+            "NETWORK",
+            "官网返回了异常重定向，已中止登录",
+        ));
+    }
+    let login_body = read_bounded_body(login_resp).await?;
+    if !login_status.is_success() {
+        let err = classify_login_error(login_code, &login_body, &password);
+        log.record(
+            format!(
+                "[账号登录] 校验未通过 ({masked_account}, HTTP {login_code}, code={})",
+                err.code
+            ),
+            Some(&password),
+        );
+        return Err(err);
+    }
+
+    // 2. GET /api/console/home（检查用户信息与是否已激活 Key）
+    let home_url = format!("{base}/api/console/home");
+    let home_resp = client
+        .get(&home_url)
+        .send()
+        .await
+        .map_err(|_| {
+            LoginErrorPayload::new("NETWORK", "登录成功但读取账号信息超时，请重试")
+        })?;
+    let home_status = home_resp.status();
+    let home_body = read_bounded_body(home_resp).await?;
+    if !home_status.is_success() {
+        best_effort_logout(&client, base, &origin).await;
+        return Err(classify_login_error(
+            home_status.as_u16(),
+            &home_body,
+            &password,
+        ));
+    }
+
+    let home_doc: Value = serde_json::from_slice(&home_body).unwrap_or(Value::Null);
+    let resolved_email = home_doc
+        .pointer("/user/email")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&email)
+        .to_owned();
+    let nickname = home_doc
+        .pointer("/user/nickname")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if home_doc.get("key").is_none_or(Value::is_null) {
+        best_effort_logout(&client, base, &origin).await;
+        log.record(
+            format!("[账号登录] 账号尚未生成 API Key ({masked_account})"),
+            Some(&password),
+        );
+        return Err(LoginErrorPayload::with_action(
+            "NO_API_KEY",
+            "该账号尚未开通模型钱包，请先前往官网向模型钱包转入余额",
+            "/console/center",
+        ));
+    }
+
+    // 3. POST /api/console/key/reveal（按需获取完整明文 Key）
+    let reveal_url = format!("{base}/api/console/key/reveal");
+    let reveal_resp = client
+        .post(&reveal_url)
+        .header("Origin", &origin)
+        .json(&json!({}))
+        .send()
+        .await
+        .map_err(|_| {
+            LoginErrorPayload::new("NETWORK", "获取账号凭据超时，请重试")
+        })?;
+
+    let reveal_status = reveal_resp.status();
+    let reveal_code = reveal_status.as_u16();
+    let reveal_body = read_bounded_body(reveal_resp).await?;
+
+    // 4. 无论揭露成功与否，立刻销毁桌面端临时网页会话
+    best_effort_logout(&client, base, &origin).await;
+
+    if reveal_code == 404 {
+        return Err(LoginErrorPayload::with_action(
+            "NO_API_KEY",
+            "该账号尚未开通模型钱包，请先前往官网向模型钱包转入余额",
+            "/console/center",
+        ));
+    }
+    if !reveal_status.is_success() {
+        return Err(classify_login_error(reveal_code, &reveal_body, &password));
+    }
+
+    let reveal_doc: Value = serde_json::from_slice(&reveal_body)
+        .map_err(|_| LoginErrorPayload::new("OTHER", "读取账号凭据格式异常，请稍后重试"))?;
+    let raw_key = reveal_doc
+        .get("key")
+        .and_then(Value::as_str)
+        .ok_or_else(|| LoginErrorPayload::new("OTHER", "未能获取账号凭据，请稍后重试"))?;
+
+    let validated_key = validate_api_key(raw_key)
+        .map_err(|msg| LoginErrorPayload::new("OTHER", msg))?;
+
+    log.record(
+        format!(
+            "[账号登录] 官网邮箱验证通过并获取专属凭据 ({masked_account}，耗时 {}ms)",
+            started.elapsed().as_millis()
+        ),
+        Some(&validated_key),
+    );
+
+    Ok(WebsiteAuthResult {
+        email: resolved_email,
+        nickname,
+        api_key: validated_key,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    async fn read_http_request(socket: &mut tokio::net::TcpStream) -> (String, String, String, String) {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+        loop {
+            let n = socket.read(&mut chunk).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers_text = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers_text.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_len {
+                    break;
+                }
+            }
+        }
+        let end = header_end.unwrap_or(buf.len());
+        let head = String::from_utf8_lossy(&buf[..end]).into_owned();
+        let body = String::from_utf8_lossy(&buf[end..]).into_owned();
+        let mut lines = head.lines();
+        let req_line = lines.next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let path = parts.next().unwrap_or("").to_owned();
+        (method, path, head, body)
+    }
+
+    async fn write_http_json(
+        socket: &mut tokio::net::TcpStream,
+        status: u16,
+        extra_headers: &[(&str, &str)],
+        body: &str,
+    ) {
+        let mut raw = format!(
+            "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+            body.len()
+        );
+        for (k, v) in extra_headers {
+            raw.push_str(&format!("{k}: {v}\r\n"));
+        }
+        raw.push_str("\r\n");
+        raw.push_str(body);
+        let _ = socket.write_all(raw.as_bytes()).await;
+    }
+
+    #[test]
+    fn website_url_whitelist_allows_known_paths_and_rejects_arbitrary_urls() {
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", None).unwrap(),
+            "https://www.token-matrix.com"
+        );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com/", Some("register")).unwrap(),
+            "https://www.token-matrix.com/register"
+        );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", Some("/console/center")).unwrap(),
+            "https://www.token-matrix.com/console/center"
+        );
+        assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("//evil.test")).is_err());
+        assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("https://evil.test")).is_err());
+        assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("/admin")).is_err());
+    }
+
+    #[tokio::test]
+    async fn email_login_exchanges_cookie_for_api_key_and_logs_out_cleanly() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site_root = format!("http://127.0.0.1:{}", addr.port());
+        let expected_origin = site_root.clone();
+        let logged_out = Arc::new(AtomicBool::new(false));
+        let logged_out_srv = Arc::clone(&logged_out);
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, headers, body) = read_http_request(&mut sock).await;
+                let has_origin = headers
+                    .lines()
+                    .any(|l| l.eq_ignore_ascii_case(&format!("origin: {expected_origin}")));
+                let has_cookie = headers
+                    .lines()
+                    .any(|l| l.to_ascii_lowercase().starts_with("cookie:") && l.contains("sid=mock-session-token"));
+
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        assert!(has_origin, "login must send matching Origin header");
+                        let doc: Value = serde_json::from_str(&body).unwrap();
+                        assert_eq!(doc["email"], "alice@example.com");
+                        assert_eq!(doc["password"], "SecretPass123!");
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=mock-session-token; Path=/; HttpOnly; SameSite=Lax")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        assert!(has_cookie, "home must carry session cookie");
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"alice@example.com","nickname":"Alice"},"key":{"masked":"sk-tm••••••••abcd"}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/key/reveal") => {
+                        assert!(has_origin, "reveal must send matching Origin header");
+                        assert!(has_cookie, "reveal must carry session cookie");
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"key":"sk-tm-secret-revealed-key-9988"}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        assert!(has_origin, "logout must send matching Origin header");
+                        logged_out_srv.store(true, Ordering::SeqCst);
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let log = Diagnostics::in_memory();
+        let result = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: " Alice@Example.com ".into(),
+                password: "SecretPass123!".into(),
+                totp_code: None,
+            },
+            &site_root,
+            &log,
+        )
+        .await
+        .expect("login should succeed");
+
+        server.await.unwrap();
+        assert_eq!(result.email, "alice@example.com");
+        assert_eq!(result.nickname.as_deref(), Some("Alice"));
+        assert_eq!(&*result.api_key, "sk-tm-secret-revealed-key-9988");
+        assert!(logged_out.load(Ordering::SeqCst), "temporary web session must be logged out");
+
+        let joined_logs = log.snapshot().join("\n");
+        assert!(!joined_logs.contains("SecretPass123!"));
+        assert!(!joined_logs.contains("sk-tm-secret-revealed-key-9988"));
+    }
+
+    #[tokio::test]
+    async fn email_login_surfaces_totp_required_and_no_api_key_action() {
+        // Case 1: TOTP_REQUIRED
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site_root = format!("http://127.0.0.1:{}", addr.port());
+        let srv1 = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = read_http_request(&mut sock).await;
+            write_http_json(
+                &mut sock,
+                400,
+                &[],
+                r#"{"statusCode":400,"message":"请输入两步验证码","data":{"reason":"TOTP_REQUIRED"}}"#,
+            )
+            .await;
+        });
+
+        let log = Diagnostics::in_memory();
+        let err = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "bob@example.com".into(),
+                password: "MyPassword!99".into(),
+                totp_code: None,
+            },
+            &site_root,
+            &log,
+        )
+        .await
+        .unwrap_err();
+        srv1.await.unwrap();
+        assert_eq!(err.code, "TOTP_REQUIRED");
+        assert_eq!(err.message, "请输入两步验证码");
+        assert!(!log.snapshot().join("\n").contains("MyPassword!99"));
+
+        // Case 2: Account has not created an API key yet (home.key == null)
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let site_root2 = format!("http://127.0.0.1:{}", addr2.port());
+        let srv2 = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=no-key-sess; Path=/; HttpOnly")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"new@example.com"},"key":null}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+        });
+
+        let err2 = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "new@example.com".into(),
+                password: "Password123".into(),
+                totp_code: None,
+            },
+            &site_root2,
+            &log,
+        )
+        .await
+        .unwrap_err();
+        srv2.await.unwrap();
+        assert_eq!(err2.code, "NO_API_KEY");
+        assert_eq!(err2.action_path.as_deref(), Some("/console/center"));
+    }
+}

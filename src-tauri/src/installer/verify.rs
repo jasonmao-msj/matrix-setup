@@ -127,13 +127,65 @@ fn format_probe_env_context(
         None => "n/a".to_owned(),
     };
     let proxy = collect_proxy_env_summary();
+    let extra_env = match id {
+        ComponentId::Codex => {
+            let has_openai_env = std::env::var("OPENAI_API_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            format!(
+                " env_openai_key={}",
+                if has_openai_env { "set(scrubbed)" } else { "none" }
+            )
+        }
+        ComponentId::Agy => {
+            let has_mcp = home_dir
+                .join(".gemini")
+                .join("config")
+                .join("mcp_config.json")
+                .is_file();
+            format!(
+                " user_mcp={}",
+                if has_mcp { "present(isolated)" } else { "none" }
+            )
+        }
+        _ => String::new(),
+    };
     format!(
-        "bin={} model={} cfg={} proxy={}",
+        "bin={} model={} cfg={} proxy={}{}",
         bin_safe,
         model_hint.unwrap_or("default"),
         cfg_info,
-        proxy
+        proxy,
+        extra_env
     )
+}
+
+/// 为 Antigravity 探针准备隔离的临时 HOME 目录，仅拷贝已落盘的 `~/.gemini/config/config.json`，
+/// 避免用户本机第三方损坏的 `mcp_config.json` 或外部插件阻塞连通性校验。
+fn prepare_isolated_agy_probe_home(home_dir: &Path, probe_root: &Path) -> Result<PathBuf, String> {
+    let src_cfg = home_dir.join(".gemini").join("config").join("config.json");
+    let isolated_home = probe_root.join("agy-home");
+    let dst_cfg_dir = isolated_home.join(".gemini").join("config");
+    fs::create_dir_all(&dst_cfg_dir)
+        .map_err(|e| format!("创建 Antigravity 验证隔离目录失败: {e}"))?;
+    if src_cfg.is_file() {
+        fs::copy(&src_cfg, dst_cfg_dir.join("config.json"))
+            .map_err(|e| format!("复制 Antigravity 配置用于验证失败: {e}"))?;
+    }
+    Ok(isolated_home)
+}
+
+fn friendly_probe_error_hint(raw_err: &str) -> Option<String> {
+    let lower = raw_err.to_ascii_lowercase();
+    if lower.contains("advertises an invalid parameter schema")
+        || (lower.contains("building toolbox:") && lower.contains("mcp_"))
+    {
+        return Some(
+            "检测到本机第三方 MCP 工具定义异常（参数 Schema 非法），非 Token Matrix 服务故障；请检查或移除异常 MCP 配置"
+                .into(),
+        );
+    }
+    None
 }
 
 fn parse_agy_probe_json(stdout: &[u8]) -> Result<AgyProbeParsed, String> {
@@ -239,11 +291,23 @@ pub async fn probe_agent_connection(
     let mut cmd = Command::new(binary);
     let outer_timeout = match id {
         ComponentId::Codex => {
+            // 剥离宿主环境可能残留的旧 OpenAI 变量，确保探针严格使用落盘的 ~/.codex/auth.json 与 config.toml
+            for var in [
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_ORG_ID",
+                "OPENAI_PROJECT",
+                "CODEX_API_KEY",
+            ] {
+                cmd.env_remove(var);
+            }
             cmd.args([
                 "exec",
                 "--skip-git-repo-check",
                 "--sandbox",
                 "read-only",
+                "-c",
+                "cli_auth_credentials_store=\"file\"",
                 "--output-last-message",
                 "reply.txt",
             ]);
@@ -254,6 +318,19 @@ pub async fn probe_agent_connection(
             Duration::from_secs(65)
         }
         ComponentId::Claude => {
+            // 剥离宿主环境可能残留的第三方中转变量，确保探针严格校验刚写入的 ~/.claude/settings.json
+            for var in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "ANTHROPIC_SMALL_FAST_MODEL",
+            ] {
+                cmd.env_remove(var);
+            }
             cmd.args([
                 "-p",
                 &prompt,
@@ -270,7 +347,21 @@ pub async fn probe_agent_connection(
             Duration::from_secs(65)
         }
         ComponentId::Agy => {
-            cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+            for var in [
+                "AGY_LLM_GATEWAY_API_KEY",
+                "AGY_LLM_GATEWAY_URL",
+                "AGY_LLM_GATEWAY_MODELS",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+            ] {
+                cmd.env_remove(var);
+            }
+            let isolated_home = prepare_isolated_agy_probe_home(home_dir, dir.path()).map_err(|e| {
+                make_fail(e.clone(), None, format!("agy_isolate_err={e}"))
+            })?;
+            cmd.env("HOME", &isolated_home)
+                .env("USERPROFILE", &isolated_home)
+                .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
             cmd.args([
                 "-p",
                 &prompt,
@@ -336,17 +427,16 @@ pub async fn probe_agent_connection(
         } else {
             stdout_str.trim()
         };
-        let brief = Diagnostics::excerpt(raw_err, api_key, 220);
-        return Err(make_fail(
+        let user_msg = friendly_probe_error_hint(raw_err).unwrap_or_else(|| {
+            let brief = Diagnostics::excerpt(raw_err, api_key, 220);
             format!(
                 "{} 连接验证进程返回非零状态 ({:?}): {}",
                 id.title(),
                 exit_code,
                 brief
-            ),
-            exit_code,
-            io_diag,
-        ));
+            )
+        });
+        return Err(make_fail(user_msg, exit_code, io_diag));
     }
 
     let (reply, meta_note) = match id {
@@ -411,6 +501,9 @@ pub fn should_try_fallback_model(failure: &ProbeFailure) -> bool {
         "insufficient_quota",
         "验证超时",
         "timeout=",
+        "advertises an invalid parameter schema",
+        "building toolbox:",
+        "第三方 mcp",
     ];
     if HARD_STOP_MARKERS.iter().any(|m| combined.contains(m)) {
         return false;
@@ -503,6 +596,33 @@ mod tests {
             elapsed_ms: 65000,
         };
         assert!(!should_try_fallback_model(&timeout_err));
+
+        let mcp_schema_err = ProbeFailure {
+            user_message: "检测到本机第三方 MCP 工具定义异常".into(),
+            diagnostic_detail: "building toolbox: tool \"mcp_ctx_run_command\" advertises an invalid parameter schema".into(),
+            exit_code: Some(1),
+            elapsed_ms: 4200,
+        };
+        assert!(!should_try_fallback_model(&mcp_schema_err));
+    }
+
+    #[test]
+    fn isolates_agy_probe_home_without_copying_user_mcp_config() {
+        let home = tempfile::tempdir().unwrap();
+        let probe_root = tempfile::tempdir().unwrap();
+        let cfg_dir = home.path().join(".gemini").join("config");
+        fs::create_dir_all(&cfg_dir).unwrap();
+        fs::write(cfg_dir.join("config.json"), r#"{"gateway":{"enabled":true}}"#).unwrap();
+        fs::write(cfg_dir.join("mcp_config.json"), r#"{"mcpServers":{"broken":{}}}"#).unwrap();
+
+        let isolated = prepare_isolated_agy_probe_home(home.path(), probe_root.path()).unwrap();
+        assert!(isolated.join(".gemini/config/config.json").is_file());
+        assert!(!isolated.join(".gemini/config/mcp_config.json").exists());
+
+        let hint = friendly_probe_error_hint(
+            "building toolbox: tool \"mcp_ctx_run_command\" advertises an invalid parameter schema",
+        );
+        assert!(hint.as_deref().is_some_and(|s| s.contains("第三方 MCP")));
     }
 }
 

@@ -27,6 +27,7 @@ export interface ComponentRow {
 
 export interface SetupSnapshot {
   connected: boolean;
+  accountEmail: string | null;
   maskedKey: string | null;
   planReady: boolean;
   authorizedAgentCount: number;
@@ -44,6 +45,27 @@ export interface SetupSnapshot {
   events: string[];
 }
 
+export interface EmailLoginInput {
+  email: string;
+  password: string;
+  totpCode?: string | null;
+}
+
+export interface LoginErrorPayload {
+  code: string;
+  message: string;
+  actionPath?: string | null;
+}
+
+export type WebsitePath =
+  | "home"
+  | "login"
+  | "register"
+  | "forgot"
+  | "console"
+  | "/console/center"
+  | "/console/wallet";
+
 export interface FeedbackInput {
   platform: string | null;
   categories: string[];
@@ -57,6 +79,10 @@ export interface FeedbackReceipt {
 
 export const api = {
   snapshot: () => invoke<SetupSnapshot>("setup_snapshot"),
+  loginEmail: (request: EmailLoginInput) =>
+    invoke<SetupSnapshot>("setup_login_email", { request }),
+  openWebsite: (path?: WebsitePath | string) =>
+    invoke<void>("setup_open_website", { path: path ?? "home" }),
   connectKey: (apiKey: string) => invoke<SetupSnapshot>("setup_connect_key", { apiKey }),
   disconnectKey: () => invoke<SetupSnapshot>("setup_disconnect_key"),
   startInstall: () => invoke<SetupSnapshot>("setup_start_install"),
@@ -68,8 +94,29 @@ export const api = {
     invoke<SetupSnapshot>("setup_set_install_orca", { enabled }),
 };
 
+export function parseLoginError(err: unknown): LoginErrorPayload {
+  if (err && typeof err === "object") {
+    const record = err as Record<string, unknown>;
+    if (typeof record.message === "string") {
+      return {
+        code: typeof record.code === "string" ? record.code : "OTHER",
+        message: record.message,
+        actionPath: typeof record.actionPath === "string" ? record.actionPath : null,
+      };
+    }
+  }
+  return {
+    code: "OTHER",
+    message: formatError(err),
+    actionPath: null,
+  };
+}
+
 export function formatError(err: unknown): string {
   if (typeof err === "string") return err;
+  if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
+    return err.message;
+  }
   if (err instanceof Error) return err.message;
   return String(err);
 }

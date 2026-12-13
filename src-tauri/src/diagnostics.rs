@@ -176,6 +176,12 @@ impl Diagnostics {
         }
     }
 
+    pub fn clear_last_task(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_task = None;
+        }
+    }
+
     /// 记录 5% Codex CLI Doctor 触发或确定性阶段失败的结构化排障摘要，并落盘到 `logs/setup.log`。
     pub fn record_task_summary(&self, mut task: DoctorTaskRecord, active_secret: Option<&str>) {
         task.deterministic_error = Self::redact(&task.deterministic_error, active_secret);

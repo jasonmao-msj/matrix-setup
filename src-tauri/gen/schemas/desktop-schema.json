@@ -189,10 +189,22 @@
           "markdownDescription": "Enables the setup_disconnect_key command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_login_email command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-login-email",
+          "markdownDescription": "Enables the setup_login_email command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_open_app command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-open-app",
           "markdownDescription": "Enables the setup_open_app command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the setup_open_website command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-open-website",
+          "markdownDescription": "Enables the setup_open_website command without any pre-configured scope."
         },
         {
           "description": "Enables the setup_restore_configs command without any pre-configured scope.",
@@ -237,10 +249,22 @@
           "markdownDescription": "Denies the setup_disconnect_key command without any pre-configured scope."
         },
         {
+          "description": "Denies the setup_login_email command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-login-email",
+          "markdownDescription": "Denies the setup_login_email command without any pre-configured scope."
+        },
+        {
           "description": "Denies the setup_open_app command without any pre-configured scope.",
           "type": "string",
           "const": "deny-setup-open-app",
           "markdownDescription": "Denies the setup_open_app command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_open_website command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-open-website",
+          "markdownDescription": "Denies the setup_open_website command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_restore_configs command without any pre-configured scope.",

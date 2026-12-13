@@ -10,6 +10,10 @@ const marks: Record<string, string> = { ccswitch, orca, codex, claude, agy };
 </script>
 
 <template>
-  <img v-if="marks[platform]" class="platform-mark" :src="marks[platform]" alt="" />
-  <svg v-else class="platform-mark" viewBox="0 0 40 40" fill="none" aria-hidden="true"><path d="m20 4 16 16-16 16L4 20z" stroke="currentColor" stroke-width="2" /></svg>
+  <span class="platform-mark-wrap" :class="`is-${platform}`">
+    <img v-if="marks[platform]" class="platform-mark" :src="marks[platform]" alt="" />
+    <svg v-else class="platform-mark" viewBox="0 0 40 40" fill="none" aria-hidden="true">
+      <path d="m20 4 16 16-16 16L4 20z" stroke="currentColor" stroke-width="2" />
+    </svg>
+  </span>
 </template>

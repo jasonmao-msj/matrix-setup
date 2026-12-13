@@ -1,11 +1,12 @@
 import { expect, test } from "@playwright/test";
 
-test("前端完整交互闭环：精简界面、组件说明提示、安装目录展示、默认折叠日志与问题反馈", async ({
+test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 打开 Orca，专业细节折叠进更多选项", async ({
   page,
 }) => {
   await page.addInitScript(() => {
     const mockState = {
       connected: false,
+      accountEmail: null as string | null,
       maskedKey: null as string | null,
       planReady: false,
       authorizedAgentCount: 0,
@@ -26,9 +27,9 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
           kind: "cli",
           status: "pending",
           version: "0.177.3",
-          selectedModel: null,
+          selectedModel: null as string | null,
           installPath: null as string | null,
-          detail: "连接密钥后自动配置",
+          detail: "",
         },
         {
           id: "claude",
@@ -36,9 +37,9 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
           kind: "cli",
           status: "pending",
           version: "2.1.334",
-          selectedModel: null,
+          selectedModel: null as string | null,
           installPath: null as string | null,
-          detail: "连接密钥后自动配置",
+          detail: "",
         },
         {
           id: "agy",
@@ -46,9 +47,9 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
           kind: "cli",
           status: "pending",
           version: "1.5.23",
-          selectedModel: null,
+          selectedModel: null as string | null,
           installPath: null as string | null,
-          detail: "连接密钥后自动配置",
+          detail: "",
         },
         {
           id: "ccswitch",
@@ -56,9 +57,9 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
           kind: "desktop",
           status: "pending",
           version: "4.0.51",
-          selectedModel: null,
+          selectedModel: null as string | null,
           installPath: null as string | null,
-          detail: "准备就绪",
+          detail: "",
         },
         {
           id: "orca",
@@ -66,76 +67,104 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
           kind: "desktop",
           status: "pending",
           version: "1.4.299",
-          selectedModel: null,
+          selectedModel: null as string | null,
           installPath: null as string | null,
-          detail: "准备就绪",
+          detail: "",
         },
       ],
-      events: ["[12:00:00] Token Matrix 安装助手已启动"],
+      events: ["[12:00:00] Token Matrix Setup 启动"],
     };
 
-    const calls: Array<{ cmd: string; args: unknown }> = [];
-    let clipboardText = "sk-tm-mock-test-key-123456";
+    const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
+    let clipboardText = "";
 
-    (window as unknown as Record<string, unknown>).__MOCK_CALLS__ = calls;
-    (window as unknown as Record<string, unknown>).__SET_FAILURE__ = () => {
+    const mockWin = window as unknown as {
+      __MOCK_CALLS__?: typeof calls;
+      __SET_RUNNING__?: () => void;
+      __SET_FAILURE__?: () => void;
+      __TAURI_INTERNALS__?: unknown;
+    };
+    mockWin.__MOCK_CALLS__ = calls;
+    mockWin.__SET_RUNNING__ = () => {
+      mockState.running = true;
+      mockState.rows[0].status = "downloading";
+      mockState.rows[0].progressPercent = 48;
+    };
+    mockWin.__SET_FAILURE__ = () => {
+      mockState.running = false;
       mockState.hasFailure = true;
       mockState.rows[0].status = "failed";
-      mockState.rows[0].detail = "安装已完成，连接检查未通过（可展开日志或提交反馈）";
+      mockState.rows[0].detail = "连接检查未通过";
     };
 
-    (window as unknown as Record<string, unknown>).__TAURI_INTERNALS__ = {
+    mockWin.__TAURI_INTERNALS__ = {
       transformCallback: () => 1,
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
         calls.push({ cmd, args });
         if (cmd === "setup_snapshot") {
           return structuredClone(mockState);
         }
-        if (cmd === "setup_set_install_orca") {
-          mockState.installOrca = Boolean(args.enabled);
-          mockState.rows[4].status = mockState.installOrca ? "pending" : "skipped";
-          mockState.rows[4].detail = mockState.installOrca ? "准备就绪" : "已跳过安装";
-          return structuredClone(mockState);
-        }
-        if (cmd === "plugin:clipboard-manager|read_text") {
-          return clipboardText;
-        }
-        if (cmd === "plugin:clipboard-manager|write_text") {
-          clipboardText = String(args.text ?? "");
+        if (cmd === "setup_open_website") {
           return null;
         }
-        if (cmd === "setup_connect_key") {
+        if (cmd === "setup_login_email") {
+          const req = (args.request ?? {}) as {
+            email?: string;
+            password?: string;
+            totpCode?: string | null;
+          };
+          if (req.email === "nokey@example.com") {
+            throw {
+              code: "NO_API_KEY",
+              message: "该账号尚未开通模型钱包，请先前往官网向模型钱包转入余额",
+              actionPath: "/console/center",
+            };
+          }
+          if (req.email === "2fa@example.com" && !req.totpCode) {
+            throw {
+              code: "TOTP_REQUIRED",
+              message: "请输入两步验证码",
+            };
+          }
           mockState.connected = true;
+          mockState.accountEmail = req.email ?? "demo@example.com";
           mockState.maskedKey = "sk-t••••3456";
           mockState.planReady = true;
           mockState.authorizedAgentCount = 2;
           mockState.rows[0].selectedModel = "gpt-5.3-codex";
-          mockState.rows[0].detail = "已开通（5 个可用模型）";
           mockState.rows[1].selectedModel = "claude-sonnet-4-6";
-          mockState.rows[1].detail = "已开通（4 个可用模型）";
           mockState.rows[2].status = "skipped";
-          mockState.rows[2].detail = "当前密钥未包含，已跳过";
           return structuredClone(mockState);
+        }
+        if (cmd === "setup_disconnect_key") {
+          mockState.connected = false;
+          mockState.accountEmail = null;
+          mockState.maskedKey = null;
+          mockState.planReady = false;
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_set_install_orca") {
+          mockState.installOrca = Boolean(args.enabled);
+          mockState.rows[4].status = mockState.installOrca ? "pending" : "skipped";
+          return structuredClone(mockState);
+        }
+        if (cmd === "plugin:clipboard-manager|write_text") {
+          clipboardText = String(args.text ?? "");
+          return clipboardText;
         }
         if (cmd === "setup_start_install") {
+          mockState.running = false;
           mockState.startedAt = 1000;
-          mockState.elapsedMs = 42300;
+          mockState.elapsedMs = 38500;
           mockState.rows[0].status = "ready";
-          mockState.rows[0].detail = "已完成，可直接使用";
           mockState.rows[1].status = "ready";
-          mockState.rows[1].detail = "已完成，可直接使用";
           mockState.rows[3].status = "ready";
-          mockState.rows[3].detail = "安装完成";
-          mockState.rows[3].installPath = "C:\\Users\\demo\\AppData\\Local\\CC Switch";
           mockState.rows[4].status = "ready";
-          mockState.rows[4].detail = "安装完成";
-          mockState.rows[4].installPath = "C:\\Users\\demo\\AppData\\Local\\Programs\\Orca";
-          mockState.events.push("[12:00:42] 安装与连接检查全部完成");
+          mockState.events.push("[12:00:38] 安装与连接检查全部完成");
           return structuredClone(mockState);
         }
-
         if (cmd === "setup_restore_configs") {
-          mockState.events.push("[12:01:00] 已恢复客户端原始配置备份（共还原 3 项）");
+          mockState.events.push("[12:01:00] 已恢复客户端原始配置备份");
           return structuredClone(mockState);
         }
         if (cmd === "setup_submit_feedback") {
@@ -151,70 +180,111 @@ test("前端完整交互闭环：精简界面、组件说明提示、安装目�
 
   await page.goto("/");
 
-  // 1. 主界面精简无晦涩技术词，显示「工作组件」与安装目录，日志默认收起
-  await expect(page.getByText("Token Matrix 安装助手", { exact: true })).toBeVisible();
-  await expect(page.getByText("工作组件", { exact: true })).toBeVisible();
-  await expect(page.getByText("C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin")).toBeVisible();
-  await expect(page.locator(".log-box")).toBeHidden();
+  // 1. 登录页纯净单焦点：无冗余导入条、无组件表、微信绿主色与首开高亮
+  await expect(page.getByRole("heading", { name: "登录账号" })).toBeVisible();
+  await expect(page.getByText(/一键导入/)).toHaveCount(0);
+  await expect(page.locator(".comp-list")).toHaveCount(0);
 
-  // 2. 组件 hover 显示通俗官方说明提示
-  const codexTrigger = page.locator(".comp-tip-wrap", { hasText: "Codex CLI" });
-  await codexTrigger.hover();
-  await expect(codexTrigger.locator(".comp-tooltip")).toContainText("OpenAI 官方编程助手工具");
+  const emailInput = page.getByPlaceholder("邮箱");
+  const passwordInput = page.getByPlaceholder("密码");
+  const loginBtn = page.getByRole("button", { name: "登录", exact: true });
+  const websiteBtn = page.getByRole("button", { name: /前往官网/ });
 
-  // 3. 一键粘贴并连接密钥
-  await page.getByRole("button", { name: "粘贴" }).click();
-  await page.getByRole("button", { name: "连接" }).click();
-  await expect(page.getByText("已开通 2 个编程助手")).toBeVisible();
-  await expect(page.getByText("gpt-5.3-codex").first()).toBeVisible();
-  await expect(page.getByText("claude-sonnet-4-6").first()).toBeVisible();
+  await expect(emailInput).toHaveClass(/guide-field/);
+  await expect(websiteBtn).toHaveClass(/guide-site/);
+  const primaryBg = await loginBtn.evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(primaryBg).toBe("rgb(7, 193, 96)");
+
+  await websiteBtn.click();
+
+  // 2. 未开通模型钱包时展示面向普通用户的提示与官网跳转按钮（无 API 字样）
+  await emailInput.fill("nokey@example.com");
+  await passwordInput.fill("Pass123456");
+  await expect(loginBtn).toHaveClass(/guide-cta/);
+  await loginBtn.click();
+  await expect(page.getByText(/尚未开通模型钱包/)).toBeVisible();
+  await expect(page.getByText(/API/i)).toHaveCount(0);
+  await page.locator(".msg-banner .msg-action").click();
+
+  // 3. 2FA 账号自动展开 6 位验证码框并登录进入安装页
+  await emailInput.fill("2fa@example.com");
+  await passwordInput.fill("Pass123456");
+  await loginBtn.click();
+  const totpInput = page.getByPlaceholder("6 位两步验证码");
+  await expect(totpInput).toBeVisible();
+  await totpInput.fill("123456");
+  await loginBtn.click();
+
+  // 4. 安装主视口极致干净：默认隐藏全部技术组件名、版本号、模型 ID、含 Orca 开关
+  await expect(page.getByRole("heading", { name: "准备就绪" })).toBeVisible();
+  await expect(page.getByText("2fa@example.com")).toBeVisible();
+  await expect(page.getByText("Codex CLI")).toHaveCount(0);
+  await expect(page.getByText("gpt-5.3-codex")).toHaveCount(0);
+  await expect(page.getByText("v0.177.3")).toHaveCount(0);
+  await expect(page.getByLabel("含 Orca")).toHaveCount(0);
+
+  const installBtn = page.getByRole("button", { name: "一键安装" });
+  await expect(installBtn).toHaveClass(/guide-cta/);
+
+  // 5. 一键安装完成后：单一高亮「打开 Orca」主按钮，不堆砌 CC Switch / 重新检查
+  await installBtn.click();
+  await expect(page.getByRole("heading", { name: "安装完成" })).toBeVisible();
+  const openOrcaBtn = page.getByRole("button", { name: "打开 Orca" });
+  await expect(openOrcaBtn).toBeVisible();
+  await expect(openOrcaBtn).toHaveClass(/guide-cta/);
+  await expect(page.getByRole("button", { name: "打开 CC Switch" })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "重新检查" })).toHaveCount(0);
+
+  await openOrcaBtn.click();
+  await expect(openOrcaBtn).not.toHaveClass(/guide-cta/);
+
+  // 6. 展开底部「更多选项」后，专业明细、Orca 开关、CC Switch、安装目录、恢复原配置、日志全部可用
+  await page.getByRole("button", { name: /更多选项/ }).click();
+  await expect(page.getByText("gpt-5.3-codex")).toBeVisible();
+  await expect(page.getByText("claude-sonnet-4-6")).toBeVisible();
   await expect(page.getByText("未开通")).toBeVisible();
+  await expect(page.getByText("C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin")).toBeVisible();
+  await expect(page.getByRole("button", { name: "打开 CC Switch" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "重新检查" })).toBeVisible();
 
-  // 4. 取消/恢复 Orca 安装勾选
-  const orcaCheckbox = page.getByLabel("同时安装 Orca");
+  const orcaCheckbox = page.getByLabel("含 Orca");
   await orcaCheckbox.uncheck();
   await expect(orcaCheckbox).not.toBeChecked();
   await orcaCheckbox.check();
   await expect(orcaCheckbox).toBeChecked();
 
-  // 5. 一键安装 -> 展示进度与用时，可打开 Orca
-  await page.getByRole("button", { name: "一键安装" }).click();
-  await expect(page.getByRole("button", { name: "打开 Orca" })).toBeVisible();
-  await expect(page.getByText("全部完成 · 用时 42.3s")).toBeVisible();
-
-  // 6. 二次点击展开详细信息与日志
-  await page.getByRole("button", { name: /查看详细信息与日志/ }).click();
-  await expect(page.locator(".log-box")).toBeVisible();
-  await expect(page.getByText("安装与连接检查全部完成")).toBeVisible();
-
-  // 7. 二次确认恢复原有配置
   await page.getByRole("button", { name: "恢复原配置" }).click();
   await page.getByRole("button", { name: "确认恢复原配置" }).click();
-  await expect(page.getByText("已恢复客户端原始配置备份（共还原 3 项）")).toBeVisible();
+  await page.getByRole("button", { name: /日志/ }).click();
+  await expect(page.getByText("已恢复客户端原始配置备份")).toBeVisible();
 
-  // 8. 模拟连接检查异常 -> 上报问题 -> 自动带出服务端认可的中文分类「客户端连接」
+  // 7. 故障态自动上报无需用户强点反馈，主卡片仅留重试安装，手动补充反馈保留在更多选项内
   await page.evaluate(() => {
     (window as unknown as { __SET_FAILURE__: () => void }).__SET_FAILURE__();
   });
   await page.waitForTimeout(2100);
-  await page.getByRole("button", { name: "上报问题" }).click();
+  await expect(page.getByRole("heading", { name: "安装未完成" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "重试安装" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "反馈问题" })).toHaveCount(0);
+  await page.getByRole("button", { name: "问题反馈" }).click();
   await expect(page.locator("select.feedback-select")).toHaveValue("codex");
-  await page.locator("textarea.feedback-textarea").fill("Windows 防火墙环境下连接超时测试");
-  await page.getByRole("button", { name: "提交反馈" }).click();
+  await page.locator("textarea.feedback-textarea").fill("连接检查超时");
+  await page.getByRole("button", { name: "提交", exact: true }).click();
   await expect(page.getByText("550e8400-e29b-41d4-a716-446655440000")).toBeVisible();
 
-  const feedbackCategories = await page.evaluate(() => {
-    const w = window as unknown as {
-      __MOCK_CALLS__?: Array<{ cmd: string; args: Record<string, unknown> }>;
-    };
-    const call = w.__MOCK_CALLS__?.find((c) => c.cmd === "setup_submit_feedback");
-    const req = call?.args?.request;
-    if (req && typeof req === "object" && "categories" in req && Array.isArray(req.categories)) {
-      return req.categories;
-    }
-    return null;
+  const audit = await page.evaluate(() => {
+    const calls = (
+      window as unknown as {
+        __MOCK_CALLS__: Array<{ cmd: string; args: Record<string, unknown> }>;
+      }
+    ).__MOCK_CALLS__;
+    const websitePaths = calls
+      .filter((c) => c.cmd === "setup_open_website")
+      .map((c) => c.args.path);
+    const fb = calls.find((c) => c.cmd === "setup_submit_feedback");
+    const request = fb?.args.request as { categories?: string[] } | undefined;
+    return { websitePaths, categories: request?.categories ?? [] };
   });
-  expect(feedbackCategories).toEqual(["客户端连接"]);
-  await page.getByRole("button", { name: "复制编号" }).click();
-  await expect(page.getByRole("button", { name: "已复制" })).toBeVisible();
+  expect(audit.websitePaths).toEqual(["home", "/console/center"]);
+  expect(audit.categories).toEqual(["客户端连接"]);
 });

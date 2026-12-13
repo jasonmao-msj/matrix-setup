@@ -1,3 +1,4 @@
+pub mod auth;
 pub mod bundle;
 pub mod credential;
 pub mod diagnostics;
@@ -6,6 +7,7 @@ pub mod feedback;
 pub mod installer;
 pub mod models;
 
+use auth::{EmailLoginRequest, LoginErrorPayload};
 use bundle::{ComponentId, OfflineBundle};
 use diagnostics::Diagnostics;
 use feedback::{FeedbackReceipt, FeedbackRequest};
@@ -21,6 +23,19 @@ use tauri_plugin_deep_link::DeepLinkExt;
 #[tauri::command]
 fn setup_snapshot(coord: State<'_, Arc<SetupCoordinator>>) -> SetupSnapshot {
     coord.snapshot()
+}
+
+#[tauri::command]
+async fn setup_login_email(
+    request: EmailLoginRequest,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, LoginErrorPayload> {
+    coord.login_with_email(request).await
+}
+
+#[tauri::command]
+fn setup_open_website(path: Option<String>) -> Result<(), String> {
+    auth::open_website(path.as_deref())
 }
 
 #[tauri::command]
@@ -77,8 +92,11 @@ fn setup_set_install_orca(
     coord.set_install_orca(enabled)
 }
 
-fn try_ingest_deeplink_urls<I, S>(urls: I, coord: &Arc<SetupCoordinator>)
-where
+fn try_ingest_deeplink_urls<I, S>(
+    urls: I,
+    coord: &Arc<SetupCoordinator>,
+    app_handle: Option<&tauri::AppHandle>,
+) where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
@@ -88,9 +106,10 @@ where
             if parsed.scheme() == "tokenmatrix" && parsed.host_str() == Some("connect") {
                 if let Some((_, key)) = parsed.query_pairs().find(|(k, _)| k == "key") {
                     if credential::save_api_key(&key).is_ok() {
+                        credential::delete_account_email();
                         coord
                             .log
-                            .record("已通过 tokenmatrix:// 唤起链接自动导入密钥", Some(&key));
+                            .record("已通过 tokenmatrix:// 唤起链接自动导入凭据", Some(&key));
                         imported = true;
                     }
                 }
@@ -98,6 +117,12 @@ where
         }
     }
     if imported {
+        if let Some(handle) = app_handle {
+            if let Some(window) = handle.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.set_focus();
+            }
+        }
         let coord_bg = Arc::clone(coord);
         tauri::async_runtime::spawn(async move {
             coord_bg.refresh_stored_key_plan().await;
@@ -241,10 +266,11 @@ pub fn run() {
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
                 let _ = window.set_focus();
             }
             if let Some(coord) = app.try_state::<Arc<SetupCoordinator>>() {
-                try_ingest_deeplink_urls(argv, &coord);
+                try_ingest_deeplink_urls(argv, &coord, Some(app));
             }
         }));
     }
@@ -271,13 +297,19 @@ pub fn run() {
                 }
 
                 if let Ok(Some(urls)) = app.deep_link().get_current() {
-                    try_ingest_deeplink_urls(urls.iter().map(|u| u.as_str()), &coordinator);
+                    try_ingest_deeplink_urls(
+                        urls.iter().map(|u| u.as_str()),
+                        &coordinator,
+                        Some(app.handle()),
+                    );
                 }
                 let coord_for_events = Arc::clone(&coordinator);
+                let handle_for_events = app.handle().clone();
                 app.deep_link().on_open_url(move |event| {
                     try_ingest_deeplink_urls(
                         event.urls().iter().map(|u| u.as_str()),
                         &coord_for_events,
+                        Some(&handle_for_events),
                     );
                 });
 
@@ -292,6 +324,8 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             setup_snapshot,
+            setup_login_email,
+            setup_open_website,
             setup_connect_key,
             setup_disconnect_key,
             setup_start_install,
@@ -339,10 +373,18 @@ mod acl_consistency_tests {
 
         let commands = extract_tauri_command_names(lib_rs);
         assert!(
+            commands.contains("setup_login_email"),
+            "未解析到 setup_login_email 命令"
+        );
+        assert!(
+            commands.contains("setup_open_website"),
+            "未解析到 setup_open_website 命令"
+        );
+        assert!(
             commands.contains("setup_set_install_orca"),
             "未解析到 setup_set_install_orca 命令"
         );
-        assert!(commands.len() >= 8, "命令数量异常: {commands:?}");
+        assert!(commands.len() >= 10, "命令数量异常: {commands:?}");
 
         let cap: Value = serde_json::from_str(cap_json).expect("解析 capabilities/default.json 失败");
         let perms: BTreeSet<String> = cap["permissions"]

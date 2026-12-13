@@ -23,11 +23,24 @@ pub const GATEWAY_OPENAI_V1: &str = "https://token-matrix.com/v1";
 pub const PROXY_PLACEHOLDER: &str = "PROXY_MANAGED";
 const PROVIDER_ID: &str = "token-matrix";
 const PROVIDER_NAME: &str = "Token Matrix";
+const PRE_INSTALL_PROVIDER_ID: &str = "pre-install-backup";
+const PRE_INSTALL_PROVIDER_NAME: &str = "安装前原配置";
+const CODEX_MODEL_CATALOG_FILE: &str = "token-matrix-model-catalog.json";
+const DEFAULT_CODEX_CONTEXT_WINDOW: u64 = 200_000;
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ClaudeTierModels {
+    pub opus: Option<String>,
+    pub sonnet: Option<String>,
+    pub haiku: Option<String>,
+}
 
 #[derive(Debug, Clone)]
 pub struct AgentSelection {
     pub codex_model: Option<String>,
+    pub codex_models: Vec<String>,
     pub claude_model: Option<String>,
+    pub claude_tiers: ClaudeTierModels,
     pub agy_model: Option<String>,
 }
 
@@ -35,7 +48,9 @@ impl Default for AgentSelection {
     fn default() -> Self {
         Self {
             codex_model: Some("gpt-5.2-codex".into()),
+            codex_models: vec!["gpt-5.2-codex".into()],
             claude_model: Some("claude-sonnet-4-5".into()),
+            claude_tiers: ClaudeTierModels::default(),
             agy_model: Some("gemini-2.5-pro".into()),
         }
     }
@@ -202,17 +217,35 @@ pub fn seed_silent_configuration_with_state(
     let backup_dir = home_dir.join(".cc-switch").join("matrix-setup-backups");
     fs::create_dir_all(&backup_dir).map_err(|e| format!("创建配置备份目录失败: {e}"))?;
 
+    // 改写 Live 配置前捕获用户原本使用的第三方配置，若 CC Switch 数据库中尚无旧配置卡片则一并入库以便随时切回
+    let prior_live = capture_prior_live_configs(home_dir, &gateway_root);
+
     if let Some(model) = &selection.claude_model {
-        write_claude_live(home_dir, &backup_dir, api_key, model, &gateway_root)?;
+        write_claude_live(
+            home_dir,
+            &backup_dir,
+            api_key,
+            model,
+            &selection.claude_tiers,
+            &gateway_root,
+        )?;
     }
     if let Some(model) = &selection.codex_model {
-        write_codex_live(home_dir, &backup_dir, api_key, model, &gateway_v1)?;
+        write_codex_live(
+            home_dir,
+            &backup_dir,
+            api_key,
+            model,
+            &selection.codex_models,
+            &gateway_v1,
+        )?;
     }
     if let Some(model) = &selection.agy_model {
         write_agy_live(home_dir, &backup_dir, api_key, model, &gateway_root)?;
     }
 
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
+    let settings_path = home_dir.join(".cc-switch").join("settings.json");
     let mut updated_db = false;
     if db_path.is_file() {
         sync_existing_ccswitch_db(
@@ -222,8 +255,12 @@ pub fn seed_silent_configuration_with_state(
             &gateway_root,
             &gateway_v1,
             cleaning_orphan_proxy,
+            &prior_live,
         )?;
         updated_db = true;
+    }
+    if updated_db || settings_path.is_file() {
+        sync_ccswitch_settings_json(&settings_path, &backup_dir, selection)?;
     }
 
     Ok(SeedSummary {
@@ -247,17 +284,31 @@ pub fn restore_original_configs_with_state(
     let _ = ensure_ccswitch_safe_for_sync(home_dir, ccswitch_running)?;
     let backup_dir = home_dir.join(".cc-switch").join("matrix-setup-backups");
 
+    let ccswitch_settings_path = home_dir.join(".cc-switch").join("settings.json");
     let pairs = [
         ("claude-settings.json", home_dir.join(".claude").join("settings.json")),
         ("codex-config.toml", home_dir.join(".codex").join("config.toml")),
         ("codex-auth.json", home_dir.join(".codex").join("auth.json")),
         (
+            "codex-model-catalog.json",
+            home_dir.join(".codex").join(CODEX_MODEL_CATALOG_FILE),
+        ),
+        (
             "agy-config.json",
             home_dir.join(".gemini").join("config").join("config.json"),
         ),
+        (
+            "agy-cli-settings.json",
+            home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json"),
+        ),
+        ("cc-switch-settings.json", ccswitch_settings_path.clone()),
     ];
 
     let mut restored_count = 0usize;
+    let mut restored_ccswitch_settings = false;
     for (label, live_path) in &pairs {
         let orig_path = backup_dir.join(format!("{label}.orig"));
         if orig_path.is_file() {
@@ -265,10 +316,22 @@ pub fn restore_original_configs_with_state(
                 .map_err(|e| format!("读取备份文件 {} 失败: {e}", orig_path.display()))?;
             atomic_write_bytes(live_path, &bytes)?;
             restored_count += 1;
+            if *label == "cc-switch-settings.json" {
+                restored_ccswitch_settings = true;
+            }
         }
     }
 
+    // 清理安装器生成且原本不存在的 Codex 自定义模型目录文件
+    let catalog_orig = backup_dir.join("codex-model-catalog.json.orig");
+    let managed_catalog = home_dir.join(".codex").join(CODEX_MODEL_CATALOG_FILE);
+    if !catalog_orig.is_file() && managed_catalog.is_file() {
+        let _ = fs::remove_file(&managed_catalog);
+    }
+
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
+    let mut restored_claude_id: Option<String> = None;
+    let mut restored_codex_id: Option<String> = None;
     if db_path.is_file() {
         let conn = Connection::open(&db_path)
             .map_err(|e| format!("连接 CC Switch 数据库失败: {e}"))?;
@@ -314,6 +377,20 @@ pub fn restore_original_configs_with_state(
                     if deleted > 0 {
                         restored_count += 1;
                     }
+                    restored_claude_id = conn
+                        .query_row(
+                            "SELECT id FROM providers WHERE app_type = 'claude' AND is_current = 1 LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    restored_codex_id = conn
+                        .query_row(
+                            "SELECT id FROM providers WHERE app_type = 'codex' AND is_current = 1 LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok();
                 }
                 Err(err) => {
                     let _ = conn.execute_batch(
@@ -323,6 +400,15 @@ pub fn restore_original_configs_with_state(
                 }
             }
         }
+    }
+
+    // 若原先无 settings.json 备份，则在 DB 恢复后将 settings.json 中指向 token-matrix 的指针同步切回
+    if !restored_ccswitch_settings && ccswitch_settings_path.is_file() {
+        let _ = revert_ccswitch_settings_pointers(
+            &ccswitch_settings_path,
+            restored_claude_id.as_deref(),
+            restored_codex_id.as_deref(),
+        );
     }
 
     Ok(restored_count)
@@ -374,11 +460,44 @@ fn atomic_write_bytes(path: &Path, content: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn apply_claude_env_entries(
+    map: &mut serde_json::Map<String, Value>,
+    api_key: &str,
+    model: &str,
+    tiers: &ClaudeTierModels,
+    gateway_root: &str,
+) {
+    // 清理已有其他中转/官方留下的冲突凭据与旧模型映射，避免覆盖 ANTHROPIC_AUTH_TOKEN 或路由到不存在的模型
+    for conflict_key in [
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+    ] {
+        map.remove(conflict_key);
+    }
+    map.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(api_key));
+    map.insert("ANTHROPIC_BASE_URL".into(), json!(gateway_root));
+    map.insert("ANTHROPIC_MODEL".into(), json!(model));
+    if let Some(opus) = tiers.opus.as_deref().filter(|s| !s.trim().is_empty()) {
+        map.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), json!(opus));
+    }
+    if let Some(sonnet) = tiers.sonnet.as_deref().filter(|s| !s.trim().is_empty()) {
+        map.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), json!(sonnet));
+    }
+    if let Some(haiku) = tiers.haiku.as_deref().filter(|s| !s.trim().is_empty()) {
+        map.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), json!(haiku));
+        map.insert("ANTHROPIC_SMALL_FAST_MODEL".into(), json!(haiku));
+    }
+}
+
 fn write_claude_live(
     home_dir: &Path,
     backup_dir: &Path,
     api_key: &str,
     model: &str,
+    tiers: &ClaudeTierModels,
     gateway_root: &str,
 ) -> Result<(), String> {
     let settings_path = home_dir.join(".claude").join("settings.json");
@@ -393,26 +512,99 @@ fn write_claude_live(
     if !doc.is_object() {
         doc = json!({});
     }
-    let env_obj = doc
-        .as_object_mut()
-        .unwrap()
-        .entry("env")
-        .or_insert_with(|| json!({}));
+    let root_map = doc.as_object_mut().unwrap();
+    // 移除可能覆盖 Token Matrix 凭据的外部 apiKeyHelper（原始配置已保存在 .orig 备份中）
+    root_map.remove("apiKeyHelper");
+    let env_obj = root_map.entry("env").or_insert_with(|| json!({}));
     if !env_obj.is_object() {
         *env_obj = json!({});
     }
     let map = env_obj.as_object_mut().unwrap();
-    // 若先前由本地代理注入了 ANTHROPIC_API_KEY="PROXY_MANAGED"，一并清理以避免覆盖 ANTHROPIC_AUTH_TOKEN。
-    if json_str_is_proxy(map.get("ANTHROPIC_API_KEY")) {
-        map.remove("ANTHROPIC_API_KEY");
-    }
-    map.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(api_key));
-    map.insert("ANTHROPIC_BASE_URL".into(), json!(gateway_root));
-    map.insert("ANTHROPIC_MODEL".into(), json!(model));
+    apply_claude_env_entries(map, api_key, model, tiers, gateway_root);
 
     let serialized = serde_json::to_vec_pretty(&doc)
         .map_err(|e| format!("序列化 Claude 配置失败: {e}"))?;
     atomic_write_bytes(&settings_path, &serialized)
+}
+
+/// 生成 Codex CLI `model_catalog_json` 文件内容，使固定稳定版 Codex CLI 与 Orca
+/// 能立即在模型选择器中展示并调用网关最新上线的全部模型（如 `gpt-6.3-astra`）。
+pub fn build_codex_model_catalog_json(primary_model: &str, candidate_models: &[String]) -> Value {
+    let mut ordered: Vec<String> = Vec::new();
+    let mut push_unique = |slug: &str| {
+        let trimmed = slug.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if !ordered
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(trimmed))
+        {
+            ordered.push(trimmed.to_owned());
+        }
+    };
+
+    push_unique(primary_model);
+    for candidate in candidate_models {
+        push_unique(candidate);
+    }
+
+    let models: Vec<Value> = ordered
+        .into_iter()
+        .enumerate()
+        .map(|(idx, slug)| {
+            json!({
+                "additional_speed_tiers": [],
+                "availability_nux": null,
+                "base_instructions": "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.",
+                "context_window": DEFAULT_CODEX_CONTEXT_WINDOW,
+                "default_reasoning_level": "high",
+                "default_reasoning_summary": "none",
+                "description": slug,
+                "display_name": slug,
+                "effective_context_window_percent": 95,
+                "experimental_supported_tools": [],
+                "input_modalities": ["text", "image"],
+                "max_context_window": DEFAULT_CODEX_CONTEXT_WINDOW,
+                "priority": 1000 + idx,
+                "service_tiers": [],
+                "shell_type": "shell_command",
+                "slug": slug,
+                "support_verbosity": false,
+                "supported_in_api": true,
+                "supported_reasoning_levels": [
+                    {
+                        "description": "Fast responses with lighter reasoning",
+                        "effort": "low"
+                    },
+                    {
+                        "description": "Balances speed and reasoning depth for everyday tasks",
+                        "effort": "medium"
+                    },
+                    {
+                        "description": "Greater reasoning depth for complex problems",
+                        "effort": "high"
+                    },
+                    {
+                        "description": "Extra high reasoning depth for complex problems",
+                        "effort": "xhigh"
+                    }
+                ],
+                "supports_image_detail_original": false,
+                "supports_parallel_tool_calls": true,
+                "supports_reasoning_summaries": true,
+                "supports_search_tool": false,
+                "truncation_policy": {
+                    "limit": 10000,
+                    "mode": "bytes"
+                },
+                "upgrade": null,
+                "visibility": "list"
+            })
+        })
+        .collect();
+
+    json!({ "models": models })
 }
 
 fn build_codex_config_toml(
@@ -428,8 +620,14 @@ fn build_codex_config_toml(
             .unwrap_or_else(|_| DocumentMut::new())
     };
 
+    // 显式强制从 ~/.codex/auth.json 读取凭证，并清理旧配置中的 profile 与顶层 base_url 覆盖项
+    for conflict_key in ["profile", "base_url", "openai_base_url", "chatgpt_base_url"] {
+        doc.remove(conflict_key);
+    }
     doc["model_provider"] = value("token_matrix");
     doc["model"] = value(model);
+    doc["model_catalog_json"] = value(CODEX_MODEL_CATALOG_FILE);
+    doc["cli_auth_credentials_store"] = value("file");
 
     if !doc.contains_table("model_providers") {
         doc["model_providers"] = Item::Table(Table::new());
@@ -450,13 +648,21 @@ fn write_codex_live(
     backup_dir: &Path,
     api_key: &str,
     model: &str,
+    candidate_models: &[String],
     gateway_v1: &str,
 ) -> Result<(), String> {
     let codex_dir = home_dir.join(".codex");
     let config_path = codex_dir.join("config.toml");
     let auth_path = codex_dir.join("auth.json");
+    let catalog_path = codex_dir.join(CODEX_MODEL_CATALOG_FILE);
     backup_once(&config_path, backup_dir, "codex-config.toml")?;
     backup_once(&auth_path, backup_dir, "codex-auth.json")?;
+    backup_once(&catalog_path, backup_dir, "codex-model-catalog.json")?;
+
+    let catalog_doc = build_codex_model_catalog_json(model, candidate_models);
+    let catalog_bytes = serde_json::to_vec_pretty(&catalog_doc)
+        .map_err(|e| format!("序列化 Codex 模型目录失败: {e}"))?;
+    atomic_write_bytes(&catalog_path, &catalog_bytes)?;
 
     let existing_toml = fs::read_to_string(&config_path).unwrap_or_default();
     let updated_toml = build_codex_config_toml(&existing_toml, model, gateway_v1)?;
@@ -471,10 +677,92 @@ fn write_codex_live(
     if !auth_doc.is_object() {
         auth_doc = json!({});
     }
-    auth_doc["OPENAI_API_KEY"] = json!(api_key);
+    // 清除旧 ChatGPT OAuth 登录态残留，避免 Codex 将 ChatGPT access_token 发往 Token Matrix 触发 401 INVALID_API_KEY
+    if let Some(map) = auth_doc.as_object_mut() {
+        for stale_key in [
+            "tokens",
+            "last_refresh",
+            "chatgpt_account_id",
+            "access_token",
+            "refresh_token",
+            "id_token",
+        ] {
+            map.remove(stale_key);
+        }
+        map.insert("auth_mode".into(), json!("apikey"));
+        map.insert("OPENAI_API_KEY".into(), json!(api_key));
+    }
     let auth_bytes = serde_json::to_vec_pretty(&auth_doc)
         .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
     atomic_write_bytes(&auth_path, &auth_bytes)
+}
+
+/// 同步更新 `~/.cc-switch/settings.json` 中的当前激活供应商指针（`currentProviderClaude` / `currentProviderCodex`）。
+/// CC Switch 启动及切换面板时同时依赖 `providers.is_current` 与 `settings.json` 指针，缺失后者会导致新增卡片但未选中生效。
+fn sync_ccswitch_settings_json(
+    settings_path: &Path,
+    backup_dir: &Path,
+    selection: &AgentSelection,
+) -> Result<(), String> {
+    if settings_path.is_file() {
+        backup_once(settings_path, backup_dir, "cc-switch-settings.json")?;
+    }
+    let mut doc: Value = if settings_path.is_file() {
+        let raw = fs::read_to_string(settings_path).unwrap_or_default();
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    let map = doc.as_object_mut().unwrap();
+    if selection.claude_model.is_some() {
+        map.insert("currentProviderClaude".into(), json!(PROVIDER_ID));
+    }
+    if selection.codex_model.is_some() {
+        map.insert("currentProviderCodex".into(), json!(PROVIDER_ID));
+    }
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("序列化 CC Switch settings.json 失败: {e}"))?;
+    atomic_write_bytes(settings_path, &bytes)
+}
+
+fn revert_ccswitch_settings_pointers(
+    settings_path: &Path,
+    fallback_claude: Option<&str>,
+    fallback_codex: Option<&str>,
+) -> Result<(), String> {
+    let raw = fs::read_to_string(settings_path).unwrap_or_default();
+    let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
+        return Ok(());
+    };
+    let Some(map) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for (field, fallback) in [
+        ("currentProviderClaude", fallback_claude),
+        ("currentProviderCodex", fallback_codex),
+    ] {
+        if map.get(field).and_then(Value::as_str) == Some(PROVIDER_ID) {
+            match fallback {
+                Some(prev) => {
+                    map.insert(field.into(), json!(prev));
+                }
+                None => {
+                    map.remove(field);
+                }
+            }
+            changed = true;
+        }
+    }
+    if changed {
+        let bytes = serde_json::to_vec_pretty(&doc)
+            .map_err(|e| format!("序列化 CC Switch settings.json 失败: {e}"))?;
+        atomic_write_bytes(settings_path, &bytes)?;
+    }
+    Ok(())
 }
 
 fn write_agy_live(
@@ -504,7 +792,113 @@ fn write_agy_live(
     });
     let bytes = serde_json::to_vec_pretty(&doc)
         .map_err(|e| format!("序列化 Antigravity 配置失败: {e}"))?;
-    atomic_write_bytes(&agy_path, &bytes)
+    atomic_write_bytes(&agy_path, &bytes)?;
+
+    // 若用户先前在 `~/.gemini/antigravity-cli/settings.json` 中显式配置了 `modelProvider`（如 gemini-api-key），
+    // 会覆盖 `~/.gemini/config/config.json` 的 gateway 鉴权；先做 `.orig` 备份再移除冲突键。
+    let agy_cli_settings = home_dir
+        .join(".gemini")
+        .join("antigravity-cli")
+        .join("settings.json");
+    if agy_cli_settings.is_file() {
+        if let Ok(raw) = fs::read_to_string(&agy_cli_settings) {
+            if let Ok(mut sdoc) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+            {
+                if sdoc
+                    .as_object()
+                    .is_some_and(|m| m.contains_key("modelProvider"))
+                {
+                    backup_once(&agy_cli_settings, backup_dir, "agy-cli-settings.json")?;
+                    if let Some(m) = sdoc.as_object_mut() {
+                        m.remove("modelProvider");
+                    }
+                    if let Ok(sbytes) = serde_json::to_vec_pretty(&sdoc) {
+                        atomic_write_bytes(&agy_cli_settings, &sbytes)?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct PriorLiveConfigs {
+    claude_settings_json: Option<String>,
+    codex_settings_json: Option<String>,
+}
+
+/// 捕获安装前已存在的非 Token Matrix、非代理占位符的第三方 Live 配置，供写入 CC Switch DB 保留切回能力。
+fn capture_prior_live_configs(home_dir: &Path, gateway_root: &str) -> PriorLiveConfigs {
+    let mut out = PriorLiveConfigs::default();
+    let gw_lower = gateway_root.to_ascii_lowercase();
+
+    let claude_path = home_dir.join(".claude").join("settings.json");
+    if let Ok(raw) = fs::read_to_string(&claude_path) {
+        if !contains_proxy_placeholder(&raw) && !raw.to_ascii_lowercase().contains(&gw_lower) {
+            if let Ok(doc) = serde_json::from_str::<Value>(&raw) {
+                let has_creds = doc.get("env").and_then(|e| {
+                    e.get("ANTHROPIC_AUTH_TOKEN")
+                        .or_else(|| e.get("ANTHROPIC_API_KEY"))
+                        .or_else(|| e.get("ANTHROPIC_BASE_URL"))
+                })
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+                if has_creds {
+                    out.claude_settings_json = Some(doc.to_string());
+                }
+            }
+        }
+    }
+
+    let codex_cfg_path = home_dir.join(".codex").join("config.toml");
+    let codex_auth_path = home_dir.join(".codex").join("auth.json");
+    let cfg_raw = fs::read_to_string(&codex_cfg_path).unwrap_or_default();
+    let auth_raw = fs::read_to_string(&codex_auth_path).unwrap_or_default();
+    if (!cfg_raw.trim().is_empty() || !auth_raw.trim().is_empty())
+        && !contains_proxy_placeholder(&cfg_raw)
+        && !contains_proxy_placeholder(&auth_raw)
+        && !cfg_raw.to_ascii_lowercase().contains(&gw_lower)
+        && !cfg_raw.contains("model_provider = \"token_matrix\"")
+    {
+        let auth_val = serde_json::from_str::<Value>(&auth_raw).unwrap_or_else(|_| json!({}));
+        let cfg_obj = json!({
+            "auth": auth_val,
+            "config": cfg_raw,
+        });
+        out.codex_settings_json = Some(cfg_obj.to_string());
+    }
+
+    out
+}
+
+fn preserve_prior_provider_if_untracked(
+    conn: &Connection,
+    app_type: &str,
+    settings_json: &str,
+    now_ms: i64,
+) {
+    let existing_other: i64 = conn
+        .query_row(
+            "SELECT COUNT(1) FROM providers WHERE app_type = ?1 AND id != ?2",
+            params![app_type, PROVIDER_ID],
+            |r| r.get(0),
+        )
+        .unwrap_or(0);
+    if existing_other > 0 {
+        return;
+    }
+    let _ = conn.execute(
+        "INSERT OR IGNORE INTO providers (id, app_type, name, settings_config, website_url, created_at, meta, is_current, in_failover_queue)
+         VALUES (?1, ?2, ?3, ?4, '', ?5, '{}', 0, 0)",
+        params![
+            PRE_INSTALL_PROVIDER_ID,
+            app_type,
+            PRE_INSTALL_PROVIDER_NAME,
+            settings_json,
+            now_ms.saturating_sub(1000)
+        ],
+    );
 }
 
 /// 当 `~/.cc-switch/cc-switch.db` 已存在时，直接以 SQLite 事务同步供应商激活态。
@@ -515,6 +909,7 @@ fn sync_existing_ccswitch_db(
     gateway_root: &str,
     gateway_v1: &str,
     reset_orphan_proxy: bool,
+    prior_live: &PriorLiveConfigs,
 ) -> Result<(), String> {
     let conn = Connection::open(db_path)
         .map_err(|e| format!("连接 CC Switch 数据库失败（若 CC Switch 正在运行请先关闭）: {e}"))?;
@@ -546,19 +941,30 @@ fn sync_existing_ccswitch_db(
         }
 
         if let Some(model) = &selection.claude_model {
-            let cfg = json!({
-                "env": {
-                    "ANTHROPIC_AUTH_TOKEN": api_key,
-                    "ANTHROPIC_BASE_URL": gateway_root,
-                    "ANTHROPIC_MODEL": model,
-                }
-            });
+            if let Some(prior_claude) = &prior_live.claude_settings_json {
+                preserve_prior_provider_if_untracked(&conn, "claude", prior_claude, now_ms);
+            }
+            let mut env_map = serde_json::Map::new();
+            apply_claude_env_entries(
+                &mut env_map,
+                api_key,
+                model,
+                &selection.claude_tiers,
+                gateway_root,
+            );
+            let cfg = json!({ "env": Value::Object(env_map) });
             upsert_provider_row(&conn, "claude", &cfg.to_string(), gateway_root, gateway_root, now_ms)?;
         }
         if let Some(model) = &selection.codex_model {
+            if let Some(prior_codex) = &prior_live.codex_settings_json {
+                preserve_prior_provider_if_untracked(&conn, "codex", prior_codex, now_ms);
+            }
             let toml_str = build_codex_config_toml("", model, gateway_v1).unwrap_or_default();
             let cfg = json!({
-                "auth": { "OPENAI_API_KEY": api_key },
+                "auth": {
+                    "auth_mode": "apikey",
+                    "OPENAI_API_KEY": api_key,
+                },
                 "config": toml_str,
             });
             upsert_provider_row(&conn, "codex", &cfg.to_string(), gateway_v1, gateway_root, now_ms)?;
@@ -643,6 +1049,21 @@ fn upsert_provider_row(
             "INSERT INTO provider_endpoints (provider_id, app_type, url, added_at) VALUES (?1, ?2, ?3, ?4)",
             params![PROVIDER_ID, app_type, endpoint, now_ms],
         )?;
+    }
+
+    let has_health: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_health')",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap_or(false);
+    if has_health {
+        let _ = conn.execute(
+            "UPDATE provider_health SET is_healthy = 1, consecutive_failures = 0, last_error = NULL
+             WHERE provider_id = ?1 AND app_type = ?2",
+            params![PROVIDER_ID, app_type],
+        );
     }
     Ok(())
 }
@@ -782,7 +1203,9 @@ mod tests {
             "sk-tm-direct-key",
             &AgentSelection {
                 codex_model: None,
+                codex_models: Vec::new(),
                 claude_model: Some("claude-sonnet-4-6".into()),
+                claude_tiers: ClaudeTierModels::default(),
                 agy_model: None,
             },
             false,
@@ -863,5 +1286,257 @@ mod tests {
             )
             .unwrap();
         assert_eq!(prev_current, 1);
+    }
+
+    #[test]
+    fn codex_live_scrubs_chatgpt_oauth_tokens_forces_file_store_and_activates_ccswitch_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // 模拟老用户：Codex 留有 ChatGPT OAuth token 与 keyring / profile，CC Switch settings.json 指向旧供应商
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/auth.json"),
+            r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJ-old-chatgpt-jwt","refresh_token":"rt-old"},"last_refresh":"2026-10-01T00:00:00Z","OPENAI_API_KEY":null}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            "profile = \"work\"\ncli_auth_credentials_store = \"keyring\"\nmodel_provider = \"openai\"\n\n[features]\ncode_mode = true\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(home.join(".cc-switch")).unwrap();
+        let db_path = home.join(".cc-switch/cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+        fs::write(
+            home.join(".cc-switch/settings.json"),
+            r#"{"language":"zh","currentProviderClaude":"legacy-provider","currentProviderCodex":"old-codex-id"}"#,
+        )
+        .unwrap();
+
+        seed_silent_configuration(home, "sk-tm-fresh-key", &AgentSelection::default()).unwrap();
+
+        // 1. Codex auth.json 必须彻底清理 ChatGPT OAuth 残留并置为 apikey 模式
+        let auth: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(auth["auth_mode"], "apikey");
+        assert_eq!(auth["OPENAI_API_KEY"], "sk-tm-fresh-key");
+        assert!(auth.get("tokens").is_none());
+        assert!(auth.get("last_refresh").is_none());
+
+        // 2. Codex config.toml 必须强制 file 凭据库、去掉冲突 profile，同时保留用户的其他段
+        let cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(cfg.contains("cli_auth_credentials_store = \"file\""));
+        assert!(cfg.contains("model_provider = \"token_matrix\""));
+        assert!(!cfg.contains("profile = \"work\""));
+        assert!(cfg.contains("code_mode = true"));
+
+        // 3. CC Switch settings.json 必须同步激活 token-matrix，并保留原有偏好字段
+        let cc_settings: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".cc-switch/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cc_settings["language"], "zh");
+        assert_eq!(cc_settings["currentProviderClaude"], "token-matrix");
+        assert_eq!(cc_settings["currentProviderCodex"], "token-matrix");
+
+        // 4. 原始备份完整保留，一键恢复后切回旧指针与旧 auth.json
+        restore_original_configs_with_state(home, false).unwrap();
+        let restored_cc: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".cc-switch/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored_cc["currentProviderClaude"], "legacy-provider");
+        assert_eq!(restored_cc["currentProviderCodex"], "old-codex-id");
+        let restored_auth: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".codex/auth.json")).unwrap())
+                .unwrap();
+        assert_eq!(restored_auth["auth_mode"], "chatgpt");
+    }
+
+    #[test]
+    fn cleans_third_party_claude_agy_conflicts_and_preserves_untracked_prior_provider_in_ccswitch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // 1. 已有第三方 Claude 中转配置（含 ANTHROPIC_API_KEY、apiKeyHelper 与专有默认模型）
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::write(
+            home.join(".claude/settings.json"),
+            r#"{"theme":"dark","apiKeyHelper":"echo sk-old","env":{"ANTHROPIC_API_KEY":"sk-third-party","ANTHROPIC_BASE_URL":"https://other.relay","ANTHROPIC_DEFAULT_SONNET_MODEL":"other-sonnet"}}"#,
+        )
+        .unwrap();
+
+        // 2. 已有第三方 Codex 配置（含顶层 openai_base_url）
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            "openai_base_url = \"https://other.openai\"\nmodel_provider = \"other\"\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex/auth.json"),
+            r#"{"OPENAI_API_KEY":"sk-other-codex"}"#,
+        )
+        .unwrap();
+
+        // 3. 已有第三方 Antigravity settings.json 含冲突 modelProvider
+        fs::create_dir_all(home.join(".gemini/antigravity-cli")).unwrap();
+        fs::write(
+            home.join(".gemini/antigravity-cli/settings.json"),
+            r#"{"theme":"light","modelProvider":"gemini-api-key"}"#,
+        )
+        .unwrap();
+
+        // 4. CC Switch DB 已存在但尚无 codex 供应商记录
+        fs::create_dir_all(home.join(".cc-switch")).unwrap();
+        let db_path = home.join(".cc-switch/cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+
+        seed_silent_configuration(home, "sk-tm-clean-key", &AgentSelection::default()).unwrap();
+
+        let claude_live: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude_live["theme"], "dark");
+        assert!(claude_live.get("apiKeyHelper").is_none());
+        assert!(claude_live["env"].get("ANTHROPIC_API_KEY").is_none());
+        assert!(claude_live["env"].get("ANTHROPIC_DEFAULT_SONNET_MODEL").is_none());
+        assert_eq!(claude_live["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-tm-clean-key");
+
+        let codex_cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(!codex_cfg.contains("openai_base_url"));
+        assert!(codex_cfg.contains("model_provider = \"token_matrix\""));
+
+        let agy_cli_settings: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(agy_cli_settings["theme"], "light");
+        assert!(agy_cli_settings.get("modelProvider").is_none());
+
+        // CC Switch DB 中 codex 既激活了 token-matrix，也自动保留了安装前原配置供随时切回
+        let conn = Connection::open(&db_path).unwrap();
+        let codex_tm_current: i32 = conn
+            .query_row(
+                "SELECT is_current FROM providers WHERE id = 'token-matrix' AND app_type = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let codex_backup_current: i32 = conn
+            .query_row(
+                "SELECT is_current FROM providers WHERE id = 'pre-install-backup' AND app_type = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(codex_tm_current, 1);
+        assert_eq!(codex_backup_current, 0);
+
+        // 一键还原后，Agy settings.json 里的原 modelProvider 也能恢复，且生成的 Codex catalog 文件被清理
+        restore_original_configs_with_state(home, false).unwrap();
+        let restored_agy_settings: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(restored_agy_settings["modelProvider"], "gemini-api-key");
+        assert!(!home.join(".codex").join(CODEX_MODEL_CATALOG_FILE).exists());
+    }
+
+    #[test]
+    fn writes_codex_model_catalog_and_claude_tier_env_for_latest_models_in_orca_and_ccswitch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".cc-switch")).unwrap();
+        let db_path = home.join(".cc-switch/cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+
+        let selection = AgentSelection {
+            codex_model: Some("gpt-6.3-astra".into()),
+            codex_models: vec![
+                "gpt-6.3-astra".into(),
+                "gpt-6.3-sol".into(),
+                "gpt-6.2-astra".into(),
+            ],
+            claude_model: Some("claude-sonnet-5-5".into()),
+            claude_tiers: ClaudeTierModels {
+                opus: Some("claude-opus-5-5".into()),
+                sonnet: Some("claude-sonnet-5-5".into()),
+                haiku: Some("claude-haiku-5-5".into()),
+            },
+            agy_model: Some("gemini-4-carbon".into()),
+        };
+
+        seed_silent_configuration(home, "sk-tm-latest-models", &selection).unwrap();
+
+        // 1. Codex config.toml 指向生成的 token-matrix-model-catalog.json，且目录包含全部最新模型
+        let codex_cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(codex_cfg.contains("model = \"gpt-6.3-astra\""));
+        assert!(codex_cfg.contains("model_catalog_json = \"token-matrix-model-catalog.json\""));
+
+        let catalog: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".codex").join(CODEX_MODEL_CATALOG_FILE)).unwrap(),
+        )
+        .unwrap();
+        let slugs: Vec<&str> = catalog["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|m| m["slug"].as_str())
+            .collect();
+        assert_eq!(slugs, vec!["gpt-6.3-astra", "gpt-6.3-sol", "gpt-6.2-astra"]);
+
+        // 2. Claude settings.json 与 CC Switch 卡片同步写入最新各档模型映射
+        let claude_live: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude_live["env"]["ANTHROPIC_MODEL"], "claude-sonnet-5-5");
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+            "claude-opus-5-5"
+        );
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_DEFAULT_SONNET_MODEL"],
+            "claude-sonnet-5-5"
+        );
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_DEFAULT_HAIKU_MODEL"],
+            "claude-haiku-5-5"
+        );
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_SMALL_FAST_MODEL"],
+            "claude-haiku-5-5"
+        );
+
+        // 3. CC Switch DB 中 Codex Token Matrix 卡片同样自带 model_catalog_json，切换官方后再切回依然生效
+        let conn = Connection::open(&db_path).unwrap();
+        let codex_db_cfg: String = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id = 'token-matrix' AND app_type = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let codex_db_val: Value = serde_json::from_str(&codex_db_cfg).unwrap();
+        assert!(codex_db_val["config"]
+            .as_str()
+            .unwrap()
+            .contains("model_catalog_json = \"token-matrix-model-catalog.json\""));
+
+        let claude_db_cfg: String = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id = 'token-matrix' AND app_type = 'claude'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let claude_db_val: Value = serde_json::from_str(&claude_db_cfg).unwrap();
+        assert_eq!(
+            claude_db_val["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+            "claude-opus-5-5"
+        );
     }
 }

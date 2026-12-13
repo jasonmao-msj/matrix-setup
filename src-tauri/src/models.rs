@@ -8,7 +8,9 @@
 use crate::bundle::ComponentId;
 use crate::credential::{key_fingerprint, validate_api_key};
 use crate::diagnostics::Diagnostics;
-use crate::installer::ccswitch::{AgentSelection, GATEWAY_OPENAI_V1, GATEWAY_ROOT};
+use crate::installer::ccswitch::{
+    AgentSelection, ClaudeTierModels, GATEWAY_OPENAI_V1, GATEWAY_ROOT,
+};
 use reqwest::Client;
 use serde::Serialize;
 use serde_json::Value;
@@ -78,9 +80,19 @@ pub struct ModelPlan {
 
 impl ModelPlan {
     pub fn to_agent_selection(&self) -> AgentSelection {
+        let claude_tiers = if self.claude.authorized {
+            select_claude_tier_models(
+                &self.claude.candidate_models,
+                self.claude.preferred_model.as_deref(),
+            )
+        } else {
+            ClaudeTierModels::default()
+        };
         AgentSelection {
             codex_model: self.codex.preferred_model.clone(),
+            codex_models: self.codex.candidate_models.clone(),
             claude_model: self.claude.preferred_model.clone(),
+            claude_tiers,
             agy_model: self.agy.preferred_model.clone(),
         }
     }
@@ -172,30 +184,46 @@ pub async fn verify_key_and_plan_with_base(
         .map_err(|e| format!("初始化网关校验客户端失败: {e}"))?;
 
     let started = Instant::now();
-    let mut response = client
-        .get(&url)
-        .bearer_auth(&*validated)
-        .send()
-        .await
-        .map_err(|e| {
-            let reason = if e.is_timeout() {
-                "连接或响应超时"
-            } else if e.is_redirect() {
-                "网关返回了不受信任的重定向"
-            } else if e.is_connect() {
-                "无法建立网络连接"
+    let mut response = match client.get(&url).bearer_auth(&*validated).send().await {
+        Ok(resp) => resp,
+        Err(first_err) => {
+            // 国内网络若存在失效系统代理导致连接网关失败，自动回退直连重试一次
+            let direct_try = if !is_loopback_target {
+                Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .timeout(REQUEST_TIMEOUT)
+                    .build()
+                    .ok()
             } else {
-                "网络传输异常"
+                None
             };
-            log.record(
-                format!(
-                    "[模型网关] GET /v1/models 请求失败 ({reason}，耗时 {}ms)",
-                    started.elapsed().as_millis()
-                ),
-                Some(&validated),
-            );
-            format!("暂时无法连接 Token Matrix 模型网关（{reason}），请检查网络后重试")
-        })?;
+            let retried = match direct_try {
+                Some(dc) => dc.get(&url).bearer_auth(&*validated).send().await.or(Err(first_err)),
+                None => Err(first_err),
+            };
+            retried.map_err(|e| {
+                let reason = if e.is_timeout() {
+                    "连接或响应超时"
+                } else if e.is_redirect() {
+                    "网关返回了不受信任的重定向"
+                } else if e.is_connect() {
+                    "无法建立网络连接"
+                } else {
+                    "网络传输异常"
+                };
+                log.record(
+                    format!(
+                        "[模型网关] GET /v1/models 请求失败 ({reason}，耗时 {}ms)",
+                        started.elapsed().as_millis()
+                    ),
+                    Some(&validated),
+                );
+                format!("暂时无法连接 Token Matrix 模型网关（{reason}），请检查网络后重试")
+            })?
+        }
+    };
 
     let status = response.status();
     let code = status.as_u16();
@@ -284,13 +312,13 @@ pub async fn verify_key_and_plan_with_base(
 
 pub fn classify_gateway_error(status: u16, body: &str) -> String {
     if status == 402 || (status == 400 && is_quota_exhausted_body(body)) {
-        return "当前 API Key 的可用额度不足，请充值或更换密钥后再试".into();
+        return "当前账号模型钱包额度不足，请先前往官网充值后再试".into();
     }
     match status {
-        401 => "API Key 无效或已失效，请核对后重新输入".into(),
-        403 => "Token Matrix 拒绝了读取模型列表的请求，请检查该密钥的访问权限".into(),
-        429 => "网关请求过于频繁（HTTP 429），请稍后重试".into(),
-        _ => format!("Token Matrix 模型网关暂时不可用（HTTP {status}），请稍后重试"),
+        401 => "当前账号登录状态无效或已失效，请重新登录".into(),
+        403 => "当前账号暂无模型访问权限，请前往官网检查".into(),
+        429 => "请求过于频繁，请稍后重试".into(),
+        _ => format!("服务暂时不可用（HTTP {status}），请稍后重试"),
     }
 }
 
@@ -323,7 +351,7 @@ pub fn plan_models_from_catalog(doc: &Value) -> Result<ModelPlan, String> {
         .ok_or_else(|| "模型网关响应缺少有效的 data 数组".to_string())?;
 
     if rows.is_empty() {
-        return Err("当前 API Key 的模型列表为空，请检查账号是否已开通模型".into());
+        return Err("当前账号暂未开通可用模型，请先前往官网确认".into());
     }
 
     let mut catalog = Vec::with_capacity(rows.len());
@@ -358,11 +386,9 @@ pub fn plan_models_from_catalog(doc: &Value) -> Result<ModelPlan, String> {
     );
 
     if !codex.authorized && !claude.authorized && !agy.authorized {
-        return Err(
-            "当前 API Key 未包含 Codex CLI、Claude Code 或 Antigravity CLI 可用的授权模型，请检查密钥权限"
-                .into(),
-        );
+        return Err("当前账号暂未开通可用的编程模型，请先前往官网确认".into());
     }
+
 
     let doctor_model = select_doctor_model(&usable);
 
@@ -646,13 +672,27 @@ fn candidate_rank_key(
 
     let (is_full_tier, role_affinity) = match agent {
         ComponentId::Codex => {
-            let full = !is_common_light && !has_token("flash");
-            let affinity = if has_token("codex") { 2 } else { 1 };
+            let is_codex_light =
+                is_common_light || has_token("flash") || has_token("terra") || has_token("luna");
+            let full = !is_codex_light;
+            let affinity = if has_token("codex") || has_token("astra") {
+                3
+            } else if has_token("sol") {
+                2
+            } else if !is_codex_light {
+                1
+            } else if has_token("terra") {
+                1
+            } else {
+                0
+            };
             (full, affinity)
         }
         ComponentId::Claude => {
             let full = !is_common_light && !has_token("haiku");
-            let affinity = if has_token("sonnet") {
+            let affinity = if has_token("fable") {
+                4
+            } else if has_token("sonnet") {
                 3
             } else if has_token("opus") {
                 2
@@ -664,12 +704,13 @@ fn candidate_rank_key(
             (full, affinity)
         }
         ComponentId::Agy => {
-            let full = !is_common_light && !has_token("flash");
-            let affinity = if has_token("pro") {
+            let is_agy_light = is_common_light || has_token("flash") || has_token("hydrogen");
+            let full = !is_agy_light;
+            let affinity = if has_token("pro") || has_token("carbon") {
                 3
-            } else if !has_token("flash") && !has_token("lite") {
+            } else if !is_agy_light {
                 2
-            } else if has_token("flash") && !has_token("lite") {
+            } else if (has_token("flash") || has_token("hydrogen")) && !has_token("lite") {
                 1
             } else {
                 0
@@ -788,6 +829,29 @@ fn parse_strict_digits(part: &str) -> Option<u32> {
     part.parse::<u32>().ok()
 }
 
+fn select_claude_tier_models(
+    ranked_candidates: &[String],
+    fallback: Option<&str>,
+) -> ClaudeTierModels {
+    let pick = |keywords: &[&str]| -> Option<String> {
+        ranked_candidates
+            .iter()
+            .find(|m| {
+                let lower = model_basename(m);
+                lower
+                    .split(['-', '.', '_'])
+                    .any(|tok| keywords.iter().any(|kw| tok == *kw))
+            })
+            .cloned()
+            .or_else(|| fallback.map(str::to_owned))
+    };
+    ClaudeTierModels {
+        opus: pick(&["opus", "fable"]),
+        sonnet: pick(&["sonnet"]),
+        haiku: pick(&["haiku"]),
+    }
+}
+
 fn sanitize_model_for_log<'a>(name: &'a str, key: &str) -> &'a str {
     if !is_valid_model_name(name)
         || name.contains("//")
@@ -891,6 +955,53 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ranks_new_generation_flagship_models_and_maps_claude_tiers() {
+        let catalog = json!({
+            "data": [
+                { "id": "gpt-6.3-luna", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-6.3-terra", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-6.3-sol", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-6.3-astra", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-6.2-astra", "family": "gpt", "tools": ["Codex"] },
+                { "id": "claude-haiku-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-opus-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-sonnet-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-fable-5-1", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "gemini-4-hydrogen", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "gemini-4-neon", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "gemini-4-carbon", "family": "gemini", "tools": ["Antigravity CLI"] }
+            ]
+        });
+
+        let plan = plan_models_from_catalog(&catalog).unwrap();
+        assert_eq!(plan.codex.preferred_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(
+            plan.codex.candidate_models,
+            vec![
+                "gpt-6.3-astra",
+                "gpt-6.3-sol",
+                "gpt-6.2-astra",
+                "gpt-6.3-terra",
+                "gpt-6.3-luna"
+            ]
+        );
+        assert_eq!(plan.agy.preferred_model.as_deref(), Some("gemini-4-carbon"));
+
+        let selection = plan.to_agent_selection();
+        assert_eq!(selection.codex_model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(selection.codex_models.len(), 5);
+        assert_eq!(selection.claude_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(
+            selection.claude_tiers,
+            ClaudeTierModels {
+                opus: Some("claude-opus-5-5".into()),
+                sonnet: Some("claude-sonnet-5-5".into()),
+                haiku: Some("claude-haiku-5-5".into()),
+            }
+        );
+    }
+
 
     #[test]
     fn distinguishes_quota_exhaustion_and_empty_catalog() {
@@ -899,12 +1010,12 @@ mod tests {
         assert!(classify_gateway_error(401, "").contains("无效"));
         assert!(plan_models_from_catalog(&json!({ "data": [] }))
             .unwrap_err()
-            .contains("为空"));
+            .contains("暂未开通可用模型"));
         assert!(plan_models_from_catalog(&json!({
             "data": [{ "id": "gpt-5", "family": "gpt", "tools": ["Other"] }]
         }))
         .unwrap_err()
-        .contains("未包含"));
+        .contains("暂未开通可用的编程模型"));
     }
 
     #[tokio::test]
