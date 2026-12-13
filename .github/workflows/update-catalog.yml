@@ -55,11 +55,39 @@ jobs:
           git checkout -B "$branch"
           git add scripts/bundle-catalog.json
           git commit -m "chore(bundle): 同步上游 5 大原生制品最新版本与 SHA-256"
-          git push --force-with-lease origin "$branch"
-          if ! gh pr list --head "$branch" --state open --json number --jq '.[0].number' | grep -q '[0-9]'; then
-            gh pr create \
-              --title "chore(bundle): 同步上游 5 大原生制品最新版本与 SHA-256" \
-              --body "自动巡检检测到上游原生制品发布新版本，已完成全 6 平台 SHA-256 摘要校验与清单更新。" \
-              --base main \
-              --head "$branch"
+          retry_cmd() {
+            local max=4 delay=2 attempt=1 rc=0
+            while :; do
+              if "$@"; then return 0; else rc=$?; fi
+              ((attempt >= max)) && return "$rc"
+              echo "::warning::[catalog-net] attempt $attempt/$max failed (exit $rc), retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+          retry_cmd git push --force-with-lease origin "$branch"
+          existing_pr="$(retry_cmd gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty')"
+          if [[ -z "$existing_pr" ]]; then
+            created=false
+            for attempt in 1 2 3 4; do
+              if gh pr create \
+                --title "chore(bundle): 同步上游 5 大原生制品最新版本与 SHA-256" \
+                --body "自动巡检检测到上游原生制品发布新版本，已完成全 6 平台 SHA-256 摘要校验与清单更新。" \
+                --base main \
+                --head "$branch"; then
+                created=true
+                break
+              fi
+              existing_pr="$(retry_cmd gh pr list --head "$branch" --state open --json number --jq '.[0].number // empty' || true)"
+              if [[ -n "$existing_pr" ]]; then
+                created=true
+                break
+              fi
+              ((attempt < 4)) || break
+              echo "::warning::[catalog-net] gh pr create attempt $attempt/4 failed; retrying..." >&2
+              sleep $((attempt * 2))
+            done
+            $created || { echo "::error::failed to create catalog update PR"; exit 1; }
           fi
+

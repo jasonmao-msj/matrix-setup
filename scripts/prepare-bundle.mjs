@@ -113,9 +113,13 @@ async function ensureCachedArtifact(comp, entry, target) {
         "3",
         "--retry-delay",
         "2",
+        "--retry-all-errors",
         "--connect-timeout",
         "20",
+        "--max-time",
+        "600",
         "-o",
+
         part,
         entry.url,
       ]);
