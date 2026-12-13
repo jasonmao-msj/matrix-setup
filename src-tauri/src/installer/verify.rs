@@ -361,7 +361,8 @@ pub async fn probe_agent_connection(
             })?;
             cmd.env("HOME", &isolated_home)
                 .env("USERPROFILE", &isolated_home)
-                .env("GEMINI_CLI_TRUST_WORKSPACE", "true");
+                .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
             cmd.args([
                 "-p",
                 &prompt,
