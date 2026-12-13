@@ -11,6 +11,7 @@ fn main() {
             "setup_open_app",
             "setup_submit_feedback",
             "setup_restore_configs",
+            "setup_set_install_orca",
         ])),
     )
     .expect("failed to build tauri application permissions");

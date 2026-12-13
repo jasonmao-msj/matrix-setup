@@ -201,6 +201,12 @@
           "markdownDescription": "Enables the setup_restore_configs command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_set_install_orca command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-set-install-orca",
+          "markdownDescription": "Enables the setup_set_install_orca command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_snapshot command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-snapshot",
@@ -241,6 +247,12 @@
           "type": "string",
           "const": "deny-setup-restore-configs",
           "markdownDescription": "Denies the setup_restore_configs command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_set_install_orca command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-set-install-orca",
+          "markdownDescription": "Denies the setup_set_install_orca command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_snapshot command without any pre-configured scope.",

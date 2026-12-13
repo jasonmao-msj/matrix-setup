@@ -4,13 +4,21 @@ import { readText, writeText } from "@tauri-apps/plugin-clipboard-manager";
 import BrandLogo from "./BrandLogo.vue";
 import PlatformMark from "./PlatformMark.vue";
 import ThemeSwitch from "./ThemeSwitch.vue";
-import { api, formatError, type SetupSnapshot, type StepStatus } from "./setup";
+import {
+  api,
+  formatError,
+  type ComponentId,
+  type ComponentRow,
+  type SetupSnapshot,
+  type StepStatus,
+} from "./setup";
 
 const state = ref<SetupSnapshot | null>(null);
 const keyInput = ref("");
 const busy = ref(false);
 const errorText = ref("");
 
+const showDetails = ref(false);
 const showFeedback = ref(false);
 const feedbackPlatform = ref<string>("");
 const feedbackCategories = ref<string[]>([]);
@@ -24,37 +32,110 @@ const confirmingRestore = ref(false);
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 
 const statusLabels: Record<StepStatus, string> = {
-  pending: "待部署",
-  downloading: "极速下载中",
-  installing: "静默安装中",
-  healing: "Codex 自愈中",
-  verifying: "并发验证中",
-  ready: "已就绪",
+  pending: "待安装",
+  downloading: "下载中",
+  installing: "安装中",
+  healing: "修复中",
+  verifying: "检查中",
+  ready: "已完成",
   skipped: "已跳过",
   failed: "未完成",
 };
 
+const componentDescriptions: Record<ComponentId, string> = {
+  ccswitch: "开源配置管理工具，自动帮您管理各编程助手的接口配置",
+  orca: "开源桌面工作台，可在图形界面里直接使用各类编程助手（约 216 MB）",
+  codex: "OpenAI 官方编程助手工具",
+  claude: "Anthropic 官方 Claude 编程助手",
+  agy: "Google 官方 Antigravity 编程助手",
+};
+
+// 与网关 POST /v1/feedback 分类白名单保持严格一致
 const categoryOptions = [
-  { id: "installFailed", label: "安装受阻" },
-  { id: "authOrQuota", label: "密钥或额度" },
-  { id: "ccswitchSync", label: "CC Switch 配置" },
-  { id: "probeTimeout", label: "模型探针异常" },
-  { id: "doctorFailed", label: "自动自愈未完成" },
-  { id: "other", label: "其他问题" },
+  { id: "下载与安装", label: "下载与安装" },
+  { id: "客户端连接", label: "客户端连接" },
+  { id: "密钥与权限", label: "密钥与权限" },
+  { id: "平台识别", label: "平台识别" },
+  { id: "其他", label: "其他" },
 ];
 
+const activeRows = computed(() =>
+  (state.value?.rows ?? []).filter((r) => r.status !== "skipped")
+);
+
+const doneCount = computed(
+  () => activeRows.value.filter((r) => r.status === "ready").length
+);
+
+const failedCount = computed(
+  () => activeRows.value.filter((r) => r.status === "failed").length
+);
+
 const allReady = computed(() => {
-  const rows = state.value?.rows ?? [];
-  return (
-    rows.length > 0 &&
-    rows.some((r) => r.status === "ready") &&
-    rows.every((r) => r.status === "ready" || r.status === "skipped")
-  );
+  const rows = activeRows.value;
+  return rows.length > 0 && rows.every((r) => r.status === "ready");
+});
+
+const overallPercent = computed(() => {
+  const rows = activeRows.value;
+  if (rows.length === 0) return 0;
+  let sum = 0;
+  for (const r of rows) {
+    if (r.status === "ready" || r.status === "failed") {
+      sum += 100;
+    } else if (r.status === "verifying") {
+      sum += 85;
+    } else if (r.status === "installing" || r.status === "healing") {
+      sum += 65;
+    } else if (r.status === "downloading") {
+      sum += Math.round((r.progressPercent ?? 20) * 0.55);
+    }
+  }
+  return Math.round(sum / rows.length);
+});
+
+const showOverallProgress = computed(() => {
+  const s = state.value;
+  if (!s) return false;
+  return s.running || s.startedAt > 0 || allReady.value || failedCount.value > 0;
+});
+
+const progressSummary = computed(() => {
+  const total = activeRows.value.length;
+  if (total === 0) return "";
+  if (state.value?.running) {
+    return `安装中 ${doneCount.value}/${total} · ${overallPercent.value}%`;
+  }
+  if (failedCount.value > 0) {
+    return `${doneCount.value}/${total} 已完成，${failedCount.value} 项未完成`;
+  }
+  if (allReady.value) {
+    const secs =
+      state.value && state.value.elapsedMs > 0
+        ? ` · 用时 ${(state.value.elapsedMs / 1000).toFixed(1)}s`
+        : "";
+    return `全部完成${secs}`;
+  }
+  return "";
 });
 
 const orcaReady = computed(() =>
   (state.value?.rows ?? []).some((r) => r.id === "orca" && r.status === "ready")
 );
+
+const ccswitchReady = computed(() =>
+  (state.value?.rows ?? []).some((r) => r.id === "ccswitch" && r.status === "ready")
+);
+
+function rowStatusText(row: ComponentRow): string {
+  if (row.status === "downloading" && row.progressPercent != null) {
+    return `下载 ${row.progressPercent}%`;
+  }
+  if (row.status === "skipped" && row.kind === "cli") {
+    return "未开通";
+  }
+  return statusLabels[row.status];
+}
 
 async function refresh() {
   try {
@@ -178,14 +259,15 @@ function toggleCategory(id: string) {
 function openFeedbackPanel() {
   showFeedback.value = true;
   feedbackError.value = "";
-  if (!feedbackPlatform.value && state.value) {
-    const failedRow = state.value.rows.find((r) => r.status === "failed");
-    if (failedRow) {
-      feedbackPlatform.value = failedRow.id;
-    }
+  const failedRow = state.value?.rows.find((r) => r.status === "failed");
+  if (!feedbackPlatform.value && failedRow) {
+    feedbackPlatform.value = failedRow.id;
   }
   if (feedbackCategories.value.length === 0 && (state.value?.hasFailure || errorText.value)) {
-    feedbackCategories.value = ["installFailed"];
+    const isConnectFailure = Boolean(
+      failedRow && /(连接|模型验证|探针|检查)/.test(failedRow.detail)
+    );
+    feedbackCategories.value = [isConnectFailure ? "客户端连接" : "下载与安装"];
   }
 }
 
@@ -229,11 +311,9 @@ async function copyText(text: string, label: string) {
       <div class="brand">
         <BrandLogo />
         <span>Token Matrix 安装助手</span>
-        <span v-if="state" class="badge">{{ state.target }}</span>
-        <span v-if="state?.bundleMode === 'thin'" class="badge">按需极速版</span>
-        <span v-if="state?.stubBundle" class="badge warn">开发占位包</span>
+        <span v-if="state?.stubBundle" class="badge warn">测试模式</span>
       </div>
-      <div style="display: flex; align-items: center; gap: 8px">
+      <div class="topbar-actions">
         <button class="btn ghost" @click="showFeedback ? (showFeedback = false) : openFeedbackPanel()">
           {{ showFeedback ? "收起反馈" : "问题反馈" }}
         </button>
@@ -244,7 +324,7 @@ async function copyText(text: string, label: string) {
     <div v-if="errorText" class="error-banner">
       <span>{{ errorText }}</span>
       <button v-if="!showFeedback" class="btn-inline" @click="openFeedbackPanel">
-        上报诊断反馈
+        上报问题
       </button>
     </div>
 
@@ -254,28 +334,28 @@ async function copyText(text: string, label: string) {
           v-model="keyInput"
           type="password"
           class="key-input"
-          placeholder="粘贴 Token Matrix API Key（支持网页一键唤起带入）"
+          placeholder="粘贴 Token Matrix API Key"
           @keydown.enter="connect"
         />
         <button class="btn" type="button" :disabled="busy" @click="pasteFromClipboard">
           粘贴
         </button>
         <button class="btn primary" :disabled="busy || !keyInput.trim()" @click="connect">
-          {{ busy ? "正在校验..." : "验证并连接" }}
+          {{ busy ? "连接中..." : "连接" }}
         </button>
       </div>
-      <div v-else class="key-row" style="justify-content: space-between">
-        <div>
-          <div style="font-size: 14px; font-weight: 600">已连接 Token Matrix 密钥</div>
-          <div style="font-size: 12.5px; color: var(--text-muted); margin-top: 2px">
-            当前凭据：{{ state.maskedKey }} ·
-            <template v-if="state.planReady">
-              已授权激活 {{ state.authorizedAgentCount }} 个编程 Agent，配置将静默落盘至 CC Switch
-            </template>
-            <template v-else>供应商配置将静默落盘至 CC Switch</template>
+      <div v-else class="key-row key-connected">
+        <div class="key-summary">
+          <div class="key-title-row">
+            <span class="status-dot ok" aria-hidden="true" />
+            <span class="key-title">已连接</span>
+            <code class="key-mask">{{ state.maskedKey }}</code>
+          </div>
+          <div v-if="state.planReady" class="key-sub">
+            已开通 {{ state.authorizedAgentCount }} 个编程助手
           </div>
         </div>
-        <div style="display: flex; gap: 8px">
+        <div class="key-actions">
           <button
             class="btn ghost"
             type="button"
@@ -290,11 +370,9 @@ async function copyText(text: string, label: string) {
     </section>
 
     <section v-if="showFeedback" class="card feedback-card">
-      <div style="display: flex; justify-content: space-between; align-items: center">
-        <div style="font-weight: 600; font-size: 14px">提交脱敏诊断反馈</div>
-        <span style="font-size: 12px; color: var(--text-muted)">
-          自动附带当前进程脱敏日志与自愈排障摘要（密钥与个人路径已隐藏）
-        </span>
+      <div class="section-head">
+        <div class="section-title">提交问题反馈</div>
+        <span class="muted-hint">自动附带脱敏日志，不会泄露密钥</span>
       </div>
 
       <div class="feedback-controls">
@@ -326,7 +404,7 @@ async function copyText(text: string, label: string) {
         class="feedback-textarea"
         maxlength="1000"
         rows="3"
-        placeholder="选填：补充您遇到的现象或网络/杀毒软件环境（最多 1000 字，切勿粘贴明文密钥）"
+        placeholder="选填：简单描述您遇到的问题（切勿粘贴明文密钥）"
       />
 
       <div v-if="feedbackError" class="error-banner" style="margin: 0">
@@ -334,46 +412,48 @@ async function copyText(text: string, label: string) {
       </div>
 
       <div v-if="feedbackReceiptId" class="receipt-banner">
-        <span>诊断反馈已提交，回执单号：<code>{{ feedbackReceiptId }}</code></span>
-        <button class="btn-inline" @click="copyText(feedbackReceiptId, '已复制单号')">
-          {{ copiedHint === "已复制单号" ? "已复制" : "复制单号" }}
+        <span>已收到反馈，编号：<code>{{ feedbackReceiptId }}</code></span>
+        <button class="btn-inline" @click="copyText(feedbackReceiptId, '已复制编号')">
+          {{ copiedHint === "已复制编号" ? "已复制" : "复制编号" }}
         </button>
       </div>
 
-      <div style="display: flex; justify-content: space-between; align-items: center">
-        <span style="font-size: 12px; color: var(--text-muted)">
-          {{ feedbackDesc.length }} / 1000
-        </span>
-        <div style="display: flex; gap: 8px">
+      <div class="section-head">
+        <span class="muted-hint">{{ feedbackDesc.length }} / 1000</span>
+        <div class="key-actions">
           <button class="btn" :disabled="feedbackBusy" @click="showFeedback = false">关闭</button>
           <button class="btn primary" :disabled="feedbackBusy" @click="sendFeedback">
-            {{ feedbackBusy ? "正在加密上报..." : "提交诊断反馈" }}
+            {{ feedbackBusy ? "提交中..." : "提交反馈" }}
           </button>
         </div>
       </div>
     </section>
 
     <section v-if="state" class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap">
-        <div style="font-weight: 600; font-size: 15px">
-          {{ state.bundleMode === "thin" ? "按需极速工作环境" : "全量离线工作环境" }}
-        </div>
-        <div style="display: flex; align-items: center; gap: 10px">
-          <label
-            style="display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--text-muted); cursor: pointer"
-          >
-            <input
-              type="checkbox"
-              :checked="state.installOrca"
-              :disabled="state.running || busy"
-              @change="toggleInstallOrca"
-            />
-            <span>安装 Orca 桌面工作台（约 216 MB）</span>
-          </label>
-          <span v-if="state.elapsedMs > 0" class="badge">
-            耗时 {{ (state.elapsedMs / 1000).toFixed(1) }}s
+      <div class="section-head">
+        <div class="section-title-group">
+          <span class="section-title">工作组件</span>
+          <span v-if="progressSummary" class="progress-summary" :class="{ failed: failedCount > 0, ok: allReady }">
+            {{ progressSummary }}
           </span>
         </div>
+        <label class="orca-toggle" :title="componentDescriptions.orca">
+          <input
+            type="checkbox"
+            :checked="state.installOrca"
+            :disabled="state.running || busy"
+            @change="toggleInstallOrca"
+          />
+          <span>同时安装 Orca</span>
+        </label>
+      </div>
+
+      <div v-if="showOverallProgress" class="overall-progress" role="progressbar" :aria-valuenow="overallPercent" aria-valuemin="0" aria-valuemax="100">
+        <div
+          class="overall-progress-fill"
+          :class="{ ok: allReady, failed: failedCount > 0 && !state.running }"
+          :style="{ width: `${overallPercent}%` }"
+        />
       </div>
 
       <div class="rows">
@@ -383,29 +463,57 @@ async function copyText(text: string, label: string) {
           class="comp-row"
           :class="{ skipped: row.status === 'skipped' }"
         >
-          <div class="comp-left">
-            <PlatformMark :platform="row.id" />
-            <div>
-              <div class="comp-title">
-                {{ row.title }}
-                <span v-if="row.version" style="font-weight: 400; font-size: 12px; color: var(--text-muted)">
-                  v{{ row.version }}
-                </span>
-                <span v-if="row.selectedModel" class="model-tag">{{ row.selectedModel }}</span>
+          <div class="comp-main">
+            <div class="comp-left">
+              <div class="comp-tip-wrap" tabindex="0" :aria-label="`${row.title}：${componentDescriptions[row.id]}`">
+                <PlatformMark :platform="row.id" />
+                <div class="comp-text">
+                  <div class="comp-title">
+                    <span>{{ row.title }}</span>
+                    <span v-if="row.version" class="comp-ver">v{{ row.version }}</span>
+                    <span v-if="row.selectedModel" class="model-tag">{{ row.selectedModel }}</span>
+                    <span class="info-dot" aria-hidden="true">?</span>
+                  </div>
+                  <div class="comp-detail">
+                    <span>{{ row.detail }}</span>
+                    <span
+                      v-if="row.kind === 'desktop' && row.installPath"
+                      class="comp-loc"
+                      :title="row.installPath"
+                    >
+                      · {{ row.installPath }}
+                    </span>
+                  </div>
+                </div>
+                <div class="comp-tooltip" role="tooltip">
+                  {{ componentDescriptions[row.id] }}
+                </div>
               </div>
-              <div class="comp-detail">{{ row.detail }}</div>
             </div>
+            <span class="pill" :class="row.status">
+              {{ rowStatusText(row) }}
+            </span>
           </div>
-          <span class="pill" :class="row.status">
-            {{
-              row.status === "downloading" && row.progressPercent != null
-                ? `下载 ${row.progressPercent}%`
-                : row.status === "skipped" && row.kind === "cli"
-                  ? "未授权跳过"
-                  : statusLabels[row.status]
-            }}
-          </span>
+
+          <div
+            v-if="row.status === 'downloading' && row.progressPercent != null"
+            class="row-progress"
+          >
+            <div class="row-progress-fill" :style="{ width: `${row.progressPercent}%` }" />
+          </div>
         </div>
+      </div>
+
+      <div v-if="state.installDir" class="install-dir-bar">
+        <span class="install-dir-label">安装目录</span>
+        <code class="path-mono" :title="state.installDir">{{ state.installDir }}</code>
+        <button
+          type="button"
+          class="btn-inline"
+          @click="copyText(state.installDir, '已复制目录')"
+        >
+          {{ copiedHint === "已复制目录" ? "已复制" : "复制" }}
+        </button>
       </div>
 
       <div class="actions-bar">
@@ -416,55 +524,77 @@ async function copyText(text: string, label: string) {
         >
           {{
             state.running
-              ? "正在极速部署..."
-              : allReady
-                ? "重新核验环境"
-                : state.bundleMode === "thin"
-                  ? "一键按需极速安装"
-                  : "一键极速离线安装"
+              ? "正在安装..."
+              : failedCount > 0
+                ? "重试安装"
+                : allReady
+                  ? "重新检查"
+                  : "一键安装"
           }}
         </button>
 
-        <div style="display: flex; gap: 8px">
+        <div class="key-actions">
           <button
             v-if="state.hasFailure && !showFeedback"
             class="btn"
             @click="openFeedbackPanel"
           >
-            上报诊断反馈
-          </button>
-          <button class="btn" :disabled="state.running" @click="openTarget('ccswitch')">
-            管理 CC Switch
+            上报问题
           </button>
           <button
-            class="btn primary"
+            v-if="ccswitchReady || allReady"
+            class="btn"
+            :disabled="state.running"
+            @click="openTarget('ccswitch')"
+          >
+            打开 CC Switch
+          </button>
+          <button
             v-if="orcaReady"
+            class="btn primary"
             :disabled="state.running"
             @click="openTarget('orca')"
           >
-            打开 Orca 开始使用
+            打开 Orca
           </button>
         </div>
       </div>
     </section>
 
-    <section v-if="state && state.events.length" class="card">
-      <div class="diag-header">
-        <div>
-          <span style="font-size: 12.5px; font-weight: 600">实时诊断流水</span>
-          <span v-if="state.logFilePath" class="log-path-hint">
-            · 已脱敏落盘 {{ state.logFilePath }}
-          </span>
+    <section v-if="state && state.events.length" class="card details-card">
+      <button
+        type="button"
+        class="details-toggle"
+        :aria-expanded="showDetails"
+        @click="showDetails = !showDetails"
+      >
+        <span class="details-toggle-left">
+          <span class="chevron" :class="{ open: showDetails }" aria-hidden="true">▸</span>
+          <span>{{ showDetails ? "收起详细信息" : "查看详细信息与日志" }}</span>
+          <span class="details-count">{{ state.events.length }} 条</span>
+        </span>
+        <span v-if="!showDetails" class="muted-hint">点击展开</span>
+      </button>
+
+      <div v-if="showDetails" class="details-body">
+        <div class="diag-header">
+          <div class="diag-meta">
+            <span class="badge">{{ state.target }}</span>
+            <span v-if="state.logFilePath" class="log-path-hint" :title="state.logFilePath">
+              日志：{{ state.logFilePath }}
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn-inline"
+            @click="copyText(state.events.join('\n'), '已复制日志')"
+          >
+            {{ copiedHint === "已复制日志" ? "已复制" : "复制日志" }}
+          </button>
         </div>
-        <button
-          class="btn-inline"
-          @click="copyText(state.events.join('\n'), '已复制日志')"
-        >
-          {{ copiedHint === "已复制日志" ? "已复制" : "复制摘要" }}
-        </button>
-      </div>
-      <div class="log-box">
-        <div v-for="(line, idx) in state.events" :key="idx">{{ line }}</div>
+        <div class="log-box">
+          <div v-for="(line, idx) in state.events" :key="idx">{{ line }}</div>
+        </div>
       </div>
     </section>
   </main>

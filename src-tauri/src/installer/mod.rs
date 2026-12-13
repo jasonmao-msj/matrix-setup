@@ -42,6 +42,7 @@ pub struct ComponentRow {
     pub version: Option<String>,
     pub selected_model: Option<String>,
     pub progress_percent: Option<u8>,
+    pub install_path: Option<String>,
     pub detail: String,
 }
 
@@ -55,6 +56,7 @@ pub struct SetupSnapshot {
     pub target: String,
     pub bundle_mode: BundleMode,
     pub install_orca: bool,
+    pub install_dir: Option<String>,
     pub stub_bundle: bool,
     pub running: bool,
     pub has_failure: bool,
@@ -113,7 +115,6 @@ impl SetupCoordinator {
                 .components
                 .get(&id)
                 .map(|c| c.version.clone());
-            let is_thin = bundle.is_thin();
             rows.insert(
                 id,
                 ComponentRow {
@@ -124,12 +125,11 @@ impl SetupCoordinator {
                     version,
                     selected_model: None,
                     progress_percent: None,
+                    install_path: None,
                     detail: if id.is_cli() {
-                        "等待连接密钥后规划授权模型与激活状态".into()
-                    } else if is_thin {
-                        "自动检测本机版本；缺失或需升级时按需高速下载并静默部署".into()
+                        "连接密钥后自动配置".into()
                     } else {
-                        "官方离线安装包，自动检测版本并按需静默部署/升级".into()
+                        "准备就绪".into()
                     },
                 },
             );
@@ -163,6 +163,9 @@ impl SetupCoordinator {
             .log
             .log_file_path()
             .map(|p| Diagnostics::redact(&p.display().to_string(), None));
+        let install_dir = preflight::managed_bin_dir()
+            .ok()
+            .map(|p| p.display().to_string());
         SetupSnapshot {
             connected: masked_key.is_some(),
             masked_key,
@@ -171,6 +174,7 @@ impl SetupCoordinator {
             target: self.bundle.manifest.target.clone(),
             bundle_mode: self.bundle.manifest.mode,
             install_orca: guard.install_orca,
+            install_dir,
             stub_bundle: self.bundle.manifest.stub,
             running: guard.running,
             has_failure,
@@ -194,15 +198,11 @@ impl SetupCoordinator {
                 if !enabled {
                     row.status = StepStatus::Skipped;
                     row.progress_percent = None;
-                    row.detail = "已取消勾选，跳过下载与安装（节省约 216 MB）".into();
+                    row.detail = "已跳过安装".into();
                 } else {
                     row.status = StepStatus::Pending;
                     row.progress_percent = None;
-                    row.detail = if self.bundle.is_thin() {
-                        "自动检测本机版本；缺失或需升级时按需高速下载并静默部署".into()
-                    } else {
-                        "官方离线安装包，自动检测版本并按需静默部署/升级".into()
-                    };
+                    row.detail = "准备就绪".into();
                 }
             }
         }
@@ -301,24 +301,29 @@ impl SetupCoordinator {
     }
 
     pub fn apply_model_plan_with_secret(&self, plan: ModelPlan, active_secret: Option<&str>) {
-        let mut desktop_hints: BTreeMap<ComponentId, (Option<String>, String)> = BTreeMap::new();
+        let mut desktop_hints: BTreeMap<ComponentId, (Option<String>, String, Option<String>)> =
+            BTreeMap::new();
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
             if let Some(meta) = self.bundle.manifest.components.get(&id) {
                 let hint = match desktop::inspect_installed_desktop(id, &meta.minimum_version) {
                     DesktopInspection::Satisfied(app) => {
                         let ver = app.raw_version.unwrap_or_else(|| meta.version.clone());
+                        let dir = display_install_location(id, &app.executable);
                         (
                             Some(ver.clone()),
-                            format!("已检测到本机兼容版本 (v{ver})，安装时将直接复用"),
+                            format!("本机已安装 v{ver}，将直接使用"),
+                            Some(dir),
                         )
                     }
-                    DesktopInspection::NeedsUpgrade { minimum, reason, .. } => (
+                    DesktopInspection::NeedsUpgrade { .. } => (
                         Some(meta.version.clone()),
-                        format!("{reason}，将用离线包覆盖升级至 v{} (>= v{minimum})", meta.version),
+                        format!("将更新至 v{}", meta.version),
+                        None,
                     ),
                     DesktopInspection::Missing => (
                         Some(meta.version.clone()),
-                        format!("官方离线安装包 (最低要求 v{})，静默部署", meta.minimum_version),
+                        "待安装".into(),
+                        None,
                     ),
                 };
                 desktop_hints.insert(id, hint);
@@ -333,13 +338,16 @@ impl SetupCoordinator {
                 row.progress_percent = None;
                 if id == ComponentId::Orca && !install_orca {
                     row.status = StepStatus::Skipped;
-                    row.detail = "已取消勾选，跳过下载与安装（节省约 216 MB）".into();
+                    row.detail = "已跳过安装".into();
                     continue;
                 }
                 row.status = StepStatus::Pending;
-                if let Some((ver, detail)) = desktop_hints.remove(&id) {
+                if let Some((ver, detail, path)) = desktop_hints.remove(&id) {
                     row.version = ver;
                     row.detail = detail;
+                    if path.is_some() {
+                        row.install_path = path;
+                    }
                 }
             }
         }
@@ -356,15 +364,12 @@ impl SetupCoordinator {
                 if agent_plan.authorized {
                     let model = agent_plan.preferred_model.clone().unwrap_or_default();
                     row.status = StepStatus::Pending;
-                    row.selected_model = Some(model.clone());
-                    row.detail = format!(
-                        "已授权（{} 个可用模型）· 首选模型 {}",
-                        agent_plan.candidate_count, model
-                    );
+                    row.selected_model = Some(model);
+                    row.detail = format!("已开通（{} 个可用模型）", agent_plan.candidate_count);
                 } else {
                     row.status = StepStatus::Skipped;
                     row.selected_model = None;
-                    row.detail = "当前密钥未授权该平台模型，自动跳过".into();
+                    row.detail = "当前密钥未包含，已跳过".into();
                 }
             }
         }
@@ -423,19 +428,16 @@ impl SetupCoordinator {
                 };
                 row.progress_percent = pct;
                 row.detail = match p.phase {
-                    "decompressing" => format!("正在流式解压并校验 SHA-256（{}）...", p.source_label),
-                    "verifying" => format!("正在校验 SHA-256（{}）...", p.source_label),
+                    "decompressing" => "解压中...".into(),
+                    "verifying" => "校验安装包...".into(),
                     _ => {
                         let done_mb = p.downloaded_bytes as f64 / (1024.0 * 1024.0);
                         let speed_mb = p.speed_bps as f64 / (1024.0 * 1024.0);
                         if p.total_bytes > 0 {
                             let total_mb = p.total_bytes as f64 / (1024.0 * 1024.0);
-                            format!(
-                                "正在从{}下载 {done_mb:.1} / {total_mb:.1} MB · {speed_mb:.1} MB/s",
-                                p.source_label
-                            )
+                            format!("下载中 {done_mb:.1} / {total_mb:.1} MB · {speed_mb:.1} MB/s")
                         } else {
-                            format!("正在从{}下载 {done_mb:.1} MB · {speed_mb:.1} MB/s", p.source_label)
+                            format!("下载中 {done_mb:.1} MB · {speed_mb:.1} MB/s")
                         }
                     }
                 };
@@ -462,7 +464,12 @@ impl SetupCoordinator {
     }
 
     fn record_path(&self, id: ComponentId, path: PathBuf) {
-        self.state.lock().unwrap().installed_paths.insert(id, path);
+        let display = display_install_location(id, &path);
+        let mut guard = self.state.lock().unwrap();
+        guard.installed_paths.insert(id, path);
+        if let Some(row) = guard.rows.get_mut(&id) {
+            row.install_path = Some(display);
+        }
     }
 
     /// 启动已核验的桌面应用（Orca / CC Switch），并注入包含新装 CLI 目录的最新完整 `PATH`，
@@ -671,22 +678,18 @@ impl SetupCoordinator {
             );
             for id in ComponentId::ALL {
                 if id == ComponentId::Orca && !install_orca {
-                    self.update_row(id, StepStatus::Skipped, "已取消勾选，跳过下载与安装（节省约 216 MB）");
+                    self.update_row(id, StepStatus::Skipped, "已跳过安装");
                     continue;
                 }
                 if id.is_cli() && !plan.is_agent_authorized(id) {
-                    self.update_row(id, StepStatus::Skipped, "当前密钥未授权该平台模型，自动跳过");
+                    self.update_row(id, StepStatus::Skipped, "当前密钥未包含，已跳过");
                     continue;
                 }
-                self.update_row(id, StepStatus::Installing, "校验内置清单摘要...");
+                self.update_row(id, StepStatus::Installing, "准备中...");
                 if !self.bundle.is_thin() {
                     self.bundle.verify_artifact(id)?;
                 }
-                let detail = match plan.plan_for(id).and_then(|p| p.preferred_model.as_deref()) {
-                    Some(model) => format!("开发占位校验通过 · 首选模型 {model}"),
-                    None => "开发占位校验通过".into(),
-                };
-                self.update_row(id, StepStatus::Ready, detail);
+                self.update_row(id, StepStatus::Ready, "测试校验通过");
             }
             return Ok(());
         }
@@ -696,9 +699,9 @@ impl SetupCoordinator {
         // 阶段 1：仅针对当前 Key 已授权的原生 CLI 并行校验并原子落盘（未授权 Agent 自动跳过）
         for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
             if plan.is_agent_authorized(id) {
-                self.update_row(id, StepStatus::Installing, "校验离线 SHA-256 并写入受管目录...");
+                self.update_row(id, StepStatus::Installing, "准备安装...");
             } else {
-                self.update_row(id, StepStatus::Skipped, "当前密钥未授权该平台模型，自动跳过");
+                self.update_row(id, StepStatus::Skipped, "当前密钥未包含，已跳过");
             }
         }
 
@@ -744,11 +747,7 @@ impl SetupCoordinator {
         let install_orca = self.state.lock().unwrap().install_orca;
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
             if id == ComponentId::Orca && !install_orca {
-                self.update_row(
-                    id,
-                    StepStatus::Skipped,
-                    "已取消勾选，跳过下载与安装（节省约 216 MB）",
-                );
+                self.update_row(id, StepStatus::Skipped, "已跳过安装");
                 self.log
                     .record("已按用户选择跳过 Orca 桌面工作台下载与安装", Some(api_key));
                 continue;
@@ -786,32 +785,51 @@ impl SetupCoordinator {
 
         // 阶段 5：仅对已授权 Agent 执行并发模型连接探针
         for id in plan.authorized_agents() {
-            let model_hint = plan
-                .plan_for(id)
-                .and_then(|p| p.preferred_model.as_deref())
-                .unwrap_or("默认模型");
-            self.update_row(
-                id,
-                StepStatus::Verifying,
-                format!("正在并发验证模型 ({model_hint}) 实时连通性..."),
-            );
+            self.update_row(id, StepStatus::Verifying, "正在检查连接...");
         }
 
         let probe_codex = async {
             match &codex_bin {
-                Some(bin) => Some(verify::probe_agent_connection(ComponentId::Codex, bin).await),
+                Some(bin) => Some(
+                    verify::probe_agent_connection(
+                        ComponentId::Codex,
+                        bin,
+                        Some(api_key),
+                        plan.codex.preferred_model.as_deref(),
+                        &home,
+                    )
+                    .await,
+                ),
                 None => None,
             }
         };
         let probe_claude = async {
             match &claude_bin {
-                Some(bin) => Some(verify::probe_agent_connection(ComponentId::Claude, bin).await),
+                Some(bin) => Some(
+                    verify::probe_agent_connection(
+                        ComponentId::Claude,
+                        bin,
+                        Some(api_key),
+                        plan.claude.preferred_model.as_deref(),
+                        &home,
+                    )
+                    .await,
+                ),
                 None => None,
             }
         };
         let probe_agy = async {
             match &agy_bin {
-                Some(bin) => Some(verify::probe_agent_connection(ComponentId::Agy, bin).await),
+                Some(bin) => Some(
+                    verify::probe_agent_connection(
+                        ComponentId::Agy,
+                        bin,
+                        Some(api_key),
+                        plan.agy.preferred_model.as_deref(),
+                        &home,
+                    )
+                    .await,
+                ),
                 None => None,
             }
         };
@@ -831,32 +849,55 @@ impl SetupCoordinator {
                 .and_then(|p| p.preferred_model.as_deref())
                 .unwrap_or("已授权模型");
             match res {
-                Ok(()) => self.update_row(
-                    id,
-                    StepStatus::Ready,
-                    format!("离线部署与实时模型探针验证通过（{model_label}）"),
-                ),
-                Err(e) => {
+                Ok(outcome) => {
+                    self.log.write_stage(
+                        "INFO",
+                        "verify.probe",
+                        format!(
+                            "component={} model={} outcome=ok elapsedMs={} stdoutB={} stderrB={}",
+                            id.as_str(),
+                            model_label,
+                            outcome.elapsed_ms,
+                            outcome.stdout_bytes,
+                            outcome.stderr_bytes
+                        ),
+                        Some(api_key),
+                    );
+                    self.update_row(id, StepStatus::Ready, "已完成，可直接使用");
+                }
+                Err(failure) => {
                     self.log.record_task_summary(
                         DoctorTaskRecord {
                             component: id.as_str().to_owned(),
                             stage: "verify_probe".into(),
-                            deterministic_error: e.clone(),
+                            deterministic_error: failure.user_message.clone(),
                             doctor_triggered: false,
                             doctor_model: plan.doctor_model.clone(),
                             outcome: "probe_failed".into(),
-                            exit_code: None,
-                            elapsed_ms: 0,
-                            summary: format!("{} 实时模型连接探针未通过: {e}", id.title()),
+                            exit_code: failure.exit_code,
+                            elapsed_ms: failure.elapsed_ms,
+                            summary: failure.diagnostic_detail.clone(),
                         },
                         Some(api_key),
                     );
-                    self.update_row(id, StepStatus::Failed, format!("模型验证未通过: {e}"));
-                    self.log
-                        .record(format!("[验证提示] {}: {e}", id.title()), Some(api_key));
+                    self.update_row(
+                        id,
+                        StepStatus::Failed,
+                        "安装已完成，连接检查未通过（可展开日志或提交反馈）",
+                    );
+                    self.log.record(
+                        format!(
+                            "[验证提示] {} ({}ms): {}",
+                            id.title(),
+                            failure.elapsed_ms,
+                            failure.user_message
+                        ),
+                        Some(api_key),
+                    );
                 }
             }
         }
+
 
         Ok(())
     }
@@ -883,7 +924,7 @@ impl SetupCoordinator {
                     && verify::verify_cli_version(id, &existing_bin).await.is_ok()
                 {
                     self.record_path(id, existing_bin.clone());
-                    self.update_row(id, StepStatus::Installing, "已命中本机最新受管二进制，零下载复用");
+                    self.update_row(id, StepStatus::Installing, "本机已是最新版本");
                     return Ok(existing_bin);
                 }
             }
@@ -894,10 +935,10 @@ impl SetupCoordinator {
             .ensure_artifact(id, self.make_progress_cb(id))
             .await
             .map_err(|err| {
-                self.update_row(id, StepStatus::Failed, format!("下载/校验失败: {err}"));
+                self.update_row(id, StepStatus::Failed, "下载失败，请检查网络后重试");
                 err
             })?;
-        self.update_row(id, StepStatus::Installing, "校验通过，正在写入受管目录...");
+        self.update_row(id, StepStatus::Installing, "正在安装...");
 
         let first_try = async {
             let installed = cli::install_cli_binary(id, &src, bin_dir, &meta.version)?;
@@ -909,18 +950,18 @@ impl SetupCoordinator {
         match first_try {
             Ok(path) => {
                 self.record_path(id, path.clone());
-                self.update_row(id, StepStatus::Installing, "二进制落盘与版本核验通过");
+                self.update_row(id, StepStatus::Installing, "安装完成，等待检查...");
                 Ok(path)
             }
             Err(err) => {
                 let Some(doc_model) = doctor_model else {
-                    self.update_row(id, StepStatus::Failed, format!("安装失败: {err}"));
+                    self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
                     return Err(format!(
                         "{} 确定性安装失败 ({err})，且当前密钥未授权 GPT/Codex 模型无法启动自动排障",
                         id.title()
                     ));
                 };
-                self.update_row(id, StepStatus::Healing, "触发环境异常，内置 Codex CLI 正在自愈...");
+                self.update_row(id, StepStatus::Healing, "安装受阻，正在自动修复...");
                 let fault = FaultContext {
                     component: id,
                     component_title: id.title(),
@@ -935,7 +976,7 @@ impl SetupCoordinator {
                 doctor::attempt_codex_repair(&self.bundle, &fault, api_key, doc_model, &self.log)
                     .await
                     .map_err(|heal_err| {
-                        self.update_row(id, StepStatus::Failed, format!("安装失败: {err}"));
+                        self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
                         format!(
                             "{} 确定性安装失败 ({err})，且 Codex 自愈未完成 ({heal_err})",
                             id.title()
@@ -961,7 +1002,7 @@ impl SetupCoordinator {
                             },
                             Some(api_key),
                         );
-                        self.update_row(id, StepStatus::Failed, format!("复验未通过: {ve}"));
+                        self.update_row(id, StepStatus::Failed, "安装检查未通过，可展开日志查看");
                         ve
                     })?;
                 self.log.record_task_summary(
@@ -1009,7 +1050,7 @@ impl SetupCoordinator {
                     id,
                     StepStatus::Ready,
                     Some(ver_label.clone()),
-                    format!("检测到兼容现有版本 (v{ver_label})，已直接复用"),
+                    "本机已安装，无需重复安装",
                 );
                 self.log.record(
                     format!(
@@ -1036,15 +1077,11 @@ impl SetupCoordinator {
                     ),
                     Some(api_key),
                 );
-                self.update_row(
-                    id,
-                    StepStatus::Installing,
-                    format!("{reason}，正在执行本地离线包覆盖升级..."),
-                );
+                self.update_row(id, StepStatus::Installing, "正在更新...");
                 true
             }
             DesktopInspection::Missing => {
-                self.update_row(id, StepStatus::Installing, "正在执行本地离线包静默部署...");
+                self.update_row(id, StepStatus::Installing, "准备安装...");
                 false
             }
         };
@@ -1054,17 +1091,13 @@ impl SetupCoordinator {
             .ensure_artifact(id, self.make_progress_cb(id))
             .await
             .map_err(|err| {
-                self.update_row(id, StepStatus::Failed, format!("下载/校验失败: {err}"));
+                self.update_row(id, StepStatus::Failed, "下载失败，请检查网络后重试");
                 err
             })?;
         self.update_row(
             id,
             StepStatus::Installing,
-            if upgrading {
-                "校验通过，正在静默覆盖升级..."
-            } else {
-                "校验通过，正在静默部署..."
-            },
+            if upgrading { "正在更新..." } else { "正在安装..." },
         );
 
         match desktop::install_desktop_artifact(
@@ -1082,24 +1115,20 @@ impl SetupCoordinator {
                 self.update_row_with_version(
                     id,
                     StepStatus::Ready,
-                    Some(ver.clone()),
-                    if upgrading {
-                        format!("离线覆盖升级完成 (v{ver})")
-                    } else {
-                        format!("离线静默安装完成 (v{ver})")
-                    },
+                    Some(ver),
+                    if upgrading { "更新完成" } else { "安装完成" },
                 );
                 Ok(installed.executable)
             }
             Err(err) => {
                 let Some(doc_model) = doctor_model else {
-                    self.update_row(id, StepStatus::Failed, format!("安装未完成: {err}"));
+                    self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
                     return Err(format!(
                         "{} 静默安装失败 ({err})，且当前密钥未授权 GPT/Codex 模型无法启动自动排障",
                         id.title()
                     ));
                 };
-                self.update_row(id, StepStatus::Healing, "静默安装受阻，内置 Codex CLI 正在自愈...");
+                self.update_row(id, StepStatus::Healing, "安装受阻，正在自动修复...");
                 let fault = FaultContext {
                     component: id,
                     component_title: id.title(),
@@ -1118,7 +1147,7 @@ impl SetupCoordinator {
                 doctor::attempt_codex_repair(&self.bundle, &fault, api_key, doc_model, &self.log)
                     .await
                     .map_err(|heal_err| {
-                        self.update_row(id, StepStatus::Failed, format!("安装未完成: {err}"));
+                        self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
                         format!(
                             "{} 静默安装失败 ({err})，且 Codex 自愈未完成 ({heal_err})",
                             id.title()
@@ -1155,8 +1184,8 @@ impl SetupCoordinator {
                         self.update_row_with_version(
                             id,
                             StepStatus::Ready,
-                            Some(ver.clone()),
-                            format!("经 Codex 自愈并复验版本达标 (v{ver})"),
+                            Some(ver),
+                            "已自动修复并安装完成",
                         );
                         Ok(verified.executable)
                     }
@@ -1178,7 +1207,7 @@ impl SetupCoordinator {
                         self.update_row(
                             id,
                             StepStatus::Failed,
-                            format!("自愈后版本仍未达标: {reason}"),
+                            "版本更新未完成，可展开日志查看原因",
                         );
                         Err(format!("{} 自愈退出后未通过最低版本复验: {reason}", id.title()))
                     }
@@ -1197,13 +1226,28 @@ impl SetupCoordinator {
                             },
                             Some(api_key),
                         );
-                        self.update_row(id, StepStatus::Failed, "自愈后仍未检测到有效应用入口");
+                        self.update_row(id, StepStatus::Failed, "未检测到已安装的应用，可展开日志查看");
                         Err(format!("{} 自愈退出后未通过独立入口核验", id.title()))
                     }
                 }
             }
         }
     }
+}
+
+fn display_install_location(id: ComponentId, path: &std::path::Path) -> String {
+    if !id.is_cli() {
+        #[cfg(target_os = "macos")]
+        if let Some(app_bundle) = path
+            .ancestors()
+            .find(|p| p.extension().is_some_and(|ext| ext == "app"))
+        {
+            return app_bundle.display().to_string();
+        }
+    }
+    path.parent()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| path.display().to_string())
 }
 
 fn now_ms() -> u64 {
