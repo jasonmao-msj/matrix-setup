@@ -5,11 +5,12 @@ pub mod env;
 pub mod preflight;
 pub mod verify;
 
+use crate::auth::{self, EmailLoginRequest, LoginErrorPayload};
 use crate::bundle::downloader::DownloadProgress;
-use crate::bundle::{sha256_file, BundleMode, ComponentId, OfflineBundle};
+use crate::bundle::{sha256_file, BundleMode, BundledArtifact, ComponentId, OfflineBundle};
 use crate::credential;
 use crate::diagnostics::{Diagnostics, DoctorTaskRecord};
-use crate::doctor::{self, FaultContext};
+use crate::doctor::{self, ComponentProgressBrief, FaultContext, MAX_REPAIR_ROUNDS};
 use crate::feedback::{self, FeedbackReceipt, FeedbackRequest, FeedbackStage};
 use crate::models::{self, AgentModelPlan, ModelPlan};
 use desktop::{DesktopInspection, DetectedDesktopApp};
@@ -40,7 +41,11 @@ enum PreloadedCli {
 enum PreloadedDesktop {
     Skipped,
     AlreadySatisfied(DetectedDesktopApp),
-    Downloaded { src: PathBuf, upgrading: bool },
+    Downloaded {
+        src: PathBuf,
+        upgrading: bool,
+        meta: BundledArtifact,
+    },
     Failed,
 }
 
@@ -75,6 +80,7 @@ pub struct ComponentRow {
 #[serde(rename_all = "camelCase")]
 pub struct SetupSnapshot {
     pub connected: bool,
+    pub account_email: Option<String>,
     pub masked_key: Option<String>,
     pub plan_ready: bool,
     pub authorized_agent_count: usize,
@@ -165,6 +171,11 @@ impl SetupCoordinator {
     pub fn snapshot(&self) -> SetupSnapshot {
         let key_opt = credential::load_api_key().ok().flatten();
         let masked_key = key_opt.as_ref().map(|k| credential::mask_key(k));
+        let account_email = if key_opt.is_some() {
+            credential::load_account_email()
+        } else {
+            None
+        };
         let guard = self.state.lock().unwrap();
         let now = now_ms();
         let elapsed_ms = if guard.started_at == 0 {
@@ -196,6 +207,7 @@ impl SetupCoordinator {
             .map(|p| p.display().to_string());
         SetupSnapshot {
             connected: masked_key.is_some(),
+            account_email,
             masked_key,
             plan_ready,
             authorized_agent_count,
@@ -237,15 +249,50 @@ impl SetupCoordinator {
         Ok(self.snapshot())
     }
 
+    /// 使用 C 端官网邮箱与密码登录，自动拉取用户专属 API Key 并完成模型规划后安全落盘。
+    pub async fn login_with_email(
+        &self,
+        req: EmailLoginRequest,
+    ) -> Result<SetupSnapshot, LoginErrorPayload> {
+        let _guard = self.gate.try_lock().map_err(|_| {
+            LoginErrorPayload::new("BUSY", "安装流程正在执行中，请待完成后再切换账号")
+        })?;
+
+        let auth_res = auth::login_and_fetch_api_key(&req, &self.log).await?;
+        let plan = models::verify_key_and_plan(&auth_res.api_key, &self.log)
+            .await
+            .map_err(|msg| {
+                if msg.contains("额度") || msg.contains("余额") {
+                    LoginErrorPayload::with_action("INSUFFICIENT_QUOTA", msg, "/console/center")
+                } else {
+                    LoginErrorPayload::new("GATEWAY_VERIFY_FAILED", msg)
+                }
+            })?;
+
+        credential::save_api_key(&auth_res.api_key)
+            .map_err(|msg| LoginErrorPayload::new("OTHER", msg))?;
+        credential::save_account_email(&auth_res.email);
+        self.apply_model_plan_with_secret(plan, Some(&auth_res.api_key));
+        self.log.record(
+            format!(
+                "账号 {} 已登录并加密保存凭据至系统凭据存储",
+                credential::mask_email(&auth_res.email)
+            ),
+            Some(&auth_res.api_key),
+        );
+        Ok(self.snapshot())
+    }
+
     /// 校验用户输入的 API Key，向网关查询授权模型列表并生成激活规划，通过后再安全存入系统凭据库。
     pub async fn connect_and_plan_key(&self, raw_key: &str) -> Result<SetupSnapshot, String> {
         let _guard = self
             .gate
             .try_lock()
-            .map_err(|_| "安装流程正在执行中，请待完成后再更换 API Key".to_string())?;
+            .map_err(|_| "安装流程正在执行中，请待完成后再切换账号".to_string())?;
 
         let validated = credential::validate_api_key(raw_key)?;
         let plan = models::verify_key_and_plan(&validated, &self.log).await?;
+        credential::delete_account_email();
         credential::save_api_key(&validated)?;
         self.apply_model_plan_with_secret(plan, Some(&validated));
         self.log
@@ -281,7 +328,7 @@ impl SetupCoordinator {
         let _guard = self
             .gate
             .try_lock()
-            .map_err(|_| "安装流程正在执行中，请待完成后再移除密钥".to_string())?;
+            .map_err(|_| "安装流程正在执行中，请待完成后再退出账号".to_string())?;
         credential::delete_api_key()?;
         self.log.clear_models_and_tasks();
         {
@@ -333,7 +380,13 @@ impl SetupCoordinator {
             BTreeMap::new();
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
             if let Some(meta) = self.bundle.manifest.components.get(&id) {
-                let hint = match desktop::inspect_installed_desktop(id, &meta.minimum_version) {
+                // CC Switch 采用稳定版下限策略；Orca 追踪最新稳定版，确保用户获得最新 Orca 体验
+                let floor = if id == ComponentId::Orca {
+                    meta.version.as_str()
+                } else {
+                    meta.minimum_version.as_str()
+                };
+                let hint = match desktop::inspect_installed_desktop(id, floor) {
                     DesktopInspection::Satisfied(app) => {
                         let ver = app.raw_version.unwrap_or_else(|| meta.version.clone());
                         let dir = display_install_location(id, &app.executable);
@@ -589,8 +642,9 @@ impl SetupCoordinator {
             .map_err(|_| "安装流程正在执行中，请勿重复启动".to_string())?;
 
         let api_key = credential::load_api_key()?
-            .ok_or_else(|| "请先输入并连接有效的 Token Matrix API Key".to_string())?;
+            .ok_or_else(|| "请先登录 Token Matrix 账号".to_string())?;
 
+        self.log.clear_last_task();
         {
             let mut s = self.state.lock().unwrap();
             s.running = true;
@@ -608,9 +662,187 @@ impl SetupCoordinator {
 
         if let Err(err) = &result {
             self.log.record(format!("[中止] {err}"), Some(&api_key));
+            if self.log.last_task().is_none() {
+                self.log.record_task_summary(
+                    DoctorTaskRecord {
+                        component: "installer".into(),
+                        stage: "pipeline".into(),
+                        deterministic_error: err.clone(),
+                        doctor_triggered: false,
+                        doctor_model: self
+                            .state
+                            .lock()
+                            .unwrap()
+                            .active_plan
+                            .as_ref()
+                            .and_then(|p| p.doctor_model.clone()),
+                        outcome: "pipeline_failed".into(),
+                        exit_code: None,
+                        elapsed_ms: 0,
+                        summary: err.clone(),
+                    },
+                    Some(&api_key),
+                );
+            }
         }
+
+        let snap = self.snapshot();
+        self.spawn_auto_install_report(&api_key, &snap, result.as_ref().err().map(String::as_str));
+
         result?;
-        Ok(self.snapshot())
+        Ok(snap)
+    }
+
+    fn build_auto_install_report(
+        &self,
+        snap: &SetupSnapshot,
+        pipeline_err: Option<&str>,
+    ) -> (FeedbackRequest, FeedbackStage, Option<u64>) {
+        let failed_rows: Vec<&ComponentRow> = snap
+            .rows
+            .iter()
+            .filter(|r| r.status == StepStatus::Failed)
+            .collect();
+        let has_failure = pipeline_err.is_some() || !failed_rows.is_empty();
+
+        let status_summary = snap
+            .rows
+            .iter()
+            .map(|r| {
+                let st = match r.status {
+                    StepStatus::Ready => "ready",
+                    StepStatus::Skipped => "skipped",
+                    StepStatus::Failed => "failed",
+                    StepStatus::Pending => "pending",
+                    StepStatus::Downloading => "downloading",
+                    StepStatus::Installing => "installing",
+                    StepStatus::Verifying => "verifying",
+                    StepStatus::Healing => "healing",
+                };
+                format!("{}={st}", r.id.as_str())
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+
+        let elapsed_seconds = if snap.started_at > 0 {
+            Some(snap.elapsed_ms / 1000)
+        } else {
+            None
+        };
+
+        if !has_failure {
+            let req = FeedbackRequest {
+                platform: None,
+                categories: Vec::new(),
+                description: format!("[自动上报:安装成功] 全部完成 | {status_summary}"),
+                api_key_override: None,
+            };
+            return (req, FeedbackStage::Ready, elapsed_seconds);
+        }
+
+        let platform = failed_rows.first().map(|r| r.id.as_str().to_owned());
+        let last_task = self.log.last_task();
+        let mut categories = Vec::new();
+        let combined_err = format!(
+            "{} {}",
+            pipeline_err.unwrap_or_default(),
+            last_task
+                .as_ref()
+                .map(|t| t.deterministic_error.as_str())
+                .unwrap_or_default()
+        )
+        .to_ascii_lowercase();
+
+        if let Some(task) = &last_task {
+            match task.stage.as_str() {
+                "verify_probe" => categories.push("客户端连接".to_owned()),
+                "download" | "install_cli" | "install_desktop" | "upgrade_desktop" | "seed_config" => {
+                    categories.push("下载与安装".to_owned())
+                }
+                _ => {}
+            }
+        }
+        if combined_err.contains("401")
+            || combined_err.contains("403")
+            || combined_err.contains("unauthorized")
+            || combined_err.contains("登录")
+            || combined_err.contains("权限")
+        {
+            if !categories.iter().any(|c| c == "密钥与权限") {
+                categories.push("密钥与权限".to_owned());
+            }
+        }
+        if categories.is_empty() {
+            categories.push(if !failed_rows.is_empty() {
+                "下载与安装".to_owned()
+            } else {
+                "其他".to_owned()
+            });
+        }
+
+        let fail_brief = if !failed_rows.is_empty() {
+            failed_rows
+                .iter()
+                .map(|r| {
+                    if r.detail.trim().is_empty() {
+                        r.title.to_owned()
+                    } else {
+                        format!("{}({})", r.title, r.detail.trim())
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("; ")
+        } else {
+            pipeline_err.unwrap_or("安装中止").to_owned()
+        };
+
+        let mut description = format!("[自动上报:安装失败] {fail_brief} | {status_summary}");
+        if description.chars().count() > 980 {
+            description = description.chars().take(980).collect();
+        }
+
+        let req = FeedbackRequest {
+            platform,
+            categories,
+            description,
+            api_key_override: None,
+        };
+        (req, FeedbackStage::Failed, elapsed_seconds)
+    }
+
+    fn spawn_auto_install_report(
+        &self,
+        api_key: &str,
+        snap: &SetupSnapshot,
+        pipeline_err: Option<&str>,
+    ) {
+        if self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_none() {
+            return;
+        }
+        let (mut req, stage, elapsed_seconds) = self.build_auto_install_report(snap, pipeline_err);
+        req.api_key_override = Some(api_key.to_owned());
+        let log = self.log.clone();
+        let secret = api_key.to_owned();
+        tokio::spawn(async move {
+            match feedback::submit_feedback(req, stage, elapsed_seconds, &log).await {
+                Ok(receipt) => {
+                    log.write_stage(
+                        "INFO",
+                        "feedback.auto",
+                        format!("自动上报安装结果成功 (stage={stage:?}, id={})", receipt.id),
+                        Some(&secret),
+                    );
+                }
+                Err(err) => {
+                    log.write_stage(
+                        "WARN",
+                        "feedback.auto",
+                        format!("自动上报安装结果未送达（不影响安装结果）: {err}"),
+                        Some(&secret),
+                    );
+                }
+            }
+        });
     }
 
     async fn ensure_active_plan(&self, api_key: &str) -> Result<ModelPlan, String> {
@@ -670,45 +902,13 @@ impl SetupCoordinator {
     async fn execute_pipeline(&self, api_key: &str) -> Result<(), String> {
         preflight::verify_host_compatibility(&self.bundle)?;
         let bin_dir = preflight::managed_bin_dir()?;
-        preflight::prepare_managed_bin_dir(&bin_dir)?;
         let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
-
-        // 前置联动预检：检查 CC Switch 运行态、版本升级冲突与 PROXY_MANAGED 本地代理占位符
-        let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
-        if let Some(cc_meta) = self.bundle.manifest.components.get(&ComponentId::Ccswitch) {
-            if !self.bundle.manifest.stub
-                && ccswitch_running
-                && matches!(
-                    desktop::inspect_installed_desktop(ComponentId::Ccswitch, &cc_meta.minimum_version),
-                    DesktopInspection::NeedsUpgrade { .. }
-                )
-            {
-                return Err(format!(
-                    "检测到本机已安装的旧版 CC Switch 正在后台运行，低于最低要求 v{}。\
-                     请先退出 CC Switch（含系统托盘图标）后重新点击安装以完成覆盖升级",
-                    cc_meta.minimum_version
-                ));
-            }
-        }
-        let proxy_state = ccswitch::ensure_ccswitch_safe_for_sync(&home, ccswitch_running)?;
-        if !ccswitch_running && proxy_state.is_active_or_residual() {
-            self.log.record(
-                format!(
-                    "[CC Switch 预检] 检测到上次未清理的本地代理占位符 (PROXY_MANAGED: {}) 且 CC Switch 未运行，将在配置阶段自动隔离修复",
-                    proxy_state.affected_clients().join(", ")
-                ),
-                Some(api_key),
-            );
-        }
-
         let plan = self.ensure_active_plan(api_key).await?;
-        self.log.record(
-            format!("环境预检通过，受管工具目录: {}", bin_dir.display()),
-            Some(api_key),
-        );
+        let doctor_model = plan.doctor_model.as_deref();
 
         // 开发占位包模式：按新流水线顺序核验清单 SHA-256，未授权 Agent 与取消勾选的 Orca 保持 Skipped。
         if self.bundle.manifest.stub {
+            preflight::prepare_managed_bin_dir(&bin_dir)?;
             let install_orca = self.state.lock().unwrap().install_orca;
             self.log.record(
                 "当前为开发占位包 (--stub)，按模型授权规划执行清单校验",
@@ -732,10 +932,52 @@ impl SetupCoordinator {
             return Ok(());
         }
 
-        let doctor_model = plan.doctor_model.as_deref();
-        let install_orca = self.state.lock().unwrap().install_orca;
+        // 阶段 0A（最高优先级基石）：优先确保受管目录与 Codex CLI 本身就绪，作为后续一切异常的 AI 自愈大脑
+        if let Err(err) = preflight::prepare_managed_bin_dir(&bin_dir) {
+            if let Some(doc_model) = doctor_model {
+                let fault = self.build_fault_context(
+                    ComponentId::Codex,
+                    "preflight",
+                    format!("创建并确保受管工具目录 {} 可写", bin_dir.display()),
+                    vec![format!("目录 {} 存在且当前用户具备创建/写入权限", bin_dir.display())],
+                    err.clone(),
+                    None,
+                    None,
+                    &bin_dir,
+                    &home,
+                );
+                let bin_dir_c = bin_dir.clone();
+                doctor::repair_with_codex_loop(
+                    &self.bundle,
+                    fault,
+                    api_key,
+                    doc_model,
+                    &self.log,
+                    || self.progress_briefs(),
+                    |r, max| {
+                        self.update_row(
+                            ComponentId::Codex,
+                            StepStatus::Healing,
+                            format!("正在自动处理环境异常 ({r}/{max})..."),
+                        );
+                    },
+                    |_| {
+                        let bd = bin_dir_c.clone();
+                        async move { preflight::prepare_managed_bin_dir(&bd) }
+                    },
+                )
+                .await?;
+            } else {
+                return Err(err);
+            }
+        }
 
-        // 阶段 0：全量并行预下载（3 个已授权 CLI + CC Switch + 若勾选则含 Orca），单组件下载异常不阻塞其他组件
+        self.log.record(
+            format!("环境预检通过，受管工具目录: {}", bin_dir.display()),
+            Some(api_key),
+        );
+
+        let install_orca = self.state.lock().unwrap().install_orca;
         for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
             if !plan.is_agent_authorized(id) {
                 self.update_row(id, StepStatus::Skipped, "当前密钥未包含，已跳过");
@@ -747,48 +989,264 @@ impl SetupCoordinator {
                 .record("已按用户选择跳过 Orca 桌面工作台下载与安装", Some(api_key));
         }
 
-        let (pre_codex, pre_claude, pre_agy, pre_ccswitch, pre_orca) = tokio::join!(
-            self.preload_cli_artifact(
+        // 先行保证 Codex CLI 完成下载、落盘与版本自检（含 3 次退避重试 + 原地沙箱多轮 AI 自愈），
+        // 确保后续任意阶段出现任何异常都有可用的 Codex AI 兜底排障。
+        let codex_bin = if plan.is_agent_authorized(ComponentId::Codex) {
+            let pre_codex = self
+                .preload_cli_artifact_with_retries(
+                    ComponentId::Codex,
+                    true,
+                    &bin_dir,
+                    &home,
+                    api_key,
+                    doctor_model,
+                    3,
+                )
+                .await;
+            self.install_preloaded_cli(
                 ComponentId::Codex,
-                plan.is_agent_authorized(ComponentId::Codex),
+                pre_codex,
                 &bin_dir,
+                &home,
                 api_key,
                 doctor_model,
-            ),
-            self.preload_cli_artifact(
+            )
+            .await
+        } else {
+            None
+        };
+
+        // 前置联动预检：检查 CC Switch 运行态、旧版升级冲突与 PROXY_MANAGED 本地代理占位符
+        let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
+        if let Some(cc_meta) = self.bundle.manifest.components.get(&ComponentId::Ccswitch) {
+            if ccswitch_running
+                && matches!(
+                    desktop::inspect_installed_desktop(ComponentId::Ccswitch, &cc_meta.minimum_version),
+                    DesktopInspection::NeedsUpgrade { .. }
+                )
+            {
+                let err_msg = format!(
+                    "检测到本机已安装的旧版 CC Switch 正在后台运行，低于最低要求 v{}，需退出后才能覆盖升级",
+                    cc_meta.minimum_version
+                );
+                if let Some(doc_model) = doctor_model {
+                    let fault = self.build_fault_context(
+                        ComponentId::Ccswitch,
+                        "preflight_ccswitch",
+                        "安全关闭正在后台运行的旧版 CC Switch 进程以便完成无损覆盖升级".into(),
+                        vec!["CC Switch 后台进程已退出且无残留进程锁".into()],
+                        err_msg.clone(),
+                        None,
+                        None,
+                        &bin_dir,
+                        &home,
+                    );
+                    doctor::repair_with_codex_loop(
+                        &self.bundle,
+                        fault,
+                        api_key,
+                        doc_model,
+                        &self.log,
+                        || self.progress_briefs(),
+                        |r, max| {
+                            self.update_row(
+                                ComponentId::Ccswitch,
+                                StepStatus::Healing,
+                                format!("正在处理旧版进程冲突 ({r}/{max})..."),
+                            );
+                        },
+                        |_| async {
+                            if desktop::is_desktop_process_running(ComponentId::Ccswitch) {
+                                Err("旧版 CC Switch 进程仍在后台运行".into())
+                            } else {
+                                Ok(())
+                            }
+                        },
+                    )
+                    .await?;
+                } else {
+                    return Err(err_msg);
+                }
+            }
+        }
+        let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
+        let proxy_state = match ccswitch::ensure_ccswitch_safe_for_sync(&home, ccswitch_running) {
+            Ok(st) => st,
+            Err(err_msg) => {
+                if let Some(doc_model) = doctor_model {
+                    let fault = self.build_fault_context(
+                        ComponentId::Ccswitch,
+                        "preflight_proxy",
+                        "安全退出启用了 PROXY_MANAGED 本地代理的 CC Switch 或关闭本地代理，解除配置同步阻塞".into(),
+                        vec!["CC Switch 代理接管已解除，允许安全写入直连配置".into()],
+                        err_msg.clone(),
+                        None,
+                        None,
+                        &bin_dir,
+                        &home,
+                    );
+                    let home_c = home.clone();
+                    doctor::repair_with_codex_loop(
+                        &self.bundle,
+                        fault,
+                        api_key,
+                        doc_model,
+                        &self.log,
+                        || self.progress_briefs(),
+                        |r, max| {
+                            self.update_row(
+                                ComponentId::Ccswitch,
+                                StepStatus::Healing,
+                                format!("正在自动处理代理冲突 ({r}/{max})..."),
+                            );
+                        },
+                        |_| {
+                            let hc = home_c.clone();
+                            async move {
+                                let running =
+                                    desktop::is_desktop_process_running(ComponentId::Ccswitch);
+                                ccswitch::ensure_ccswitch_safe_for_sync(&hc, running)
+                            }
+                        },
+                    )
+                    .await?
+                } else {
+                    return Err(err_msg);
+                }
+            }
+        };
+        if !ccswitch_running && proxy_state.is_active_or_residual() {
+            self.log.record(
+                format!(
+                    "[CC Switch 预检] 检测到上次未清理的本地代理占位符 (PROXY_MANAGED: {}) 且 CC Switch 未运行，将在配置阶段自动隔离修复",
+                    proxy_state.affected_clients().join(", ")
+                ),
+                Some(api_key),
+            );
+        }
+
+        // 阶段 0B：并行预下载其余组件（Claude Code + Antigravity CLI + CC Switch + 若勾选则含 Orca）
+        let (pre_claude, pre_agy, pre_ccswitch, pre_orca) = tokio::join!(
+            self.preload_cli_artifact_with_retries(
                 ComponentId::Claude,
                 plan.is_agent_authorized(ComponentId::Claude),
                 &bin_dir,
+                &home,
                 api_key,
                 doctor_model,
+                1,
             ),
-            self.preload_cli_artifact(
+            self.preload_cli_artifact_with_retries(
                 ComponentId::Agy,
                 plan.is_agent_authorized(ComponentId::Agy),
                 &bin_dir,
+                &home,
+                api_key,
+                doctor_model,
+                1,
+            ),
+            self.preload_desktop_artifact(
+                ComponentId::Ccswitch,
+                true,
+                &bin_dir,
+                &home,
                 api_key,
                 doctor_model,
             ),
-            self.preload_desktop_artifact(ComponentId::Ccswitch, true, api_key, doctor_model),
-            self.preload_desktop_artifact(ComponentId::Orca, install_orca, api_key, doctor_model),
+            self.preload_desktop_artifact(
+                ComponentId::Orca,
+                install_orca,
+                &bin_dir,
+                &home,
+                api_key,
+                doctor_model,
+            ),
         );
 
-        // 阶段 1：优先安装 3 个已授权 CLI（各自独立容错，单个异常仅提示失败、可反馈，不阻塞其余组件与后续流程）
-        let (codex_bin, claude_bin, agy_bin) = tokio::join!(
-            self.install_preloaded_cli(ComponentId::Codex, pre_codex, &bin_dir, api_key, doctor_model),
-            self.install_preloaded_cli(ComponentId::Claude, pre_claude, &bin_dir, api_key, doctor_model),
-            self.install_preloaded_cli(ComponentId::Agy, pre_agy, &bin_dir, api_key, doctor_model),
+        // 阶段 1：安装其余已授权 CLI（各自独立容错 + 多轮 AI 自愈，单个异常不阻塞其余组件）
+        let (claude_bin, agy_bin) = tokio::join!(
+            self.install_preloaded_cli(
+                ComponentId::Claude,
+                pre_claude,
+                &bin_dir,
+                &home,
+                api_key,
+                doctor_model,
+            ),
+            self.install_preloaded_cli(
+                ComponentId::Agy,
+                pre_agy,
+                &bin_dir,
+                &home,
+                api_key,
+                doctor_model,
+            ),
         );
 
         if codex_bin.is_some() || claude_bin.is_some() || agy_bin.is_some() {
             if let Err(err) = env::ensure_user_path(&bin_dir) {
-                self.log.record(
-                    format!("[PATH 提示] 写入用户 PATH 未完成（可手动将 {} 加入 PATH）: {err}", bin_dir.display()),
-                    Some(api_key),
-                );
+                let mut healed_path = false;
+                if let Some(doc_model) = doctor_model {
+                    let fault = self.build_fault_context(
+                        ComponentId::Codex,
+                        "ensure_path",
+                        format!("将受管工具目录 {} 持久化加入当前用户 PATH 环境变量", bin_dir.display()),
+                        vec![format!("用户 PATH 已包含 {} 且 env::ensure_user_path 成功返回", bin_dir.display())],
+                        err.clone(),
+                        None,
+                        None,
+                        &bin_dir,
+                        &home,
+                    );
+                    let bd = bin_dir.clone();
+                    if doctor::repair_with_codex_loop(
+                        &self.bundle,
+                        fault,
+                        api_key,
+                        doc_model,
+                        &self.log,
+                        || self.progress_briefs(),
+                        |_, _| {},
+                        |_| {
+                            let bd = bd.clone();
+                            async move { env::ensure_user_path(&bd) }
+                        },
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        healed_path = true;
+                        self.log
+                            .record("经 AI 自愈完成用户 PATH 持久化注入与环境广播", Some(api_key));
+                    }
+                }
+                if !healed_path {
+                    self.log.record(
+                        format!(
+                            "[PATH 提示] 写入用户 PATH 未完成（可手动将 {} 加入 PATH）: {err}",
+                            bin_dir.display()
+                        ),
+                        Some(api_key),
+                    );
+                }
             } else {
                 self.log
                     .record("已完成用户 PATH 持久化注入与环境广播", Some(api_key));
+            }
+
+            let shadowed = env::detect_shadowed_cli_binaries(&bin_dir);
+            if !shadowed.is_empty() {
+                let desc = shadowed
+                    .iter()
+                    .map(|s| format!("{} -> {}", s.binary_name, s.shadowing_path.display()))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                self.log.record(
+                    format!(
+                        "[多路径提示] 检测到系统 PATH 中排在受管目录之前的旧版 CLI（启动 Orca 时将自动置顶受管稳定版）: {desc}"
+                    ),
+                    Some(api_key),
+                );
             }
         }
 
@@ -798,19 +1256,85 @@ impl SetupCoordinator {
                 ComponentId::Ccswitch,
                 pre_ccswitch,
                 &bin_dir,
+                &home,
                 api_key,
                 doctor_model,
             )
             .await;
 
         let mut selection = plan.to_agent_selection();
-        let ccswitch_running_now = desktop::is_desktop_process_running(ComponentId::Ccswitch);
-        let config_seeded = match ccswitch::seed_silent_configuration_with_state(
+        // 若 CC Switch 正在后台托盘运行且未启用本地代理接管，先温和退出旧进程再同步 DB 与 settings.json，
+        // 避免运行中托盘进程的内存旧态覆盖新激活的 token-matrix 配置。
+        let mut ccswitch_running_now = desktop::is_desktop_process_running(ComponentId::Ccswitch);
+        if ccswitch_running_now && !ccswitch::inspect_proxy_managed_state(&home).is_active_or_residual()
+        {
+            self.log.record(
+                "检测到 CC Switch 正在后台运行（非代理模式），温和刷新进程以确保 token-matrix 立即激活生效",
+                Some(api_key),
+            );
+            if desktop::stop_desktop_process_gracefully(ComponentId::Ccswitch).await {
+                ccswitch_running_now = false;
+            }
+        }
+        let seed_res = match ccswitch::seed_silent_configuration_with_state(
             &home,
             api_key,
             &selection,
             ccswitch_running_now,
         ) {
+            Ok(summary) => Ok(summary),
+            Err(err) => {
+                if let Some(doc_model) = doctor_model {
+                    let fault = self.build_fault_context(
+                        ComponentId::Ccswitch,
+                        "seed_config",
+                        "解除配置文件权限、SQLite 数据库锁或代理冲突，使客户端 Live 配置与 CC Switch 激活态成功落盘".into(),
+                        vec![
+                            "~/.claude/settings.json、~/.codex/{config.toml,auth.json}、~/.gemini/config/config.json 可正常写入".into(),
+                            "若存在 ~/.cc-switch/cc-switch.db 与 settings.json，无锁占且可同步激活 token-matrix".into(),
+                        ],
+                        err.clone(),
+                        None,
+                        None,
+                        &bin_dir,
+                        &home,
+                    );
+                    let home_c = home.clone();
+                    let sel_c = selection.clone();
+                    let key_c = api_key.to_owned();
+                    doctor::repair_with_codex_loop(
+                        &self.bundle,
+                        fault,
+                        api_key,
+                        doc_model,
+                        &self.log,
+                        || self.progress_briefs(),
+                        |r, max| {
+                            self.update_row(
+                                ComponentId::Ccswitch,
+                                StepStatus::Healing,
+                                format!("正在自动修复配置异常 ({r}/{max})..."),
+                            );
+                        },
+                        |_| {
+                            let hc = home_c.clone();
+                            let sc = sel_c.clone();
+                            let kc = key_c.clone();
+                            async move {
+                                let running =
+                                    desktop::is_desktop_process_running(ComponentId::Ccswitch);
+                                ccswitch::seed_silent_configuration_with_state(&hc, &kc, &sc, running)
+                            }
+                        },
+                    )
+                    .await
+                } else {
+                    Err(err)
+                }
+            }
+        };
+
+        let config_seeded = match seed_res {
             Ok(seed_summary) => {
                 if seed_summary.cleaned_orphan_proxy {
                     self.log.record(
@@ -837,7 +1361,7 @@ impl SetupCoordinator {
                         component: ComponentId::Ccswitch.as_str().to_owned(),
                         stage: "seed_config".into(),
                         deterministic_error: err.clone(),
-                        doctor_triggered: false,
+                        doctor_triggered: doctor_model.is_some(),
                         doctor_model: plan.doctor_model.clone(),
                         outcome: "seed_failed".into(),
                         exit_code: None,
@@ -854,14 +1378,14 @@ impl SetupCoordinator {
                     (ComponentId::Agy, &agy_bin),
                 ] {
                     if bin_opt.is_some() {
-                        self.update_row(id, StepStatus::Failed, "配置写入失败，可展开日志或提交反馈");
+                        self.update_row(id, StepStatus::Failed, "配置写入失败");
                     }
                 }
                 false
             }
         };
 
-        // 阶段 3：对安装成功的已授权 CLI 并发执行连接自检（显式 --model，遇到主模型 503/不可用自动切换备用模型复验）
+        // 阶段 3：对安装成功的已授权 CLI 并发执行连接自检（主模型异常自动切换备用模型；若仍失败则由 Codex AI 多轮排障复验）
         if config_seeded {
             for (id, bin_opt) in [
                 (ComponentId::Codex, &codex_bin),
@@ -902,15 +1426,121 @@ impl SetupCoordinator {
             );
 
             let mut selection_updated = false;
-            for (id, maybe_res) in [
-                (ComponentId::Codex, p_codex),
-                (ComponentId::Claude, p_claude),
-                (ComponentId::Agy, p_agy),
-            ] {
+            let probe_items: [(
+                ComponentId,
+                Option<&std::path::Path>,
+                &[String],
+                Option<Result<(verify::ProbeOutcome, Option<String>, bool), verify::ProbeFailure>>,
+            ); 3] = [
+                (ComponentId::Codex, codex_bin.as_deref(), &codex_candidates, p_codex),
+                (ComponentId::Claude, claude_bin.as_deref(), &claude_candidates, p_claude),
+                (ComponentId::Agy, agy_bin.as_deref(), &agy_candidates, p_agy),
+            ];
+
+            for (id, bin_opt, candidates, maybe_res) in probe_items {
                 let Some(res) = maybe_res else {
                     continue;
                 };
-                match res {
+                let final_res = match res {
+                    Ok(ok) => Ok(ok),
+                    Err(failure) => {
+                        if let (Some(doc_model), Some(bin_path)) = (doctor_model, bin_opt) {
+                            let cfg_hint = match id {
+                                ComponentId::Codex => home.join(".codex").join("config.toml"),
+                                ComponentId::Claude => home.join(".claude").join("settings.json"),
+                                ComponentId::Agy => {
+                                    home.join(".gemini").join("config").join("config.json")
+                                }
+                                _ => home.clone(),
+                            };
+                            let fault = self.build_fault_context(
+                                id,
+                                "verify_probe",
+                                format!(
+                                    "排查并修复本机阻碍 {} 正常连接 Token Matrix 并回复口令的环境/配置/运行库问题",
+                                    id.title()
+                                ),
+                                vec![
+                                    format!("{} 配置文件 {} 有效且指向 Token Matrix 网关", id.title(), cfg_hint.display()),
+                                    format!("独立探针调用 {} 可正常通过真实模型口令校验", id.title()),
+                                ],
+                                format!(
+                                    "{} | detail={}",
+                                    failure.user_message, failure.diagnostic_detail
+                                ),
+                                Some(bin_path.to_path_buf()),
+                                self.bundle
+                                    .manifest
+                                    .components
+                                    .get(&id)
+                                    .map(|m| m.sha256.clone()),
+                                &bin_dir,
+                                &home,
+                            );
+                            let cands = candidates.to_vec();
+                            let bin_owned = bin_path.to_path_buf();
+                            let home_c = home.clone();
+                            let key_c = api_key.to_owned();
+                            let healed = doctor::repair_with_codex_loop(
+                                &self.bundle,
+                                fault,
+                                api_key,
+                                doc_model,
+                                &self.log,
+                                || self.progress_briefs(),
+                                |r, max| {
+                                    self.update_row(
+                                        id,
+                                        StepStatus::Healing,
+                                        format!("正在自动处理连接异常 ({r}/{max})..."),
+                                    );
+                                },
+                                |_| {
+                                    let bin_p = bin_owned.clone();
+                                    let hc = home_c.clone();
+                                    let kc = key_c.clone();
+                                    let cands_c = cands.clone();
+                                    async move {
+                                        match self
+                                            .probe_cli_with_fallback(
+                                                id,
+                                                Some(bin_p.as_path()),
+                                                &kc,
+                                                &cands_c,
+                                                &hc,
+                                            )
+                                            .await
+                                        {
+                                            Some(Ok(val)) => Ok(val),
+                                            Some(Err(f)) => Err(format!(
+                                                "{} | {}",
+                                                f.user_message, f.diagnostic_detail
+                                            )),
+                                            None => Err("未找到待验证的客户端程序".into()),
+                                        }
+                                    }
+                                },
+                            )
+                            .await;
+                            match healed {
+                                Ok(ok) => Ok(ok),
+                                Err(heal_err) => Err(verify::ProbeFailure {
+                                    user_message: failure.user_message,
+                                    diagnostic_detail: format!(
+                                        "{} | ai_repair={heal_err}",
+                                        failure.diagnostic_detail
+                                    ),
+                                    exit_code: failure.exit_code,
+                                    elapsed_ms: failure.elapsed_ms,
+                                }),
+                            }
+                        } else {
+                            Err(failure)
+                        }
+                    }
+                };
+
+                match final_res {
                     Ok((outcome, verified_model, switched)) => {
                         self.log.write_stage(
                             "INFO",
@@ -930,7 +1560,13 @@ impl SetupCoordinator {
                             if switched {
                                 selection_updated = true;
                                 match id {
-                                    ComponentId::Codex => selection.codex_model = Some(m.clone()),
+                                    ComponentId::Codex => {
+                                        selection.codex_model = Some(m.clone());
+                                        selection
+                                            .codex_models
+                                            .retain(|x| !x.eq_ignore_ascii_case(&m));
+                                        selection.codex_models.insert(0, m.clone());
+                                    }
                                     ComponentId::Claude => selection.claude_model = Some(m.clone()),
                                     ComponentId::Agy => selection.agy_model = Some(m.clone()),
                                     _ => {}
@@ -954,7 +1590,7 @@ impl SetupCoordinator {
                                 component: id.as_str().to_owned(),
                                 stage: "verify_probe".into(),
                                 deterministic_error: failure.user_message.clone(),
-                                doctor_triggered: false,
+                                doctor_triggered: doctor_model.is_some(),
                                 doctor_model: plan.doctor_model.clone(),
                                 outcome: "probe_failed".into(),
                                 exit_code: failure.exit_code,
@@ -963,11 +1599,7 @@ impl SetupCoordinator {
                             },
                             Some(api_key),
                         );
-                        self.update_row(
-                            id,
-                            StepStatus::Failed,
-                            "安装已完成，连接检查未通过（可展开日志或提交反馈）",
-                        );
+                        self.update_row(id, StepStatus::Failed, "连接检查未通过");
                         self.log.record(
                             format!(
                                 "[验证提示] {} ({}ms): {}",
@@ -1010,6 +1642,7 @@ impl SetupCoordinator {
                     ComponentId::Orca,
                     pre_orca,
                     &bin_dir,
+                    &home,
                     api_key,
                     doctor_model,
                 )
@@ -1017,6 +1650,70 @@ impl SetupCoordinator {
         }
 
         Ok(())
+    }
+
+    fn progress_briefs(&self) -> Vec<ComponentProgressBrief> {
+        let guard = self.state.lock().unwrap();
+        PIPELINE_ORDER
+            .iter()
+            .filter_map(|id| guard.rows.get(id))
+            .map(|row| {
+                let st = match row.status {
+                    StepStatus::Pending => "pending",
+                    StepStatus::Downloading => "downloading",
+                    StepStatus::Installing => "installing",
+                    StepStatus::Healing => "healing",
+                    StepStatus::Verifying => "verifying",
+                    StepStatus::Ready => "ready",
+                    StepStatus::Skipped => "skipped",
+                    StepStatus::Failed => "failed",
+                };
+                ComponentProgressBrief {
+                    id: row.id.as_str().to_owned(),
+                    title: row.title.to_owned(),
+                    status: st.to_owned(),
+                    version: row.version.clone(),
+                    selected_model: row.selected_model.clone(),
+                    install_path: row.install_path.clone(),
+                    detail: row.detail.clone(),
+                }
+            })
+            .collect()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_fault_context(
+        &self,
+        id: ComponentId,
+        stage: &'static str,
+        goal: String,
+        acceptance_criteria: Vec<String>,
+        deterministic_error: String,
+        offline_artifact_path: Option<PathBuf>,
+        expected_sha256: Option<String>,
+        bin_dir: &std::path::Path,
+        home_dir: &std::path::Path,
+    ) -> FaultContext {
+        FaultContext {
+            component: id,
+            component_title: id.title(),
+            stage,
+            goal,
+            acceptance_criteria,
+            deterministic_error,
+            offline_artifact_path,
+            expected_sha256,
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            managed_bin_dir: bin_dir.to_path_buf(),
+            home_dir: home_dir.to_path_buf(),
+            log_file_path: self.log.log_file_path().map(PathBuf::from),
+            recent_log_file: "recent-install.log".into(),
+            install_progress: self.progress_briefs(),
+            round: 1,
+            max_rounds: MAX_REPAIR_ROUNDS,
+            previous_attempts: Vec::new(),
+        }
     }
 
     fn agent_candidates(plan: &AgentModelPlan) -> Vec<String> {
@@ -1085,76 +1782,190 @@ impl SetupCoordinator {
         last_err.map(Err)
     }
 
-    async fn preload_cli_artifact(
+    async fn preload_cli_artifact_with_retries(
         &self,
         id: ComponentId,
         enabled: bool,
         bin_dir: &PathBuf,
+        home: &std::path::Path,
         api_key: &str,
         doctor_model: Option<&str>,
+        max_attempts: u32,
     ) -> PreloadedCli {
         if !enabled {
             return PreloadedCli::Skipped;
         }
         let Some(meta) = self.bundle.manifest.components.get(&id) else {
             let err = format!("清单缺少 {}", id.as_str());
-            self.record_component_failure(id, "download", &err, doctor_model, api_key, "下载失败，请检查网络后重试");
+            self.record_component_failure(id, "download", &err, doctor_model, api_key, "下载失败");
             return PreloadedCli::Failed;
         };
 
-        // 零流量复用：受管目录中已存在完全同 SHA-256 且可正常运行的二进制时直接跳过下载与重装
+        // 零流量复用：受管目录中已存在完全同 SHA-256 的主程序与全部伴随运行库，且主程序可正常启动时直接跳过下载与重装
         let existing_bin = bin_dir.join(cli::binary_filename(id));
         if existing_bin.is_file() {
-            if let Ok(actual) = sha256_file(&existing_bin) {
-                if actual.eq_ignore_ascii_case(&meta.sha256)
-                    && verify::verify_cli_version(id, &existing_bin).await.is_ok()
-                {
-                    self.record_path(id, existing_bin.clone());
-                    self.update_row(id, StepStatus::Installing, "本机已是最新版本");
-                    return PreloadedCli::AlreadyInstalled(existing_bin);
+            let companions_ready = meta.companions.iter().all(|c| {
+                let path = bin_dir.join(&c.filename);
+                path.is_file()
+                    && sha256_file(&path)
+                        .map(|actual| actual.eq_ignore_ascii_case(&c.sha256))
+                        .unwrap_or(false)
+            });
+            if companions_ready {
+                if let Ok(actual) = sha256_file(&existing_bin) {
+                    if actual.eq_ignore_ascii_case(&meta.sha256)
+                        && verify::verify_cli_version(id, &existing_bin).await.is_ok()
+                    {
+                        self.record_path(id, existing_bin.clone());
+                        self.update_row(id, StepStatus::Installing, "本机已是最新版本");
+                        return PreloadedCli::AlreadyInstalled(existing_bin);
+                    }
                 }
             }
         }
 
-        self.update_row(id, StepStatus::Downloading, "准备下载...");
-        match self
-            .bundle
-            .ensure_artifact(id, self.make_progress_cb(id))
-            .await
-        {
-            Ok(src) => {
-                self.update_row(id, StepStatus::Installing, "下载完成，等待安装...");
-                PreloadedCli::Downloaded(src)
-            }
-            Err(err) => {
-                self.record_component_failure(id, "download", &err, doctor_model, api_key, "下载失败，请检查网络后重试");
-                PreloadedCli::Failed
+        let mut last_err = String::new();
+        for attempt in 1..=max_attempts.max(1) {
+            self.update_row(
+                id,
+                StepStatus::Downloading,
+                if attempt == 1 {
+                    "准备下载...".into()
+                } else {
+                    format!("重试下载 ({attempt}/{max_attempts})...")
+                },
+            );
+            match self
+                .bundle
+                .ensure_artifact(id, self.make_progress_cb(id))
+                .await
+            {
+                Ok(src) => {
+                    self.update_row(id, StepStatus::Installing, "下载完成，等待安装...");
+                    return PreloadedCli::Downloaded(src);
+                }
+                Err(err) => {
+                    last_err = err;
+                    if attempt < max_attempts {
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            1000 * u64::from(attempt),
+                        ))
+                        .await;
+                    }
+                }
             }
         }
+
+        // 确定性下载耗尽后，如有 Codex AI 自愈能力，交由 AI 多轮排查本地缓存目录/代理/网络锁占并复验下载
+        if let Some(doc_model) = doctor_model {
+            let fault = self.build_fault_context(
+                id,
+                "download",
+                format!("排查并修复阻碍下载 {}（含伴随运行库）的本机缓存权限、残留锁或网络代理异常", id.title()),
+                vec![format!("{} 制品及伴随运行库成功通过 SHA-256 校验落盘到本地缓存", id.title())],
+                last_err.clone(),
+                None,
+                Some(meta.sha256.clone()),
+                bin_dir,
+                home,
+            );
+            let healed = doctor::repair_with_codex_loop(
+                &self.bundle,
+                fault,
+                api_key,
+                doc_model,
+                &self.log,
+                || self.progress_briefs(),
+                |r, max| {
+                    self.update_row(
+                        id,
+                        StepStatus::Healing,
+                        format!("下载受阻，正在自动处理 ({r}/{max})..."),
+                    );
+                },
+                |_| async {
+                    self.bundle
+                        .ensure_artifact(id, self.make_progress_cb(id))
+                        .await
+                },
+            )
+            .await;
+            if let Ok(src) = healed {
+                self.update_row(id, StepStatus::Installing, "下载完成，等待安装...");
+                return PreloadedCli::Downloaded(src);
+            }
+        }
+
+        // 若是 Codex 本身下载失败但本机受管目录已有可用版本，兜底复用已有 Codex 避免整个安装失去自愈引擎
+        if id == ComponentId::Codex
+            && existing_bin.is_file()
+            && verify::verify_cli_version(id, &existing_bin).await.is_ok()
+        {
+            self.log.record(
+                format!(
+                    "[Codex 兜底] 最新版本下载受阻 ({last_err})，已复用本机现有可用 Codex CLI: {}",
+                    existing_bin.display()
+                ),
+                Some(api_key),
+            );
+            self.record_path(id, existing_bin.clone());
+            self.update_row(id, StepStatus::Installing, "复用本机已有版本");
+            return PreloadedCli::AlreadyInstalled(existing_bin);
+        }
+
+        self.record_component_failure(id, "download", &last_err, doctor_model, api_key, "下载失败");
+        PreloadedCli::Failed
     }
 
     async fn preload_desktop_artifact(
         &self,
         id: ComponentId,
         enabled: bool,
+        bin_dir: &std::path::Path,
+        home: &std::path::Path,
         api_key: &str,
         doctor_model: Option<&str>,
     ) -> PreloadedDesktop {
         if !enabled {
             return PreloadedDesktop::Skipped;
         }
-        let Some(meta) = self.bundle.manifest.components.get(&id) else {
+        let Some(bundled_meta) = self.bundle.manifest.components.get(&id) else {
             let err = format!("清单缺少 {}", id.as_str());
-            self.record_component_failure(id, "download", &err, doctor_model, api_key, "下载失败，请检查网络后重试");
+            self.record_component_failure(id, "download", &err, doctor_model, api_key, "下载失败");
             return PreloadedDesktop::Failed;
         };
 
-        let upgrading = match desktop::inspect_installed_desktop(id, &meta.minimum_version) {
+        // 版本策略：
+        // - CC Switch 使用经验证的稳定版基线（minimum_version）；
+        // - Orca 主动向国内官网组件清单查询是否存在已验签的更新版本，存在则自动跟进最新版，并升级低于最新版的本机旧 Orca。
+        let mut effective_meta = bundled_meta.clone();
+        if id == ComponentId::Orca {
+            if let Some(newer) = crate::bundle::downloader::resolve_latest_remote_artifact(
+                &self.bundle.manifest,
+                ComponentId::Orca,
+                bundled_meta,
+            )
+            .await
+            {
+                self.log.record(
+                    format!(
+                        "[Orca 最新版] 检测到国内加速源已有更新版本 v{}（内置 v{}），将安装最新版",
+                        newer.version, bundled_meta.version
+                    ),
+                    Some(api_key),
+                );
+                effective_meta = newer;
+            }
+            effective_meta.minimum_version = effective_meta.version.clone();
+        }
+        let version_floor = effective_meta.minimum_version.as_str();
+
+        let upgrading = match desktop::inspect_installed_desktop(id, version_floor) {
             DesktopInspection::Satisfied(existing) => {
                 let ver_label = existing
                     .raw_version
                     .clone()
-                    .unwrap_or_else(|| meta.minimum_version.clone());
+                    .unwrap_or_else(|| effective_meta.version.clone());
                 self.record_path(id, existing.executable.clone());
                 self.update_row_with_version(
                     id,
@@ -1180,10 +1991,10 @@ impl SetupCoordinator {
             } => {
                 self.log.record(
                     format!(
-                        "[版本升级] {} ({}) 不满足最低要求 v{minimum} ({reason})，开始准备升级至 v{}",
+                        "[版本升级] {} ({}) 不满足目标版本 v{minimum} ({reason})，开始准备升级至 v{}",
                         id.title(),
                         app.executable.display(),
-                        meta.version
+                        effective_meta.version
                     ),
                     Some(api_key),
                 );
@@ -1193,25 +2004,109 @@ impl SetupCoordinator {
         };
 
         self.update_row(id, StepStatus::Downloading, "准备下载...");
-        match self
+        let download_attempt = self
             .bundle
-            .ensure_artifact(id, self.make_progress_cb(id))
-            .await
-        {
+            .ensure_artifact_with_meta(id, &effective_meta, self.make_progress_cb(id))
+            .await;
+
+        // 若 Orca 远端最新版下载受阻但安装包有内置版本，平滑回退到内置版本兜底
+        let download_attempt = match download_attempt {
+            Ok(src) => Ok(src),
+            Err(err)
+                if id == ComponentId::Orca
+                    && effective_meta.sha256 != bundled_meta.sha256 =>
+            {
+                self.log.record(
+                    format!(
+                        "[Orca 回退] 拉取最新远端版本 v{} 受阻 ({err})，自动回退至内置版本 v{}",
+                        effective_meta.version, bundled_meta.version
+                    ),
+                    Some(api_key),
+                );
+                effective_meta = bundled_meta.clone();
+                effective_meta.minimum_version = effective_meta.version.clone();
+                self.bundle
+                    .ensure_artifact_with_meta(id, &effective_meta, self.make_progress_cb(id))
+                    .await
+            }
+            Err(err) => Err(err),
+        };
+
+        match download_attempt {
             Ok(src) => {
-                self.update_row(
+                self.update_row_with_version(
                     id,
                     StepStatus::Pending,
+                    Some(effective_meta.version.clone()),
                     if upgrading {
                         "已下载，等待更新..."
                     } else {
                         "已下载，等待安装..."
                     },
                 );
-                PreloadedDesktop::Downloaded { src, upgrading }
+                PreloadedDesktop::Downloaded {
+                    src,
+                    upgrading,
+                    meta: effective_meta,
+                }
             }
             Err(err) => {
-                self.record_component_failure(id, "download", &err, doctor_model, api_key, "下载失败，请检查网络后重试");
+                if let Some(doc_model) = doctor_model {
+                    let fault = self.build_fault_context(
+                        id,
+                        "download",
+                        format!("排查并修复阻碍下载 {} 安装包的本机缓存权限、锁占或代理环境异常", id.title()),
+                        vec![format!("{} 安装包成功通过 SHA-256 校验并缓存至本地", id.title())],
+                        err.clone(),
+                        None,
+                        Some(effective_meta.sha256.clone()),
+                        bin_dir,
+                        home,
+                    );
+                    let meta_for_retry = effective_meta.clone();
+                    if let Ok(src) = doctor::repair_with_codex_loop(
+                        &self.bundle,
+                        fault,
+                        api_key,
+                        doc_model,
+                        &self.log,
+                        || self.progress_briefs(),
+                        |r, max| {
+                            self.update_row(
+                                id,
+                                StepStatus::Healing,
+                                format!("下载受阻，正在自动处理 ({r}/{max})..."),
+                            );
+                        },
+                        |_| {
+                            let m = meta_for_retry.clone();
+                            async move {
+                                self.bundle
+                                    .ensure_artifact_with_meta(id, &m, self.make_progress_cb(id))
+                                    .await
+                            }
+                        },
+                    )
+                    .await
+                    {
+                        self.update_row_with_version(
+                            id,
+                            StepStatus::Pending,
+                            Some(effective_meta.version.clone()),
+                            if upgrading {
+                                "已下载，等待更新..."
+                            } else {
+                                "已下载，等待安装..."
+                            },
+                        );
+                        return PreloadedDesktop::Downloaded {
+                            src,
+                            upgrading,
+                            meta: effective_meta,
+                        };
+                    }
+                }
+                self.record_component_failure(id, "download", &err, doctor_model, api_key, "下载失败");
                 PreloadedDesktop::Failed
             }
         }
@@ -1250,6 +2145,7 @@ impl SetupCoordinator {
         id: ComponentId,
         preloaded: PreloadedCli,
         bin_dir: &PathBuf,
+        home: &std::path::Path,
         api_key: &str,
         doctor_model: Option<&str>,
     ) -> Option<PathBuf> {
@@ -1258,7 +2154,7 @@ impl SetupCoordinator {
             PreloadedCli::AlreadyInstalled(path) => Some(path),
             PreloadedCli::Downloaded(src) => {
                 match self
-                    .install_or_heal_cli_from_src(id, src, bin_dir, api_key, doctor_model)
+                    .install_or_heal_cli_from_src(id, src, bin_dir, home, api_key, doctor_model)
                     .await
                 {
                     Ok(path) => Some(path),
@@ -1269,7 +2165,7 @@ impl SetupCoordinator {
                             &err,
                             doctor_model,
                             api_key,
-                            "安装失败，可展开日志或提交反馈",
+                            "安装失败",
                         );
                         None
                     }
@@ -1283,19 +2179,26 @@ impl SetupCoordinator {
         id: ComponentId,
         preloaded: PreloadedDesktop,
         bin_dir: &PathBuf,
+        home: &std::path::Path,
         api_key: &str,
         doctor_model: Option<&str>,
     ) -> Option<PathBuf> {
         match preloaded {
             PreloadedDesktop::Skipped | PreloadedDesktop::Failed => None,
             PreloadedDesktop::AlreadySatisfied(app) => Some(app.executable),
-            PreloadedDesktop::Downloaded { src, upgrading } => {
+            PreloadedDesktop::Downloaded {
+                src,
+                upgrading,
+                meta,
+            } => {
                 match self
                     .install_or_heal_desktop_from_src(
                         id,
                         src,
                         upgrading,
+                        &meta,
                         bin_dir,
+                        home,
                         api_key,
                         doctor_model,
                     )
@@ -1313,7 +2216,7 @@ impl SetupCoordinator {
                             &err,
                             doctor_model,
                             api_key,
-                            "安装失败，可展开日志或提交反馈",
+                            "安装失败",
                         );
                         None
                     }
@@ -1327,6 +2230,7 @@ impl SetupCoordinator {
         id: ComponentId,
         src: PathBuf,
         bin_dir: &PathBuf,
+        home: &std::path::Path,
         api_key: &str,
         doctor_model: Option<&str>,
     ) -> Result<PathBuf, String> {
@@ -1338,8 +2242,19 @@ impl SetupCoordinator {
             .ok_or_else(|| format!("清单缺少 {}", id.as_str()))?;
         self.update_row(id, StepStatus::Installing, "正在安装...");
 
+        let companion_names: Vec<String> = meta
+            .companions
+            .iter()
+            .map(|c| c.filename.clone())
+            .collect();
         let first_try = async {
-            let installed = cli::install_cli_binary(id, &src, bin_dir, &meta.version)?;
+            let installed = cli::install_cli_binary_with_companions(
+                id,
+                &src,
+                &companion_names,
+                bin_dir,
+                &meta.version,
+            )?;
             verify::verify_cli_version(id, &installed.binary_path).await?;
             Ok::<PathBuf, String>(installed.binary_path)
         }
@@ -1353,72 +2268,90 @@ impl SetupCoordinator {
             }
             Err(err) => {
                 let Some(doc_model) = doctor_model else {
-                    self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
+                    self.update_row(id, StepStatus::Failed, "安装失败");
                     return Err(format!(
-                        "{} 确定性安装失败 ({err})，且当前密钥未授权 GPT/Codex 模型无法启动自动排障",
+                        "{} 确定性安装失败 ({err})，且当前账号未授权自愈模型",
                         id.title()
                     ));
                 };
-                self.update_row(id, StepStatus::Healing, "安装受阻，正在自动修复...");
-                let fault = FaultContext {
-                    component: id,
-                    component_title: id.title(),
-                    stage: "install_cli",
-                    deterministic_error: err.clone(),
-                    offline_artifact_path: src,
-                    expected_sha256: meta.sha256.clone(),
-                    target_os: std::env::consts::OS,
-                    target_arch: std::env::consts::ARCH,
-                    managed_bin_dir: bin_dir.clone(),
-                };
-                doctor::attempt_codex_repair(&self.bundle, &fault, api_key, doc_model, &self.log)
-                    .await
-                    .map_err(|heal_err| {
-                        self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
-                        format!(
-                            "{} 确定性安装失败 ({err})，且 Codex 自愈未完成 ({heal_err})",
-                            id.title()
-                        )
-                    })?;
-
-                // 零信任回炉复验
                 let expected_bin = bin_dir.join(cli::binary_filename(id));
-                verify::verify_cli_version(id, &expected_bin)
-                    .await
-                    .map_err(|ve| {
-                        self.log.record_task_summary(
-                            DoctorTaskRecord {
-                                component: id.as_str().to_owned(),
-                                stage: "install_cli".into(),
-                                deterministic_error: err.clone(),
-                                doctor_triggered: true,
-                                doctor_model: Some(doc_model.to_owned()),
-                                outcome: "post_verify_failed".into(),
-                                exit_code: Some(0),
-                                elapsed_ms: 0,
-                                summary: format!("自愈退出后独立版本复验未通过: {ve}"),
-                            },
-                            Some(api_key),
-                        );
-                        self.update_row(id, StepStatus::Failed, "安装检查未通过，可展开日志查看");
-                        ve
-                    })?;
-                self.log.record_task_summary(
-                    DoctorTaskRecord {
-                        component: id.as_str().to_owned(),
-                        stage: "install_cli".into(),
-                        deterministic_error: err,
-                        doctor_triggered: true,
-                        doctor_model: Some(doc_model.to_owned()),
-                        outcome: "healed".into(),
-                        exit_code: Some(0),
-                        elapsed_ms: 0,
-                        summary: format!("{} 经 Codex 自愈后通过独立版本复验", id.title()),
-                    },
-                    Some(api_key),
+                let mut criteria = vec![
+                    format!("文件 {} 存在且具备可执行权限", expected_bin.display()),
+                    format!("{} --version 可正常启动并返回退出码 0", expected_bin.display()),
+                ];
+                if !companion_names.is_empty() {
+                    criteria.push(format!(
+                        "同目录伴随运行库全部就绪: {}",
+                        companion_names.join(", ")
+                    ));
+                }
+                let fault = self.build_fault_context(
+                    id,
+                    "install_cli",
+                    format!(
+                        "解除阻碍 {} 落盘或启动的环境问题，将已校验本地制品部署到 {} 并通过版本校验",
+                        id.title(),
+                        bin_dir.display()
+                    ),
+                    criteria,
+                    err.clone(),
+                    Some(src.clone()),
+                    Some(meta.sha256.clone()),
+                    bin_dir,
+                    home,
                 );
-                self.record_path(id, expected_bin.clone());
-                Ok(expected_bin)
+                let src_c = src.clone();
+                let bd_c = bin_dir.clone();
+                let comp_names_c = companion_names.clone();
+                let ver_c = meta.version.clone();
+                let expected_bin_c = expected_bin.clone();
+                let healed_bin = doctor::repair_with_codex_loop(
+                    &self.bundle,
+                    fault,
+                    api_key,
+                    doc_model,
+                    &self.log,
+                    || self.progress_briefs(),
+                    |r, max| {
+                        self.update_row(
+                            id,
+                            StepStatus::Healing,
+                            format!("正在自动处理异常 ({r}/{max})..."),
+                        );
+                    },
+                    |_| {
+                        let src_i = src_c.clone();
+                        let bd_i = bd_c.clone();
+                        let cn_i = comp_names_c.clone();
+                        let ver_i = ver_c.clone();
+                        let exp_i = expected_bin_c.clone();
+                        async move {
+                            // 若 AI 已自行落盘且全部伴随文件齐全、版本可运行则直接通过；否则再试一次确定性落盘
+                            let all_companions =
+                                cn_i.iter().all(|name| bd_i.join(name).is_file());
+                            if exp_i.is_file()
+                                && all_companions
+                                && verify::verify_cli_version(id, &exp_i).await.is_ok()
+                            {
+                                return Ok(exp_i);
+                            }
+                            let installed = cli::install_cli_binary_with_companions(
+                                id, &src_i, &cn_i, &bd_i, &ver_i,
+                            )?;
+                            verify::verify_cli_version(id, &installed.binary_path).await?;
+                            Ok(installed.binary_path)
+                        }
+                    },
+                )
+                .await
+                .map_err(|heal_err| {
+                    self.update_row(id, StepStatus::Failed, "安装失败");
+                    format!("{} 确定性安装失败 ({err})，{heal_err}", id.title())
+                })?;
+
+                self.record_path(id, healed_bin.clone());
+                self.update_row(id, StepStatus::Installing, "已自动修复，等待检查...");
+                Ok(healed_bin)
             }
         }
     }
@@ -1428,16 +2361,20 @@ impl SetupCoordinator {
         id: ComponentId,
         src: PathBuf,
         upgrading: bool,
+        meta: &BundledArtifact,
         bin_dir: &PathBuf,
+        home: &std::path::Path,
         api_key: &str,
         doctor_model: Option<&str>,
     ) -> Result<PathBuf, String> {
-        let meta = self
-            .bundle
-            .manifest
-            .components
-            .get(&id)
-            .ok_or_else(|| format!("清单缺少 {}", id.as_str()))?;
+        // 升级旧版 Orca 前温和退出运行中的旧进程，防止 Windows NSIS / macOS DMG 覆写被锁
+        if id == ComponentId::Orca && upgrading && desktop::is_desktop_process_running(id) {
+            self.log.record(
+                format!("检测到旧版 {} 正在运行，温和退出后升级至 v{}", id.title(), meta.version),
+                Some(api_key),
+            );
+            let _ = desktop::stop_desktop_process_gracefully(id).await;
+        }
         self.update_row(
             id,
             StepStatus::Installing,
@@ -1466,114 +2403,82 @@ impl SetupCoordinator {
             }
             Err(err) => {
                 let Some(doc_model) = doctor_model else {
-                    self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
+                    self.update_row(id, StepStatus::Failed, "安装失败");
                     return Err(format!(
-                        "{} 静默安装失败 ({err})，且当前密钥未授权 GPT/Codex 模型无法启动自动排障",
+                        "{} 静默安装失败 ({err})，且当前账号未授权自愈模型",
                         id.title()
                     ));
                 };
-                self.update_row(id, StepStatus::Healing, "安装受阻，正在自动修复...");
-                let fault = FaultContext {
-                    component: id,
-                    component_title: id.title(),
-                    stage: if upgrading {
-                        "upgrade_desktop"
-                    } else {
-                        "install_desktop"
-                    },
-                    deterministic_error: err.clone(),
-                    offline_artifact_path: src,
-                    expected_sha256: meta.sha256.clone(),
-                    target_os: std::env::consts::OS,
-                    target_arch: std::env::consts::ARCH,
-                    managed_bin_dir: bin_dir.clone(),
+                let stage = if upgrading {
+                    "upgrade_desktop"
+                } else {
+                    "install_desktop"
                 };
-                doctor::attempt_codex_repair(&self.bundle, &fault, api_key, doc_model, &self.log)
-                    .await
-                    .map_err(|heal_err| {
-                        self.update_row(id, StepStatus::Failed, "安装失败，可展开日志查看原因");
-                        format!(
-                            "{} 静默安装失败 ({err})，且 Codex 自愈未完成 ({heal_err})",
-                            id.title()
-                        )
-                    })?;
-
-                match desktop::inspect_installed_desktop(id, &meta.minimum_version) {
-                    DesktopInspection::Satisfied(verified) => {
-                        let ver = verified
-                            .raw_version
-                            .unwrap_or_else(|| meta.version.clone());
-                        self.log.record_task_summary(
-                            DoctorTaskRecord {
-                                component: id.as_str().to_owned(),
-                                stage: if upgrading {
-                                    "upgrade_desktop".into()
-                                } else {
-                                    "install_desktop".into()
-                                },
-                                deterministic_error: err,
-                                doctor_triggered: true,
-                                doctor_model: Some(doc_model.to_owned()),
-                                outcome: "healed".into(),
-                                exit_code: Some(0),
-                                elapsed_ms: 0,
-                                summary: format!(
-                                    "{} 经 Codex 自愈并复验版本达标 (v{ver})",
-                                    id.title()
-                                ),
-                            },
-                            Some(api_key),
-                        );
-                        self.record_path(id, verified.executable.clone());
-                        self.update_row_with_version(
-                            id,
-                            StepStatus::Ready,
-                            Some(ver),
-                            "已自动修复并安装完成",
-                        );
-                        Ok(verified.executable)
-                    }
-                    DesktopInspection::NeedsUpgrade { reason, .. } => {
-                        self.log.record_task_summary(
-                            DoctorTaskRecord {
-                                component: id.as_str().to_owned(),
-                                stage: "upgrade_desktop".into(),
-                                deterministic_error: err,
-                                doctor_triggered: true,
-                                doctor_model: Some(doc_model.to_owned()),
-                                outcome: "post_verify_failed".into(),
-                                exit_code: Some(0),
-                                elapsed_ms: 0,
-                                summary: format!("自愈后仍低于最低版本要求: {reason}"),
-                            },
-                            Some(api_key),
-                        );
+                let fault = self.build_fault_context(
+                    id,
+                    stage,
+                    format!(
+                        "使用本地已校验安装包完成 {} v{} 的静默{}并确保应用入口可用",
+                        id.title(),
+                        meta.version,
+                        if upgrading { "升级" } else { "安装" }
+                    ),
+                    vec![
+                        format!("本机可检测到 {} 的有效主程序入口", id.title()),
+                        format!("已安装版本不低于 v{}", meta.minimum_version),
+                    ],
+                    err.clone(),
+                    Some(src.clone()),
+                    Some(meta.sha256.clone()),
+                    bin_dir,
+                    home,
+                );
+                let min_ver = meta.minimum_version.clone();
+                let ver_fallback = meta.version.clone();
+                let verified = doctor::repair_with_codex_loop(
+                    &self.bundle,
+                    fault,
+                    api_key,
+                    doc_model,
+                    &self.log,
+                    || self.progress_briefs(),
+                    |r, max| {
                         self.update_row(
                             id,
-                            StepStatus::Failed,
-                            "版本更新未完成，可展开日志查看原因",
+                            StepStatus::Healing,
+                            format!("正在自动处理异常 ({r}/{max})..."),
                         );
-                        Err(format!("{} 自愈退出后未通过最低版本复验: {reason}", id.title()))
-                    }
-                    DesktopInspection::Missing => {
-                        self.log.record_task_summary(
-                            DoctorTaskRecord {
-                                component: id.as_str().to_owned(),
-                                stage: "install_desktop".into(),
-                                deterministic_error: err,
-                                doctor_triggered: true,
-                                doctor_model: Some(doc_model.to_owned()),
-                                outcome: "post_verify_failed".into(),
-                                exit_code: Some(0),
-                                elapsed_ms: 0,
-                                summary: "自愈后仍未检测到有效应用入口".into(),
-                            },
-                            Some(api_key),
-                        );
-                        self.update_row(id, StepStatus::Failed, "未检测到已安装的应用，可展开日志查看");
-                        Err(format!("{} 自愈退出后未通过独立入口核验", id.title()))
-                    }
-                }
+                    },
+                    |_| {
+                        let mv = min_ver.clone();
+                        async move {
+                            match desktop::inspect_installed_desktop(id, &mv) {
+                                DesktopInspection::Satisfied(v) => Ok(v),
+                                DesktopInspection::NeedsUpgrade { reason, .. } => {
+                                    Err(format!("仍低于最低版本要求: {reason}"))
+                                }
+                                DesktopInspection::Missing => {
+                                    Err("仍未检测到有效应用入口".into())
+                                }
+                            }
+                        }
+                    },
+                )
+                .await
+                .map_err(|heal_err| {
+                    self.update_row(id, StepStatus::Failed, "安装失败");
+                    format!("{} 静默安装失败 ({err})，{heal_err}", id.title())
+                })?;
+
+                let ver = verified.raw_version.unwrap_or(ver_fallback);
+                self.record_path(id, verified.executable.clone());
+                self.update_row_with_version(
+                    id,
+                    StepStatus::Ready,
+                    Some(ver),
+                    "已自动修复并安装完成",
+                );
+                Ok(verified.executable)
             }
         }
     }
@@ -1673,6 +2578,85 @@ mod tests {
         );
         let orca_row = snap.rows.iter().find(|r| r.id == ComponentId::Orca).unwrap();
         assert_eq!(orca_row.status, StepStatus::Skipped);
+    }
+
+    #[test]
+    fn builds_auto_install_report_for_both_success_and_failure() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": crate::bundle::host_target(),
+            "stub": true,
+            "components": {
+                "ccswitch": { "id": "ccswitch", "title": "CC Switch", "kind": "desktop", "version": "4.0.51", "minimumVersion": "4.0.50", "format": "msi", "relativePath": "payload/ccswitch/stub", "sha256": "00" },
+                "orca": { "id": "orca", "title": "Orca", "kind": "desktop", "version": "1.4.299", "minimumVersion": "1.4.298", "format": "nsis", "relativePath": "payload/orca/stub", "sha256": "00" },
+                "codex": { "id": "codex", "title": "Codex CLI", "kind": "cli", "version": "0.177.3", "minimumVersion": "0.177.0", "format": "binary", "relativePath": "payload/codex/stub", "sha256": "00" },
+                "claude": { "id": "claude", "title": "Claude Code", "kind": "cli", "version": "2.1.334", "minimumVersion": "2.1.334", "format": "binary", "relativePath": "payload/claude/stub", "sha256": "00" },
+                "agy": { "id": "agy", "title": "Antigravity CLI", "kind": "cli", "version": "1.5.23", "minimumVersion": "1.5.23", "format": "binary", "relativePath": "payload/agy/stub", "sha256": "00" }
+            }
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::new(bundle);
+
+        // 1. 全部成功 -> stage=Ready, categories=[], 带自动成功标记
+        for id in ComponentId::ALL {
+            coord.update_row(id, StepStatus::Ready, "已完成");
+        }
+        let ok_snap = coord.snapshot();
+        let (ok_req, ok_stage, _) = coord.build_auto_install_report(&ok_snap, None);
+        assert_eq!(ok_stage, FeedbackStage::Ready);
+        assert!(ok_req.categories.is_empty());
+        assert!(ok_req.platform.is_none());
+        assert!(ok_req.description.starts_with("[自动上报:安装成功]"));
+        let ok_payload = feedback::build_feedback_payload(
+            &ok_req,
+            ok_stage,
+            Some(12),
+            "sk-test-secret",
+            &coord.log,
+        )
+        .unwrap();
+        assert_eq!(ok_payload["stage"], "ready");
+
+        // 2. 存在组件探针失败 -> stage=Failed, platform=codex, categories 含 客户端连接
+        coord.update_row(ComponentId::Codex, StepStatus::Failed, "连接检查未通过");
+        coord.log.record_task_summary(
+            DoctorTaskRecord {
+                component: "codex".into(),
+                stage: "verify_probe".into(),
+                deterministic_error: "Codex 401 Unauthorized".into(),
+                doctor_triggered: false,
+                doctor_model: Some("gpt-5.2-codex".into()),
+                outcome: "probe_failed".into(),
+                exit_code: Some(1),
+                elapsed_ms: 4200,
+                summary: "401".into(),
+            },
+            Some("sk-test-secret"),
+        );
+        let fail_snap = coord.snapshot();
+        let (fail_req, fail_stage, _) = coord.build_auto_install_report(&fail_snap, None);
+        assert_eq!(fail_stage, FeedbackStage::Failed);
+        assert_eq!(fail_req.platform.as_deref(), Some("codex"));
+        assert!(fail_req.categories.iter().any(|c| c == "客户端连接"));
+        assert!(fail_req.categories.iter().any(|c| c == "密钥与权限"));
+        assert!(fail_req.description.starts_with("[自动上报:安装失败]"));
+        let fail_payload = feedback::build_feedback_payload(
+            &fail_req,
+            fail_stage,
+            Some(25),
+            "sk-test-secret",
+            &coord.log,
+        )
+        .unwrap();
+        assert_eq!(fail_payload["stage"], "failed");
+        assert_eq!(fail_payload["platform"], "codex");
     }
 }
 

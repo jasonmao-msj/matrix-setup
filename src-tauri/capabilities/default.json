@@ -9,6 +9,8 @@
     "clipboard-manager:allow-write-text",
     "deep-link:allow-get-current",
     "allow-setup-snapshot",
+    "allow-setup-login-email",
+    "allow-setup-open-website",
     "allow-setup-connect-key",
     "allow-setup-disconnect-key",
     "allow-setup-start-install",

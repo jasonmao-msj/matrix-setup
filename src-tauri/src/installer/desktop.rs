@@ -221,6 +221,124 @@ pub fn inspect_installed_desktop(id: ComponentId, minimum_version: &str) -> Desk
     }
 }
 
+/// 从多路径扫描结果中择优选择最高有效版本的安装实例（避免旧版副本排在前面遮蔽新版）。
+pub fn select_best_detected_app(candidates: Vec<DetectedDesktopApp>) -> Option<DetectedDesktopApp> {
+    candidates.into_iter().max_by(|a, b| match (&a.version, &b.version) {
+        (Some(va), Some(vb)) => va.cmp_precedence(vb),
+        (Some(_), None) => std::cmp::Ordering::Greater,
+        (None, Some(_)) => std::cmp::Ordering::Less,
+        (None, None) => std::cmp::Ordering::Equal,
+    })
+}
+
+/// 温和退出目标桌面应用的后台/托盘进程（仅用于非代理接管态刷新 CC Switch 配置，或升级旧版 Orca 前解除文件锁）。
+/// 返回退出后进程是否已停止。
+pub async fn stop_desktop_process_gracefully(id: ComponentId) -> bool {
+    if !is_desktop_process_running(id) {
+        return true;
+    }
+
+    #[cfg(windows)]
+    {
+        let images: &[&str] = match id {
+            ComponentId::Ccswitch => &["CC Switch.exe", "cc-switch.exe"],
+            ComponentId::Orca => &["Orca.exe"],
+            _ => return false,
+        };
+        // 先温和发关闭信号
+        for img in images {
+            let mut cmd = Command::new("taskkill.exe");
+            cmd.args(["/IM", img])
+                .stdin(std::process::Stdio::null());
+            cmd.creation_flags(0x08000000);
+            let _ = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
+        }
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            if !is_desktop_process_running(id) {
+                return true;
+            }
+        }
+        // CC Switch / Orca 默认关闭窗口会最小化到系统托盘，确认无代理接管后执行 /F 清理托盘常驻进程
+        for img in images {
+            let mut cmd = Command::new("taskkill.exe");
+            cmd.args(["/F", "/IM", img])
+                .stdin(std::process::Stdio::null());
+            cmd.creation_flags(0x08000000);
+            let _ = tokio::time::timeout(Duration::from_secs(5), cmd.output()).await;
+        }
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if !is_desktop_process_running(id) {
+                return true;
+            }
+        }
+        return !is_desktop_process_running(id);
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        let (app_name, proc_name) = match id {
+            ComponentId::Ccswitch => ("CC Switch", "cc-switch"),
+            ComponentId::Orca => ("Orca", "Orca"),
+            _ => return false,
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new("/usr/bin/osascript")
+                .args(["-e", &format!("tell application \"{app_name}\" to quit")])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            if !is_desktop_process_running(id) {
+                return true;
+            }
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new("/usr/bin/pkill")
+                .args(["-TERM", "-xi", proc_name])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if !is_desktop_process_running(id) {
+                return true;
+            }
+        }
+        return !is_desktop_process_running(id);
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let proc_name = match id {
+            ComponentId::Ccswitch => "cc-switch",
+            ComponentId::Orca => "orca",
+            _ => return false,
+        };
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            Command::new("pkill")
+                .args(["-TERM", "-xi", proc_name])
+                .stdin(std::process::Stdio::null())
+                .output(),
+        )
+        .await;
+        for _ in 0..5 {
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            if !is_desktop_process_running(id) {
+                return true;
+            }
+        }
+        return !is_desktop_process_running(id);
+    }
+}
+
 /// 检测目标桌面组件当前是否有正在运行的进程实例。
 pub fn is_desktop_process_running(id: ComponentId) -> bool {
     #[cfg(windows)]
@@ -272,39 +390,39 @@ fn detect_desktop_with_version(id: ComponentId) -> Option<DetectedDesktopApp> {
     }
     #[cfg(target_os = "macos")]
     {
-        let candidates = platform_macos_candidates(id);
-        for exe in candidates {
+        let mut found = Vec::new();
+        for exe in platform_macos_candidates(id) {
             if !exe.is_file() {
                 continue;
             }
             let raw_version = read_macos_bundle_version(&exe);
             let version = raw_version.as_deref().and_then(parse_normalized_semver);
-            return Some(DetectedDesktopApp {
+            found.push(DetectedDesktopApp {
                 executable: exe,
                 version,
                 raw_version,
                 source: "macos_bundle",
             });
         }
-        None
+        select_best_detected_app(found)
     }
     #[cfg(target_os = "linux")]
     {
-        let candidates = platform_linux_candidates(id);
-        for exe in candidates {
+        let mut found = Vec::new();
+        for exe in platform_linux_candidates(id) {
             if !exe.is_file() {
                 continue;
             }
             let raw_version = read_linux_recorded_version(id, &exe);
             let version = raw_version.as_deref().and_then(parse_normalized_semver);
-            return Some(DetectedDesktopApp {
+            found.push(DetectedDesktopApp {
                 executable: exe,
                 version,
                 raw_version,
                 source: "linux_app",
             });
         }
-        None
+        select_best_detected_app(found)
     }
 }
 
@@ -333,23 +451,43 @@ pub(crate) fn platform_orca_candidates() -> Vec<PathBuf> {
     if let Some(local) = dirs::data_local_dir() {
         out.push(local.join("Programs").join("Orca").join("Orca.exe"));
         out.push(local.join("Programs").join("orca").join("Orca.exe"));
+        out.push(local.join("Orca").join("Orca.exe"));
     }
-    if let Ok(pf) = std::env::var("ProgramFiles") {
-        out.push(PathBuf::from(pf).join("Orca").join("Orca.exe"));
+    for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
+        if let Ok(pf) = std::env::var(env_key) {
+            out.push(PathBuf::from(pf).join("Orca").join("Orca.exe"));
+        }
     }
     out
 }
 
 #[cfg(target_os = "macos")]
 fn platform_macos_candidates(id: ComponentId) -> Vec<PathBuf> {
-    let rel = match id {
-        ComponentId::Ccswitch => "CC Switch.app/Contents/MacOS/cc-switch",
-        ComponentId::Orca => "Orca.app/Contents/MacOS/Orca",
+    let (bundle_name, bin_rel) = match id {
+        ComponentId::Ccswitch => ("CC Switch.app", "Contents/MacOS/cc-switch"),
+        ComponentId::Orca => ("Orca.app", "Contents/MacOS/Orca"),
         _ => return Vec::new(),
     };
-    let mut out = vec![PathBuf::from("/Applications").join(rel)];
+    let mut out = vec![PathBuf::from("/Applications").join(bundle_name).join(bin_rel)];
     if let Some(home) = dirs::home_dir() {
-        out.push(home.join("Applications").join(rel));
+        out.push(home.join("Applications").join(bundle_name).join(bin_rel));
+    }
+    // 支持定位用户安装在非标准自定义目录的 .app（例如 ~/Apps、/Applications/Tools 等）
+    if let Ok(md) = std::process::Command::new("/usr/bin/mdfind")
+        .arg(format!("kMDItemFSName == '{bundle_name}'"))
+        .output()
+    {
+        if md.status.success() {
+            for line in String::from_utf8_lossy(&md.stdout).lines() {
+                let app_dir = PathBuf::from(line.trim());
+                if app_dir.extension().and_then(|s| s.to_str()) == Some("app") {
+                    let exe = app_dir.join(bin_rel);
+                    if !out.contains(&exe) {
+                        out.push(exe);
+                    }
+                }
+            }
+        }
     }
     out
 }
@@ -461,14 +599,22 @@ mod windows_impl {
     }
 
     pub fn detect_windows_desktop(id: ComponentId) -> Option<DetectedDesktopApp> {
-        // 1. 优先从注册表卸载项定位产品实例（同时提取 DisplayVersion 作为回退参考）
+        // 收集所有来源（注册表卸载项 + App Paths + 标准路径）中的有效实例，按最高版本择优返回，
+        // 彻底避免用户在多路径装过不同版本时旧副本遮蔽最新版。
+        let mut found = Vec::new();
         for (candidate, reg_version) in scan_uninstall_registry(id) {
-            if let Some(app) = verify_windows_candidate(id, candidate, reg_version.as_deref(), "registry") {
-                return Some(app);
+            if let Some(app) =
+                verify_windows_candidate(id, candidate, reg_version.as_deref(), "registry")
+            {
+                found.push(app);
+            }
+        }
+        for candidate in scan_app_paths_registry(id) {
+            if let Some(app) = verify_windows_candidate(id, candidate, None, "app_paths") {
+                found.push(app);
             }
         }
 
-        // 2. 回退检查已知标准安装目录并核验 PE 版本资源
         let fallbacks = match id {
             ComponentId::Ccswitch => platform_ccswitch_candidates(),
             ComponentId::Orca => platform_orca_candidates(),
@@ -476,10 +622,36 @@ mod windows_impl {
         };
         for candidate in fallbacks {
             if let Some(app) = verify_windows_candidate(id, candidate, None, "filesystem") {
-                return Some(app);
+                found.push(app);
             }
         }
-        None
+        select_best_detected_app(found)
+    }
+
+    fn scan_app_paths_registry(id: ComponentId) -> Vec<PathBuf> {
+        let exe_names: &[&str] = match id {
+            ComponentId::Ccswitch => &["CC Switch.exe", "cc-switch.exe"],
+            ComponentId::Orca => &["Orca.exe"],
+            _ => return Vec::new(),
+        };
+        let mut out = Vec::new();
+        for root_hkey in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+            let root = RegKey::predef(root_hkey);
+            for exe_name in exe_names {
+                let sub = format!(
+                    r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}"
+                );
+                if let Ok(key) = root.open_subkey_with_flags(&sub, KEY_READ) {
+                    if let Ok(raw) = key.get_value::<String, _>("") {
+                        let p = PathBuf::from(raw.trim().trim_matches('"'));
+                        if p.is_file() {
+                            out.push(p);
+                        }
+                    }
+                }
+            }
+        }
+        out
     }
 
     fn verify_windows_candidate(
@@ -1096,5 +1268,33 @@ mod tests {
             ComponentId::Ccswitch,
             "cc-switch.exe"
         ));
+    }
+
+    #[test]
+    fn select_best_detected_app_picks_highest_semver_across_multiple_paths() {
+        let old_app = DetectedDesktopApp {
+            executable: PathBuf::from("/Users/demo/Applications/Orca.app/Contents/MacOS/Orca"),
+            version: Some(Version::new(1, 3, 20)),
+            raw_version: Some("1.3.20".into()),
+            source: "macos_bundle",
+        };
+        let new_app = DetectedDesktopApp {
+            executable: PathBuf::from("/Applications/Orca.app/Contents/MacOS/Orca"),
+            version: Some(Version::new(1, 5, 10)),
+            raw_version: Some("1.5.10".into()),
+            source: "macos_bundle",
+        };
+        let unknown_app = DetectedDesktopApp {
+            executable: PathBuf::from("/opt/orca/Orca"),
+            version: None,
+            raw_version: None,
+            source: "filesystem",
+        };
+        let best = select_best_detected_app(vec![old_app, unknown_app, new_app]).unwrap();
+        assert_eq!(best.version, Some(Version::new(1, 5, 10)));
+        assert_eq!(
+            best.executable,
+            PathBuf::from("/Applications/Orca.app/Contents/MacOS/Orca")
+        );
     }
 }

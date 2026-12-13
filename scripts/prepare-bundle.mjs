@@ -81,12 +81,12 @@ function runCommand(bin, args) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function ensureCachedArtifact(comp, entry, target) {
+async function ensureCachedArtifact(title, version, sha256, url, target) {
   await mkdir(cacheDir, { recursive: true });
-  const cachedArchive = join(cacheDir, entry.sha256);
+  const cachedArchive = join(cacheDir, sha256);
   const existingDigest = await sha256File(cachedArchive).catch(() => "");
-  if (existingDigest === entry.sha256) {
-    console.log(`[bundle] 命中本地校验缓存: ${comp.title} (${entry.version}, ${target})`);
+  if (existingDigest === sha256) {
+    console.log(`[bundle] 命中本地校验缓存: ${title} (${version}, ${target})`);
     return cachedArchive;
   }
 
@@ -101,7 +101,7 @@ async function ensureCachedArtifact(comp, entry, target) {
     const part = `${cachedArchive}.${process.pid}.${attempt}.part`;
     try {
       console.log(
-        `[bundle] 正在下载 ${comp.title} (${entry.version}, ${target}) [尝试 ${attempt}/4]...`
+        `[bundle] 正在下载 ${title} (${version}, ${target}) [尝试 ${attempt}/4]...`
       );
       await runCommand(curlBin, [
         "--proto",
@@ -119,21 +119,20 @@ async function ensureCachedArtifact(comp, entry, target) {
         "--max-time",
         "600",
         "-o",
-
         part,
-        entry.url,
+        url,
       ]);
       const actual = await sha256File(part);
-      if (actual !== entry.sha256) {
+      if (actual !== sha256) {
         throw new Error(
-          `${comp.title} SHA-256 校验不匹配: 期望 ${entry.sha256}, 实际 ${actual}`
+          `${title} SHA-256 校验不匹配: 期望 ${sha256}, 实际 ${actual}`
         );
       }
       await rename(part, cachedArchive).catch(async () => {
         await copyFile(part, cachedArchive);
         await rm(part, { force: true });
       });
-      console.log(`[bundle] 已完成并核验摘要: ${comp.title} (${entry.sha256.slice(0, 12)}...)`);
+      console.log(`[bundle] 已完成并核验摘要: ${title} (${sha256.slice(0, 12)}...)`);
       return cachedArchive;
     } catch (err) {
       lastErr = err;
@@ -141,13 +140,13 @@ async function ensureCachedArtifact(comp, entry, target) {
       if (attempt < 4) {
         const backoffMs = attempt * 2500;
         console.warn(
-          `[bundle] ${comp.title} 下载出现波动 (${err.message})，${backoffMs}ms 后重试...`
+          `[bundle] ${title} 下载出现波动 (${err.message})，${backoffMs}ms 后重试...`
         );
         await sleep(backoffMs);
       }
     }
   }
-  throw new Error(`${comp.title} 经 4 次尝试下载失败 (${entry.url}): ${lastErr?.message}`);
+  throw new Error(`${title} 经 4 次尝试下载失败 (${url}): ${lastErr?.message}`);
 }
 
 async function extractArchiveToStage(archivePath, sourceUrl, stageDir, compTitle) {
@@ -182,6 +181,43 @@ function componentAssetName(id, version, target, filename, compression) {
   return `component-${id}-${safeVer}-${target}-${safeFile}${compression === "gzip" ? ".gz" : ""}`;
 }
 
+function companionIdForFilename(filename) {
+  return basename(filename)
+    .replace(/\.exe$/i, "")
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+}
+
+function collectCompanionSpecs(entry) {
+  const specs = [];
+  if (Array.isArray(entry.extraMembers)) {
+    for (const member of entry.extraMembers) {
+      const filename = basename(member);
+      specs.push({
+        id: companionIdForFilename(filename),
+        filename,
+        source: "main_archive",
+        archiveMember: member,
+      });
+    }
+  }
+  if (Array.isArray(entry.extraArchives)) {
+    for (const extra of entry.extraArchives) {
+      const filename = basename(extra.filename);
+      specs.push({
+        id: extra.id || companionIdForFilename(filename),
+        filename,
+        source: "extra_archive",
+        archiveMember: extra.archiveMember,
+        url: extra.url,
+        sha256: extra.sha256,
+      });
+    }
+  }
+  return specs;
+}
+
 async function prepare() {
   const args = process.argv.slice(2);
   const stub = args.includes("--stub");
@@ -206,7 +242,7 @@ async function prepare() {
     if (!entry) {
       throw new Error(`组件 ${id} 暂未定义目标架构 ${target}`);
     }
-    return { id, comp, entry };
+    return { id, comp, entry, companions: collectCompanionSpecs(entry) };
   });
 
   const manifest = {
@@ -227,7 +263,7 @@ async function prepare() {
   }
 
   if (stub) {
-    for (const { id, comp, entry } of entries) {
+    for (const { id, comp, entry, companions: companionSpecs } of entries) {
       const placeholder = `STUB:${id}:${target}:${entry.version}\n`;
       const stubDigest = createHash("sha256").update(placeholder).digest("hex");
       const rawSize = Buffer.byteLength(placeholder, "utf8");
@@ -235,8 +271,8 @@ async function prepare() {
       const normalizedFormat = entry.format === "archive_binary" ? "binary" : entry.format;
 
       let relativePath = "";
+      const compDir = join(payloadDir, id);
       if (mode === "offline") {
-        const compDir = join(payloadDir, id);
         await mkdir(compDir, { recursive: true });
         await writeFile(join(compDir, entry.filename), placeholder, "utf8");
         relativePath = `payload/${id}/${entry.filename}`;
@@ -275,6 +311,69 @@ async function prepare() {
         };
       }
 
+      const companionsManifest = [];
+      for (const spec of companionSpecs) {
+        const compPlaceholder = `STUB:${id}:${spec.id}:${target}:${entry.version}\n`;
+        const compDigest = createHash("sha256").update(compPlaceholder).digest("hex");
+        const compRawSize = Buffer.byteLength(compPlaceholder, "utf8");
+        const compCompression = mode === "thin" ? "gzip" : "none";
+        let compRelPath = "";
+        if (mode === "offline") {
+          await writeFile(join(compDir, spec.filename), compPlaceholder, "utf8");
+          compRelPath = `payload/${id}/${spec.filename}`;
+        }
+
+        let compCompressedSha = compDigest;
+        let compCompressedSize = compRawSize;
+        const compAssetName = componentAssetName(
+          spec.id,
+          entry.version,
+          target,
+          spec.filename,
+          compCompression
+        );
+        if (targetExportDir) {
+          const tmpCompRaw = join(targetExportDir, `.${spec.id}.raw`);
+          await writeFile(tmpCompRaw, compPlaceholder, "utf8");
+          const destCompAsset = join(targetExportDir, compAssetName);
+          if (compCompression === "gzip") {
+            const gz = await gzipFile(tmpCompRaw, destCompAsset);
+            compCompressedSha = gz.sha256;
+            compCompressedSize = gz.size;
+          } else {
+            await copyFile(tmpCompRaw, destCompAsset);
+          }
+          await rm(tmpCompRaw, { force: true });
+          exportedTargetMap[spec.id] = {
+            id: spec.id,
+            title: `${comp.title} (${spec.filename})`,
+            kind: comp.kind,
+            version: entry.version,
+            minimumVersion: comp.minimumVersion,
+            format: "binary",
+            filename: spec.filename,
+            assetName: compAssetName,
+            sha256: compDigest,
+            size: compRawSize,
+            compression: compCompression,
+            compressedSha256: compCompressedSha,
+            compressedSize: compCompressedSize,
+            upstreamUrl: spec.url || "",
+          };
+        }
+
+        companionsManifest.push({
+          id: spec.id,
+          filename: spec.filename,
+          relativePath: compRelPath,
+          sha256: compDigest,
+          size: compRawSize,
+          compression: compCompression,
+          compressedSha256: compCompressedSha,
+          compressedSize: compCompressedSize,
+        });
+      }
+
       manifest.components[id] = {
         id,
         title: comp.title,
@@ -290,6 +389,7 @@ async function prepare() {
         compressedSha256: compressedSha,
         compressedSize,
         upstreamUrl: entry.url,
+        ...(companionsManifest.length > 0 ? { companions: companionsManifest } : {}),
       };
     }
 
@@ -309,18 +409,35 @@ async function prepare() {
     return;
   }
 
-  // 5 大官方制品并发下载并校验 SHA-256
+  // 5 大官方制品及独立伴随归档并发下载并校验 SHA-256
   const cachedMap = new Map();
-  await Promise.all(
-    entries.map(async ({ id, comp, entry }) => {
-      const archive = await ensureCachedArtifact(comp, entry, target);
-      cachedMap.set(id, archive);
-    })
-  );
+  const extraArchiveMap = new Map();
+  const downloadJobs = [];
+  for (const { id, comp, entry, companions: companionSpecs } of entries) {
+    downloadJobs.push(
+      ensureCachedArtifact(comp.title, entry.version, entry.sha256, entry.url, target).then(
+        (archive) => cachedMap.set(id, archive)
+      )
+    );
+    for (const spec of companionSpecs) {
+      if (spec.source === "extra_archive") {
+        downloadJobs.push(
+          ensureCachedArtifact(
+            `${comp.title} (${spec.filename})`,
+            entry.version,
+            spec.sha256,
+            spec.url,
+            target
+          ).then((archive) => extraArchiveMap.set(`${id}:${spec.id}`, archive))
+        );
+      }
+    }
+  }
+  await Promise.all(downloadJobs);
 
   const scratchRoot = mode === "thin" ? await mkdtemp(join(cacheDir, `thin-stage-${target}-`)) : "";
   try {
-    for (const { id, comp, entry } of entries) {
+    for (const { id, comp, entry, companions: companionSpecs } of entries) {
       const compDir = mode === "offline" ? join(payloadDir, id) : join(scratchRoot, id);
       await mkdir(compDir, { recursive: true });
       const destFile = join(compDir, entry.filename);
@@ -333,9 +450,9 @@ async function prepare() {
           process.env.TM_STAGE = stage;
           await extractArchiveToStage(cachedArchive, entry.url, stage, comp.title);
           await copyFile(join(stage, entry.archiveMember), destFile);
-          if (Array.isArray(entry.extraMembers)) {
-            for (const extra of entry.extraMembers) {
-              await copyFile(join(stage, extra), join(compDir, basename(extra)));
+          for (const spec of companionSpecs) {
+            if (spec.source === "main_archive") {
+              await copyFile(join(stage, spec.archiveMember), join(compDir, spec.filename));
             }
           }
         } finally {
@@ -347,15 +464,39 @@ async function prepare() {
         await copyFile(cachedArchive, destFile);
       }
 
+      for (const spec of companionSpecs) {
+        if (spec.source !== "extra_archive") continue;
+        const extraCached = extraArchiveMap.get(`${id}:${spec.id}`);
+        const stage = await mkdtemp(join(cacheDir, `extract-${spec.id}-`));
+        try {
+          process.env.TM_ARCHIVE = extraCached;
+          process.env.TM_STAGE = stage;
+          await extractArchiveToStage(
+            extraCached,
+            spec.url,
+            stage,
+            `${comp.title} (${spec.filename})`
+          );
+          await copyFile(join(stage, spec.archiveMember), join(compDir, spec.filename));
+        } finally {
+          delete process.env.TM_ARCHIVE;
+          delete process.env.TM_STAGE;
+          await rm(stage, { recursive: true, force: true });
+        }
+      }
+
       if (!target.startsWith("windows-") && (comp.kind === "cli" || entry.format === "appimage")) {
         await chmod(destFile, 0o755);
+        for (const spec of companionSpecs) {
+          await chmod(join(compDir, spec.filename), 0o755);
+        }
       }
 
       const rawInfo = await stat(destFile);
       const finalSha = await sha256File(destFile);
       const normalizedFormat = entry.format === "archive_binary" ? "binary" : entry.format;
 
-      // CLI 二进制（claude/agy/codex）在 thin 模式下采用 gzip -9 预压缩（实测可削减 50%-65% 流量）；
+      // CLI 二进制（claude/agy/codex 及伴随运行库）在 thin 模式下采用 gzip -9 预压缩（实测可削减 50%-65% 流量）；
       // 桌面安装包（.msi/.dmg/.exe/.AppImage）本身已高度压缩，保持原样直传。
       const compression = mode === "thin" && comp.kind === "cli" ? "gzip" : "none";
       const assetName = componentAssetName(id, entry.version, target, entry.filename, compression);
@@ -397,6 +538,65 @@ async function prepare() {
         }
       }
 
+      const companionsManifest = [];
+      for (const spec of companionSpecs) {
+        const compFilePath = join(compDir, spec.filename);
+        const compInfo = await stat(compFilePath);
+        const compFinalSha = await sha256File(compFilePath);
+        const compCompression = mode === "thin" ? "gzip" : "none";
+        const compAssetName = componentAssetName(
+          spec.id,
+          entry.version,
+          target,
+          spec.filename,
+          compCompression
+        );
+        let compCompressedSha = compFinalSha;
+        let compCompressedSize = compInfo.size;
+
+        if (mode === "thin") {
+          const compExportOut = targetExportDir
+            ? join(targetExportDir, compAssetName)
+            : join(scratchRoot, compAssetName);
+          const gz = await gzipFile(compFilePath, compExportOut);
+          compCompressedSha = gz.sha256;
+          compCompressedSize = gz.size;
+          console.log(
+            `[bundle] 预压缩伴随文件 ${spec.filename} (${target}): ${(compInfo.size / 1048576).toFixed(1)} MiB -> ${(compCompressedSize / 1048576).toFixed(1)} MiB (${((compCompressedSize * 100) / compInfo.size).toFixed(1)}%)`
+          );
+
+          if (targetExportDir) {
+            exportedTargetMap[spec.id] = {
+              id: spec.id,
+              title: `${comp.title} (${spec.filename})`,
+              kind: comp.kind,
+              version: entry.version,
+              minimumVersion: comp.minimumVersion,
+              format: "binary",
+              filename: spec.filename,
+              assetName: compAssetName,
+              sha256: compFinalSha,
+              size: compInfo.size,
+              compression: compCompression,
+              compressedSha256: compCompressedSha,
+              compressedSize: compCompressedSize,
+              upstreamUrl: "",
+            };
+          }
+        }
+
+        companionsManifest.push({
+          id: spec.id,
+          filename: spec.filename,
+          relativePath: mode === "offline" ? `payload/${id}/${spec.filename}` : "",
+          sha256: compFinalSha,
+          size: compInfo.size,
+          compression: compCompression,
+          compressedSha256: compCompressedSha,
+          compressedSize: compCompressedSize,
+        });
+      }
+
       manifest.components[id] = {
         id,
         title: comp.title,
@@ -412,6 +612,7 @@ async function prepare() {
         compressedSha256: compressedSha,
         compressedSize,
         upstreamUrl: entry.url,
+        ...(companionsManifest.length > 0 ? { companions: companionsManifest } : {}),
       };
     }
   } finally {
@@ -432,9 +633,7 @@ async function prepare() {
       "utf8"
     );
   }
-  console.log(
-    `[bundle] 已生成 ${target} ${mode === "thin" ? "瘦安装器清单与预压缩组件元数据" : "全量离线制品包与 SHA-256 清单"} (共 ${entries.length} 个原生组件)`
-  );
+  console.log(`[bundle] 全部 5 大官方制品准备完毕 (${target}, mode=${mode})。`);
 }
 
 await prepare();

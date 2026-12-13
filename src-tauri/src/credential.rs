@@ -4,9 +4,11 @@ use zeroize::Zeroizing;
 
 const SERVICE: &str = "com.tokenmatrix.setup";
 const ACCOUNT: &str = "api-key";
+const EMAIL_ACCOUNT: &str = "account-email";
 
 static SESSION_KEY: LazyLock<Mutex<Option<Zeroizing<String>>>> =
     LazyLock::new(|| Mutex::new(None));
+static SESSION_EMAIL: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 fn ephemeral_only() -> bool {
     std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some()
@@ -71,6 +73,7 @@ pub fn delete_api_key() -> Result<(), String> {
         let mut guard = SESSION_KEY.lock().unwrap();
         *guard = None;
     }
+    delete_account_email();
     if ephemeral_only() {
         return Ok(());
     }
@@ -83,6 +86,59 @@ pub fn delete_api_key() -> Result<(), String> {
     Ok(())
 }
 
+/// 仅持久化展示用的登录账号邮箱（绝不存储用户密码）。
+pub fn save_account_email(email: &str) {
+    let cleaned = email.trim().to_ascii_lowercase();
+    if cleaned.is_empty() || cleaned.len() > 254 {
+        return;
+    }
+    {
+        let mut guard = SESSION_EMAIL.lock().unwrap();
+        *guard = Some(cleaned.clone());
+    }
+    if ephemeral_only() {
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(SERVICE, EMAIL_ACCOUNT) {
+        let _ = entry.set_password(&cleaned);
+    }
+}
+
+pub fn load_account_email() -> Option<String> {
+    {
+        let guard = SESSION_EMAIL.lock().unwrap();
+        if let Some(existing) = guard.as_ref() {
+            return Some(existing.clone());
+        }
+    }
+    if ephemeral_only() {
+        return None;
+    }
+    let entry = keyring::Entry::new(SERVICE, EMAIL_ACCOUNT).ok()?;
+    match entry.get_password() {
+        Ok(val) if !val.trim().is_empty() => {
+            let cleaned = val.trim().to_owned();
+            let mut guard = SESSION_EMAIL.lock().unwrap();
+            *guard = Some(cleaned.clone());
+            Some(cleaned)
+        }
+        _ => None,
+    }
+}
+
+pub fn delete_account_email() {
+    {
+        let mut guard = SESSION_EMAIL.lock().unwrap();
+        *guard = None;
+    }
+    if ephemeral_only() {
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(SERVICE, EMAIL_ACCOUNT) {
+        let _ = entry.delete_credential();
+    }
+}
+
 pub fn mask_key(key: &str) -> String {
     let chars: Vec<char> = key.chars().collect();
     if chars.len() <= 8 {
@@ -91,4 +147,18 @@ pub fn mask_key(key: &str) -> String {
     let prefix: String = chars[..4].iter().collect();
     let suffix: String = chars[chars.len() - 4..].iter().collect();
     format!("{prefix}••••{suffix}")
+}
+
+pub fn mask_email(email: &str) -> String {
+    let trimmed = email.trim();
+    let Some((local, domain)) = trimmed.split_once('@') else {
+        return "***".into();
+    };
+    let chars: Vec<char> = local.chars().collect();
+    let prefix: String = match chars.len() {
+        0 => String::new(),
+        1 => chars[..1].iter().collect(),
+        _ => chars[..2].iter().collect(),
+    };
+    format!("{prefix}***@{domain}")
 }

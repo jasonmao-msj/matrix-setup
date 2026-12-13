@@ -109,6 +109,7 @@
           "format": "archive_binary",
           "archiveMember": "codex-x86_64-pc-windows-msvc.exe",
           "extraMembers": [
+            "codex-code-mode-host.exe",
             "codex-command-runner.exe",
             "codex-windows-sandbox-setup.exe"
           ],
@@ -121,6 +122,7 @@
           "format": "archive_binary",
           "archiveMember": "codex-aarch64-pc-windows-msvc.exe",
           "extraMembers": [
+            "codex-code-mode-host.exe",
             "codex-command-runner.exe",
             "codex-windows-sandbox-setup.exe"
           ],
@@ -132,6 +134,15 @@
           "version": "0.177.3",
           "format": "archive_binary",
           "archiveMember": "codex-aarch64-apple-darwin",
+          "extraArchives": [
+            {
+              "id": "codex-code-mode-host",
+              "archiveMember": "codex-code-mode-host-aarch64-apple-darwin",
+              "filename": "codex-code-mode-host",
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-aarch64-apple-darwin.tar.gz",
+              "sha256": "088606fb46287cc3e1ee976e4ec15f31c6c9b6e260d7823cc72bd00a5f744cd6"
+            }
+          ],
           "filename": "codex",
           "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-apple-darwin.tar.gz",
           "sha256": "f6b0aa9a547a3e51c160103e7bc75d5070842e8986d9b134b52d25ee4b70ba34"
@@ -140,6 +151,15 @@
           "version": "0.177.3",
           "format": "archive_binary",
           "archiveMember": "codex-x86_64-apple-darwin",
+          "extraArchives": [
+            {
+              "id": "codex-code-mode-host",
+              "archiveMember": "codex-code-mode-host-x86_64-apple-darwin",
+              "filename": "codex-code-mode-host",
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-x86_64-apple-darwin.tar.gz",
+              "sha256": "9c51c3e2c5f7cde62d08e6da65347c42e726f36b904a9b43823685e6c510230c"
+            }
+          ],
           "filename": "codex",
           "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-apple-darwin.tar.gz",
           "sha256": "01a5ec94887b2ae908799de10a68f9f7e5555e725a970e7b255f3eb74adcbef4"
@@ -148,6 +168,15 @@
           "version": "0.177.3",
           "format": "archive_binary",
           "archiveMember": "codex-x86_64-unknown-linux-musl",
+          "extraArchives": [
+            {
+              "id": "codex-code-mode-host",
+              "archiveMember": "codex-code-mode-host-x86_64-unknown-linux-musl",
+              "filename": "codex-code-mode-host",
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+              "sha256": "f3a06d6cbb093796a7bb05e4fd5bf49830f4f4f7c1ad1370bf3d6a19132512ce"
+            }
+          ],
           "filename": "codex",
           "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz",
           "sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a"
@@ -156,6 +185,15 @@
           "version": "0.177.3",
           "format": "archive_binary",
           "archiveMember": "codex-aarch64-unknown-linux-musl",
+          "extraArchives": [
+            {
+              "id": "codex-code-mode-host",
+              "archiveMember": "codex-code-mode-host-aarch64-unknown-linux-musl",
+              "filename": "codex-code-mode-host",
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-unknown-linux-musl.tar.gz",
+              "sha256": "2e90adae0a2d48c4527bb0d66a6cd7cf7d9597ec6c84141777370033cd014dbe"
+            }
+          ],
           "filename": "codex",
           "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-unknown-linux-musl.tar.gz",
           "sha256": "88db59695c8cf9637ae9ac9978e037d969d11c1d862f7e26847af44803746080"

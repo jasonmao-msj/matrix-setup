@@ -1,16 +1,22 @@
-<template><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="Token Matrix logo">
-  <title>Token Matrix</title>
-  <defs>
-    <mask id="tm-rk03-hole">
-      <rect width="96" height="96" fill="#fff" />
-      <circle cx="48" cy="48" r="14" fill="#000" />
-    </mask>
-    <path id="tm-rk03-seg" d="M48 16 A32 32 0 0 1 76 41" />
-  </defs>
-  <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="15" mask="url(#tm-rk03-hole)">
-    <use href="#tm-rk03-seg" />
-    <use href="#tm-rk03-seg" transform="rotate(120 48 48)" />
-    <use href="#tm-rk03-seg" transform="rotate(240 48 48)" />
-  </g>
-</svg>
+<script setup lang="ts">
+withDefaults(
+  defineProps<{
+    size?: "sm" | "md";
+  }>(),
+  { size: "md" }
+);
+</script>
+
+<template>
+  <span class="brand-lockup" :class="size === 'sm' ? 'is-sm' : ''">
+    <span class="brand-mark" aria-hidden="true">
+      <svg viewBox="0 0 24 24">
+        <circle cx="8" cy="8" r="2.5" fill="#4ac984" />
+        <circle cx="16" cy="8" r="2.5" fill="#e7f8ee" opacity="0.92" />
+        <circle cx="8" cy="16" r="2.5" fill="#e7f8ee" opacity="0.92" />
+        <circle cx="16" cy="16" r="2.5" fill="#07c160" />
+      </svg>
+    </span>
+    <span class="brand-wordmark">TokenMatrix</span>
+  </span>
 </template>

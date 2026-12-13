@@ -163,14 +163,47 @@ async function resolveCodex(checkOnly) {
     "linux-x64": "codex-x86_64-unknown-linux-musl.tar.gz",
     "linux-arm64": "codex-aarch64-unknown-linux-musl.tar.gz",
   };
+  const codeModeHostArchives = {
+    "macos-arm64": [
+      "codex-code-mode-host-aarch64-apple-darwin.tar.gz",
+      "codex-code-mode-host-aarch64-apple-darwin",
+    ],
+    "macos-x64": [
+      "codex-code-mode-host-x86_64-apple-darwin.tar.gz",
+      "codex-code-mode-host-x86_64-apple-darwin",
+    ],
+    "linux-x64": [
+      "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+      "codex-code-mode-host-x86_64-unknown-linux-musl",
+    ],
+    "linux-arm64": [
+      "codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
+      "codex-code-mode-host-aarch64-unknown-linux-musl",
+    ],
+  };
   const targets = {};
   for (const [target, assetName] of Object.entries(names)) {
     const asset = pickGithubAsset(rel, assetName);
-    targets[target] = {
+    const entry = {
       version,
       url: asset.browser_download_url,
       sha256: await assetSha256(asset),
     };
+    const hostPair = codeModeHostArchives[target];
+    if (hostPair) {
+      const [hostAssetName, hostMember] = hostPair;
+      const hostAsset = pickGithubAsset(rel, hostAssetName);
+      entry.extraArchives = [
+        {
+          id: "codex-code-mode-host",
+          archiveMember: hostMember,
+          filename: "codex-code-mode-host",
+          url: hostAsset.browser_download_url,
+          sha256: await assetSha256(hostAsset),
+        },
+      ];
+    }
+    targets[target] = entry;
   }
   return { version, targets };
 }
@@ -271,6 +304,7 @@ for (const id of compIds) {
         version: next.version,
         url: next.url,
         sha256: next.sha256,
+        ...(next.extraArchives ? { extraArchives: next.extraArchives } : {}),
       };
     }
     if (opts.bumpMinimum) {

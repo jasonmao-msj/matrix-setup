@@ -225,7 +225,7 @@ pub async fn submit_feedback(
     {
         Some(override_key) => credential::validate_api_key(override_key)?,
         None => credential::load_api_key()?
-            .ok_or_else(|| "提交问题反馈需要先输入或连接您的 Token Matrix API Key".to_string())?,
+            .ok_or_else(|| "提交问题反馈需要先登录 Token Matrix 账号".to_string())?,
     };
 
     let payload = build_feedback_payload(&req, stage, elapsed_seconds, &raw_key, log)?;
@@ -283,8 +283,9 @@ pub async fn post_feedback_payload(
             return Err("诊断反馈格式校验未通过（HTTP 400），请升级安装助手或精简内容后重试".into());
         }
         401 | 403 => {
-            return Err("当前 API Key 无效或无权提交诊断反馈，请核对密钥后重试".into());
+            return Err("当前账号登录状态已失效，请重新登录后再试".into());
         }
+
         413 => {
             return Err("诊断反馈包体超出服务端 256 KiB 限制，请精简补充说明后重试".into());
         }
