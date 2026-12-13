@@ -347,17 +347,43 @@ jobs:
           assets=(release-dist/*)
           [[ ${#assets[@]} -gt 0 ]] || { echo "未找到待发布的离线安装包产物"; exit 1; }
 
+          retry_cmd() {
+            local max=4 delay=2 attempt=1 rc=0
+            while :; do
+              if "$@"; then return 0; else rc=$?; fi
+              ((attempt >= max)) && return "$rc"
+              echo "::warning::[release-net] attempt $attempt/$max failed (exit $rc), retrying in ${delay}s..." >&2
+              sleep "$delay"
+              delay=$((delay * 2))
+              attempt=$((attempt + 1))
+            done
+          }
+
           # 先以草稿态上传全部大体积安装包与 release-manifest.json，全部就绪后再原子转正，杜绝官网/后台读到半成品 Release
           if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
-            gh release create "$tag" --repo "$GH_REPO" --draft --title "Token Matrix Setup $tag" --generate-notes
+            created=false
+            for attempt in 1 2 3 4; do
+              if gh release create "$tag" --repo "$GH_REPO" --draft --title "Token Matrix Setup $tag" --generate-notes; then
+                created=true
+                break
+              fi
+              if gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
+                created=true
+                break
+              fi
+              ((attempt < 4)) || break
+              echo "::warning::[release-net] gh release create attempt $attempt/4 failed; retrying..." >&2
+              sleep $((attempt * 2))
+            done
+            $created || { echo "::error::failed to create draft release $tag"; exit 1; }
           fi
-          gh release upload "$tag" "${assets[@]}" --repo "$GH_REPO" --clobber
+          retry_cmd gh release upload "$tag" "${assets[@]}" --repo "$GH_REPO" --clobber
 
           is_prerelease="$(jq -r '.prerelease' release-dist/release-manifest.json)"
           if [[ "$is_prerelease" == "true" ]]; then
-            gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease
+            retry_cmd gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease
           else
-            gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=false
+            retry_cmd gh release edit "$tag" --repo "$GH_REPO" --draft=false --prerelease=false
           fi
 
       - name: 直推安装包与预压缩组件至腾讯云 COS / S3（配置 Secret 后自动启用）
@@ -387,7 +413,9 @@ jobs:
             sig="$(openssl dgst -sha256 -hmac "$WEBHOOK_SECRET" release-dist/release-manifest.json | awk '{print $NF}')"
             sig_header=(-H "X-Matrix-Signature-256: sha256=${sig}")
           fi
-          curl --fail-with-body -sS -X POST "$WEBHOOK_URL" \
+          curl --fail-with-body -sS --retry 3 --retry-delay 2 --retry-all-errors \
+            --connect-timeout 20 --max-time 60 -X POST "$WEBHOOK_URL" \
             -H "Content-Type: application/json" \
             "${sig_header[@]}" \
             --data-binary @release-dist/release-manifest.json
+

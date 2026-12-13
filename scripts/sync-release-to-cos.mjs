@@ -15,6 +15,52 @@ const DEFAULT_PART_SIZE = 5 * 1024 * 1024; // 5 MiB（COS/S3 分片最小标准�
 const DEFAULT_MULTIPART_THRESHOLD = 8 * 1024 * 1024; // > 8 MiB 走分片并发上传
 const DEFAULT_PART_CONCURRENCY = 4;
 const MAX_RETRIES = 4;
+const PROXY_ENV_KEYS = [
+  "HTTP_PROXY",
+  "HTTPS_PROXY",
+  "ALL_PROXY",
+  "http_proxy",
+  "https_proxy",
+  "all_proxy",
+];
+
+/**
+ * 直连腾讯云内地 COS（*.myqcloud.com）时默认剥离本地代理环境变量，
+ * 避免本机或自托管 Runner 误将大体积上传流量绕道海外代理节点触发 5s TLS 断流或 UserNetworkTooSlow。
+ * 如需显式走代理，可设置 COS_ALLOW_PROXY=true。
+ */
+export function applyDirectCosProxyEnv(endpoint, env = process.env) {
+  if (env.COS_ALLOW_PROXY === "true") {
+    return { bypassed: false, removedKeys: [] };
+  }
+  let host = "";
+  try {
+    host = new URL(endpoint).hostname.toLowerCase();
+  } catch {
+    return { bypassed: false, removedKeys: [] };
+  }
+  if (!host.endsWith(".myqcloud.com") && host !== "myqcloud.com") {
+    return { bypassed: false, removedKeys: [] };
+  }
+  const removedKeys = [];
+  for (const key of PROXY_ENV_KEYS) {
+    if (env[key]) {
+      delete env[key];
+      removedKeys.push(key);
+    }
+  }
+  for (const noProxyKey of ["NO_PROXY", "no_proxy"]) {
+    const existing = (env[noProxyKey] || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (!existing.includes(".myqcloud.com")) {
+      existing.push(".myqcloud.com");
+    }
+    env[noProxyKey] = existing.join(",");
+  }
+  return { bypassed: true, removedKeys };
+}
 
 function sha256Hex(data) {
   return createHash("sha256").update(data).digest("hex");
@@ -352,6 +398,13 @@ async function main() {
   if (!cfg.bucket || !cfg.secretId || !cfg.secretKey) {
     console.log("[cos-sync] 未配置 COS_BUCKET / COS_SECRET_ID / COS_SECRET_KEY，跳过直推 COS");
     return;
+  }
+
+  const proxyPolicy = applyDirectCosProxyEnv(cfg.endpoint);
+  if (proxyPolicy.bypassed && proxyPolicy.removedKeys.length > 0) {
+    console.log(
+      `[cos-sync] 检测到腾讯云 COS 端点，已忽略本地代理环境变量 (${proxyPolicy.removedKeys.join(", ")}) 改走直连`,
+    );
   }
 
   const manifest = JSON.parse(

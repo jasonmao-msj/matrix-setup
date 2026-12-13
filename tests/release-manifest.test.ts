@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildReleaseArtifacts } from "../scripts/generate-release-manifest.mjs";
-import { putFile } from "../scripts/sync-release-to-cos.mjs";
+import { applyDirectCosProxyEnv, putFile } from "../scripts/sync-release-to-cos.mjs";
 
 test("generate-release-manifest.mjs 将带空格的各平台安装包规范化并输出标准 release-manifest.json", async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-release-manifest-"));
@@ -254,4 +254,42 @@ test("sync-release-to-cos.mjs 支持 UserNetworkTooSlow 自动重试及大文件
     server.close();
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("sync-release-to-cos.mjs 直连腾讯云 COS 时剥离本地代理变量并允许显式覆写", () => {
+  const cosEnv: Record<string, string> = {
+    HTTP_PROXY: "http://127.0.0.1:7897",
+    https_proxy: "http://127.0.0.1:7897",
+    ALL_PROXY: "http://127.0.0.1:7897",
+    NO_PROXY: "localhost,127.0.0.1",
+  };
+  const res1 = applyDirectCosProxyEnv("https://cos.ap-shanghai.myqcloud.com", cosEnv);
+  assert.equal(res1.bypassed, true);
+  assert.deepEqual(res1.removedKeys, ["HTTP_PROXY", "ALL_PROXY", "https_proxy"]);
+  assert.equal(cosEnv.HTTP_PROXY, undefined);
+  assert.equal(cosEnv.https_proxy, undefined);
+  assert.equal(cosEnv.ALL_PROXY, undefined);
+  assert.equal(cosEnv.NO_PROXY, "localhost,127.0.0.1,.myqcloud.com");
+  assert.equal(cosEnv.no_proxy, ".myqcloud.com");
+
+  // 重复调用不会重复追加 .myqcloud.com
+  applyDirectCosProxyEnv("https://cos.ap-shanghai.myqcloud.com", cosEnv);
+  assert.equal(cosEnv.NO_PROXY, "localhost,127.0.0.1,.myqcloud.com");
+
+  // 显式允许代理时保持原样
+  const allowEnv: Record<string, string> = {
+    HTTPS_PROXY: "http://127.0.0.1:7897",
+    COS_ALLOW_PROXY: "true",
+  };
+  const res2 = applyDirectCosProxyEnv("https://cos.ap-shanghai.myqcloud.com", allowEnv);
+  assert.equal(res2.bypassed, false);
+  assert.equal(allowEnv.HTTPS_PROXY, "http://127.0.0.1:7897");
+
+  // 非腾讯云 COS 端点不剥离代理
+  const awsEnv: Record<string, string> = {
+    HTTPS_PROXY: "http://127.0.0.1:7897",
+  };
+  const res3 = applyDirectCosProxyEnv("https://s3.us-west-2.amazonaws.com", awsEnv);
+  assert.equal(res3.bypassed, false);
+  assert.equal(awsEnv.HTTPS_PROXY, "http://127.0.0.1:7897");
 });
