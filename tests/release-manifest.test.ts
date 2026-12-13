@@ -6,7 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildReleaseArtifacts } from "../scripts/generate-release-manifest.mjs";
-import { applyDirectCosProxyEnv, putFile } from "../scripts/sync-release-to-cos.mjs";
+import { applyDirectCosProxyEnv, installerObjectKey, putFile } from "../scripts/sync-release-to-cos.mjs";
 
 test("generate-release-manifest.mjs 将带空格的各平台安装包规范化并输出标准 release-manifest.json", async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-release-manifest-"));
@@ -292,4 +292,38 @@ test("sync-release-to-cos.mjs 直连腾讯云 COS 时剥离本地代理变量并
   const res3 = applyDirectCosProxyEnv("https://s3.us-west-2.amazonaws.com", awsEnv);
   assert.equal(res3.bypassed, false);
   assert.equal(awsEnv.HTTPS_PROXY, "http://127.0.0.1:7897");
+});
+
+test("sync-release-to-cos.mjs 生成与官网 client-release 对齐的规范安装包对象键", () => {
+  assert.equal(
+    installerObjectKey("installers/", "matrix-setup", "0.2.0", {
+      os: "windows",
+      arch: "x64",
+      fileName: "token-matrix-setup-0.2.0-windows-x64.exe",
+    }),
+    "installers/matrix-setup/0.2.0/matrix-setup-0.2.0-windows-x64.exe",
+  );
+  assert.equal(
+    installerObjectKey("installers/", "matrix-setup", "0.2.0", {
+      os: "macos",
+      arch: "arm64",
+      fileName: "token-matrix-setup-0.2.0-macos-arm64.dmg",
+    }),
+    "installers/matrix-setup/0.2.0/matrix-setup-0.2.0-macos-arm64.dmg",
+  );
+  assert.equal(
+    installerObjectKey("installers/", "matrix-setup", "0.2.0", {
+      os: "linux",
+      arch: "x64",
+      fileName: "token-matrix-setup-0.2.0-linux-x64.deb",
+    }),
+    "installers/matrix-setup/0.2.0/matrix-setup-0.2.0-linux-x64.deb",
+  );
+  // 缺少 os/arch 时安全回退到原始 fileName
+  assert.equal(
+    installerObjectKey("installers/", "matrix-setup", "0.2.0", {
+      fileName: "custom-installer.bin",
+    }),
+    "installers/matrix-setup/0.2.0/custom-installer.bin",
+  );
 });

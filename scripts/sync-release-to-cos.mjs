@@ -365,6 +365,15 @@ export async function putFile(cfg, key, filePath, size, sha256, contentType, opt
   }
 }
 
+export function installerObjectKey(basePrefix, clientId, version, pkg) {
+  const ext = path.extname(pkg?.fileName || "").toLowerCase();
+  const canonicalName =
+    pkg?.os && pkg?.arch && ext
+      ? `${clientId}-${version}-${pkg.os}-${pkg.arch}${ext}`
+      : pkg?.fileName || "";
+  return `${basePrefix}${clientId}/${version}/${canonicalName}`;
+}
+
 function mimeForFile(name) {
   const lower = name.toLowerCase();
   if (lower.endsWith(".gz")) return "application/gzip";
@@ -416,7 +425,8 @@ async function main() {
 
   for (const pkg of Object.values(manifest.packages || {})) {
     const filePath = path.join(releaseDir, pkg.fileName);
-    const key = `${basePrefix}${cfg.clientId}/${manifest.version}/${pkg.fileName}`;
+    const key = installerObjectKey(basePrefix, cfg.clientId, manifest.version, pkg);
+
     if (await headExists(cfg, key, pkg.size)) {
       console.log(`[cos-sync] 已存在跳过: ${key}`);
       skipped += 1;
