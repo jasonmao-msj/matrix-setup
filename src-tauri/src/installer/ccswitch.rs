@@ -620,8 +620,17 @@ fn build_codex_config_toml(
             .unwrap_or_else(|_| DocumentMut::new())
     };
 
-    // 显式强制从 ~/.codex/auth.json 读取凭证，并清理旧配置中的 profile 与顶层 base_url 覆盖项
-    for conflict_key in ["profile", "base_url", "openai_base_url", "chatgpt_base_url"] {
+    // 显式强制从 ~/.codex/auth.json 读取凭证，并清理旧配置中的路由冲突项及 Codex 0.177+ 已废弃顶层键
+    // 注意：DocumentMut::remove 仅移除根表顶层键，不会改动 [sandbox_workspace_write].network_access 等合法子表配置
+    for conflict_key in [
+        "profile",
+        "base_url",
+        "openai_base_url",
+        "chatgpt_base_url",
+        "disable_response_storage",
+        "network_access",
+        "windows_wsl_setup_acknowledged",
+    ] {
         doc.remove(conflict_key);
     }
     doc["model_provider"] = value("token_matrix");
@@ -1537,6 +1546,41 @@ mod tests {
         assert_eq!(
             claude_db_val["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
             "claude-opus-5-5"
+        );
+    }
+
+    #[test]
+    fn codex_config_strips_deprecated_top_level_keys_without_touching_subtables() {
+        let legacy = r#"
+model_provider = "custom"
+model = "gpt-5.2"
+model_reasoning_effort = "high"
+disable_response_storage = true
+network_access = "enabled"
+windows_wsl_setup_acknowledged = true
+
+[sandbox_workspace_write]
+network_access = true
+
+[projects."C:\\work\\demo"]
+trust_level = "trusted"
+"#;
+        let out = build_codex_config_toml(legacy, "gpt-6.3-astra", GATEWAY_OPENAI_V1).unwrap();
+        let parsed: DocumentMut = out.parse().unwrap();
+
+        assert!(parsed.get("disable_response_storage").is_none());
+        assert!(parsed.get("network_access").is_none());
+        assert!(parsed.get("windows_wsl_setup_acknowledged").is_none());
+        assert_eq!(parsed["model_provider"].as_str(), Some("token_matrix"));
+        assert_eq!(parsed["model"].as_str(), Some("gpt-6.3-astra"));
+        assert_eq!(parsed["model_reasoning_effort"].as_str(), Some("high"));
+        assert_eq!(
+            parsed["sandbox_workspace_write"]["network_access"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(
+            parsed["projects"]["C:\\work\\demo"]["trust_level"].as_str(),
+            Some("trusted")
         );
     }
 }
