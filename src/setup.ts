@@ -20,7 +20,8 @@ export interface ComponentRow {
   status: StepStatus;
   version: string | null;
   selectedModel: string | null;
-  progressPercent: number | null;
+  progressPercent?: number | null;
+  installPath?: string | null;
   detail: string;
 }
 
@@ -32,6 +33,7 @@ export interface SetupSnapshot {
   target: string;
   bundleMode: BundleMode;
   installOrca: boolean;
+  installDir?: string | null;
   stubBundle: boolean;
   running: boolean;
   hasFailure: boolean;
