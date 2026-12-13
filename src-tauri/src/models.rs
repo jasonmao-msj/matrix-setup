@@ -50,6 +50,8 @@ pub struct AgentModelPlan {
     pub authorized: bool,
     pub preferred_model: Option<String>,
     pub candidate_count: usize,
+    #[serde(default)]
+    pub candidate_models: Vec<String>,
 }
 
 impl AgentModelPlan {
@@ -58,6 +60,7 @@ impl AgentModelPlan {
             authorized: false,
             preferred_model: None,
             candidate_count: 0,
+            candidate_models: Vec::new(),
         }
     }
 }
@@ -548,11 +551,13 @@ fn build_agent_plan(
         return AgentModelPlan::skipped();
     }
 
-    let preferred = select_best_candidate(agent, &candidates);
+    let ranked = rank_candidates(agent, &candidates);
+    let preferred = ranked.first().cloned();
     AgentModelPlan {
         authorized: true,
         preferred_model: preferred,
         candidate_count: candidates.len(),
+        candidate_models: ranked,
     }
 }
 
@@ -565,7 +570,7 @@ fn select_doctor_model(usable: &[&CatalogModel]) -> Option<String> {
     if pool.is_empty() {
         return None;
     }
-    select_best_candidate(ComponentId::Codex, &pool)
+    rank_candidates(ComponentId::Codex, &pool).into_iter().next()
 }
 
 fn supports_openai_responses(m: &CatalogModel) -> bool {
@@ -606,12 +611,22 @@ fn model_basename(model: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn select_best_candidate(agent: ComponentId, candidates: &[&CatalogModel]) -> Option<String> {
-    candidates
-        .iter()
-        .enumerate()
-        .max_by_key(|(idx, m)| candidate_rank_key(agent, m, *idx))
-        .map(|(_, m)| m.model.clone())
+fn rank_candidates(agent: ComponentId, candidates: &[&CatalogModel]) -> Vec<String> {
+    let mut indexed: Vec<(usize, &CatalogModel)> = candidates.iter().copied().enumerate().collect();
+    indexed.sort_by(|(idx_a, a), (idx_b, b)| {
+        candidate_rank_key(agent, b, *idx_b).cmp(&candidate_rank_key(agent, a, *idx_a))
+    });
+    let mut seen = Vec::with_capacity(indexed.len());
+    let mut ranked = Vec::with_capacity(indexed.len());
+    for (_, m) in indexed {
+        let key = m.model.to_ascii_lowercase();
+        if seen.iter().any(|existing: &String| existing == &key) {
+            continue;
+        }
+        seen.push(key);
+        ranked.push(m.model.clone());
+    }
+    ranked
 }
 
 fn candidate_rank_key(
@@ -870,7 +885,12 @@ mod tests {
         });
         let plan = plan_models_from_catalog(&catalog).unwrap();
         assert_eq!(plan.codex.preferred_model.as_deref(), Some("gpt-5.3-codex"));
+        assert_eq!(
+            plan.codex.candidate_models,
+            vec!["gpt-5.3-codex", "gpt-5.2-codex", "gpt-5.2", "gpt-5.4-mini"]
+        );
     }
+
 
     #[test]
     fn distinguishes_quota_exhaustion_and_empty_catalog() {
