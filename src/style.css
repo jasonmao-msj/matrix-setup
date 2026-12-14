@@ -240,6 +240,101 @@ body {
   color: var(--ink-900);
 }
 
+/* 版本更新推荐横幅 */
+.update-banner {
+  margin: 12px auto 0;
+  width: 100%;
+  max-width: 480px;
+  padding: 11px 12px 11px 14px;
+  border-radius: 14px;
+  background: var(--warn-soft);
+  border: 1px solid rgb(196 107 14 / 0.24);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.update-banner-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.update-banner-title {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--warn);
+}
+
+.update-cur-tag {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgb(196 107 14 / 0.12);
+  color: var(--warn);
+}
+
+.update-banner-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-700);
+}
+
+.update-banner-note {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-500);
+  margin-top: 2px;
+}
+
+.update-banner-actions {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.update-cta {
+  border-color: rgb(196 107 14 / 0.34);
+  background: var(--paper);
+  color: var(--warn);
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.update-cta:hover {
+  background: #fff9f2;
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
+.update-close {
+  width: 24px;
+  height: 24px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink-500);
+  font-size: 16px;
+  line-height: 1;
+  display: inline-grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.update-close:hover {
+  background: rgb(196 107 14 / 0.12);
+  color: var(--warn);
+}
+
 /* 极简两步指示条 */
 .stepper {
   margin: 14px auto 0;
@@ -642,6 +737,12 @@ body {
   border: 1px solid var(--brand-200);
 }
 
+.msg-banner.is-warn {
+  background: var(--warn-soft);
+  color: var(--warn);
+  border: 1px solid rgb(196 107 14 / 0.24);
+}
+
 .msg-action {
   flex: none;
   border: none;
@@ -800,7 +901,88 @@ body {
   line-height: 1.45;
 }
 
+.failed-upgrade-tip {
+  padding: 9px 12px;
+  border-radius: 12px;
+  background: var(--warn-soft);
+  border: 1px solid rgb(196 107 14 / 0.24);
+  color: var(--warn);
+  font-size: 12px;
+  line-height: 1.45;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+/* 顶层布局底栏：始终展示安装器版本与自动/手动更新检查，不藏入更多选项 */
+.shell-footer {
+  margin-top: auto;
+  padding-top: 12px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-400);
+}
+
+.footer-version {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ink-500);
+}
+
+.footer-sep {
+  color: var(--line-strong);
+  user-select: none;
+}
+
+.footer-status {
+  color: var(--ink-500);
+}
+
+.footer-status.is-warn {
+  color: var(--warn);
+  font-weight: 500;
+}
+
+.footer-action {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--link);
+  cursor: pointer;
+  border-radius: 6px;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.footer-action:hover:not(:disabled) {
+  background: var(--brand-50);
+  color: var(--brand-800);
+}
+
+.footer-action.is-warn {
+  color: var(--warn);
+  font-weight: 600;
+}
+
+.footer-action.is-warn:hover:not(:disabled) {
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.footer-action:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 .hero-actions {
+
   width: 100%;
   margin-top: 24px;
   display: flex;
@@ -1099,6 +1281,149 @@ body {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--ink-800);
+}
+
+/* 已安装 CLI 展示与单独卸载卡片 */
+.installed-card {
+  width: 100%;
+  max-width: 480px;
+  margin: 12px auto 0;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.installed-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.installed-count {
+  font-size: 11.5px;
+  color: var(--ink-500);
+}
+
+.installed-list {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.installed-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 11px;
+  border-radius: 12px;
+  background: var(--fill);
+}
+
+.comp-right {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.btn-danger-ghost {
+  height: 28px;
+  padding: 0 11px;
+  border-color: rgb(224 62 62 / 0.24);
+  background: var(--paper);
+  color: var(--danger);
+  font-size: 12px;
+}
+
+.btn-danger-ghost:hover:not(:disabled) {
+  background: var(--danger-soft);
+  border-color: rgb(224 62 62 / 0.48);
+  color: var(--danger);
+}
+
+.btn-inline-danger {
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.btn-inline-danger:hover:not(:disabled) {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.btn-inline-danger:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.btn-danger {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #ffffff;
+}
+
+.btn-danger:hover:not(:disabled) {
+  background: #c83232;
+  border-color: #c83232;
+  color: #ffffff;
+}
+
+/* 二次确认卸载弹窗 */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgb(17 17 17 / 0.36);
+  backdrop-filter: blur(2px);
+  display: grid;
+  place-items: center;
+  padding: 20px;
+}
+
+.confirm-dialog {
+  width: 100%;
+  max-width: 390px;
+  padding: 20px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.confirm-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--ink-950);
+}
+
+.confirm-desc {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.55;
+  color: var(--ink-700);
+}
+
+.confirm-note {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-500);
+}
+
+.confirm-actions {
+  margin-top: 6px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
 }
 
 .more-tools {

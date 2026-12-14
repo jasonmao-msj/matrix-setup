@@ -1,19 +1,45 @@
 use crate::bundle::{ComponentId, OfflineBundle};
 use crate::diagnostics::{Diagnostics, DoctorTaskRecord};
+use crate::installer::{ccswitch, cli, verify};
 use crate::models;
 use serde::Serialize;
+use serde_json::{json, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 
-/// 单次异常最多允许 Codex AI 自愈引擎迭代修复的轮次（绝不一次失败就放弃）。
+/// 单次异常最多允许 AI 自愈引擎迭代修复的轮次（绝不一次失败就放弃）。
 pub const MAX_REPAIR_ROUNDS: u32 = 3;
 
-const ROUND_TIMEOUT: Duration = Duration::from_secs(120);
-const CODEX_DOWNLOAD_RETRIES: u32 = 3;
+/// 多 CLI 兜底自愈引擎固定优先级：Codex CLI -> Claude Code -> Antigravity CLI。
+pub const DOCTOR_PRIORITY: [ComponentId; 3] = [
+    ComponentId::Codex,
+    ComponentId::Claude,
+    ComponentId::Agy,
+];
 
-/// 当前安装进度快照中的单组件状态，供 Codex AI 完整感知整体进度。
+const ROUND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// 单个可用于 AI 自愈的 CLI 引擎候选（由账号模型规划生成）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DoctorCandidate {
+    pub engine: ComponentId,
+    pub model: String,
+    pub candidate_models: Vec<String>,
+}
+
+/// 已校验可执行的 AI 自愈引擎实例。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedDoctorEngine {
+    pub engine: ComponentId,
+    pub binary: PathBuf,
+    pub model: String,
+    pub candidate_models: Vec<String>,
+    pub from_installed: bool,
+}
+
+/// 当前安装进度快照中的单组件状态，供 AI 完整感知整体进度。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ComponentProgressBrief {
@@ -26,10 +52,11 @@ pub struct ComponentProgressBrief {
     pub detail: String,
 }
 
-/// 每一轮 AI 尝试的留痕，传递给后续轮次，强迫 AI 基于最新确定性验证结果调整方案。
+/// 每一轮 AI 尝试的留痕，传递给后续轮次与备用引擎，强迫 AI 基于最新确定性验证结果调整方案。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepairAttemptRecord {
+    pub engine: String,
     pub round: u32,
     pub elapsed_ms: u64,
     pub exit_code: Option<i32>,
@@ -37,7 +64,7 @@ pub struct RepairAttemptRecord {
     pub verifier_error: String,
 }
 
-/// 触发 Codex AI 兜底自愈层的完整故障上下文（落盘为 `fault-context.json`，全量脱敏）。
+/// 触发 AI 兜底自愈层的完整故障上下文（落盘为 `fault-context.json`，全量脱敏）。
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FaultContext {
@@ -69,51 +96,93 @@ fn codex_bin_filename() -> &'static str {
     }
 }
 
-/// 优先保证 Codex 自愈引擎自身二进制可用：
-/// 1. 优先从离线包或本地缓存 / 多源加速下载（带最多 3 次指数退避重试）获取已验签的 Codex；
-/// 2. 若网络/缓存暂时不可用，兜底复用受管目录中已安装的可用 `codex` 二进制，尽量保障 AI 自愈永不失能。
-pub async fn resolve_doctor_binary(
-    bundle: &OfflineBundle,
-    managed_bin_dir: &Path,
-) -> Result<PathBuf, String> {
-    let mut last_err = String::new();
-    for attempt in 1..=CODEX_DOWNLOAD_RETRIES {
-        match bundle.ensure_artifact(ComponentId::Codex, |_| {}).await {
-            Ok(path) if path.is_file() => return Ok(path),
-            Ok(path) => {
-                last_err = format!("Codex 制品路径不存在: {}", path.display());
-            }
-            Err(err) => {
-                last_err = err;
-            }
-        }
-        if attempt < CODEX_DOWNLOAD_RETRIES {
-            tokio::time::sleep(Duration::from_millis(800 * u64::from(attempt))).await;
+fn ordered_candidates<'a>(candidates: &'a [DoctorCandidate]) -> Vec<&'a DoctorCandidate> {
+    let mut ordered = Vec::new();
+    for priority_id in DOCTOR_PRIORITY {
+        if let Some(cand) = candidates.iter().find(|c| c.engine == priority_id) {
+            ordered.push(cand);
         }
     }
-
-    let installed_fallback = managed_bin_dir.join(codex_bin_filename());
-    if installed_fallback.is_file() {
-        return Ok(installed_fallback);
-    }
-
-    Err(format!("未能准备 Codex 自愈引擎: {last_err}"))
+    ordered
 }
 
-fn prepare_sandbox_environment(
-    codex_src: &Path,
+/// 按固定优先级（Codex CLI -> Claude Code -> Antigravity CLI）解析当前本机可用的 AI 自愈引擎列表：
+/// 1. 优先从受管目录已安装的 CLI 中按顺序筛选并通过 `--version` 实测可用者（确保真能启动）；
+/// 2. 若本机尚无任何可用已安装 CLI（例如早期 preflight 阶段），再按顺序尝试从本地离线包/缓存准备引擎；
+/// 3. 传入 `avoid_broken_component` 时跳过当前正在修复的损坏组件自身（例如 Codex 安装失败时直接跳过 Codex，用 Claude Code / Antigravity CLI 兜底）。
+pub async fn resolve_doctor_engines(
+    bundle: &OfflineBundle,
+    managed_bin_dir: &Path,
+    candidates: &[DoctorCandidate],
+    avoid_broken_component: Option<ComponentId>,
+) -> Vec<ResolvedDoctorEngine> {
+    let ordered = ordered_candidates(candidates);
+    let mut resolved = Vec::new();
+
+    // 第一梯队：从已安装在受管目录中的 CLI 按 Codex -> Claude -> Antigravity 顺序探测并实测可启动
+    for cand in &ordered {
+        if avoid_broken_component == Some(cand.engine) {
+            continue;
+        }
+        let Some(installed_bin) = cli::detect_managed_cli(cand.engine, managed_bin_dir) else {
+            continue;
+        };
+        if verify::verify_cli_version(cand.engine, &installed_bin)
+            .await
+            .is_ok()
+        {
+            resolved.push(ResolvedDoctorEngine {
+                engine: cand.engine,
+                binary: installed_bin,
+                model: cand.model.clone(),
+                candidate_models: cand.candidate_models.clone(),
+                from_installed: true,
+            });
+        }
+    }
+
+    if !resolved.is_empty() {
+        return resolved;
+    }
+
+    // 第二梯队：尚无已安装 CLI 时（如首次安装早期阶段），按同一优先级尝试复用本地离线/缓存制品
+    for cand in &ordered {
+        if avoid_broken_component == Some(cand.engine) {
+            continue;
+        }
+        if let Ok(path) = bundle.ensure_artifact(cand.engine, |_| {}).await {
+            if path.is_file() && verify::verify_cli_version(cand.engine, &path).await.is_ok() {
+                resolved.push(ResolvedDoctorEngine {
+                    engine: cand.engine,
+                    binary: path,
+                    model: cand.model.clone(),
+                    candidate_models: cand.candidate_models.clone(),
+                    from_installed: false,
+                });
+                // 早期无已安装 CLI 时找到最高优先级可用引擎即可立即开始自愈，避免无谓下载其余大体积制品
+                break;
+            }
+        }
+    }
+
+    resolved
+}
+
+fn prepare_codex_sandbox(
+    engine: &ResolvedDoctorEngine,
     sandbox_root: &Path,
     api_key: &str,
-    doctor_model: &str,
 ) -> Result<(PathBuf, PathBuf), String> {
+    let codex_bin_dir = sandbox_root.join("codex-bin");
     let codex_home = sandbox_root.join("codex-home");
-    fs::create_dir_all(&codex_home).map_err(|e| format!("初始化排障配置目录失败: {e}"))?;
+    fs::create_dir_all(&codex_bin_dir).map_err(|e| format!("初始化 Codex 排障目录失败: {e}"))?;
+    fs::create_dir_all(&codex_home).map_err(|e| format!("初始化 Codex 配置目录失败: {e}"))?;
 
-    let doctor_bin = sandbox_root.join(codex_bin_filename());
-    fs::copy(codex_src, &doctor_bin)
+    let doctor_bin = codex_bin_dir.join(codex_bin_filename());
+    fs::copy(&engine.binary, &doctor_bin)
         .map_err(|e| format!("准备 Codex 自愈引擎副本失败: {e}"))?;
 
-    if let Some(src_dir) = codex_src.parent() {
+    if let Some(src_dir) = engine.binary.parent() {
         for helper in [
             "codex-code-mode-host.exe",
             "codex-code-mode-host",
@@ -122,7 +191,7 @@ fn prepare_sandbox_environment(
         ] {
             let helper_src = src_dir.join(helper);
             if helper_src.is_file() {
-                let helper_dst = sandbox_root.join(helper);
+                let helper_dst = codex_bin_dir.join(helper);
                 if fs::copy(&helper_src, &helper_dst).is_ok() {
                     #[cfg(unix)]
                     {
@@ -149,21 +218,31 @@ fn prepare_sandbox_environment(
             .output();
     }
 
+    let catalog_doc =
+        ccswitch::build_codex_model_catalog_json(&engine.model, &engine.candidate_models);
+    fs::write(
+        codex_home.join("token-matrix-model-catalog.json"),
+        serde_json::to_vec_pretty(&catalog_doc).unwrap_or_default(),
+    )
+    .map_err(|e| format!("写入自愈沙箱 Codex 模型目录失败: {e}"))?;
+
     let base_url = models::effective_gateway_openai_v1();
     let config_toml = format!(
         "model_provider = \"token_matrix\"\n\
-         model = \"{doctor_model}\"\n\
+         model = \"{}\"\n\
+         model_catalog_json = \"token-matrix-model-catalog.json\"\n\
          cli_auth_credentials_store = \"file\"\n\n\
          [model_providers.token_matrix]\n\
          name = \"Token Matrix\"\n\
          base_url = \"{base_url}\"\n\
          wire_api = \"responses\"\n\
-         requires_openai_auth = true\n"
+         requires_openai_auth = true\n",
+        engine.model
     );
     fs::write(codex_home.join("config.toml"), config_toml)
         .map_err(|e| format!("写入自愈沙箱 config.toml 失败: {e}"))?;
 
-    let auth_json = serde_json::json!({
+    let auth_json = json!({
         "auth_mode": "apikey",
         "OPENAI_API_KEY": api_key,
     });
@@ -176,7 +255,281 @@ fn prepare_sandbox_environment(
     Ok((doctor_bin, codex_home))
 }
 
-fn build_round_prompt(fault: &FaultContext) -> String {
+fn prepare_claude_sandbox(
+    engine: &ResolvedDoctorEngine,
+    sandbox_root: &Path,
+    api_key: &str,
+) -> Result<(PathBuf, PathBuf), String> {
+    let claude_home = sandbox_root.join("claude-home");
+    fs::create_dir_all(&claude_home).map_err(|e| format!("初始化 Claude 排障配置目录失败: {e}"))?;
+
+    let gateway_root = models::effective_gateway_root();
+    let settings_path = claude_home.join("settings.json");
+    let settings_doc = json!({
+        "env": {
+            "ANTHROPIC_AUTH_TOKEN": api_key,
+            "ANTHROPIC_BASE_URL": gateway_root,
+            "ANTHROPIC_MODEL": engine.model,
+            "ANTHROPIC_DEFAULT_OPUS_MODEL": engine.model,
+            "ANTHROPIC_DEFAULT_SONNET_MODEL": engine.model,
+            "ANTHROPIC_DEFAULT_HAIKU_MODEL": engine.model,
+            "ANTHROPIC_SMALL_FAST_MODEL": engine.model,
+        }
+    });
+    fs::write(
+        &settings_path,
+        serde_json::to_vec_pretty(&settings_doc).unwrap_or_default(),
+    )
+    .map_err(|e| format!("写入 Claude 自愈沙箱配置失败: {e}"))?;
+
+    Ok((claude_home, settings_path))
+}
+
+fn prepare_agy_sandbox(
+    engine: &ResolvedDoctorEngine,
+    sandbox_root: &Path,
+    api_key: &str,
+) -> Result<PathBuf, String> {
+    let agy_home = sandbox_root.join("agy-home");
+    let cfg_dir = agy_home.join(".gemini").join("config");
+    fs::create_dir_all(&cfg_dir).map_err(|e| format!("初始化 Antigravity 排障目录失败: {e}"))?;
+
+    let gateway_root = models::effective_gateway_root();
+    let cfg_doc = json!({
+        "gateway": {
+            "enabled": true,
+            "url": gateway_root,
+            "apiKey": api_key,
+            "model": engine.model,
+        }
+    });
+    fs::write(
+        cfg_dir.join("config.json"),
+        serde_json::to_vec_pretty(&cfg_doc).unwrap_or_default(),
+    )
+    .map_err(|e| format!("写入 Antigravity 自愈沙箱配置失败: {e}"))?;
+
+    Ok(agy_home)
+}
+
+fn build_engine_command(
+    engine: &ResolvedDoctorEngine,
+    sandbox_root: &Path,
+    fault: &FaultContext,
+    api_key: &str,
+    prompt: &str,
+    summary_file: &Path,
+) -> Result<Command, String> {
+    let mut cmd = match engine.engine {
+        ComponentId::Codex => {
+            let (doctor_bin, codex_home) = prepare_codex_sandbox(engine, sandbox_root, api_key)?;
+            let mut c = Command::new(&doctor_bin);
+            for var in [
+                "OPENAI_API_KEY",
+                "OPENAI_BASE_URL",
+                "OPENAI_ORG_ID",
+                "OPENAI_PROJECT",
+                "CODEX_API_KEY",
+            ] {
+                c.env_remove(var);
+            }
+            c.env("CODEX_HOME", &codex_home)
+                .args([
+                    "exec",
+                    "--skip-git-repo-check",
+                    "--dangerously-bypass-approvals-and-sandbox",
+                    "-c",
+                    "cli_auth_credentials_store=\"file\"",
+                    "--output-last-message",
+                ])
+                .arg(summary_file)
+                .arg(prompt);
+            c
+        }
+        ComponentId::Claude => {
+            let (claude_home, settings_path) =
+                prepare_claude_sandbox(engine, sandbox_root, api_key)?;
+            let gateway_root = models::effective_gateway_root();
+            let mut c = Command::new(&engine.binary);
+            for var in [
+                "ANTHROPIC_API_KEY",
+                "ANTHROPIC_AUTH_TOKEN",
+                "ANTHROPIC_BASE_URL",
+                "ANTHROPIC_MODEL",
+                "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                "ANTHROPIC_SMALL_FAST_MODEL",
+            ] {
+                c.env_remove(var);
+            }
+            c.env("CLAUDE_CONFIG_DIR", &claude_home)
+                .env("ANTHROPIC_AUTH_TOKEN", api_key)
+                .env("ANTHROPIC_BASE_URL", &gateway_root)
+                .env("ANTHROPIC_MODEL", &engine.model)
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
+                .args([
+                    "-p",
+                    prompt,
+                    "--output-format",
+                    "text",
+                    "--dangerously-skip-permissions",
+                    "--no-session-persistence",
+                    "--strict-mcp-config",
+                    "--settings",
+                ])
+                .arg(&settings_path)
+                .args(["--model", &engine.model]);
+            if fault.home_dir.is_dir() {
+                c.arg("--add-dir").arg(&fault.home_dir);
+            }
+            if fault.managed_bin_dir.is_dir() {
+                c.arg("--add-dir").arg(&fault.managed_bin_dir);
+            }
+            c
+        }
+        ComponentId::Agy => {
+            let agy_home = prepare_agy_sandbox(engine, sandbox_root, api_key)?;
+            let mut c = Command::new(&engine.binary);
+            for var in [
+                "AGY_LLM_GATEWAY_API_KEY",
+                "AGY_LLM_GATEWAY_URL",
+                "AGY_LLM_GATEWAY_MODELS",
+                "GEMINI_API_KEY",
+                "GOOGLE_API_KEY",
+            ] {
+                c.env_remove(var);
+            }
+            c.env("HOME", &agy_home)
+                .env("USERPROFILE", &agy_home)
+                .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+                .args([
+                    "-p",
+                    prompt,
+                    "--output-format",
+                    "json",
+                    "--dangerously-skip-permissions",
+                    "--disable-slash-commands",
+                    "--print-timeout",
+                    "110s",
+                    "--model",
+                    &engine.model,
+                ]);
+            if fault.home_dir.is_dir() {
+                c.arg("--add-dir").arg(&fault.home_dir);
+            }
+            if fault.managed_bin_dir.is_dir() {
+                c.arg("--add-dir").arg(&fault.managed_bin_dir);
+            }
+            c
+        }
+        _ => {
+            return Err(format!("不支持将 {} 作为 AI 自愈引擎", engine.engine.title()));
+        }
+    };
+
+    cmd.current_dir(sandbox_root)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+
+    Ok(cmd)
+}
+
+fn parse_agy_doctor_output(stdout: &str, stderr: &str) -> (String, bool) {
+    let trimmed = stdout.trim();
+    let parsed_doc: Option<Value> = serde_json::from_str::<Value>(trimmed)
+        .ok()
+        .filter(Value::is_object)
+        .or_else(|| {
+            trimmed.lines().rev().find_map(|line| {
+                let candidate = line.trim();
+                if !candidate.starts_with('{') || !candidate.ends_with('}') {
+                    return None;
+                }
+                serde_json::from_str::<Value>(candidate)
+                    .ok()
+                    .filter(|v| {
+                        v.is_object()
+                            && (v.get("response").is_some()
+                                || v.get("status").is_some()
+                                || v.get("error").is_some())
+                    })
+            })
+        });
+
+    if let Some(doc) = parsed_doc {
+        let err_text = match doc.get("error") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.trim().is_empty() => None,
+            Some(Value::String(s)) => Some(s.trim().to_owned()),
+            Some(other) => Some(other.to_string()),
+        };
+        if let Some(err) = err_text {
+            return (err, true);
+        }
+        let status_bad = doc
+            .get("status")
+            .and_then(Value::as_str)
+            .is_some_and(|st| st.eq_ignore_ascii_case("error") || st.eq_ignore_ascii_case("failed"));
+        if let Some(resp) = doc.get("response").and_then(Value::as_str) {
+            return (resp.trim().to_owned(), status_bad);
+        }
+        if status_bad {
+            return (trimmed.to_owned(), true);
+        }
+    }
+
+    if !trimmed.is_empty() {
+        (trimmed.to_owned(), false)
+    } else {
+        (stderr.trim().to_owned(), false)
+    }
+}
+
+fn extract_engine_summary(
+    engine: ComponentId,
+    summary_file: &Path,
+    stdout: &str,
+    stderr: &str,
+    api_key: &str,
+) -> (String, bool) {
+    let (raw_summary, json_error) = match engine {
+        ComponentId::Codex => {
+            let from_file = fs::read_to_string(summary_file)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
+            let raw = from_file.unwrap_or_else(|| {
+                if !stdout.trim().is_empty() {
+                    stdout.trim().to_owned()
+                } else {
+                    stderr.trim().to_owned()
+                }
+            });
+            (raw, false)
+        }
+        ComponentId::Claude => {
+            let raw = if !stdout.trim().is_empty() {
+                stdout.trim().to_owned()
+            } else {
+                stderr.trim().to_owned()
+            };
+            (raw, false)
+        }
+        ComponentId::Agy => parse_agy_doctor_output(stdout, stderr),
+        _ => (stderr.trim().to_owned(), true),
+    };
+    (
+        Diagnostics::excerpt(&raw_summary, Some(api_key), 500),
+        json_error,
+    )
+}
+
+fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
     let artifact_clause = match &fault.offline_artifact_path {
         Some(path) => format!(
             "- 本地已校验制品路径：`{}`（如需重新安装或落盘，必须优先使用此本地文件，禁止随意下载来源不明的第三方包）\n",
@@ -191,6 +544,15 @@ fn build_round_prompt(fault: &FaultContext) -> String {
             path.display()
         ),
         None => "- 当前沙箱内 `recent-install.log` 保存了最新脱敏安装日志快照\n".to_owned(),
+    };
+
+    let home_path_clause = if engine == ComponentId::Agy {
+        format!(
+            "- 注意：你当前运行在隔离沙箱中，操作用户目录时请务必使用绝对路径 `{}`，不要使用 `~` 或 `$HOME`\n",
+            fault.home_dir.display()
+        )
+    } else {
+        String::new()
     };
 
     let criteria_lines = if fault.acceptance_criteria.is_empty() {
@@ -208,7 +570,7 @@ fn build_round_prompt(fault: &FaultContext) -> String {
     let retry_clause = if fault.round > 1 {
         format!(
             "\n重要：当前已是第 {}/{} 轮自愈尝试！请务必先阅读 `fault-context.json` 中的 `previousAttempts`，\
-             查看前面每一轮的 `verifierError` 与 `aiSummary`。\
+             查看前面每一轮的 `engine`、`verifierError` 与 `aiSummary`。\
              严禁重复上一轮已经失败的同一操作，必须基于新的验证失败信息深入定位真正根因并换方案彻底解决！\n",
             fault.round, fault.max_rounds
         )
@@ -217,7 +579,7 @@ fn build_round_prompt(fault: &FaultContext) -> String {
     };
 
     format!(
-        "你是 Token Matrix 桌面安装器的 AI 兜底自愈引擎（Codex Doctor），当前为第 {}/{} 轮排障。\n\
+        "你是 Token Matrix 桌面安装器的 AI 兜底自愈引擎（当前执行引擎：{}），当前为第 {}/{} 轮排障。\n\
          \n\
          【要解决的目标】\n\
          - 组件：{}（阶段：`{}`）\n\
@@ -229,13 +591,14 @@ fn build_round_prompt(fault: &FaultContext) -> String {
          \n\
          【你可以查看的现场信息】\n\
          - `fault-context.json`：包含全部组件实时安装进度（`installProgress`）、历史尝试记录（`previousAttempts`）、受管目录 `{}`、用户主目录 `{}`\n\
-         {}{}{}\
+         {}{}{}{}\
          \n\
          【严格约束】\n\
          1. 直接在本机实际排查并动手修复根因（例如清理残留进程锁、修复目录/文件权限、修复损坏配置冲突、排除异常代理/环境变量/第三方 MCP 干扰、或使用本地制品完成部署）；\n\
          2. 严禁修改、读取或输出任何 API Key / Token / 密码明文；\n\
          3. 严禁通过写假文件、空脚本或跳过检查来伪造成功，你的改动退出后会立即由独立的确定性验证器真实验收；\n\
          4. 完成后简明输出你定位到的根因与已执行的修复步骤，然后退出。",
+        engine.title(),
         fault.round,
         fault.max_rounds,
         fault.component_title,
@@ -245,6 +608,7 @@ fn build_round_prompt(fault: &FaultContext) -> String {
         criteria_lines,
         fault.managed_bin_dir.display(),
         fault.home_dir.display(),
+        home_path_clause,
         log_clause,
         artifact_clause,
         retry_clause
@@ -253,21 +617,24 @@ fn build_round_prompt(fault: &FaultContext) -> String {
 
 fn is_doctor_auth_fatal(stderr: &str, stdout: &str) -> bool {
     let combined = format!("{stderr}\n{stdout}").to_ascii_lowercase();
-    (combined.contains("401") || combined.contains("unauthorized"))
+    (combined.contains("401") || combined.contains("unauthorized") || combined.contains("authentication_error"))
         && (combined.contains("invalid_api_key")
             || combined.contains("invalid api key")
+            || combined.contains("invalid x-api-key")
+            || combined.contains("invalid bearer")
             || combined.contains("authentication failed"))
 }
 
-/// 多轮闭环自愈引擎：
-/// - 最多迭代 `MAX_REPAIR_ROUNDS` 轮（默认 3 轮），绝不一次失败就放弃；
-/// - 每一轮均向 Codex AI 暴露实时安装进度、完整日志路径、清晰目标、硬验收条件及过往各轮验证失败记录；
-/// - 每一轮 AI 执行完毕后，**必须**交由独立确定性验证器 `verify_fn` 复验，复验通过即立刻返回成功，未通过则把新的验证报错回喂给下一轮继续修复。
-pub async fn repair_with_codex_loop<T, P, R, F, Fut>(
+/// 多引擎闭环自愈入口：
+/// - 严格按 `Codex CLI -> Claude Code -> Antigravity CLI` 优先级从本机已安装/可用的 CLI 中选择自愈引擎；
+/// - 某引擎自身缺失、启动失败或执行异常时自动无缝切换至下一顺位可用 CLI；
+/// - 每轮执行完毕后必须回交独立确定性验证器 `verify_fn` 复验，杜绝 AI 自说自话。
+pub async fn repair_with_ai_loop<T, P, R, F, Fut>(
     bundle: &OfflineBundle,
     base_fault: FaultContext,
     api_key: &str,
-    doctor_model: &str,
+    candidates: &[DoctorCandidate],
+    avoid_broken_component: Option<ComponentId>,
     log: &Diagnostics,
     progress_provider: P,
     on_round_start: R,
@@ -279,12 +646,20 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
-    let codex_src = resolve_doctor_binary(bundle, &base_fault.managed_bin_dir).await?;
-    repair_with_codex_loop_using_binary(
-        &codex_src,
+    let engines = resolve_doctor_engines(
+        bundle,
+        &base_fault.managed_bin_dir,
+        candidates,
+        avoid_broken_component,
+    )
+    .await;
+    if engines.is_empty() {
+        return Err("当前本机无可用的 AI 自愈 CLI（Codex / Claude Code / Antigravity CLI 均未就绪）".into());
+    }
+    repair_with_ai_loop_using_engines(
+        &engines,
         base_fault,
         api_key,
-        doctor_model,
         log,
         progress_provider,
         on_round_start,
@@ -293,11 +668,10 @@ where
     .await
 }
 
-pub async fn repair_with_codex_loop_using_binary<T, P, R, F, Fut>(
-    codex_binary_src: &Path,
+pub async fn repair_with_ai_loop_using_engines<T, P, R, F, Fut>(
+    engines: &[ResolvedDoctorEngine],
     mut fault: FaultContext,
     api_key: &str,
-    doctor_model: &str,
     log: &Diagnostics,
     progress_provider: P,
     on_round_start: R,
@@ -309,13 +683,14 @@ where
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
-    let sandbox = tempfile::Builder::new()
-        .prefix("tm-codex-doctor-")
-        .tempdir()
-        .map_err(|e| format!("创建 Codex 隔离排障沙箱失败: {e}"))?;
+    if engines.is_empty() {
+        return Err("未提供可用的 AI 自愈引擎".into());
+    }
 
-    let (doctor_bin, codex_home) =
-        prepare_sandbox_environment(codex_binary_src, sandbox.path(), api_key, doctor_model)?;
+    let sandbox = tempfile::Builder::new()
+        .prefix("tm-ai-doctor-")
+        .tempdir()
+        .map_err(|e| format!("创建 AI 隔离排障沙箱失败: {e}"))?;
 
     let max_rounds = fault.max_rounds.max(1);
     fault.max_rounds = max_rounds;
@@ -324,8 +699,11 @@ where
     let mut current_error = Diagnostics::redact(&fault.deterministic_error, Some(api_key));
     let mut history: Vec<RepairAttemptRecord> = Vec::new();
     let total_started = Instant::now();
+    let mut engine_idx = 0usize;
+    let mut round = 1u32;
 
-    for round in 1..=max_rounds {
+    while round <= max_rounds && engine_idx < engines.len() {
+        let active = &engines[engine_idx];
         on_round_start(round, max_rounds);
 
         fault.round = round;
@@ -343,82 +721,109 @@ where
         )
         .map_err(|e| format!("写入故障上下文失败: {e}"))?;
 
-        let prompt = build_round_prompt(&fault);
-        let summary_file = sandbox.path().join(format!("round-{round}-summary.txt"));
+        let prompt = build_round_prompt(&fault, active.engine);
+        let summary_file = sandbox
+            .path()
+            .join(format!("round-{round}-{}-summary.txt", active.engine.as_str()));
 
         log.write_stage(
             "WARN",
             "doctor.trigger",
             format!(
-                "[Codex 自愈 第 {round}/{max_rounds} 轮] 组件={} 阶段={} 模型={} 当前异常={}",
+                "[{} 自愈 第 {round}/{max_rounds} 轮] 组件={} 阶段={} 模型={} 来源={} 当前异常={}",
+                active.engine.title(),
                 fault.component_title,
                 fault.stage,
-                doctor_model,
+                active.model,
+                if active.from_installed {
+                    "已安装CLI"
+                } else {
+                    "内置制品"
+                },
                 Diagnostics::excerpt(&current_error, Some(api_key), 240)
             ),
             Some(api_key),
         );
 
         let round_started = Instant::now();
-        let mut cmd = Command::new(&doctor_bin);
-        for var in [
-            "OPENAI_API_KEY",
-            "OPENAI_BASE_URL",
-            "OPENAI_ORG_ID",
-            "OPENAI_PROJECT",
-            "CODEX_API_KEY",
-        ] {
-            cmd.env_remove(var);
-        }
-        cmd.current_dir(sandbox.path())
-            .env("CODEX_HOME", &codex_home)
-            .stdin(std::process::Stdio::null())
-            .args([
-                "exec",
-                "--skip-git-repo-check",
-                "--dangerously-bypass-approvals-and-sandbox",
-                "-c",
-                "cli_auth_credentials_store=\"file\"",
-                "--output-last-message",
-            ])
-            .arg(&summary_file)
-            .arg(&prompt)
-            .kill_on_drop(true);
-
-        #[cfg(windows)]
-        cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        let mut cmd = match build_engine_command(
+            active,
+            sandbox.path(),
+            &fault,
+            api_key,
+            &prompt,
+            &summary_file,
+        ) {
+            Ok(cmd) => cmd,
+            Err(prep_err) => {
+                if engine_idx + 1 < engines.len() {
+                    let next = &engines[engine_idx + 1];
+                    log.write_stage(
+                        "WARN",
+                        "doctor.failover",
+                        format!(
+                            "[AI 自愈切换] {} 沙箱初始化失败 ({prep_err})，自动切换至 {}",
+                            active.engine.title(),
+                            next.engine.title()
+                        ),
+                        Some(api_key),
+                    );
+                    engine_idx += 1;
+                    continue;
+                }
+                return Err(prep_err);
+            }
+        };
 
         let output = tokio::time::timeout(ROUND_TIMEOUT, cmd.output()).await;
         let elapsed_ms = round_started.elapsed().as_millis() as u64;
 
-        let (exit_code, ai_summary, fatal_auth) = match output {
+        let (exit_code, ai_summary, fatal_auth, engine_errored) = match output {
             Ok(Ok(out)) => {
                 let stdout = String::from_utf8_lossy(&out.stdout);
                 let stderr = String::from_utf8_lossy(&out.stderr);
-                let summary_from_file = fs::read_to_string(&summary_file)
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty());
-                let raw_summary = summary_from_file.unwrap_or_else(|| {
-                    if !stdout.trim().is_empty() {
-                        stdout.trim().to_owned()
-                    } else {
-                        stderr.trim().to_owned()
-                    }
-                });
-                let safe_summary = Diagnostics::excerpt(&raw_summary, Some(api_key), 500);
+                let (safe_summary, json_error) = extract_engine_summary(
+                    active.engine,
+                    &summary_file,
+                    &stdout,
+                    &stderr,
+                    api_key,
+                );
                 let auth_dead = !out.status.success() && is_doctor_auth_fatal(&stderr, &stdout);
-                (out.status.code(), safe_summary, auth_dead)
+                let errored = !out.status.success() || json_error;
+                (out.status.code(), safe_summary, auth_dead, errored)
             }
             Ok(Err(e)) => {
-                let msg = format!("启动 Codex 自愈进程失败: {e}");
+                let msg = format!("启动 {} 自愈进程失败: {e}", active.engine.title());
+                if engine_idx + 1 < engines.len() {
+                    let next = &engines[engine_idx + 1];
+                    history.push(RepairAttemptRecord {
+                        engine: active.engine.as_str().to_owned(),
+                        round,
+                        elapsed_ms,
+                        exit_code: None,
+                        ai_summary: msg.clone(),
+                        verifier_error: current_error.clone(),
+                    });
+                    log.write_stage(
+                        "WARN",
+                        "doctor.failover",
+                        format!(
+                            "[AI 自愈切换] {msg}，自动切换至 {}",
+                            next.engine.title()
+                        ),
+                        Some(api_key),
+                    );
+                    engine_idx += 1;
+                    continue;
+                }
                 log.record_task_summary(
                     DoctorTaskRecord {
                         component: fault.component.as_str().to_owned(),
                         stage: fault.stage.to_owned(),
                         deterministic_error: current_error.clone(),
                         doctor_triggered: true,
-                        doctor_model: Some(doctor_model.to_owned()),
+                        doctor_model: Some(active.model.clone()),
                         outcome: "spawn_error".into(),
                         exit_code: None,
                         elapsed_ms,
@@ -432,6 +837,7 @@ where
                 None,
                 format!("本轮排障超时（>{} 秒）", ROUND_TIMEOUT.as_secs()),
                 false,
+                true,
             ),
         };
 
@@ -444,12 +850,13 @@ where
                         stage: fault.stage.to_owned(),
                         deterministic_error: fault.deterministic_error.clone(),
                         doctor_triggered: true,
-                        doctor_model: Some(doctor_model.to_owned()),
+                        doctor_model: Some(active.model.clone()),
                         outcome: "healed".into(),
                         exit_code,
                         elapsed_ms: total_started.elapsed().as_millis() as u64,
                         summary: format!(
-                            "第 {round}/{max_rounds} 轮自愈后通过确定性复验 | {}",
+                            "[{}] 第 {round}/{max_rounds} 轮自愈后通过确定性复验 | {}",
+                            active.engine.title(),
                             ai_summary
                         ),
                     },
@@ -459,7 +866,8 @@ where
                     "INFO",
                     "doctor.done",
                     format!(
-                        "[Codex 自愈成功] {} 在第 {round}/{max_rounds} 轮通过独立确定性复验 ({} ms)",
+                        "[{} 自愈成功] {} 在第 {round}/{max_rounds} 轮通过独立确定性复验 ({} ms)",
+                        active.engine.title(),
                         fault.component_title,
                         total_started.elapsed().as_millis()
                     ),
@@ -470,6 +878,7 @@ where
             Err(verify_err) => {
                 let safe_verify_err = Diagnostics::redact(&verify_err, Some(api_key));
                 history.push(RepairAttemptRecord {
+                    engine: active.engine.as_str().to_owned(),
                     round,
                     elapsed_ms,
                     exit_code,
@@ -482,7 +891,8 @@ where
                     "WARN",
                     "doctor.round_retry",
                     format!(
-                        "[Codex 自愈 第 {round}/{max_rounds} 轮未通过复验] component={} exit={:?} ({}ms) ai={} verify_err={}",
+                        "[{} 自愈 第 {round}/{max_rounds} 轮未通过复验] component={} exit={:?} ({}ms) ai={} verify_err={}",
+                        active.engine.title(),
                         fault.component.as_str(),
                         exit_code,
                         elapsed_ms,
@@ -492,9 +902,27 @@ where
                     Some(api_key),
                 );
 
-                if fatal_auth {
+                // 当前引擎执行报错（非零退出/超时/JSON错误），或该引擎尝试修复自身问题未果时，
+                // 自动按 Codex -> Claude Code -> Antigravity CLI 顺位切换到下一可用引擎继续排障
+                let should_failover = engine_errored || fault.component == active.engine;
+                if should_failover && engine_idx + 1 < engines.len() {
+                    let next = &engines[engine_idx + 1];
+                    log.write_stage(
+                        "WARN",
+                        "doctor.failover",
+                        format!(
+                            "[AI 自愈切换] {} 本轮未成功（exit={:?}），切换至下一顺位引擎 {} 继续排障",
+                            active.engine.title(),
+                            exit_code,
+                            next.engine.title()
+                        ),
+                        Some(api_key),
+                    );
+                    engine_idx += 1;
+                } else if fatal_auth {
                     let msg = format!(
-                        "Codex 自愈引擎本身鉴权失败（第 {round} 轮，可能是账号凭证已失效）: {safe_verify_err}"
+                        "{} 自愈引擎本身鉴权失败（第 {round} 轮，可能是账号凭证已失效）: {safe_verify_err}",
+                        active.engine.title()
                     );
                     log.record_task_summary(
                         DoctorTaskRecord {
@@ -502,7 +930,7 @@ where
                             stage: fault.stage.to_owned(),
                             deterministic_error: safe_verify_err,
                             doctor_triggered: true,
-                            doctor_model: Some(doctor_model.to_owned()),
+                            doctor_model: Some(active.model.clone()),
                             outcome: "doctor_auth_failed".into(),
                             exit_code,
                             elapsed_ms: total_started.elapsed().as_millis() as u64,
@@ -512,6 +940,8 @@ where
                     );
                     return Err(msg);
                 }
+
+                round += 1;
             }
         }
     }
@@ -520,14 +950,18 @@ where
         .iter()
         .map(|h| {
             format!(
-                "R{}(exit={:?}): {}",
+                "R{}/{}(exit={:?}): {}",
                 h.round,
+                h.engine,
                 h.exit_code,
                 Diagnostics::excerpt(&h.verifier_error, Some(api_key), 180)
             )
         })
         .collect::<Vec<_>>()
         .join(" -> ");
+    let last_model = engines
+        .get(engine_idx.min(engines.len().saturating_sub(1)))
+        .map(|e| e.model.clone());
     let final_err = format!(
         "经 {max_rounds} 轮 AI 自愈仍未通过确定性验证: {}",
         Diagnostics::excerpt(&current_error, Some(api_key), 260)
@@ -538,7 +972,7 @@ where
             stage: fault.stage.to_owned(),
             deterministic_error: current_error,
             doctor_triggered: true,
-            doctor_model: Some(doctor_model.to_owned()),
+            doctor_model: last_model,
             outcome: "exhausted".into(),
             exit_code: history.last().and_then(|h| h.exit_code),
             elapsed_ms: total_started.elapsed().as_millis() as u64,
@@ -549,17 +983,220 @@ where
     Err(final_err)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use crate::bundle::{BundleManifest, BundleMode};
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicU32, Ordering};
     use std::sync::Arc;
+
+    fn make_empty_bundle(dir: &Path) -> OfflineBundle {
+        OfflineBundle {
+            root: dir.to_path_buf(),
+            manifest: BundleManifest {
+                schema_version: 1,
+                target: "macos-arm64".into(),
+                mode: BundleMode::Offline,
+                stub: false,
+                download_base_url: None,
+                components: BTreeMap::new(),
+            },
+        }
+    }
+
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn resolve_doctor_engines_follows_codex_claude_agy_priority_and_skips_broken_binary() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bundle = make_empty_bundle(tmp.path());
+
+        let ok_script = "#!/bin/sh\necho '1.0.0'\nexit 0\n";
+        let broken_script = "#!/bin/sh\necho 'missing dll' >&2\nexit 1\n";
+
+        // 传入故意打乱顺序的候选列表，验证始终严格遵守 Codex -> Claude -> Agy 顺序
+        let candidates = vec![
+            DoctorCandidate {
+                engine: ComponentId::Agy,
+                model: "gemini-2.5-pro".into(),
+                candidate_models: vec!["gemini-2.5-pro".into()],
+            },
+            DoctorCandidate {
+                engine: ComponentId::Claude,
+                model: "claude-sonnet-4-6".into(),
+                candidate_models: vec!["claude-sonnet-4-6".into()],
+            },
+            DoctorCandidate {
+                engine: ComponentId::Codex,
+                model: "gpt-5.3-codex".into(),
+                candidate_models: vec!["gpt-5.3-codex".into()],
+            },
+        ];
+
+        // 1. 仅 agy 已安装且可用 -> 选择 Antigravity CLI
+        write_exec_script(&bin_dir.join("agy"), ok_script);
+        let r1 = resolve_doctor_engines(&bundle, &bin_dir, &candidates, None).await;
+        assert_eq!(
+            r1.iter().map(|e| e.engine).collect::<Vec<_>>(),
+            vec![ComponentId::Agy]
+        );
+        assert!(r1[0].from_installed);
+
+        // 2. codex 损坏（--version 返回非零），claude 与 agy 正常 -> 跳过 codex，依次为 Claude -> Agy
+        write_exec_script(&bin_dir.join("codex"), broken_script);
+        write_exec_script(&bin_dir.join("claude"), ok_script);
+        let r2 = resolve_doctor_engines(&bundle, &bin_dir, &candidates, None).await;
+        assert_eq!(
+            r2.iter().map(|e| e.engine).collect::<Vec<_>>(),
+            vec![ComponentId::Claude, ComponentId::Agy]
+        );
+
+        // 3. 全部 3 个都健康 -> 顺序严格为 Codex -> Claude -> Agy
+        write_exec_script(&bin_dir.join("codex"), ok_script);
+        let r3 = resolve_doctor_engines(&bundle, &bin_dir, &candidates, None).await;
+        assert_eq!(
+            r3.iter().map(|e| e.engine).collect::<Vec<_>>(),
+            vec![ComponentId::Codex, ComponentId::Claude, ComponentId::Agy]
+        );
+
+        // 4. 指定避开正在修复的 Codex 组件自身 -> 直接跳过 Codex，选 Claude -> Agy
+        let r4 = resolve_doctor_engines(&bundle, &bin_dir, &candidates, Some(ComponentId::Codex))
+            .await;
+        assert_eq!(
+            r4.iter().map(|e| e.engine).collect::<Vec<_>>(),
+            vec![ComponentId::Claude, ComponentId::Agy]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn fails_over_from_broken_codex_to_claude_then_antigravity_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target_marker = tmp.path().join("fixed-by-agy.flag");
+
+        let mock_codex = tmp.path().join("mock-codex");
+        write_exec_script(
+            &mock_codex,
+            "#!/bin/sh\necho 'codex-code-mode-host missing' >&2\nexit 1\n",
+        );
+
+        let mock_claude = tmp.path().join("mock-claude");
+        write_exec_script(
+            &mock_claude,
+            r#"#!/bin/sh
+set -e
+test -n "$CLAUDE_CONFIG_DIR"
+test -f "$CLAUDE_CONFIG_DIR/settings.json"
+echo "$*" | grep -q -- "--dangerously-skip-permissions"
+echo "claude temporary runtime error" >&2
+exit 1
+"#,
+        );
+
+        let mock_agy = tmp.path().join("mock-agy");
+        write_exec_script(
+            &mock_agy,
+            &format!(
+                r#"#!/bin/sh
+set -e
+test -f "$HOME/.gemini/config/config.json"
+echo "$*" | grep -q -- "--dangerously-skip-permissions"
+python3 -c 'import json; d=json.load(open("fault-context.json")); engines=[a["engine"] for a in d["previousAttempts"]]; assert engines == ["codex", "claude"], engines'
+printf "fixed-by-agy" > "{}"
+printf '{{"response":"Antigravity fixed root cause","status":"ok"}}\n'
+exit 0
+"#,
+                target_marker.display()
+            ),
+        );
+
+        let engines = vec![
+            ResolvedDoctorEngine {
+                engine: ComponentId::Codex,
+                binary: mock_codex,
+                model: "gpt-5.3-codex".into(),
+                candidate_models: vec!["gpt-5.3-codex".into()],
+                from_installed: true,
+            },
+            ResolvedDoctorEngine {
+                engine: ComponentId::Claude,
+                binary: mock_claude,
+                model: "claude-sonnet-4-6".into(),
+                candidate_models: vec!["claude-sonnet-4-6".into()],
+                from_installed: true,
+            },
+            ResolvedDoctorEngine {
+                engine: ComponentId::Agy,
+                binary: mock_agy,
+                model: "gemini-2.5-pro".into(),
+                candidate_models: vec!["gemini-2.5-pro".into()],
+                from_installed: true,
+            },
+        ];
+
+        let diag = Diagnostics::in_memory();
+        let fault = FaultContext {
+            component: ComponentId::Codex,
+            component_title: "Codex CLI",
+            stage: "install_cli",
+            goal: "修复 Codex 伴随运行库缺失问题".into(),
+            acceptance_criteria: vec!["fixed-by-agy.flag 存在".into()],
+            deterministic_error: "codex failed".into(),
+            offline_artifact_path: None,
+            expected_sha256: None,
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            managed_bin_dir: tmp.path().to_path_buf(),
+            home_dir: tmp.path().to_path_buf(),
+            log_file_path: None,
+            recent_log_file: "recent-install.log".into(),
+            install_progress: Vec::new(),
+            round: 1,
+            max_rounds: MAX_REPAIR_ROUNDS,
+            previous_attempts: Vec::new(),
+        };
+
+        let marker_for_verify = target_marker.clone();
+        let res = repair_with_ai_loop_using_engines(
+            &engines,
+            fault,
+            "sk-doctor-test-key",
+            &diag,
+            Vec::new,
+            |_, _| {},
+            move |round| {
+                let marker = marker_for_verify.clone();
+                async move {
+                    if marker.is_file() {
+                        Ok(fs::read_to_string(&marker).unwrap())
+                    } else {
+                        Err(format!("round-{round}-not-fixed"))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res, "fixed-by-agy");
+        let last = diag.last_task().unwrap();
+        assert_eq!(last.outcome, "healed");
+        assert_eq!(last.doctor_model.as_deref(), Some("gemini-2.5-pro"));
+        assert!(last.summary.contains("Antigravity CLI"));
+        assert!(last.summary.contains("Antigravity fixed root cause"));
+    }
 
     #[cfg(unix)]
     #[tokio::test]
     async fn multi_round_repair_passes_progress_logs_and_previous_attempts_until_verified() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let target_marker = tmp.path().join("fixed.flag");
         let log_file = tmp.path().join("setup.log");
@@ -569,8 +1206,10 @@ mod tests {
         // - 第 1 轮校验 fault-context.json 含有 goal/acceptanceCriteria/logFilePath/installProgress 且 recent-install.log 存在，但故意不创建 fixed.flag；
         // - 第 2 轮校验 previousAttempts.len() == 1 且包含第 1 轮 verifierError，然后真正创建 fixed.flag。
         let mock_codex = tmp.path().join("mock-codex");
-        let script = format!(
-            r#"#!/bin/sh
+        write_exec_script(
+            &mock_codex,
+            &format!(
+                r#"#!/bin/sh
 set -e
 out_file=""
 while [ "$#" -gt 0 ]; do
@@ -587,15 +1226,14 @@ if [ "$round" = "1" ]; then
   if [ -n "$out_file" ]; then printf "Round 1 inspected logs, need another pass" > "$out_file"; fi
   exit 0
 fi
-python3 -c 'import json; d=json.load(open("fault-context.json")); assert len(d["previousAttempts"]) == 1; assert "round-1-still-broken" in d["previousAttempts"][0]["verifierError"]'
+python3 -c 'import json; d=json.load(open("fault-context.json")); assert len(d["previousAttempts"]) == 1; assert d["previousAttempts"][0]["engine"] == "codex"; assert "round-1-still-broken" in d["previousAttempts"][0]["verifierError"]'
 printf "fixed-in-round-2" > "{}"
 if [ -n "$out_file" ]; then printf "Round 2 fixed root cause" > "$out_file"; fi
 exit 0
 "#,
-            target_marker.display()
+                target_marker.display()
+            ),
         );
-        fs::write(&mock_codex, script).unwrap();
-        fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
 
         let diag = Diagnostics::in_memory();
         diag.record("mock install log entry", None);
@@ -625,11 +1263,18 @@ exit 0
         let rounds_seen_cb = Arc::clone(&rounds_seen);
         let marker_for_verify = target_marker.clone();
 
-        let result = repair_with_codex_loop_using_binary(
-            &mock_codex,
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: mock_codex,
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+        }];
+
+        let result = repair_with_ai_loop_using_engines(
+            &engines,
             fault,
             "sk-doctor-test-key",
-            "gpt-5.3-codex",
             &diag,
             || {
                 vec![ComponentProgressBrief {
@@ -669,12 +1314,9 @@ exit 0
     #[cfg(unix)]
     #[tokio::test]
     async fn stops_after_max_rounds_when_verifier_never_passes() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let mock_codex = tmp.path().join("mock-codex-fail");
-        fs::write(&mock_codex, "#!/bin/sh\necho tried\nexit 0\n").unwrap();
-        fs::set_permissions(&mock_codex, fs::Permissions::from_mode(0o755)).unwrap();
+        write_exec_script(&mock_codex, "#!/bin/sh\necho tried\nexit 0\n");
 
         let diag = Diagnostics::in_memory();
         let fault = FaultContext {
@@ -700,11 +1342,18 @@ exit 0
 
         let verify_calls = Arc::new(AtomicU32::new(0));
         let vc = Arc::clone(&verify_calls);
-        let err = repair_with_codex_loop_using_binary(
-            &mock_codex,
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: mock_codex,
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+        }];
+
+        let err = repair_with_ai_loop_using_engines(
+            &engines,
             fault,
             "sk-test",
-            "gpt-5.3-codex",
             &diag,
             Vec::new,
             |_, _| {},

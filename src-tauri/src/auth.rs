@@ -121,10 +121,11 @@ pub fn resolve_website_url_with_root(site_root: &str, path: Option<&str>) -> Res
 /// 使用系统默认浏览器打开白名单内的 C 端官网页面。
 pub fn open_website(path: Option<&str>) -> Result<(), String> {
     let url = resolve_website_url(path)?;
-    spawn_external_url(&url)
+    open_external_url(&url)
 }
 
-fn spawn_external_url(url: &str) -> Result<(), String> {
+pub(crate) fn open_external_url(url: &str) -> Result<(), String> {
+
     #[cfg(target_os = "macos")]
     {
         std::process::Command::new("open")

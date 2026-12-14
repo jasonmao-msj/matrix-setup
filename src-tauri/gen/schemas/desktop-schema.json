@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the setup_check_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-check-update",
+          "markdownDescription": "Enables the setup_check_update command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_connect_key command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-connect-key",
@@ -199,6 +205,12 @@
           "type": "string",
           "const": "allow-setup-open-app",
           "markdownDescription": "Enables the setup_open_app command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the setup_open_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-open-update-download",
+          "markdownDescription": "Enables the setup_open_update_download command without any pre-configured scope."
         },
         {
           "description": "Enables the setup_open_website command without any pre-configured scope.",
@@ -237,6 +249,18 @@
           "markdownDescription": "Enables the setup_submit_feedback command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_uninstall_cli command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-uninstall-cli",
+          "markdownDescription": "Enables the setup_uninstall_cli command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_check_update command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-check-update",
+          "markdownDescription": "Denies the setup_check_update command without any pre-configured scope."
+        },
+        {
           "description": "Denies the setup_connect_key command without any pre-configured scope.",
           "type": "string",
           "const": "deny-setup-connect-key",
@@ -259,6 +283,12 @@
           "type": "string",
           "const": "deny-setup-open-app",
           "markdownDescription": "Denies the setup_open_app command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_open_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-open-update-download",
+          "markdownDescription": "Denies the setup_open_update_download command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_open_website command without any pre-configured scope.",
@@ -295,6 +325,12 @@
           "type": "string",
           "const": "deny-setup-submit-feedback",
           "markdownDescription": "Denies the setup_submit_feedback command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_uninstall_cli command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-uninstall-cli",
+          "markdownDescription": "Denies the setup_uninstall_cli command without any pre-configured scope."
         },
         {
           "description": "No features are enabled by default, as we believe\nthe clipboard can be inherently dangerous and it is \napplication specific if read and/or write access is needed.\n\nClipboard interaction needs to be explicitly enabled.\n",

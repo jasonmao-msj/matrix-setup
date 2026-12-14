@@ -17,6 +17,9 @@
     "allow-setup-open-app",
     "allow-setup-submit-feedback",
     "allow-setup-restore-configs",
-    "allow-setup-set-install-orca"
+    "allow-setup-set-install-orca",
+    "allow-setup-check-update",
+    "allow-setup-open-update-download",
+    "allow-setup-uninstall-cli"
   ]
 }

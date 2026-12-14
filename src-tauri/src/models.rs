@@ -116,6 +116,65 @@ impl ModelPlan {
             .filter(|&id| self.is_agent_authorized(id))
             .collect()
     }
+
+    /// 按确定性优先级返回当前账号可用的 AI 自愈引擎候选链：
+    /// Codex CLI -> Claude Code -> Antigravity CLI。
+    pub fn doctor_candidates(&self) -> Vec<crate::doctor::DoctorCandidate> {
+        let mut out = Vec::new();
+        if let Some(model) = self
+            .codex
+            .preferred_model
+            .clone()
+            .or_else(|| self.doctor_model.clone())
+        {
+            out.push(crate::doctor::DoctorCandidate {
+                engine: ComponentId::Codex,
+                model,
+                candidate_models: self.codex.candidate_models.clone(),
+            });
+        }
+        if self.claude.authorized {
+            if let Some(model) = self.claude.preferred_model.clone() {
+                out.push(crate::doctor::DoctorCandidate {
+                    engine: ComponentId::Claude,
+                    model,
+                    candidate_models: self.claude.candidate_models.clone(),
+                });
+            }
+        }
+        if self.agy.authorized {
+            if let Some(model) = self.agy.preferred_model.clone() {
+                out.push(crate::doctor::DoctorCandidate {
+                    engine: ComponentId::Agy,
+                    model,
+                    candidate_models: self.agy.candidate_models.clone(),
+                });
+            }
+        }
+        out
+    }
+
+    /// 返回最高优先级的可用自愈模型（用于诊断摘要与模型记录）。
+    pub fn primary_doctor_model(&self) -> Option<&str> {
+        self.codex
+            .preferred_model
+            .as_deref()
+            .or(self.doctor_model.as_deref())
+            .or_else(|| {
+                if self.claude.authorized {
+                    self.claude.preferred_model.as_deref()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| {
+                if self.agy.authorized {
+                    self.agy.preferred_model.as_deref()
+                } else {
+                    None
+                }
+            })
+    }
 }
 
 /// 解析生效的网关根地址：生产环境固定为 `https://token-matrix.com`；
@@ -935,6 +994,34 @@ mod tests {
         assert_eq!(plan.agy.preferred_model.as_deref(), Some("gemini-2.5-pro"));
         // gpt-other 仍可作为 Codex Doctor 的 responses 模型兜底
         assert_eq!(plan.doctor_model.as_deref(), Some("gpt-other"));
+
+        // AI 自愈候选链严格按 Codex -> Claude Code -> Antigravity CLI 排序
+        let doctors = plan.doctor_candidates();
+        assert_eq!(
+            doctors.iter().map(|d| d.engine).collect::<Vec<_>>(),
+            vec![ComponentId::Codex, ComponentId::Claude, ComponentId::Agy]
+        );
+        assert_eq!(doctors[0].model, "gpt-other");
+        assert_eq!(doctors[1].model, "claude-sonnet-4-6");
+        assert_eq!(doctors[2].model, "gemini-2.5-pro");
+    }
+
+    #[test]
+    fn builds_doctor_candidates_without_codex_for_claude_and_agy_only_keys() {
+        let catalog = json!({
+            "data": [
+                { "id": "claude-sonnet-4-6", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "gemini-2.5-pro", "family": "gemini", "tools": ["Antigravity CLI"] }
+            ]
+        });
+        let plan = plan_models_from_catalog(&catalog).unwrap();
+        assert_eq!(plan.doctor_model, None);
+        assert_eq!(plan.primary_doctor_model(), Some("claude-sonnet-4-6"));
+        let doctors = plan.doctor_candidates();
+        assert_eq!(
+            doctors.iter().map(|d| d.engine).collect::<Vec<_>>(),
+            vec![ComponentId::Claude, ComponentId::Agy]
+        );
     }
 
     #[test]

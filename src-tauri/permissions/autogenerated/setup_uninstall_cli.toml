@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-uninstall-cli"
+description = "Enables the setup_uninstall_cli command without any pre-configured scope."
+commands.allow = ["setup_uninstall_cli"]
+
+[[permission]]
+identifier = "deny-setup-uninstall-cli"
+description = "Denies the setup_uninstall_cli command without any pre-configured scope."
+commands.deny = ["setup_uninstall_cli"]

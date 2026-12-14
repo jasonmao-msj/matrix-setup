@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export type ComponentId = "ccswitch" | "orca" | "codex" | "claude" | "agy";
+export type CliComponentId = "codex" | "claude" | "agy";
 export type BundleMode = "offline" | "thin";
 
 export type StepStatus =
@@ -18,6 +19,7 @@ export interface ComponentRow {
   title: string;
   kind: "desktop" | "cli";
   status: StepStatus;
+  installed?: boolean;
   version: string | null;
   selectedModel: string | null;
   progressPercent?: number | null;
@@ -25,7 +27,19 @@ export interface ComponentRow {
   detail: string;
 }
 
+export interface UpdateInfo {
+  currentVersion: string;
+  latestVersion: string;
+  hasUpdate: boolean;
+  publishedAt: string | null;
+  fileSize: number | null;
+  installNote: string | null;
+  source: string;
+}
+
 export interface SetupSnapshot {
+  appVersion?: string;
+  updateInfo?: UpdateInfo | null;
   connected: boolean;
   accountEmail: string | null;
   maskedKey: string | null;
@@ -92,7 +106,14 @@ export const api = {
   restoreConfigs: () => invoke<SetupSnapshot>("setup_restore_configs"),
   setInstallOrca: (enabled: boolean) =>
     invoke<SetupSnapshot>("setup_set_install_orca", { enabled }),
+  checkUpdate: (force = false) =>
+    invoke<UpdateInfo | null>("setup_check_update", { force }),
+  openUpdateDownload: () => invoke<void>("setup_open_update_download"),
+  uninstallCli: (component: CliComponentId) =>
+    invoke<SetupSnapshot>("setup_uninstall_cli", { component }),
 };
+
+
 
 export function parseLoginError(err: unknown): LoginErrorPayload {
   if (err && typeof err === "object") {
