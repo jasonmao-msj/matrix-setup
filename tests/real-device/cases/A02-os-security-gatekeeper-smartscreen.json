@@ -1,0 +1,45 @@
+{
+  "schemaVersion": 1,
+  "id": "A02-os-security-gatekeeper-smartscreen",
+  "title": "系统安全放行：Win SmartScreen/Defender 与 macOS Gatekeeper 首次打开",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/tauri.conf.json",
+    "scripts/prepare-bundle.mjs",
+    "src-tauri/src/installer/desktop.rs",
+    "src-tauri/src/installer/cli.rs"
+  ],
+  "tags": ["smoke", "security", "signing"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "通过浏览器从正式下载入口下载本次发版的 Windows .exe 或 macOS .dmg（保留系统下载来源标记/隔离属性）",
+      "双击打开安装助手，观察系统安全校验提示并完成一次安装",
+      "安装完成后依次从终端或界面启动已安装的 CLI、Orca 与 CC Switch"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "cli_version_ok", "binary": "claude" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "Windows 端确认签名发布者信息合法、SmartScreen 与 Defender 无恶意拦截；macOS 端确认 Gatekeeper 直接放行无「已损坏」弹窗",
+    "macOS 端确认已安装的受管 CLI 与桌面端已完成去隔离处理，首次启动零二次安全弹窗"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

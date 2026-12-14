@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "C02-windows-cjk-space-path-and-reg-expand-sz",
+  "title": "Windows 中文带空格非管理员用户名安装无 MSI 1619 且保持 REG_EXPAND_SZ Path",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/env.rs",
+    "src-tauri/src/installer/desktop.rs",
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/preflight.rs"
+  ],
+  "tags": ["windows-only", "path", "msi"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-05",
+    "os": "windows",
+    "appVersion": "0.2.0",
+    "symptom": "中文带空格用户名下非管理员安装触发 msiexec 1619 失败，且修改用户 Path 后类型变为 REG_SZ 导致变量展开失效",
+    "rootCause": "临时包路径含中文空格传参给 msiexec 异常，且写注册表用户 Path 时未保留 REG_EXPAND_SZ 类型",
+    "fixedIn": "PR #4"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex"],
+      "includeUserPath": true
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "在用户名含中文与空格的 Windows 标准非管理员账户下启动 Token Matrix 安装助手",
+      "完成登录与「一键安装」，观察 MSI 安装及用户 PATH 写入过程"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "windows_registry_path_type_ok",
+      "platforms": ["windows"],
+      "expectContains": "TokenMatrix\\bin"
+    },
+    { "block": "path_precedence_ok", "binaryName": "claude" },
+    { "block": "cli_version_ok", "binary": "claude" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认全程未出现 msiexec 1619 报错，且 HKCU\\Environment\\Path 中原有 %USERPROFILE% 等变量展开正常"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

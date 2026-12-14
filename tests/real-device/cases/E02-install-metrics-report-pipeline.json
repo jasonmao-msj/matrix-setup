@@ -1,0 +1,46 @@
+{
+  "schemaVersion": 1,
+  "id": "E02-install-metrics-report-pipeline",
+  "title": "自动上报量化安装报告在管理后台 /api/admin/downloads/metrics 可见且数据准确",
+  "scene": "E-发版与服务",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/diagnostics.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/verify.rs"
+  ],
+  "tags": ["smoke", "metrics", "site-config"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "自动运行一次完整安装流并等待安装结束自动触发量化指标上报",
+      "使用后台查询接口检索本次安装报告详情并核对结构字段"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectMinProbes": 3
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在管理后台 /api/admin/downloads/metrics 与详情接口查到本次记录，确认 components[].modelProbes 与 aiTasks 字段入库准确且无明文密钥"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

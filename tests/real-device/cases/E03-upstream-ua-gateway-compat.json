@@ -1,0 +1,58 @@
+{
+  "schemaVersion": 1,
+  "id": "E03-upstream-ua-gateway-compat",
+  "title": "升级 5 大工具版本后实机对话，核查 token2api 网关零 unknown_client 误拦",
+  "scene": "E-发版与服务",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "scripts/bundle-catalog.json",
+    "scripts/update-catalog.mjs",
+    "src-tauri/src/models.rs",
+    "src-tauri/src/installer/verify.rs"
+  ],
+  "tags": ["upgrade", "gateway", "upstream-upgrade"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-11",
+    "reportId": "6ef2a289",
+    "os": "windows/macos",
+    "appVersion": "0.3.2",
+    "symptom": "升级底层 CLI 工具新版本后通过网关发起对话被拦截报 unknown_client",
+    "rootCause": "上游新版 CLI 变更了 HTTP User-Agent 标识，未及时同步至 token2api 客户端白名单",
+    "fixedIn": "token2api 2026.12.14.3"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "安装升级后最新目录版本的 Claude Code / Codex / Antigravity CLI 与桌面工具",
+      "自动完成三端版本检测与多模型探针，随后人工在三端分别发起真实对话并核查网关日志"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "cli_version_ok", "binary": "claude" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "cli_version_ok", "binary": "agy" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectMinProbes": 3
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "使用新版 Claude Code / Codex / Antigravity 分别完成至少 1 轮真实对话，并确认 token2api 网关日志零 unknown_client 误拦记录"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

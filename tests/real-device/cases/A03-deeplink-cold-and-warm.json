@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "A03-deeplink-cold-and-warm",
+  "title": "官网 Deep Link 冷启动与热启动：单实例聚焦并自动导入连接凭证",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/lib.rs",
+    "src-tauri/src/auth.rs",
+    "src-tauri/tauri.conf.json",
+    "src/App.vue"
+  ],
+  "tags": ["deeplink", "single-instance"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "确保 Token Matrix 安装助手完全退出，从浏览器触发官网 tokenmatrix://connect 协议链接（冷启动）",
+      "等待安装助手自动拉起并自动识别/导入测试凭证后，保持主窗口最小化或在后台",
+      "在浏览器再次触发一次 tokenmatrix://connect 协议链接（热启动），观察窗口行为"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "冷启动自动拉起安装助手并直接导入连接凭证，无需手动复制粘贴 Key",
+    "热启动将已有窗口自动置前聚焦并刷新状态，任务栏/程序坞未出现重复实例"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

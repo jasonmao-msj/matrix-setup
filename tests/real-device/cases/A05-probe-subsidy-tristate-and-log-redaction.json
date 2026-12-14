@@ -1,0 +1,48 @@
+{
+  "schemaVersion": 1,
+  "id": "A05-probe-subsidy-tristate-and-log-redaction",
+  "title": "探针补贴三态分流（免用量+静默平台红包/老号与未充够静默降级）及日志脱敏",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/diagnostics.rs",
+    "src-tauri/src/credential.rs"
+  ],
+  "tags": ["smoke", "subsidy", "security", "site-config"],
+  "accountProfile": "fresh-subsidy",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "使用未退款实充 >= 10 元且未领过补贴的新账号完成一次一键安装，核查服务端探针窗口与到账记录",
+      "再分别切换已补贴老号（already_subsidized）与未充够 10 元账号（recharge_required）执行验证，确认均静默降级为常规探针",
+      "导出或查看本地 setup.log，核验日志全量脱敏"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_BASE_URL"]
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "首次达标新号探针期间 C 端 consumer_payg_usage_daily 零用量记录，结束后静默收到 kind=redpack、title=平台红包 退款（上限 5 元，不含安装/补贴文案）且单用户最多 2 次开窗保护生效",
+    "已补贴老号与未充够 10 元账号均静默降级为常规探针，界面无报错且不阻断安装"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

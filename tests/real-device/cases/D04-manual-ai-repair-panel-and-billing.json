@@ -1,0 +1,56 @@
+{
+  "schemaVersion": 1,
+  "id": "D04-manual-ai-repair-panel-and-billing",
+  "title": "常驻「AI 修复」面板：截图上限拦截（≤3 张/≤2 MiB）且绝不开免费探针窗（0 元）",
+  "scene": "D-AI救火与维护",
+  "tier": "ai-repair",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/repair.rs",
+    "src-tauri/src/doctor/",
+    "src-tauri/src/site_config.rs",
+    "src/App.vue"
+  ],
+  "tags": ["ai-repair", "zero-cost", "billing", "ui"],
+  "aiMode": "mock",
+  "liveSelected": false,
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "注入本地 0 元 Mock 网关后打开安装助手，确认装完态常驻「AI 修复」按钮可见并点开修复面板",
+      "点选一个常见症状，使用 fixtures/repair-sample-screenshot.png 依次测试上传超过 3 张与超过 2 MiB 图片的前端拦截提示",
+      "保留 1 张合规截图提交手动「AI 修复」，等待本地 Mock 网关完成响应"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "mock_gateway_assert",
+      "minDoctorCalls": 1,
+      "forbidProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认常驻「AI 修复」按钮随时可点，超过 3 张或单张超过 2 MiB 的截图均被明确拦截提示",
+    "确认手动发起的「AI 修复」全程未调用 /api/installer/probe/start 免费窗口（走常规计费口径）"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

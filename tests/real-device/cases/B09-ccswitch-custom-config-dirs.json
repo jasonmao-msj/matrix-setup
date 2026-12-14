@@ -1,0 +1,82 @@
+{
+  "schemaVersion": 1,
+  "id": "B09-ccswitch-custom-config-dirs",
+  "title": "CC Switch 自定义配置目录覆写（claude/codex/agyConfigDir）读写与恢复",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["ccswitch", "custom-dirs", "restore"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "~/.cc-switch",
+        "~/.tm-custom-claude",
+        "~/.tm-custom-codex",
+        "~/.tm-custom-agy"
+      ]
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "custom-claude",
+        "appType": "claude",
+        "name": "Custom Claude",
+        "isCurrent": 1
+      },
+      "customConfigDirs": {
+        "claude": "~/.tm-custom-claude",
+        "codex": "~/.tm-custom-codex",
+        "agy": "~/.tm-custom-agy"
+      }
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在 ~/.cc-switch/settings.json 写入自定义 claudeConfigDir / codexConfigDir / agyConfigDir 目录覆写",
+      "自动运行完整安装流，验证安装器精准识别并读写三个自定义配置目录"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_exists", "path": "~/.tm-custom-claude/settings.json" },
+    { "block": "file_exists", "path": "~/.tm-custom-codex/config.toml" },
+    { "block": "file_exists", "path": "~/.tm-custom-agy/config/config.json" },
+    {
+      "block": "json_keys_present",
+      "path": "~/.tm-custom-claude/settings.json",
+      "keys": ["env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_BASE_URL"]
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.tm-custom-codex/config.toml",
+      "presentKeys": ["model_provider"],
+      "equals": {
+        "model_provider": "token_matrix"
+      }
+    },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "claude",
+      "expectCurrentId": "token-matrix",
+      "expectPreservedIds": ["custom-claude"],
+      "checkSettingsJsonPointer": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认三大客户端配置均落盘至 CC Switch 指定的自定义目录，且执行恢复原配置时能准确回退自定义目录文件"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

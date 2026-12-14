@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "B06-ccswitch-running-active-and-restore",
+  "title": "CC Switch 托盘常驻装完三端生效（含 currentProviderAgy）且支持一键恢复原配置",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src/App.vue"
+  ],
+  "tags": ["smoke", "ccswitch", "restore"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-12",
+    "os": "windows/macos",
+    "appVersion": "0.3.2",
+    "symptom": "CC Switch 在后台托盘运行时完成安装，新增了 Token Matrix 卡片但界面未选中生效",
+    "rootCause": "写库后未同步更新 ~/.cc-switch/settings.json 中的 currentProviderClaude/Codex/Agy 指针",
+    "fixedIn": "v0.4.0"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.claude/settings.json",
+      "fixture": "claude-litellm-dirty.json"
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "legacy-agy",
+        "appType": "agy",
+        "name": "Legacy Agy",
+        "isCurrent": 1
+      }
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "启动 CC Switch 并保持其在托盘运行（确认未开启本地代理接管）",
+      "运行 Token Matrix 安装助手并完成「一键安装」",
+      "先检查自动断言与 CC Switch 界面选中状态，随后在安装助手内点击「恢复原配置」验证一键回退"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "agy",
+      "expectCurrentId": "token-matrix",
+      "expectPreservedIds": ["legacy-agy"],
+      "checkSettingsJsonPointer": true
+    },
+    { "block": "file_exists", "path": "~/.claude/settings.json.orig" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "打开 CC Switch 确认 Claude / Codex / Antigravity 三栏均已自动选中 Token Matrix（含 currentProviderAgy 同步）且旧卡片保留",
+    "点击「恢复原配置」后确认原有 ~/.claude/settings.json 内容与旧供应商选中态完整恢复"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

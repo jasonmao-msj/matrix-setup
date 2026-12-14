@@ -1,0 +1,67 @@
+{
+  "schemaVersion": 1,
+  "id": "B07-ccswitch-proxy-managed-and-orphan-heal",
+  "title": "CC Switch 开启本地代理运行中拦截，异常退出残留孤儿代理占位符自动隔离自愈",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/preflight.rs"
+  ],
+  "tags": ["ccswitch", "proxy-managed"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "legacy-claude",
+        "appType": "claude",
+        "name": "Legacy Claude",
+        "isCurrent": 1
+      },
+      "proxyEnabled": true,
+      "writeProxyPlaceholder": true
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "阶段一：保持 CC Switch 开启本地代理运行态并点击安装，确认预检明确提示并拦截 PROXY_MANAGED 代理冲突",
+      "阶段二：关闭 CC Switch 保留孤儿 PROXY_MANAGED 占位配置，再次点击「一键安装」",
+      "观察安装器将代理占位隔离备份至 .proxy-managed.bak，复位代理开关并写入直连配置"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "claude",
+      "expectCurrentId": "token-matrix",
+      "expectPreservedIds": ["legacy-claude"],
+      "expectProxyDisabled": true,
+      "checkSettingsJsonPointer": true
+    },
+    { "block": "file_exists", "path": "~/.claude/settings.json.proxy-managed.bak" },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_BASE_URL"]
+    },
+    { "block": "log_contains", "patterns": ["PROXY_MANAGED"] },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认运行态本地代理被准确拦截并给出清晰退出指引；退出后的孤儿占位符被隔离到 .proxy-managed.bak 且未污染真实 .orig 备份"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

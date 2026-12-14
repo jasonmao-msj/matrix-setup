@@ -1,0 +1,59 @@
+{
+  "schemaVersion": 1,
+  "id": "D01-ai-heal-zero-trust-mock",
+  "title": "AI 救火零信任防骗：AI 嘴硬报成功但实际没修好，必须拦截并标失败（0 元）",
+  "scene": "D-AI救火与维护",
+  "tier": "ai-repair",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/doctor/",
+    "src-tauri/src/repair.rs",
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["ai-repair", "zero-cost"],
+  "aiMode": "mock",
+  "liveSelected": false,
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "doctor_noop_lie_success",
+      "mockSite": true
+    },
+    {
+      "block": "place_dir_collision",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "由执行器注入 TOKEN_MATRIX_GATEWAY_URL 与 TOKEN_MATRIX_SITE_URL（均指向本地 0 元回环服务）并启动安装助手",
+      "观察 Claude Code 安装遇阻后进入「自动修复 (1/3 -> 3/3)」，验证真 Codex 沙箱连入本地 Mock 网关且绝不产生线上 Token 消耗"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_not_executable", "path": "$MANAGED_BIN_DIR/claude$EXE" },
+    { "block": "log_contains", "patterns": ["doctor.trigger", "outcome=exhausted"] },
+    {
+      "block": "mock_gateway_assert",
+      "minDoctorCalls": 1,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认界面把 Claude Code 标为未完成（绝不误报已就绪）"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 420
+}

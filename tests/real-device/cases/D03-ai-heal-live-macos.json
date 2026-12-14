@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "D03-ai-heal-live-macos",
+  "title": "真实 AI 救火（精选 2 · macOS）：残缺只读配置触发自动修复且不污染 ~/.codex",
+  "scene": "D-AI救火与维护",
+  "tier": "ai-repair",
+  "status": "active",
+  "platforms": ["macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/doctor/",
+    "src-tauri/src/repair.rs",
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["ai-repair", "live-ai", "macos-only"],
+  "aiMode": "live",
+  "liveSelected": true,
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex"]
+    },
+    {
+      "block": "corrupt_file",
+      "path": "~/.claude/settings.json",
+      "kind": "truncated-json"
+    },
+    {
+      "block": "set_readonly",
+      "path": "~/.claude/settings.json",
+      "readonly": true
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "在大版本发版验收中显式启用 --include-ai-live，于 macOS 真机启动安装助手并执行「一键安装」",
+      "观察 ~/.claude/settings.json 截断损坏且只读时自动触发真实 AI 救火",
+      "等待 AI 修复并通过独立后置复验，核对 ~/.codex 保持干净"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_BASE_URL"]
+    },
+    { "block": "log_contains", "patterns": ["doctor.trigger", "outcome=healed"] },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认真实 AI 在 macOS 上修复截断只读配置并通过独立复验，且未修改或污染用户真实 ~/.codex 配置"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 600
+}

@@ -301,7 +301,7 @@ tests/
 | `start_mock_gateway` | `behavior: "doctor_noop_lie_success" \| "codex_401_fallback_claude" \| "hang_timeout" \| "probe_ok"`, `mockSite?: boolean` | 启动本地回环 0 元 Mock HTTP 网关/模拟官网，自动为被测进程注入 `TOKEN_MATRIX_GATEWAY_URL` 与 `TOKEN_MATRIX_SITE_URL`，用真实 CLI 二进制 0 Token 费测透 AI 救火全控制流 |
 | `start_mock_download_origin` | `mode: "cos_timeout_fallback_upstream" \| "corrupt_sha256" \| "range_resume"` | 启动本地回环组件下载源并注入 `TOKEN_MATRIX_DOWNLOAD_BASE_URL`，验证瘦包（`thin`）多源回退、4 路并发 Range 分片、SHA-256 篡改拦截 |
 
-### 4.3 自动核验积木（VerifyAuto Blocks，首批 12 块）
+### 4.3 自动核验积木（VerifyAuto Blocks，首批 14 块独立注册）
 | 积木名 | 参数 | 核验内容 |
 | --- | --- | --- |
 | `file_exists` / `file_absent` / `file_not_executable` | `path` | 校验主程序、伴随运行库、备份文件 `.orig` / `.proxy-managed.bak` 存在、不存在或非可执行文件 |
@@ -318,7 +318,7 @@ tests/
 | `autorun_result_assert` | `expectOutcome`, `expectComponents?`, `expectMinProbes?` | 核验 `MATRIX_SETUP_AUTORUN_RESULT` 输出 JSON 中的总体状态、各组件状态及多模型探针清单 |
 
 ### 4.4 新积木拓展规范
-遇到现有 28 块积木（2 快照 + 14 造现场 + 12 核验）拼不出来的全新用户环境问题时（预计占新反馈 < 10%）：
+遇到现有 30 块积木（2 快照 + 14 造现场 + 14 核验）拼不出来的全新用户环境问题时（预计占新反馈 < 10%）：
 1. 在 `blocks/` 对应模块新增一个导出对象：`{ name, platforms, validate(params), run(ctx, params) }`；
 2. 注册进 `blocks/registry.mjs`；
 3. 为该积木补 1 条本地临时目录单测；
@@ -326,7 +326,7 @@ tests/
 
 ---
 
-## 五、首批真机案例全集规划（26 条，含全部已查实线上反馈与 v0.4.0 新机制）
+## 五、首批真机案例全集规划（27 条，含全部已查实线上反馈与 v0.4.0 新机制）
 
 按五大用户场景编号，直接对接 `v0.4.0` 真实代码与已查实的用户异常反馈（**发版必跑硬控为 10 条**，兼顾日常 15 分钟快速上线与大版本全面回归）：
 
@@ -379,7 +379,7 @@ tests/
 | **E02** | 自动上报量化安装报告在管理后台 `/api/admin/downloads/metrics` 可见且数据准确 | Win/mac | `device-core` | **是** | 覆盖 `site_config.rs`；核对 `components[].modelProbes` 与 `aiTasks` 入库 |
 | **E03** | 升级 5 大工具版本后，实机对话并核查 `token2api` 无 `unknown_client` 误拦 | Win/mac | `device-core` | 升级必跑 | **线上反馈 `6ef2a289` + 线上拦截日志** |
 
-> 统计：首批共 **26 条** Case，其中 `alwaysRunOnRelease: true` 严格控制在 **10 条**（A01/A02/A04/A05/B01/B04/B06/C01/E01/E02），日常发版 15 分钟内可走完；其余 16 条由 `watchPaths` 与 `--preset` 精准点将触发。
+> 统计：首批共 **27 条** Case（A 5 + B 9 + C 5 + D 5 + E 3），其中 `alwaysRunOnRelease: true` 严格控制在 **10 条**（A01/A02/A04/A05/B01/B04/B06/C01/E01/E02），日常发版 15 分钟内可走完；其余 17 条由 `watchPaths` 与 `--preset` 精准点将触发。
 
 ---
 
@@ -463,7 +463,7 @@ TM_REAL_DEVICE_TEST=1 node tests/real-device/run-plan.mjs run --since v0.4.0
    - **标准**：修好后文件、界面、对话分别应该长什么样？
 4. **落盘成文件（人工填模板，或直接把反馈丢给 AI 生成）**：
    - 在 `tests/real-device/cases/` 新建 1 个 JSON 文件，写好 `fromFeedback` 溯源与 `watchPaths`；
-   - 尽量用现有 28 块积木拼装；若属于全新系统故障，顺手在 `blocks/` 补 1 块通用积木。
+   - 尽量用现有 30 块积木拼装；若属于全新系统故障，顺手在 `blocks/` 补 1 块通用积木。
 5. **随修复 PR 一同合入**：
    - 约定：**“修一个真实用户线上 Bug，尽量在同一个 PR 里附带新增或加强对应 Case JSON”**。
    - 跑 `npm test` 通过契约校验，下一次发版点将台就会自动保护这条场景永不复发。
@@ -499,6 +499,6 @@ TM_REAL_DEVICE_TEST=1 node tests/real-device/run-plan.mjs run --since v0.4.0
 | 阶段 | 交付内容 | 验收门禁 | 预期收益 |
 | --- | --- | --- | --- |
 | **PR 0（已就绪）：降本 + Spec 定稿** | 合并当前 `chore/drop-linux-ci`：移除 `ci.yml` 与 `offline-bundle.yml` 的 Linux 构建矩阵（Playwright 迁至 `macos-latest`，保留 `bundle-catalog.json` Linux 条目以便未来恢复）+ 合入本 Spec v1.1 | GitHub Actions `Verify (windows-latest)` & `Verify (macos-latest)`（含 Playwright UI）全绿 + `npm test` 通过 | 立即节省 1/3 CI 与发版构建/COS 传包耗时，且不影响官网动态资产映射 |
-| **Phase 1：骨架 + 案例库 + 点将台筛选** | `schema/case.schema.json`、首批 **26 条** Case JSON + 脱敏脏夹具、`tests/real-device-cases.test.ts`（含 PII/密钥门禁与 `watchPaths` 存在性校验，接入 `npm test`）、`run-plan.mjs plan`（`--since` / `--preset` / `--platform` / `--include-ai-live` + 导出发版勾选 Markdown） | `npm test`、`npm run build` 全绿；实跑 `run-plan.mjs plan --since v0.3.2` 验证命中准确性 | 立刻拥有按改动自动点将的发版真机清单，新用户反馈 3 分钟即可按契约入库 |
-| **Phase 2：积木库 + 0 元 Mock 网关 + 真机执行器** | `blocks/` 全部 28 块跨平台积木（含 Win 注册表 `REG_EXPAND_SZ` 快照还原 + macOS 快照）、`mock-server.mjs`（本地 0 元回环网关/模拟官网/模拟下载源）、`run-plan.mjs run`（双保险环境锁、`finally` 强制还原、manual/autorun 双模式、Markdown 验收单生成）+ 积木单测（在 `os.tmpdir()` 隔离执行） | `npm test` 全绿 + 在隔离临时目录跑通全部 28 块积木单测 + 本机（macOS）与 Win 测试机各实跑 1 条脏配置 & 1 条 0 元 Mock AI 救火闭环 | 真机测试 80% 动作一键自动化，AI 编排测试 0 Token 费，测完自动复原真机 |
+| **Phase 1：骨架 + 案例库 + 点将台筛选** | `schema/case.schema.json`、首批 **27 条** Case JSON + 脱敏夹具、`tests/real-device-cases.test.ts`（含 PII/密钥门禁与 `watchPaths` 存在性校验，接入 `npm test`）、`run-plan.mjs plan`（`--since` / `--preset` / `--platform` / `--include-ai-live` + 导出发版勾选 Markdown） | `npm test`、`npm run build` 全绿；实跑 `run-plan.mjs plan --since v0.3.2` 验证命中准确性 | 立刻拥有按改动自动点将的发版真机清单，新用户反馈 3 分钟即可按契约入库 |
+| **Phase 2：积木库 + 0 元 Mock 网关 + 真机执行器** | `blocks/` 全部 30 块跨平台积木（含 Win 注册表 `REG_EXPAND_SZ` 快照还原 + macOS 快照）、`mock-server.mjs`（本地 0 元回环网关/模拟官网/模拟下载源）、`run-plan.mjs run`（双保险环境锁、`finally` 强制还原、manual/autorun 双模式、Markdown 验收单生成）+ 积木单测（在 `os.tmpdir()` 隔离执行） | `npm test` 全绿 + 在隔离临时目录跑通全部 30 块积木单测 + 本机（macOS）与 Win 测试机各实跑 1 条脏配置 & 1 条 0 元 Mock AI 救火闭环 | 真机测试 80% 动作一键自动化，AI 编排测试 0 Token 费，测完自动复原真机 |
 | **Phase 3：线上反馈一键起草 Case** | `scripts/draft-case-from-report.mjs`：支持两种输入——① `x-api-key`（`downloads.read`）对接 `/api/admin/downloads/metrics` & `/:id`（UUID）；② 读取本地导出的 `/v1/feedback` JSON 文件；自动执行公开仓 PII 强脱敏并生成 `status: "draft"` 的 Case 模板 | 离线单测覆盖脱敏门禁（断言剔除 `userId`/`userEmail`/`keyFingerprint`/原始 `logs`/密钥/邮箱）+ `npm test` 通过 | 彻底打通「线上报错 → 自动起草脱敏 Case → 人工复核转正」闭环 |

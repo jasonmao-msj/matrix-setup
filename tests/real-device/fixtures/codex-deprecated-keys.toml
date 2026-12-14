@@ -1,0 +1,12 @@
+# Legacy Codex config containing deprecated top-level keys from pre-0.177 installs
+model_provider = "legacy_proxy"
+model = "gpt-4.1-legacy"
+approval_policy = "on-request"
+disable_response_storage = true
+network_access = "restricted"
+windows_wsl_setup_acknowledged = true
+
+[model_providers.legacy_proxy]
+name = "Legacy Proxy"
+base_url = "https://legacy-proxy.example.invalid/v1"
+wire_api = "responses"

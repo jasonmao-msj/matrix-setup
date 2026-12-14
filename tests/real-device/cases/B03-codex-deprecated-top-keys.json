@@ -1,0 +1,69 @@
+{
+  "schemaVersion": 1,
+  "id": "B03-codex-deprecated-top-keys",
+  "title": "老用户 Codex config.toml 含 3 个废弃顶层键，装完自动清除零警告",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/models.rs"
+  ],
+  "tags": ["codex", "legacy-config"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-08",
+    "os": "windows",
+    "appVersion": "0.3.0",
+    "symptom": "老用户升级 Codex 后每次启动都弹出 disable_response_storage 等废弃配置警告",
+    "rootCause": "升级写入 config.toml 时仅覆写 provider 段，未清理旧版遗留顶层废弃键",
+    "fixedIn": "v0.3.1"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.codex", "~/.cc-switch"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/config.toml",
+      "fixture": "codex-deprecated-keys.toml"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在 ~/.codex/config.toml 预置含 3 个废弃顶层键的旧配置并自动运行安装流",
+      "确认安装器清理废弃键并正确写入 token_matrix 供应商与模型目录配置"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "absentTopKeys": [
+        "disable_response_storage",
+        "network_access",
+        "windows_wsl_setup_acknowledged"
+      ],
+      "presentKeys": ["model_provider", "model_catalog_json"],
+      "equals": {
+        "model_provider": "token_matrix",
+        "model_catalog_json": "token-matrix-model-catalog.json"
+      }
+    },
+    { "block": "file_exists", "path": "~/.codex/token-matrix-model-catalog.json" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "手动启动一次 Codex CLI，确认控制台无任何 deprecated key 启动警告"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}
