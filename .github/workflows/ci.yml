@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest, ubuntu-24.04]
+        # 暂仅保障 Windows 与 macOS；Linux 后续有需要时再恢复
+        os: [windows-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -28,12 +29,6 @@ jobs:
         with:
           node-version: "22"
           cache: npm
-
-      - name: Install Linux WebKitGTK & system dependencies
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -54,9 +49,9 @@ jobs:
         run: npm run build
 
       - name: Run Playwright UI regression tests
-        if: runner.os == 'Linux'
+        if: runner.os == 'macOS'
         run: |
-          npx playwright install --with-deps chromium
+          npx playwright install chromium
           npm run test:ui
 
       - name: Check & test Rust core
