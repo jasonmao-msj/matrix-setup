@@ -6,7 +6,12 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { buildReleaseArtifacts } from "../scripts/generate-release-manifest.mjs";
-import { applyDirectCosProxyEnv, installerObjectKey, putFile } from "../scripts/sync-release-to-cos.mjs";
+import {
+  applyDirectCosProxyEnv,
+  installerObjectKey,
+  isTencentCosEndpoint,
+  putFile,
+} from "../scripts/sync-release-to-cos.mjs";
 
 test("generate-release-manifest.mjs 将带空格的各平台安装包规范化并输出标准 release-manifest.json", async () => {
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-release-manifest-"));
@@ -326,4 +331,67 @@ test("sync-release-to-cos.mjs 生成与官网 client-release 对齐的规范安�
     }),
     "installers/matrix-setup/0.2.0/custom-installer.bin",
   );
+});
+
+test("sync-release-to-cos.mjs 在 uploadEndpoint 返回 BucketAccelerateNotEnabled 时自动回退主端点", async () => {
+  assert.equal(isTencentCosEndpoint("https://cos.accelerate.myqcloud.com"), true);
+  assert.equal(isTencentCosEndpoint("https://cos.ap-shanghai.myqcloud.com"), true);
+  assert.equal(isTencentCosEndpoint("https://s3.us-west-2.amazonaws.com"), false);
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-cos-fallback-"));
+  let accelHits = 0;
+  let primaryHits = 0;
+
+  const accelServer = http.createServer((_req, res) => {
+    accelHits += 1;
+    res.writeHead(400, { "content-type": "application/xml" });
+    res.end("<Error><Code>BucketAccelerateNotEnabled</Code></Error>");
+  });
+  const primaryServer = http.createServer(async (req, res) => {
+    for await (const _chunk of req) {
+      // drain
+    }
+    primaryHits += 1;
+    res.writeHead(200);
+    res.end();
+  });
+
+  const l1 = Promise.withResolvers<void>();
+  const l2 = Promise.withResolvers<void>();
+  accelServer.listen(0, "127.0.0.1", () => l1.resolve());
+  primaryServer.listen(0, "127.0.0.1", () => l2.resolve());
+  await Promise.all([l1.promise, l2.promise]);
+
+  const p1 = (accelServer.address() as { port: number }).port;
+  const p2 = (primaryServer.address() as { port: number }).port;
+
+  try {
+    const file = path.join(tmpRoot, "pkg.bin");
+    const buf = Buffer.from("cos-accelerate-fallback");
+    await fs.writeFile(file, buf);
+
+    await putFile(
+      {
+        bucket: "test-bucket",
+        region: "ap-shanghai",
+        endpoint: `http://127.0.0.1:${p2}`,
+        uploadEndpoint: `http://127.0.0.1:${p1}`,
+        secretId: "ak-test",
+        secretKey: "sk-test",
+        forcePathStyle: true,
+      },
+      "installers/pkg.bin",
+      file,
+      buf.length,
+      createHash("sha256").update(buf).digest("hex"),
+      "application/octet-stream",
+      { multipartThreshold: 1024, retryBaseDelayMs: 0 },
+    );
+    assert.equal(accelHits, 1, "应先尝试上传加速端点");
+    assert.equal(primaryHits, 1, "BucketAccelerateNotEnabled 时应立即回退主端点完成上传");
+  } finally {
+    accelServer.close();
+    primaryServer.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
 });
