@@ -7,9 +7,11 @@ import {
   api,
   formatError,
   parseLoginError,
+  type CliComponentId,
   type ComponentRow,
   type SetupSnapshot,
   type StepStatus,
+  type UpdateInfo,
   type WebsitePath,
 } from "./setup";
 
@@ -57,6 +59,12 @@ const busy = ref(false);
 const errorText = ref("");
 const errorActionPath = ref<string | null>(null);
 
+const updateInfo = ref<UpdateInfo | null>(null);
+const updateDismissed = ref(false);
+const updateChecking = ref(false);
+const updateCheckFailed = ref(false);
+const updateDownloadStarted = ref(false);
+
 const showMore = ref(false);
 const showLogs = ref(false);
 const showFeedback = ref(false);
@@ -68,6 +76,11 @@ const feedbackReceiptId = ref("");
 const feedbackError = ref("");
 const copiedHint = ref("");
 const confirmingRestore = ref(false);
+const showLoginInstalled = ref(false);
+const uninstallTarget = ref<ComponentRow | null>(null);
+const uninstalling = ref(false);
+const uninstallNotice = ref("");
+let uninstallNoticeTimer: ReturnType<typeof setTimeout> | undefined;
 
 const emailInputRef = ref<HTMLInputElement | null>(null);
 const totpInputRef = ref<HTMLInputElement | null>(null);
@@ -97,6 +110,16 @@ const categoryOptions = [
 
 const isLoggedIn = computed(() => Boolean(state.value?.connected));
 
+const currentAppVersion = computed(
+  () => state.value?.appVersion || updateInfo.value?.currentVersion || ""
+);
+
+const updateAvailable = computed(() => Boolean(updateInfo.value?.hasUpdate));
+
+const showUpdateBanner = computed(
+  () => updateAvailable.value && !updateDismissed.value
+);
+
 const accountLabel = computed(() => {
   if (!state.value?.connected) return "";
   return state.value.accountEmail || "已登录";
@@ -117,6 +140,16 @@ const highlightLoginButton = computed(
   () => !isLoggedIn.value && !guide.installStarted && canSubmitLogin.value
 );
 const highlightSiteButton = computed(() => !isLoggedIn.value && !guide.loginFocused);
+
+const installedCliRows = computed(() =>
+  (state.value?.rows ?? []).filter((r) => r.kind === "cli" && Boolean(r.installed))
+);
+
+const uninstallLiveRow = computed(() => {
+  const target = uninstallTarget.value;
+  if (!target) return null;
+  return state.value?.rows.find((r) => r.id === target.id) ?? target;
+});
 
 const activeRows = computed(() =>
   (state.value?.rows ?? []).filter((r) => r.status !== "skipped")
@@ -211,10 +244,66 @@ function rowStatusText(row: ComponentRow): string {
   if (row.status === "downloading" && row.progressPercent != null) {
     return `下载 ${row.progressPercent}%`;
   }
+  if (row.kind === "cli" && row.installed && row.status === "pending") {
+    return "已安装";
+  }
   if (row.status === "skipped" && row.kind === "cli") {
     return "未开通";
   }
   return statusLabels[row.status];
+}
+
+function rowPillClass(row: ComponentRow): string {
+  if (row.kind === "cli" && row.installed && row.status === "pending") {
+    return "ready";
+  }
+  return row.status;
+}
+
+function isUninstallableCli(row: ComponentRow): boolean {
+  return row.kind === "cli" && Boolean(row.installed);
+}
+
+function requestUninstall(row: ComponentRow) {
+  if (!isUninstallableCli(row) || busy.value || uninstalling.value || state.value?.running) {
+    return;
+  }
+  errorText.value = "";
+  uninstallTarget.value = row;
+}
+
+function cancelUninstall() {
+  if (uninstalling.value) return;
+  uninstallTarget.value = null;
+}
+
+async function confirmUninstall() {
+  const target = uninstallTarget.value;
+  if (!target || target.kind !== "cli" || uninstalling.value || state.value?.running) {
+    return;
+  }
+  uninstalling.value = true;
+  errorText.value = "";
+  try {
+    state.value = await api.uninstallCli(target.id as CliComponentId);
+    uninstallTarget.value = null;
+    uninstallNotice.value = `已卸载 ${target.title}`;
+    if (uninstallNoticeTimer) clearTimeout(uninstallNoticeTimer);
+    uninstallNoticeTimer = setTimeout(() => {
+      uninstallNotice.value = "";
+    }, 4000);
+  } catch (err) {
+    errorText.value = formatError(err);
+    uninstallTarget.value = null;
+  } finally {
+    uninstalling.value = false;
+  }
+}
+
+function handleKeydown(ev: KeyboardEvent) {
+  if (ev.key === "Escape" && uninstallTarget.value && !uninstalling.value) {
+    uninstallTarget.value = null;
+  }
 }
 
 function isRowActive(row: ComponentRow): boolean {
@@ -227,11 +316,52 @@ function isRowActive(row: ComponentRow): boolean {
 
 async function refresh() {
   try {
-    state.value = await api.snapshot();
+    const snap = await api.snapshot();
+    state.value = snap;
+    if (snap.updateInfo) {
+      updateInfo.value = snap.updateInfo;
+    }
   } catch (err) {
     errorText.value = formatError(err);
   }
-  pollTimer = setTimeout(refresh, state.value?.running ? 500 : 2000);
+  pollTimer = setTimeout(
+    refresh,
+    state.value?.running || uninstalling.value ? 500 : 2000
+  );
+}
+
+async function checkForUpdate(force = false) {
+  if (updateChecking.value) return;
+  updateChecking.value = true;
+  updateCheckFailed.value = false;
+  try {
+    const res = await api.checkUpdate(force);
+    if (res) {
+      updateInfo.value = res;
+      if (force && res.hasUpdate) {
+        updateDismissed.value = false;
+      }
+    } else if (force) {
+      updateCheckFailed.value = true;
+    }
+  } catch {
+    // 版本检查失败静默降级，不阻塞用户正常登录或安装
+    if (force) {
+      updateCheckFailed.value = true;
+    }
+  } finally {
+    updateChecking.value = false;
+  }
+}
+
+async function downloadUpdate() {
+  errorText.value = "";
+  try {
+    await api.openUpdateDownload();
+    updateDownloadStarted.value = true;
+  } catch (err) {
+    errorText.value = formatError(err);
+  }
 }
 
 watch(
@@ -251,7 +381,11 @@ watch(
 );
 
 onMounted(async () => {
+  window.addEventListener("keydown", handleKeydown);
   await refresh();
+  if (!updateInfo.value) {
+    void checkForUpdate(false);
+  }
   if (!isLoggedIn.value) {
     await nextTick();
     emailInputRef.value?.focus();
@@ -259,7 +393,9 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener("keydown", handleKeydown);
   if (pollTimer) clearTimeout(pollTimer);
+  if (uninstallNoticeTimer) clearTimeout(uninstallNoticeTimer);
 });
 
 async function openWebsite(path: WebsitePath | string = "home") {
@@ -474,6 +610,48 @@ async function copyText(text: string, label: string) {
       </div>
     </header>
 
+    <section
+      v-if="showUpdateBanner && updateInfo"
+      class="update-banner"
+      role="status"
+      aria-live="polite"
+    >
+      <div class="update-banner-main">
+        <div class="update-banner-title">
+          <span>发现新版本 v{{ updateInfo.latestVersion }}</span>
+          <span class="update-cur-tag">当前 v{{ updateInfo.currentVersion }}</span>
+        </div>
+        <div class="update-banner-desc">
+          {{
+            updateDownloadStarted
+              ? "已在浏览器开始下载，完成后直接运行安装即可"
+              : "推荐升级：下载新版重新安装可自动修复旧版本问题"
+          }}
+        </div>
+        <div v-if="updateDownloadStarted && updateInfo.installNote" class="update-banner-note">
+          {{ updateInfo.installNote }}
+        </div>
+      </div>
+      <div class="update-banner-actions">
+        <button
+          type="button"
+          class="btn btn-sm update-cta"
+          @click="downloadUpdate"
+        >
+          {{ updateDownloadStarted ? "重新下载 ↗" : "下载新版 ↗" }}
+        </button>
+        <button
+          type="button"
+          class="update-close"
+          aria-label="暂不升级"
+          title="暂不升级"
+          @click="updateDismissed = true"
+        >
+          ×
+        </button>
+      </div>
+    </section>
+
     <nav class="stepper" aria-label="步骤">
       <span class="step-node" :class="isLoggedIn ? 'done' : 'active'">
         <span class="step-index">{{ isLoggedIn ? "✓" : "1" }}</span>
@@ -591,6 +769,38 @@ async function copyText(text: string, label: string) {
           </button>
         </div>
       </div>
+
+      <div v-if="installedCliRows.length > 0" class="more-panel">
+        <button
+          type="button"
+          class="more-trigger"
+          :aria-expanded="showLoginInstalled"
+          @click="showLoginInstalled = !showLoginInstalled"
+        >
+          <span class="chevron" :class="{ open: showLoginInstalled }" aria-hidden="true">▸</span>
+          <span>已安装工具 ({{ installedCliRows.length }})</span>
+        </button>
+
+        <section v-if="showLoginInstalled" class="card installed-card">
+          <div class="installed-list">
+            <div v-for="row in installedCliRows" :key="row.id" class="installed-item">
+              <div class="comp-left">
+                <PlatformMark :platform="row.id" />
+                <span class="comp-name">{{ row.title }}</span>
+                <span class="pill ready">已安装</span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-sm btn-danger-ghost"
+                :disabled="busy || uninstalling"
+                @click="requestUninstall(row)"
+              >
+                卸载
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
     </section>
 
     <!-- 阶段 2：安装（极简主视口，所有专业细节收进底部更多选项） -->
@@ -602,6 +812,10 @@ async function copyText(text: string, label: string) {
     >
       <div v-if="errorText" class="msg-banner is-error stage-alert" role="alert">
         <span>{{ errorText }}</span>
+      </div>
+
+      <div v-if="uninstallNotice" class="msg-banner is-ok stage-alert" role="status">
+        <span>{{ uninstallNotice }}</span>
       </div>
 
       <div class="card focus-card install-hero-card">
@@ -670,6 +884,20 @@ async function copyText(text: string, label: string) {
             <span class="failed-name">{{ row.title }}</span>
             <span v-if="row.detail" class="failed-detail">{{ row.detail }}</span>
           </div>
+          <div v-if="updateAvailable && updateInfo" class="failed-upgrade-tip">
+            <span>
+              当前安装器版本较旧（v{{ updateInfo.currentVersion }}），推荐下载 v{{
+                updateInfo.latestVersion
+              }} 重新安装以修复问题
+            </span>
+            <button
+              type="button"
+              class="msg-action"
+              @click="downloadUpdate"
+            >
+              下载新版 ↗
+            </button>
+          </div>
         </div>
 
         <!-- 单一主操作区 -->
@@ -710,6 +938,35 @@ async function copyText(text: string, label: string) {
           </template>
         </div>
       </div>
+
+      <!-- 已安装命令行工具管理区（仅针对 CLI 提供卸载；Orca / CC Switch 使用系统自带卸载） -->
+      <section
+        v-if="!state.running && installedCliRows.length > 0"
+        class="card installed-card"
+        aria-label="已安装命令行工具"
+      >
+        <div class="installed-head">
+          <span class="more-section-label">已安装工具</span>
+          <span class="installed-count">{{ installedCliRows.length }} 项</span>
+        </div>
+        <div class="installed-list">
+          <div v-for="row in installedCliRows" :key="row.id" class="installed-item">
+            <div class="comp-left">
+              <PlatformMark :platform="row.id" />
+              <span class="comp-name">{{ row.title }}</span>
+              <span class="pill ready">已安装</span>
+            </div>
+            <button
+              type="button"
+              class="btn btn-sm btn-danger-ghost"
+              :disabled="busy || uninstalling || state.running"
+              @click="requestUninstall(row)"
+            >
+              卸载
+            </button>
+          </div>
+        </div>
+      </section>
 
       <!-- 精简反馈区（按需展开） -->
       <section v-if="showFeedback" class="card feedback-card">
@@ -831,9 +1088,20 @@ async function copyText(text: string, label: string) {
                     <span v-if="row.selectedModel" class="model-chip">{{ row.selectedModel }}</span>
                   </div>
                 </div>
-                <span class="pill" :class="row.status">
-                  {{ rowStatusText(row) }}
-                </span>
+                <div class="comp-right">
+                  <span class="pill" :class="rowPillClass(row)">
+                    {{ rowStatusText(row) }}
+                  </span>
+                  <button
+                    v-if="isUninstallableCli(row) && !state.running"
+                    type="button"
+                    class="btn-inline-danger"
+                    :disabled="busy || uninstalling"
+                    @click="requestUninstall(row)"
+                  >
+                    卸载
+                  </button>
+                </div>
               </div>
 
               <div
@@ -921,5 +1189,92 @@ async function copyText(text: string, label: string) {
         </div>
       </div>
     </section>
+
+    <footer v-if="currentAppVersion" class="shell-footer" aria-label="版本与更新">
+      <span class="footer-version">v{{ currentAppVersion }}</span>
+      <span class="footer-sep" aria-hidden="true">·</span>
+      <span v-if="updateChecking" class="footer-status">正在检查更新...</span>
+      <template v-else-if="updateAvailable && updateInfo">
+        <span class="footer-status is-warn">有新版 v{{ updateInfo.latestVersion }}</span>
+        <span class="footer-sep" aria-hidden="true">·</span>
+        <button
+          type="button"
+          class="footer-action is-warn"
+          @click="downloadUpdate"
+        >
+          下载新版 ↗
+        </button>
+      </template>
+      <template v-else>
+        <span v-if="updateInfo" class="footer-status">已是最新</span>
+        <span v-else-if="updateCheckFailed" class="footer-status">检查失败</span>
+        <span v-if="updateInfo || updateCheckFailed" class="footer-sep" aria-hidden="true">·</span>
+        <button
+          type="button"
+          class="footer-action"
+          :disabled="updateChecking"
+          @click="checkForUpdate(true)"
+        >
+          {{ updateCheckFailed ? "重试" : "检查更新" }}
+        </button>
+      </template>
+    </footer>
+
+    <!-- 二次确认卸载弹窗 -->
+    <div
+      v-if="uninstallTarget"
+      class="modal-backdrop"
+      @click.self="cancelUninstall"
+    >
+      <div
+        class="card confirm-dialog"
+        role="alertdialog"
+        aria-modal="true"
+        aria-labelledby="uninstall-dialog-title"
+      >
+        <h2 id="uninstall-dialog-title" class="confirm-title">
+          确认卸载 {{ uninstallTarget.title }}？
+        </h2>
+        <p class="confirm-desc">
+          将从安装目录移除 {{ uninstallTarget.title }} 程序文件，并清理 Token Matrix 关联配置（若安装前有原配置备份将自动恢复）。
+        </p>
+        <p class="confirm-note">
+          不会影响 Orca 与 CC Switch，后续可随时重新一键安装。
+        </p>
+        <div
+          v-if="uninstalling && uninstallLiveRow?.status === 'healing' && uninstallLiveRow.detail"
+          class="msg-banner is-warn"
+          role="status"
+        >
+          <span>{{ uninstallLiveRow.detail }}</span>
+        </div>
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="uninstalling"
+            @click="cancelUninstall"
+          >
+            取消
+          </button>
+          <button
+            type="button"
+            class="btn btn-sm btn-danger"
+            :disabled="uninstalling"
+            @click="confirmUninstall"
+          >
+            <span v-if="uninstalling" class="spinner" aria-hidden="true" />
+            <span>{{
+              uninstalling
+                ? uninstallLiveRow?.status === "healing"
+                  ? "AI 修复卸载中..."
+                  : "卸载中..."
+                : "确认卸载"
+            }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
   </main>
 </template>
+

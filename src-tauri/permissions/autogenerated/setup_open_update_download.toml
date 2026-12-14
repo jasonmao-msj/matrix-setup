@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-open-update-download"
+description = "Enables the setup_open_update_download command without any pre-configured scope."
+commands.allow = ["setup_open_update_download"]
+
+[[permission]]
+identifier = "deny-setup-open-update-download"
+description = "Denies the setup_open_update_download command without any pre-configured scope."
+commands.deny = ["setup_open_update_download"]

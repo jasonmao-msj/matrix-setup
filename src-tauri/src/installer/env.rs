@@ -312,6 +312,41 @@ pub fn merge_semicolon_path(existing: &str, target_dir: &str) -> String {
     parts.join(";")
 }
 
+/// 纯函数：从 Windows 分号分隔 PATH 中移除指定目录（大小写与尾部斜杠不敏感，保留其余条目原写法）。
+pub fn remove_semicolon_path(existing: &str, target_dir: &str) -> String {
+    let trimmed_target = target_dir.trim().trim_end_matches(['\\', '/']);
+    let mut parts = Vec::new();
+    for item in existing.split(';') {
+        let clean = item.trim();
+        if clean.is_empty() {
+            continue;
+        }
+        if !clean
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(trimmed_target)
+        {
+            parts.push(clean.to_owned());
+        }
+    }
+    parts.join(";")
+}
+
+/// 当所有受管 CLI 均已卸载时，从用户持久 PATH 中移除安装器注入的受管目录条目。
+pub fn remove_user_path(bin_dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        remove_windows_user_path(bin_dir)?;
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = bin_dir;
+        remove_unix_shell_profiles()?;
+    }
+
+    Ok(())
+}
+
 #[cfg(windows)]
 fn read_windows_registry_paths() -> Vec<PathBuf> {
     use winreg::RegKey;
@@ -399,6 +434,46 @@ fn ensure_windows_user_path(bin_dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
+fn remove_windows_user_path(bin_dir: &Path) -> Result<(), String> {
+    use winreg::RegKey;
+    use winreg::RegValue;
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, RegType};
+
+    let target = bin_dir
+        .to_str()
+        .ok_or_else(|| "受管目录包含无效 Unicode 字符".to_string())?;
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let Ok(env_key) = hkcu.open_subkey_with_flags("Environment", KEY_READ | KEY_WRITE) else {
+        return Ok(());
+    };
+
+    let Ok(raw) = env_key.get_raw_value("Path") else {
+        return Ok(());
+    };
+    let existing_str: String = env_key.get_value("Path").unwrap_or_default();
+    let value_type = match raw.vtype {
+        RegType::REG_SZ => RegType::REG_SZ,
+        _ => RegType::REG_EXPAND_SZ,
+    };
+
+    let updated = remove_semicolon_path(&existing_str, target);
+    if updated != existing_str {
+        let mut utf16: Vec<u16> = updated.encode_utf16().collect();
+        utf16.push(0);
+        let bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let raw_val = RegValue {
+            bytes,
+            vtype: value_type,
+        };
+        env_key
+            .set_raw_value("Path", &raw_val)
+            .map_err(|e| format!("清理注册表 HKCU\\Environment\\Path 失败: {e}"))?;
+        broadcast_windows_env_change();
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
 fn broadcast_windows_env_change() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         HWND_BROADCAST, SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_SETTINGCHANGE,
@@ -449,6 +524,45 @@ pub fn upsert_posix_profile_block(existing: &str, bin_dir: &Path) -> String {
     out.push_str(&block);
     out.push('\n');
     out
+}
+
+/// 纯函数：从 Shell 配置文件内容中移除安装器写入的受管 PATH 区块，其余内容原样保留。
+pub fn remove_posix_profile_block(existing: &str) -> String {
+    let (Some(start), Some(end_rel)) = (existing.find(BLOCK_START), existing.find(BLOCK_END)) else {
+        return existing.to_owned();
+    };
+    if end_rel < start {
+        return existing.to_owned();
+    }
+    let end = end_rel + BLOCK_END.len();
+    let before = existing[..start].trim_end_matches(['\r', '\n']);
+    let after = existing[end..].trim_start_matches(['\r', '\n']);
+
+    match (before.is_empty(), after.is_empty()) {
+        (true, true) => String::new(),
+        (false, true) => format!("{before}\n"),
+        (true, false) => format!("{after}\n").trim_end_matches("\n\n").to_owned() + "\n",
+        (false, false) => format!("{before}\n\n{after}"),
+    }
+}
+
+#[cfg(not(windows))]
+fn remove_unix_shell_profiles() -> Result<(), String> {
+    let Some(home) = dirs::home_dir() else {
+        return Ok(());
+    };
+    for rel in [".zshrc", ".bashrc", ".profile"] {
+        let path = home.join(rel);
+        if path.is_file() {
+            let current = std::fs::read_to_string(&path).unwrap_or_default();
+            let next = remove_posix_profile_block(&current);
+            if next != current {
+                std::fs::write(&path, next)
+                    .map_err(|e| format!("清理 Shell 配置 {} 失败: {e}", path.display()))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(windows))]
@@ -545,4 +659,23 @@ mod tests {
         assert_eq!(shadowed[0].binary_name, "codex");
         assert_eq!(shadowed[0].shadowing_path, old_dir.join("codex"));
     }
+
+    #[test]
+    fn windows_path_removal_is_case_and_slash_insensitive() {
+        let existing = r"C:\Users\Alice\AppData\Local\TokenMatrix\bin\;C:\Windows\System32;C:\Git\cmd";
+        let removed =
+            remove_semicolon_path(existing, r"c:\users\alice\appdata\local\tokenmatrix\bin");
+        assert_eq!(removed, r"C:\Windows\System32;C:\Git\cmd");
+    }
+
+    #[test]
+    fn posix_profile_block_removal_restores_original_content() {
+        let original = "export FOO=1\n";
+        let with_block = upsert_posix_profile_block(original, Path::new("/Users/alice/.local/bin"));
+        assert!(with_block.contains(BLOCK_START));
+        let cleaned = remove_posix_profile_block(&with_block);
+        assert_eq!(cleaned, original);
+        assert_eq!(remove_posix_profile_block(original), original);
+    }
 }
+

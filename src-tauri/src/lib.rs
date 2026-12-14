@@ -6,12 +6,14 @@ pub mod doctor;
 pub mod feedback;
 pub mod installer;
 pub mod models;
+pub mod update;
 
 use auth::{EmailLoginRequest, LoginErrorPayload};
 use bundle::{ComponentId, OfflineBundle};
 use diagnostics::Diagnostics;
 use feedback::{FeedbackReceipt, FeedbackRequest};
 use installer::{SetupCoordinator, SetupSnapshot, StepStatus};
+use update::UpdateInfo;
 use serde_json::json;
 use std::io::Read;
 use std::path::PathBuf;
@@ -90,6 +92,36 @@ fn setup_set_install_orca(
     coord: State<'_, Arc<SetupCoordinator>>,
 ) -> Result<SetupSnapshot, String> {
     coord.set_install_orca(enabled)
+}
+
+#[tauri::command]
+async fn setup_check_update(
+    force: Option<bool>,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<Option<UpdateInfo>, String> {
+    Ok(coord.check_for_updates(force.unwrap_or(false)).await)
+}
+
+#[tauri::command]
+fn setup_open_update_download(coord: State<'_, Arc<SetupCoordinator>>) -> Result<(), String> {
+    coord.open_update_download()
+}
+
+#[tauri::command]
+async fn setup_uninstall_cli(
+    component: String,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    let id = match component.as_str() {
+        "codex" => ComponentId::Codex,
+        "claude" => ComponentId::Claude,
+        "agy" => ComponentId::Agy,
+        "orca" | "ccswitch" => {
+            return Err("桌面应用请通过系统自带的卸载程序进行卸载".into());
+        }
+        _ => return Err("不支持卸载该组件".into()),
+    };
+    coord.uninstall_cli(id).await
 }
 
 fn try_ingest_deeplink_urls<I, S>(
@@ -317,6 +349,11 @@ pub fn run() {
                 tauri::async_runtime::spawn(async move {
                     coord_initial_plan.refresh_stored_key_plan().await;
                 });
+
+                let coord_update_check = Arc::clone(&coordinator);
+                tauri::async_runtime::spawn(async move {
+                    let _ = coord_update_check.check_for_updates(false).await;
+                });
             }
 
             app.manage(coordinator);
@@ -333,6 +370,9 @@ pub fn run() {
             setup_submit_feedback,
             setup_restore_configs,
             setup_set_install_orca,
+            setup_check_update,
+            setup_open_update_download,
+            setup_uninstall_cli,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Token Matrix Setup");
@@ -384,7 +424,21 @@ mod acl_consistency_tests {
             commands.contains("setup_set_install_orca"),
             "未解析到 setup_set_install_orca 命令"
         );
-        assert!(commands.len() >= 10, "命令数量异常: {commands:?}");
+        assert!(
+            commands.contains("setup_check_update"),
+            "未解析到 setup_check_update 命令"
+        );
+        assert!(
+            commands.contains("setup_open_update_download"),
+            "未解析到 setup_open_update_download 命令"
+        );
+        assert!(
+            commands.contains("setup_uninstall_cli"),
+            "未解析到 setup_uninstall_cli 命令"
+        );
+        assert!(commands.len() >= 13, "命令数量异常: {commands:?}");
+
+
 
         let cap: Value = serde_json::from_str(cap_json).expect("解析 capabilities/default.json 失败");
         let perms: BTreeSet<String> = cap["permissions"]
