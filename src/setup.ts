@@ -14,6 +14,14 @@ export type StepStatus =
   | "skipped"
   | "failed";
 
+export interface ModelProbeResult {
+  model: string;
+  tier: string;
+  ok: boolean;
+  elapsedMs: number;
+  error: string | null;
+}
+
 export interface ComponentRow {
   id: ComponentId;
   title: string;
@@ -25,6 +33,7 @@ export interface ComponentRow {
   progressPercent?: number | null;
   installPath?: string | null;
   detail: string;
+  modelProbes?: ModelProbeResult[];
 }
 
 export interface UpdateInfo {
@@ -35,6 +44,59 @@ export interface UpdateInfo {
   fileSize: number | null;
   installNote: string | null;
   source: string;
+}
+
+export interface InstallerRepairOption {
+  id: string;
+  label: string;
+  description: string;
+  symptomPrompt: string;
+}
+
+export interface InstallerRepairComponentPreset {
+  id: string;
+  label: string;
+  issues: InstallerRepairOption[];
+}
+
+export interface InstallerRepairConfig {
+  version: number;
+  updatedAt: string | null;
+  skillMarkdown: string;
+  components: InstallerRepairComponentPreset[];
+}
+
+export interface RepairImageAttachment {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
+export interface AiRepairRequest {
+  component: string;
+  issueIds: string[];
+  customDescription: string;
+  images: RepairImageAttachment[];
+}
+
+export interface AiRepairResult {
+  ok: boolean;
+  component: string;
+  engine: string | null;
+  rounds: number;
+  elapsedMs: number;
+  summary: string;
+  error: string | null;
+}
+
+export interface AiRepairState {
+  running: boolean;
+  component: string | null;
+  engine: string | null;
+  round: number;
+  maxRounds: number;
+  message: string;
+  lastResult: AiRepairResult | null;
 }
 
 export interface SetupSnapshot {
@@ -48,6 +110,8 @@ export interface SetupSnapshot {
   target: string;
   bundleMode: BundleMode;
   installOrca: boolean;
+  hasInstalled?: boolean;
+  aiRepair?: AiRepairState | null;
   installDir?: string | null;
   stubBundle: boolean;
   running: boolean;
@@ -58,6 +122,129 @@ export interface SetupSnapshot {
   rows: ComponentRow[];
   events: string[];
 }
+
+export const FALLBACK_REPAIR_COMPONENTS: InstallerRepairComponentPreset[] = [
+  {
+    id: "claude",
+    label: "Claude Code",
+    issues: [
+      {
+        id: "claude-model-list",
+        label: "模型列表不对 / 用不了 Opus",
+        description: "切换 /model 时只看到单个模型，或 Opus/Sonnet/Haiku 档位混乱",
+        symptomPrompt: "",
+      },
+      {
+        id: "claude-connect-fail",
+        label: "发消息报错 / 无法连接",
+        description: "提示 401/403、找不到模型、代理报错或请求超时",
+        symptomPrompt: "",
+      },
+      {
+        id: "claude-not-found",
+        label: "找不到 claude 命令或版本过旧",
+        description: "Orca 或终端里提示未安装或调用了旧版 claude",
+        symptomPrompt: "",
+      },
+    ],
+  },
+  {
+    id: "codex",
+    label: "Codex CLI",
+    issues: [
+      {
+        id: "codex-model-missing",
+        label: "看不到最新 GPT 模型",
+        description: "Orca 或 Codex 中缺少旗舰/日常模型选项",
+        symptomPrompt: "",
+      },
+      {
+        id: "codex-auth-401",
+        label: "提示 401 / 要求登录 ChatGPT",
+        description: "被旧 ChatGPT OAuth 凭据或 keyring 覆盖导致鉴权失败",
+        symptomPrompt: "",
+      },
+      {
+        id: "codex-start-fail",
+        label: "启动报错 / 缺少运行库",
+        description: "执行 codex 闪退或提示缺少伴随文件",
+        symptomPrompt: "",
+      },
+    ],
+  },
+  {
+    id: "agy",
+    label: "Antigravity CLI",
+    issues: [
+      {
+        id: "agy-connect-fail",
+        label: "Gemini 模型无法连接或鉴权失败",
+        description: "gateway 配置失效或被 modelProvider 覆盖",
+        symptomPrompt: "",
+      },
+      {
+        id: "agy-mcp-broken",
+        label: "提示 MCP 工具 Schema 报错",
+        description: "第三方 mcp_config.json 导致无法正常对话",
+        symptomPrompt: "",
+      },
+    ],
+  },
+  {
+    id: "orca",
+    label: "Orca",
+    issues: [
+      {
+        id: "orca-cli-missing",
+        label: "Orca 里识别不到已装工具",
+        description: "打开 Orca 后提示未检测到 Codex / Claude Code / Antigravity",
+        symptomPrompt: "",
+      },
+      {
+        id: "orca-launch-fail",
+        label: "Orca 打不开或版本异常",
+        description: "点击打开 Orca 无响应、闪退或仍是旧版",
+        symptomPrompt: "",
+      },
+    ],
+  },
+  {
+    id: "ccswitch",
+    label: "CC Switch",
+    issues: [
+      {
+        id: "ccswitch-proxy-residue",
+        label: "本地代理残留 (PROXY_MANAGED)",
+        description: "关闭 CC Switch 后客户端仍指向本地代理导致断网",
+        symptomPrompt: "",
+      },
+      {
+        id: "ccswitch-not-selected",
+        label: "CC Switch 里未选中 Token Matrix",
+        description: "供应商列表看不到 Token Matrix 或未激活",
+        symptomPrompt: "",
+      },
+    ],
+  },
+  {
+    id: "general",
+    label: "通用环境",
+    issues: [
+      {
+        id: "general-network-proxy",
+        label: "网络 / 系统代理导致全部连不上",
+        description: "本机代理环境变量或失效代理影响连接 Token Matrix",
+        symptomPrompt: "",
+      },
+      {
+        id: "general-full-check",
+        label: "一键全面体检并修复",
+        description: "不确定具体原因，全面排查 PATH、配置残留与三端连通性",
+        symptomPrompt: "",
+      },
+    ],
+  },
+];
 
 export interface EmailLoginInput {
   email: string;
@@ -104,8 +291,9 @@ export const api = {
   submitFeedback: (request: FeedbackInput) =>
     invoke<FeedbackReceipt>("setup_submit_feedback", { request }),
   restoreConfigs: () => invoke<SetupSnapshot>("setup_restore_configs"),
-  setInstallOrca: (enabled: boolean) =>
-    invoke<SetupSnapshot>("setup_set_install_orca", { enabled }),
+  getRepairConfig: () => invoke<InstallerRepairConfig>("setup_get_repair_config"),
+  runAiRepair: (request: AiRepairRequest) =>
+    invoke<AiRepairResult>("setup_run_ai_repair", { request }),
   checkUpdate: (force = false) =>
     invoke<UpdateInfo | null>("setup_check_update", { force }),
   openUpdateDownload: () => invoke<void>("setup_open_update_download"),

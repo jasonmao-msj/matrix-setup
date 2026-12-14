@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-get-repair-config"
+description = "Enables the setup_get_repair_config command without any pre-configured scope."
+commands.allow = ["setup_get_repair_config"]
+
+[[permission]]
+identifier = "deny-setup-get-repair-config"
+description = "Denies the setup_get_repair_config command without any pre-configured scope."
+commands.deny = ["setup_get_repair_config"]

@@ -6,6 +6,8 @@ pub mod doctor;
 pub mod feedback;
 pub mod installer;
 pub mod models;
+pub mod repair;
+pub mod site_config;
 pub mod update;
 
 use auth::{EmailLoginRequest, LoginErrorPayload};
@@ -13,6 +15,8 @@ use bundle::{ComponentId, OfflineBundle};
 use diagnostics::Diagnostics;
 use feedback::{FeedbackReceipt, FeedbackRequest};
 use installer::{SetupCoordinator, SetupSnapshot, StepStatus};
+use repair::{AiRepairRequest, AiRepairResult};
+use site_config::InstallerRepairConfig;
 use update::UpdateInfo;
 use serde_json::json;
 use std::io::Read;
@@ -87,11 +91,18 @@ fn setup_restore_configs(coord: State<'_, Arc<SetupCoordinator>>) -> Result<Setu
 }
 
 #[tauri::command]
-fn setup_set_install_orca(
-    enabled: bool,
+async fn setup_get_repair_config(
     coord: State<'_, Arc<SetupCoordinator>>,
-) -> Result<SetupSnapshot, String> {
-    coord.set_install_orca(enabled)
+) -> Result<InstallerRepairConfig, String> {
+    Ok(coord.get_repair_config().await)
+}
+
+#[tauri::command]
+async fn setup_run_ai_repair(
+    request: AiRepairRequest,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<AiRepairResult, String> {
+    coord.run_ai_repair(request).await
 }
 
 #[tauri::command]
@@ -369,7 +380,8 @@ pub fn run() {
             setup_open_app,
             setup_submit_feedback,
             setup_restore_configs,
-            setup_set_install_orca,
+            setup_get_repair_config,
+            setup_run_ai_repair,
             setup_check_update,
             setup_open_update_download,
             setup_uninstall_cli,
@@ -421,8 +433,16 @@ mod acl_consistency_tests {
             "未解析到 setup_open_website 命令"
         );
         assert!(
-            commands.contains("setup_set_install_orca"),
-            "未解析到 setup_set_install_orca 命令"
+            !commands.contains("setup_set_install_orca"),
+            "不应再存在 setup_set_install_orca 命令"
+        );
+        assert!(
+            commands.contains("setup_get_repair_config"),
+            "未解析到 setup_get_repair_config 命令"
+        );
+        assert!(
+            commands.contains("setup_run_ai_repair"),
+            "未解析到 setup_run_ai_repair 命令"
         );
         assert!(
             commands.contains("setup_check_update"),
@@ -436,7 +456,7 @@ mod acl_consistency_tests {
             commands.contains("setup_uninstall_cli"),
             "未解析到 setup_uninstall_cli 命令"
         );
-        assert!(commands.len() >= 13, "命令数量异常: {commands:?}");
+        assert!(commands.len() >= 14, "命令数量异常: {commands:?}");
 
 
 

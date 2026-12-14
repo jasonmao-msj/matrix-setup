@@ -994,6 +994,34 @@ body {
   flex: 1;
 }
 
+.hero-secondary-actions {
+  width: 100%;
+  margin-top: 10px;
+  display: flex;
+  justify-content: center;
+}
+
+.btn-repair {
+  height: 32px;
+  padding: 0 14px;
+  border-color: var(--brand-200);
+  background: var(--brand-50);
+  color: var(--brand-800);
+  font-size: 12.5px;
+  font-weight: 500;
+}
+
+.btn-repair:hover:not(:disabled) {
+  background: var(--brand-100);
+  border-color: var(--brand-300);
+  color: var(--brand-900);
+}
+
+.repair-spark {
+  font-size: 11.5px;
+  color: var(--brand-600);
+}
+
 /* 底部折叠抽屉（1% 高级用户与排障明细） */
 .more-panel {
   width: 100%;
@@ -1050,24 +1078,6 @@ body {
   font-size: 13px;
   font-weight: 600;
   color: var(--ink-900);
-}
-
-.orca-switch {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12.5px;
-  color: var(--ink-700);
-  cursor: pointer;
-  user-select: none;
-}
-
-.orca-switch input {
-  width: 14px;
-  height: 14px;
-  margin: 0;
-  accent-color: var(--brand-500);
-  cursor: pointer;
 }
 
 /* 抽屉内组件明细行 */
@@ -1172,6 +1182,47 @@ body {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--ink-700);
+}
+
+.probe-pills {
+  margin-top: 6px;
+  padding-left: 33px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.probe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1.5px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  border: 1px solid var(--line);
+  background: var(--paper);
+  color: var(--ink-700);
+}
+
+.probe-pill.is-ok {
+  background: var(--brand-50);
+  border-color: var(--brand-200);
+  color: var(--brand-800);
+}
+
+.probe-pill.is-fail {
+  background: var(--danger-soft);
+  border-color: rgb(224 62 62 / 0.28);
+  color: var(--danger);
+}
+
+.probe-tier {
+  font-weight: 600;
+}
+
+.probe-model {
+  font-family: var(--font-mono);
+  font-size: 10px;
 }
 
 .comp-err-line {
@@ -1424,6 +1475,156 @@ body {
   display: flex;
   justify-content: flex-end;
   gap: 8px;
+}
+
+/* AI 修复弹窗 */
+.repair-dialog {
+  width: 100%;
+  max-width: 470px;
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 20px 22px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+}
+
+.repair-header {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.repair-subtitle {
+  margin: 3px 0 0;
+  font-size: 12px;
+  color: var(--ink-500);
+}
+
+.repair-section {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.repair-section-label {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--ink-800);
+}
+
+.repair-upload-zone {
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px dashed var(--line-strong);
+  background: var(--fill);
+  color: var(--ink-500);
+  font-size: 12px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.repair-upload-zone:hover:not(.is-disabled),
+.repair-upload-zone.is-drag {
+  border-color: var(--brand-400);
+  background: var(--brand-50);
+  color: var(--brand-800);
+}
+
+.repair-upload-zone.is-disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.repair-thumbs {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.repair-thumb {
+  position: relative;
+  width: 68px;
+  height: 52px;
+  border-radius: 9px;
+  overflow: hidden;
+  border: 1px solid var(--line-strong);
+  background: var(--fill);
+}
+
+.repair-thumb-img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.repair-thumb-remove {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  width: 18px;
+  height: 18px;
+  border: none;
+  border-radius: 999px;
+  background: rgb(17 17 17 / 0.65);
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 1;
+  display: grid;
+  place-items: center;
+  cursor: pointer;
+}
+
+.repair-live-box {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.repair-live-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.spinner-warn {
+  border-color: rgb(196 107 14 / 0.26);
+  border-top-color: var(--warn);
+}
+
+.repair-round-badge {
+  font-size: 11.5px;
+  color: var(--ink-700);
+  padding-left: 23px;
+}
+
+.repair-result-box {
+  align-items: flex-start;
+}
+
+.repair-result-content {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.repair-result-title {
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.repair-result-meta {
+  font-weight: 400;
+  font-size: 12px;
+}
+
+.repair-result-summary {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-700);
 }
 
 .more-tools {
