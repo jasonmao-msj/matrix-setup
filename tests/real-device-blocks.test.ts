@@ -505,8 +505,10 @@ test("进阶积木边界：corrupt_file、place_shadow_cli_on_path、isolate_com
 test("云端 VM 自动模式：Mock 网关多账号画像、/v1beta/models、真实 thin 组件源、裸 CLI 名与日志偏移隔离", async () => {
   const { root, ctx, cleanup } = await makeIsolatedCtx({ caseId: "cloud-vm-e2e" });
   try {
-    // 1. Bare CLI name ("codex") resolves inside $MANAGED_BIN_DIR
-    const managedCodex = resolvePathTemplate("$MANAGED_BIN_DIR/codex$EXE", ctx);
+    // 1. Bare CLI name ("codex") resolves inside $MANAGED_BIN_DIR (use .cmd on Windows for batch script)
+    const managedCodex = ctx.isWindows
+      ? path.join(ctx.managedBinDir, "codex.cmd")
+      : resolvePathTemplate("$MANAGED_BIN_DIR/codex", ctx);
     await fs.writeFile(
       managedCodex,
       ctx.isWindows ? "@echo off\r\necho codex-cli 0.159.3\r\n" : "#!/bin/sh\necho codex-cli 0.159.3\n",
