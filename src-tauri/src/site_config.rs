@@ -1,0 +1,776 @@
+//! C 端官网安装器动态配置、验收探针窗口与量化上报客户端
+//!
+//! 职责：
+//! 1. 拉取 `GET {website_root}/api/installer/config`：获取管理员精选主模型清单（旗舰/日常/普通）及 AI 修复 SKILL + 可点选故障预设；
+//! 2. 探针窗口：`POST /api/installer/probe/start` 与 `POST /api/installer/probe/finish`，确保一次性安装验收不计入 C 端用量明细；
+//! 3. 量化结果上报：`POST /api/installer/reports`，向后台「安装包」监控页提交结构化成功/失败/AI 兜底/模型验收结果。
+
+use crate::diagnostics::Diagnostics;
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+const MAX_REPORT_PAYLOAD_BYTES: usize = 250 * 1024;
+
+static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct CuratedProbeModel {
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tier: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeModelsByFamily {
+    #[serde(default)]
+    pub gpt: Vec<CuratedProbeModel>,
+    #[serde(default)]
+    pub claude: Vec<CuratedProbeModel>,
+    #[serde(default)]
+    pub gemini: Vec<CuratedProbeModel>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerRepairOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub symptom_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerRepairComponentPreset {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub issues: Vec<InstallerRepairOption>,
+}
+
+fn default_repair_version() -> u32 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerRepairConfig {
+    #[serde(default = "default_repair_version")]
+    pub version: u32,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    #[serde(default)]
+    pub skill_markdown: String,
+    #[serde(default)]
+    pub components: Vec<InstallerRepairComponentPreset>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerSiteConfig {
+    #[serde(default)]
+    pub probe_models: ProbeModelsByFamily,
+    #[serde(default = "default_repair_config")]
+    pub repair: InstallerRepairConfig,
+}
+
+impl Default for InstallerSiteConfig {
+    fn default() -> Self {
+        Self {
+            probe_models: ProbeModelsByFamily::default(),
+            repair: default_repair_config(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeWindowStartResponse {
+    pub eligible: bool,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub nonce: Option<String>,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeWindowSession {
+    pub session_id: String,
+    pub nonce: String,
+    pub expires_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelProbeResult {
+    pub model: String,
+    pub tier: String,
+    pub ok: bool,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallReportDevice {
+    pub os: String,
+    pub arch: String,
+    pub os_version: String,
+    pub target: String,
+    pub install_orca: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallReportComponent {
+    pub id: String,
+    pub title: String,
+    pub kind: String,
+    pub status: String,
+    pub version: Option<String>,
+    pub selected_model: Option<String>,
+    pub detail: String,
+    pub model_probes: Vec<ModelProbeResult>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallReportAiTask {
+    pub component: String,
+    pub stage: String,
+    pub engine: Option<String>,
+    pub model: Option<String>,
+    pub triggered: bool,
+    pub outcome: String,
+    pub rounds: u32,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallReportPayload {
+    pub report_key: String,
+    pub app_version: String,
+    pub outcome: String,
+    pub ai_fallback: bool,
+    pub ai_fallback_count: usize,
+    pub ai_fallback_healed: bool,
+    pub elapsed_ms: u64,
+    pub device: InstallReportDevice,
+    pub components: Vec<InstallReportComponent>,
+    pub ai_tasks: Vec<InstallReportAiTask>,
+    pub summary: String,
+    pub error_message: Option<String>,
+    pub logs: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ReportReceipt {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ProbeFinishResponse {
+    #[serde(default)]
+    settled: bool,
+}
+
+/// 内置默认中文 AI 修复 SKILL 与可点选故障预设（离线或服务端暂不可达时无缝降级使用）。
+pub fn default_repair_config() -> InstallerRepairConfig {
+    InstallerRepairConfig {
+        version: 1,
+        updated_at: None,
+        skill_markdown: r#"# Token Matrix 安装器 AI 修复规范 (SKILL)
+
+你是 Token Matrix 桌面安装器的 AI 修复助手。你的职责是在本机定位并彻底修复 Claude Code / Codex CLI / Antigravity CLI / Orca / CC Switch 的真实环境与配置问题。
+
+## 核心规则
+1. **绝不泄露或打印任何 API Key、Token、Cookie 或密码明文**。
+2. **先读配置再改动**：修改任何配置文件前先检查原内容，保留用户自定义字段（`permissions`、`hooks`、`enabledPlugins`、`statusLine`、`theme`、`DISABLE_TELEMETRY`、`API_TIMEOUT_MS` 等）。
+3. **检查自定义目录**：先读取 `~/.cc-switch/settings.json`，确认是否存在 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` 自定义配置目录。
+
+## 分组件排查要点
+### Claude Code (`~/.claude/settings.json`)
+- **严禁写入 `ANTHROPIC_MODEL` 或 `ANTHROPIC_SMALL_FAST_MODEL`**（会锁死 `/model` 选择器并导致 CC Switch 把所有档位回填成同一个模型）。
+- 清除遗留第三方供应商冲突键：顶层 `apiKeyHelper` / `apiBaseUrl` / `apiKey` / `primaryModel` / `smallFastModel` / `model` / `fallbackModel` / `modelOverrides` / `modelPicker` / `advisorModel` / `awsAuthRefresh` / `awsCredentialExport` / `gcpAuthRefresh`；`env` 下第三方 `ANTHROPIC_API_KEY`、`AWS_*`、`VERTEX_REGION_*`、`CLAUDE_CODE_USE_*`、`CLAUDE_CODE_OAUTH_*` 等。
+- 仅保留 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`（指向 `https://token-matrix.com`）以及对应档位的 `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_DEFAULT_FABLE_MODEL`（只写对应家族，绝不跨档位回填）。
+
+### Codex CLI (`~/.codex/config.toml`, `~/.codex/auth.json`, `~/.codex/token-matrix-model-catalog.json`)
+- 确保 `config.toml` 中 `model_provider = "token_matrix"`、`cli_auth_credentials_store = "file"`、`model_catalog_json = "token-matrix-model-catalog.json"`，且 `[model_providers.token_matrix]` 指向 `https://token-matrix.com/v1`、`wire_api = "responses"`。
+- 清理 `auth.json` 中残留的 ChatGPT OAuth `tokens` / `access_token` 字段，确保 `auth_mode = "apikey"`。
+- 确认 `token-matrix-model-catalog.json` 存在且包含当前授权主模型。
+
+### Antigravity CLI (`~/.gemini/config/config.json`)
+- 确保 `gateway.enabled = true`、`gateway.url = "https://token-matrix.com"`、`gateway.apiKey` 非 `PROXY_MANAGED`。
+- 检查 `~/.gemini/antigravity-cli/settings.json`，如存在冲突的 `modelProvider` 键则移除。
+- 如本机第三方 `~/.gemini/config/mcp_config.json` 含非法工具 Schema 导致 CLI 报错，定位并提示或隔离异常 MCP 条目。
+
+### Orca 与 PATH
+- 确认受管工具目录排在系统 PATH 优先级前列，避免旧版全局 `claude` / `codex` / `agy` 遮蔽安装器部署的版本。
+- 检查宿主环境变量是否残留覆盖网关的 `ANTHROPIC_*` / `OPENAI_*` 变量。
+
+### CC Switch (`~/.cc-switch/`)
+- 如 CC Switch 未运行但 Live 配置残留 `PROXY_MANAGED` 占位符，清理占位符并复位 `proxy_config` 开关。
+- 确保 `settings.json` 中的 `currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy` 与数据库 `providers.is_current` 一致。
+"#
+        .trim()
+        .to_owned(),
+        components: vec![
+            InstallerRepairComponentPreset {
+                id: "claude".into(),
+                label: "Claude Code".into(),
+                issues: vec![
+                    InstallerRepairOption {
+                        id: "claude-model-list".into(),
+                        label: "模型列表不对 / 用不了 Opus".into(),
+                        description: "切换 /model 时只看到单个模型，或 Opus/Sonnet/Haiku 档位混乱".into(),
+                        symptom_prompt: "用户在 Claude Code 或 Orca 中遇到模型列表异常或无法切换到 Opus/Sonnet/Haiku 对应档位。请检查 ~/.claude/settings.json 与 ~/.cc-switch/settings.json，彻底清除残留的 ANTHROPIC_MODEL、ANTHROPIC_SMALL_FAST_MODEL、顶层 model/modelOverrides/apiKeyHelper 等冲突键，并确保各档位 ANTHROPIC_DEFAULT_*_MODEL 映射准确。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "claude-connect-fail".into(),
+                        label: "发消息报错 / 无法连接".into(),
+                        description: "提示 401/403、找不到模型、代理报错或请求超时".into(),
+                        symptom_prompt: "用户使用 Claude Code 发送消息时无法连接或报错。请检查 ~/.claude/settings.json 的 ANTHROPIC_BASE_URL、ANTHROPIC_AUTH_TOKEN、遗留 ANTHROPIC_API_KEY / PROXY_MANAGED、宿主环境变量及网络代理冲突。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "claude-not-found".into(),
+                        label: "找不到 claude 命令或版本过旧".into(),
+                        description: "Orca 或终端里提示未安装或调用了旧版 claude".into(),
+                        symptom_prompt: "系统 PATH 中存在旧版 claude 遮蔽受管目录，或受管目录中的 claude 无法启动。请检查 PATH 顺序与可执行文件权限并修复。".into(),
+                    },
+                ],
+            },
+            InstallerRepairComponentPreset {
+                id: "codex".into(),
+                label: "Codex CLI".into(),
+                issues: vec![
+                    InstallerRepairOption {
+                        id: "codex-model-missing".into(),
+                        label: "看不到最新 GPT 模型".into(),
+                        description: "Orca 或 Codex 中缺少旗舰/日常模型选项".into(),
+                        symptom_prompt: "用户在 Codex CLI 或 Orca 中看不到最新 GPT 主模型。请检查 ~/.codex/config.toml 是否配置 model_catalog_json = \"token-matrix-model-catalog.json\"，并确认 ~/.codex/token-matrix-model-catalog.json 存在且完整。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "codex-auth-401".into(),
+                        label: "提示 401 / 要求登录 ChatGPT".into(),
+                        description: "被旧 ChatGPT OAuth 凭据或 keyring 覆盖导致鉴权失败".into(),
+                        symptom_prompt: "Codex CLI 提示 401 或要求登录 ChatGPT。请清理 ~/.codex/auth.json 中的旧 OAuth tokens/access_token，确保 auth_mode = \"apikey\"，并确认 config.toml 中 cli_auth_credentials_store = \"file\"、model_provider = \"token_matrix\" 且无冲突 profile/base_url。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "codex-start-fail".into(),
+                        label: "启动报错 / 缺少运行库".into(),
+                        description: "执行 codex 闪退或提示缺少伴随文件".into(),
+                        symptom_prompt: "Codex CLI 无法启动或缺少伴随文件。请检查受管目录文件完整性、执行权限、macOS quarantine 属性或杀软拦截。".into(),
+                    },
+                ],
+            },
+            InstallerRepairComponentPreset {
+                id: "agy".into(),
+                label: "Antigravity CLI".into(),
+                issues: vec![
+                    InstallerRepairOption {
+                        id: "agy-connect-fail".into(),
+                        label: "Gemini 模型无法连接或鉴权失败".into(),
+                        description: "gateway 配置失效或被 modelProvider 覆盖".into(),
+                        symptom_prompt: "Antigravity CLI 无法通过 Token Matrix 网关调用 Gemini 模型。请检查 ~/.gemini/config/config.json 的 gateway 配置，以及 ~/.gemini/antigravity-cli/settings.json 是否存在冲突的 modelProvider 键。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "agy-mcp-broken".into(),
+                        label: "提示 MCP 工具 Schema 报错".into(),
+                        description: "第三方 mcp_config.json 导致无法正常对话".into(),
+                        symptom_prompt: "Antigravity CLI 因第三方 mcp_config.json 工具 Schema 非法报错。请定位 ~/.gemini/config/mcp_config.json 中的异常条目并修复或隔离备份。".into(),
+                    },
+                ],
+            },
+            InstallerRepairComponentPreset {
+                id: "orca".into(),
+                label: "Orca".into(),
+                issues: vec![
+                    InstallerRepairOption {
+                        id: "orca-cli-missing".into(),
+                        label: "Orca 里识别不到已装工具".into(),
+                        description: "打开 Orca 后提示未检测到 Codex / Claude Code / Antigravity".into(),
+                        symptom_prompt: "Orca 无法识别已安装的 CLI 工具。请检查用户 PATH（含 macOS launchctl / shell profile / Windows 用户注册表 PATH）是否将受管工具目录置顶，并确认各 CLI 可正常执行 --version。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "orca-launch-fail".into(),
+                        label: "Orca 打不开或版本异常".into(),
+                        description: "点击打开 Orca 无响应、闪退或仍是旧版".into(),
+                        symptom_prompt: "Orca 桌面应用无法启动或版本异常。请检查 Orca 安装路径、残留进程锁或签名属性并修复。".into(),
+                    },
+                ],
+            },
+            InstallerRepairComponentPreset {
+                id: "ccswitch".into(),
+                label: "CC Switch".into(),
+                issues: vec![
+                    InstallerRepairOption {
+                        id: "ccswitch-proxy-residue".into(),
+                        label: "本地代理残留 (PROXY_MANAGED)".into(),
+                        description: "关闭 CC Switch 后客户端仍指向本地代理导致断网".into(),
+                        symptom_prompt: "客户端配置中残留 CC Switch 的 PROXY_MANAGED 本地代理占位符。请检查 CC Switch 进程与数据库 proxy_config，清理孤儿占位符并恢复 Token Matrix 直连配置。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "ccswitch-not-selected".into(),
+                        label: "CC Switch 里未选中 Token Matrix".into(),
+                        description: "供应商列表看不到 Token Matrix 或未激活".into(),
+                        symptom_prompt: "CC Switch 未正确显示或激活 Token Matrix 供应商。请检查 ~/.cc-switch/cc-switch.db 的 providers.is_current 以及 ~/.cc-switch/settings.json 中的 currentProviderClaude / currentProviderCodex / currentProviderAgy。".into(),
+                    },
+                ],
+            },
+            InstallerRepairComponentPreset {
+                id: "general".into(),
+                label: "通用环境".into(),
+                issues: vec![
+                    InstallerRepairOption {
+                        id: "general-network-proxy".into(),
+                        label: "网络 / 系统代理导致全部连不上".into(),
+                        description: "本机代理环境变量或失效代理影响连接 Token Matrix".into(),
+                        symptom_prompt: "用户所有客户端均无法连接 Token Matrix。请检查系统代理环境变量（HTTP_PROXY/HTTPS_PROXY/ALL_PROXY）、宿主覆盖环境变量（ANTHROPIC_*/OPENAI_*）及全部客户端配置。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "general-full-check".into(),
+                        label: "一键全面体检并修复".into(),
+                        description: "不确定具体原因，全面排查 PATH、配置残留与三端连通性".into(),
+                        symptom_prompt: "请对本机 Token Matrix 安装环境做全面体检：核查受管工具目录与 PATH 优先级、清理 Claude/Codex/Antigravity 配置冲突与 PROXY_MANAGED 残留，并确保已授权的 CLI 均可通过真实模型验证。".into(),
+                    },
+                ],
+            },
+        ],
+    }
+}
+
+fn is_loopback_url(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| {
+            u.host_str()
+                .map(|h| matches!(h, "127.0.0.1" | "localhost" | "::1" | "[::1]"))
+        })
+        .unwrap_or(false)
+}
+
+fn build_http_client(force_direct: bool) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .timeout(REQUEST_TIMEOUT)
+        .user_agent(format!("TokenMatrixSetup/{}", env!("CARGO_PKG_VERSION")));
+    if force_direct {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("读取响应体失败: {e}"))?
+    {
+        if buf.len() + chunk.len() > MAX_RESPONSE_BYTES {
+            return Err("服务端响应体积超出限制".into());
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn send_with_direct_fallback<F>(url: &str, make_req: F) -> Result<reqwest::Response, String>
+where
+    F: Fn(&Client) -> reqwest::RequestBuilder,
+{
+    let loopback = is_loopback_url(url);
+    let primary = build_http_client(loopback)?;
+    match make_req(&primary).send().await {
+        Ok(resp) => Ok(resp),
+        Err(first_err) => {
+            if loopback {
+                return Err(format!("请求失败: {first_err}"));
+            }
+            let direct = build_http_client(true)?;
+            make_req(&direct)
+                .send()
+                .await
+                .map_err(|_| format!("请求失败: {first_err}"))
+        }
+    }
+}
+
+/// 生成符合 RFC 4122 形态的随机 UUID v4 字符串（零额外依赖）。
+pub fn generate_report_uuid() -> String {
+    let seq = REPORT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let mut hasher = Sha256::new();
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(seq.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+    hasher.update(std::env::consts::OS.as_bytes());
+    hasher.update(std::env::consts::ARCH.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x40; // version 4
+    bytes[8] = (bytes[8] & 0x3f) | 0x80; // variant RFC 4122
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
+/// 从 `GET {site_root}/api/installer/config` 拉取最新主模型清单与 AI 修复配置。
+pub async fn fetch_installer_config(site_root: &str) -> Result<InstallerSiteConfig, String> {
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/installer/config");
+    let resp = send_with_direct_fallback(&url, |c| c.get(&url)).await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("获取安装器配置失败 (HTTP {})", status.as_u16()));
+    }
+    let body = read_bounded(resp).await?;
+    let mut cfg: InstallerSiteConfig =
+        serde_json::from_slice(&body).map_err(|e| format!("解析安装器配置 JSON 失败: {e}"))?;
+
+    // 兜底补齐空 SKILL 或空组件预设，确保 AI 修复弹窗始终可用
+    let fallback = default_repair_config();
+    if cfg.repair.skill_markdown.trim().is_empty() {
+        cfg.repair.skill_markdown = fallback.skill_markdown;
+    }
+    if cfg.repair.components.is_empty() {
+        cfg.repair.components = fallback.components;
+    }
+    Ok(cfg)
+}
+
+/// 尝试为一次性安装验收开启免用量记录探针窗口；网络或资格不满足时静默返回 `None`（绝不阻断安装）。
+pub async fn start_probe_window(
+    site_root: &str,
+    api_key: &str,
+    models: &[String],
+    log: &Diagnostics,
+) -> Option<ProbeWindowSession> {
+    if models.is_empty() {
+        return None;
+    }
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/installer/probe/start");
+    let payload = json!({ "models": models });
+
+    let resp = match send_with_direct_fallback(&url, |c| {
+        c.post(&url).bearer_auth(api_key).json(&payload)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log.write_stage(
+                "INFO",
+                "probe.window",
+                format!("开启安装验收窗口未连通（按普通验收继续）: {err}"),
+                Some(api_key),
+            );
+            return None;
+        }
+    };
+
+    let code = resp.status().as_u16();
+    if !resp.status().is_success() {
+        log.write_stage(
+            "INFO",
+            "probe.window",
+            format!("安装验收窗口未激活 (HTTP {code})，按普通验收继续"),
+            Some(api_key),
+        );
+        return None;
+    }
+
+    let body = read_bounded(resp).await.ok()?;
+    let parsed: ProbeWindowStartResponse = serde_json::from_slice(&body).ok()?;
+    if !parsed.eligible {
+        log.write_stage(
+            "INFO",
+            "probe.window",
+            format!(
+                "安装验收窗口未启用 (reason={})",
+                parsed.reason.as_deref().unwrap_or("ineligible")
+            ),
+            Some(api_key),
+        );
+        return None;
+    }
+
+    let session_id = parsed.session_id.filter(|s| !s.trim().is_empty())?;
+    let nonce = parsed.nonce.filter(|s| !s.trim().is_empty())?;
+    log.write_stage(
+        "INFO",
+        "probe.window",
+        format!(
+            "已开启一次性安装验收会话 (models={})",
+            models.len()
+        ),
+        Some(api_key),
+    );
+    Some(ProbeWindowSession {
+        session_id,
+        nonce,
+        expires_at: parsed.expires_at,
+    })
+}
+
+/// 关闭安装验收窗口（无论验收通过还是失败都应尽力调用）。
+pub async fn finish_probe_window(
+    site_root: &str,
+    api_key: &str,
+    session_id: &str,
+    log: &Diagnostics,
+) -> bool {
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/installer/probe/finish");
+    let payload = json!({ "sessionId": session_id });
+
+    let resp = match send_with_direct_fallback(&url, |c| {
+        c.post(&url).bearer_auth(api_key).json(&payload)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log.write_stage(
+                "WARN",
+                "probe.window",
+                format!("结束安装验收会话请求失败（不影响安装结果）: {err}"),
+                Some(api_key),
+            );
+            return false;
+        }
+    };
+
+    if !resp.status().is_success() {
+        log.write_stage(
+            "WARN",
+            "probe.window",
+            format!(
+                "结束安装验收会话返回 HTTP {}",
+                resp.status().as_u16()
+            ),
+            Some(api_key),
+        );
+        return false;
+    }
+
+    let settled = read_bounded(resp)
+        .await
+        .ok()
+        .and_then(|b| serde_json::from_slice::<ProbeFinishResponse>(&b).ok())
+        .is_some_and(|r| r.settled);
+    log.write_stage(
+        "INFO",
+        "probe.window",
+        format!("已结束安装验收会话 (settled={settled})"),
+        Some(api_key),
+    );
+    settled
+}
+
+/// 提交结构化安装/修复量化报告至 `POST {site_root}/api/installer/reports`（包体严格裁剪 ≤ 256 KiB）。
+pub async fn submit_install_report(
+    site_root: &str,
+    api_key: &str,
+    payload: &InstallReportPayload,
+) -> Result<String, String> {
+    let mut bounded = payload.clone();
+    // 裁剪日志确保总 JSON 包体不超过 250 KiB（留余量在 256 KiB 限制内）
+    let mut serialized =
+        serde_json::to_vec(&bounded).map_err(|e| format!("序列化安装报告失败: {e}"))?;
+    if serialized.len() > MAX_REPORT_PAYLOAD_BYTES {
+        let excess = serialized.len() - MAX_REPORT_PAYLOAD_BYTES;
+        if bounded.logs.len() > excess + 1024 {
+            let mut cut = excess + 1024;
+            while cut < bounded.logs.len() && !bounded.logs.is_char_boundary(cut) {
+                cut += 1;
+            }
+            bounded.logs = bounded.logs[cut..].to_owned();
+        } else {
+            bounded.logs.clear();
+        }
+        serialized =
+            serde_json::to_vec(&bounded).map_err(|e| format!("序列化裁剪后安装报告失败: {e}"))?;
+    }
+
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/installer/reports");
+    let resp = send_with_direct_fallback(&url, |c| {
+        c.post(&url)
+            .bearer_auth(api_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serialized.clone())
+    })
+    .await?;
+
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!(
+            "提交安装报告失败 (HTTP {})",
+            status.as_u16()
+        ));
+    }
+    let body = read_bounded(resp).await?;
+    if let Ok(receipt) = serde_json::from_slice::<ReportReceipt>(&body) {
+        if !receipt.id.trim().is_empty() {
+            return Ok(receipt.id);
+        }
+    }
+    Ok(bounded.report_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn default_repair_config_covers_all_six_components() {
+        let cfg = default_repair_config();
+        assert!(!cfg.skill_markdown.is_empty());
+        let ids: Vec<&str> = cfg.components.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["claude", "codex", "agy", "orca", "ccswitch", "general"]
+        );
+        for comp in &cfg.components {
+            assert!(!comp.issues.is_empty(), "component {} missing issues", comp.id);
+        }
+    }
+
+    #[test]
+    fn generates_valid_uuid_v4_keys() {
+        let a = generate_report_uuid();
+        let b = generate_report_uuid();
+        assert_eq!(a.len(), 36);
+        assert_ne!(a, b);
+        assert_eq!(&a[14..15], "4");
+    }
+
+    #[tokio::test]
+    async fn fetches_config_runs_probe_window_and_submits_report_against_local_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 8192];
+                let n = stream.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                let (status, body) = if first_line.starts_with("GET /api/installer/config") {
+                    (
+                        "200 OK",
+                        r##"{"probeModels":{"gpt":[{"id":"gpt-6.3-astra","name":"GPT-6.3 Astra","tier":"旗舰"}],"claude":[{"id":"claude-opus-5-5","name":"Claude Opus 5.5","tier":"旗舰"}],"gemini":[{"id":"gemini-4-carbon","name":"Gemini 4 Carbon","tier":"旗舰"}]},"repair":{"version":2,"updatedAt":"2026-12-14T00:00:00Z","skillMarkdown":"# Custom Skill","components":[{"id":"claude","label":"Claude Code","issues":[{"id":"c1","label":"模型不对","description":"desc","symptomPrompt":"fix it"}]}]}}"##,
+                    )
+                } else if first_line.starts_with("POST /api/installer/probe/start") {
+                    (
+                        "200 OK",
+                        r#"{"eligible":true,"sessionId":"sess-1","nonce":"nonce-abc","expiresAt":"2026-12-14T01:00:00Z"}"#,
+                    )
+                } else if first_line.starts_with("POST /api/installer/probe/finish") {
+                    ("200 OK", r#"{"settled":true}"#)
+                } else if first_line.starts_with("POST /api/installer/reports") {
+                    ("201 Created", r#"{"id":"rep-uuid-1"}"#)
+                } else {
+                    ("404 Not Found", r#"{}"#)
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let root = format!("http://{addr}");
+        let log = Diagnostics::in_memory();
+
+        let cfg = fetch_installer_config(&root).await.unwrap();
+        assert_eq!(cfg.probe_models.gpt.len(), 1);
+        assert_eq!(cfg.probe_models.gpt[0].id, "gpt-6.3-astra");
+        assert_eq!(cfg.repair.version, 2);
+        assert_eq!(cfg.repair.skill_markdown, "# Custom Skill");
+
+        let session = start_probe_window(
+            &root,
+            "sk-test-probe-key",
+            &["gpt-6.3-astra".into()],
+            &log,
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.session_id, "sess-1");
+        assert_eq!(session.nonce, "nonce-abc");
+
+        let settled = finish_probe_window(&root, "sk-test-probe-key", &session.session_id, &log).await;
+        assert!(settled);
+
+        let report_id = submit_install_report(
+            &root,
+            "sk-test-probe-key",
+            &InstallReportPayload {
+                report_key: generate_report_uuid(),
+                app_version: "0.3.2".into(),
+                outcome: "success".into(),
+                ai_fallback: false,
+                ai_fallback_count: 0,
+                ai_fallback_healed: false,
+                elapsed_ms: 1200,
+                device: InstallReportDevice {
+                    os: "macos".into(),
+                    arch: "aarch64".into(),
+                    os_version: "macos".into(),
+                    target: "macos-arm64".into(),
+                    install_orca: true,
+                },
+                components: Vec::new(),
+                ai_tasks: Vec::new(),
+                summary: "ok".into(),
+                error_message: None,
+                logs: "log line".into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report_id, "rep-uuid-1");
+
+        server.await.unwrap();
+    }
+}

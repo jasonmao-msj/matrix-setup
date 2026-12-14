@@ -32,8 +32,12 @@ pub struct DoctorTaskRecord {
     pub stage: String,
     pub deterministic_error: String,
     pub doctor_triggered: bool,
+    #[serde(default)]
+    pub doctor_engine: Option<String>,
     pub doctor_model: Option<String>,
     pub outcome: String,
+    #[serde(default)]
+    pub rounds: u32,
     pub exit_code: Option<i32>,
     pub elapsed_ms: u64,
     pub summary: String,
@@ -52,6 +56,7 @@ struct DiagnosticsInner {
     models: BTreeMap<String, ComponentModelRecord>,
     default_doctor_model: Option<String>,
     last_task: Option<DoctorTaskRecord>,
+    run_tasks: Vec<DoctorTaskRecord>,
 }
 
 impl Default for Diagnostics {
@@ -173,6 +178,7 @@ impl Diagnostics {
             guard.models.clear();
             guard.default_doctor_model = None;
             guard.last_task = None;
+            guard.run_tasks.clear();
         }
     }
 
@@ -180,6 +186,20 @@ impl Diagnostics {
         if let Ok(mut guard) = self.inner.lock() {
             guard.last_task = None;
         }
+    }
+
+    pub fn clear_run_tasks(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.last_task = None;
+            guard.run_tasks.clear();
+        }
+    }
+
+    pub fn run_tasks_snapshot(&self) -> Vec<DoctorTaskRecord> {
+        self.inner
+            .lock()
+            .map(|g| g.run_tasks.clone())
+            .unwrap_or_default()
     }
 
     /// 记录 5% Codex CLI Doctor 触发或确定性阶段失败的结构化排障摘要，并落盘到 `logs/setup.log`。
@@ -216,6 +236,7 @@ impl Diagnostics {
         self.write_stage(level, stage_tag, line, active_secret);
 
         if let Ok(mut guard) = self.inner.lock() {
+            guard.run_tasks.push(task.clone());
             guard.last_task = Some(task);
         }
     }
@@ -433,14 +454,17 @@ mod tests {
                 stage: "install_desktop".into(),
                 deterministic_error: format!("NSIS 退出码 2, key={secret}"),
                 doctor_triggered: true,
+                doctor_engine: Some("codex".into()),
                 doctor_model: Some("gpt-5.2-codex".into()),
                 outcome: "failed".into(),
+                rounds: 1,
                 exit_code: Some(1),
                 elapsed_ms: 4320,
                 summary: format!("stdout: trying repair with {secret}\nstderr: access denied"),
             },
             Some(secret),
         );
+        assert_eq!(diag.run_tasks_snapshot().len(), 1);
 
         let disk = fs::read_to_string(&log_path).unwrap();
         assert!(disk.contains("doctor.codex"));

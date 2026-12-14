@@ -11,8 +11,9 @@ use crate::diagnostics::Diagnostics;
 use crate::installer::ccswitch::{
     AgentSelection, ClaudeTierModels, GATEWAY_OPENAI_V1, GATEWAY_ROOT,
 };
+use crate::site_config::{CuratedProbeModel, ProbeModelsByFamily};
 use reqwest::Client;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::time::{Duration, Instant};
@@ -46,6 +47,13 @@ const TOOL_CAPABILITIES: &[&str] = &[
     "function-calling",
 ];
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeModelSpec {
+    pub id: String,
+    pub tier: String,
+}
+
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentModelPlan {
@@ -54,6 +62,8 @@ pub struct AgentModelPlan {
     pub candidate_count: usize,
     #[serde(default)]
     pub candidate_models: Vec<String>,
+    #[serde(default)]
+    pub probe_models: Vec<ProbeModelSpec>,
 }
 
 impl AgentModelPlan {
@@ -63,6 +73,7 @@ impl AgentModelPlan {
             preferred_model: None,
             candidate_count: 0,
             candidate_models: Vec::new(),
+            probe_models: Vec::new(),
         }
     }
 }
@@ -81,10 +92,7 @@ pub struct ModelPlan {
 impl ModelPlan {
     pub fn to_agent_selection(&self) -> AgentSelection {
         let claude_tiers = if self.claude.authorized {
-            select_claude_tier_models(
-                &self.claude.candidate_models,
-                self.claude.preferred_model.as_deref(),
-            )
+            select_claude_tier_models(&self.claude.candidate_models)
         } else {
             ClaudeTierModels::default()
         };
@@ -638,11 +646,211 @@ fn build_agent_plan(
 
     let ranked = rank_candidates(agent, &candidates);
     let preferred = ranked.first().cloned();
+    let probe_models = select_fallback_probe_models(agent, &ranked);
     AgentModelPlan {
         authorized: true,
         preferred_model: preferred,
         candidate_count: candidates.len(),
         candidate_models: ranked,
+        probe_models,
+    }
+}
+
+fn infer_probe_tier_label(agent: ComponentId, model: &str) -> String {
+    let base = model_basename(model);
+    let tokens: Vec<&str> = base
+        .split(['-', '.', '_'])
+        .filter(|s| !s.is_empty())
+        .collect();
+    let has = |t: &str| tokens.iter().any(|x| *x == t);
+    match agent {
+        ComponentId::Codex => {
+            if has("astra") || has("codex") || has("pro") {
+                "旗舰".into()
+            } else if has("sol") {
+                "日常".into()
+            } else if has("luna") || has("terra") || has("mini") || has("nano") {
+                "普通".into()
+            } else {
+                "主模型".into()
+            }
+        }
+        ComponentId::Claude => {
+            if has("opus") || has("fable") {
+                "旗舰".into()
+            } else if has("sonnet") {
+                "日常".into()
+            } else if has("haiku") {
+                "普通".into()
+            } else {
+                "主模型".into()
+            }
+        }
+        ComponentId::Agy => {
+            if has("carbon") || has("pro") {
+                "旗舰".into()
+            } else if has("neon") {
+                "日常".into()
+            } else if has("hydrogen") || has("flash") || has("lite") {
+                "普通".into()
+            } else {
+                "主模型".into()
+            }
+        }
+        _ => "主模型".into(),
+    }
+}
+
+/// 当服务端精选主模型清单不可用时，按确定性规则从已授权模型中挑选最多 3 个代表档位（旗舰 / 日常 / 普通）。
+pub fn select_fallback_probe_models(agent: ComponentId, ranked: &[String]) -> Vec<ProbeModelSpec> {
+    if ranked.is_empty() {
+        return Vec::new();
+    }
+    let mut picked: Vec<ProbeModelSpec> = Vec::new();
+    fn push_unique(picked: &mut Vec<ProbeModelSpec>, id: &str, tier: &str) {
+        if !picked.iter().any(|p| p.id.eq_ignore_ascii_case(id)) {
+            picked.push(ProbeModelSpec {
+                id: id.to_owned(),
+                tier: tier.to_owned(),
+            });
+        }
+    }
+
+    let find_by_tokens = |keywords: &[&str]| -> Option<&String> {
+        ranked.iter().find(|m| {
+            let base = model_basename(m);
+            base.split(['-', '.', '_'])
+                .any(|tok| keywords.iter().any(|kw| tok == *kw))
+        })
+    };
+
+    match agent {
+        ComponentId::Codex => {
+            if let Some(m) = find_by_tokens(&["astra", "codex"]) {
+                push_unique(&mut picked, m, "旗舰");
+            }
+            if let Some(m) = find_by_tokens(&["sol"]) {
+                push_unique(&mut picked, m, "日常");
+            }
+            if let Some(m) = find_by_tokens(&["luna", "mini", "terra"]) {
+                push_unique(&mut picked, m, "普通");
+            }
+        }
+        ComponentId::Claude => {
+            if let Some(m) = find_by_tokens(&["opus"]) {
+                push_unique(&mut picked, m, "旗舰");
+            }
+            if let Some(m) = find_by_tokens(&["sonnet"]) {
+                push_unique(&mut picked, m, "日常");
+            }
+            if let Some(m) = find_by_tokens(&["haiku"]) {
+                push_unique(&mut picked, m, "普通");
+            }
+        }
+        ComponentId::Agy => {
+            if let Some(m) = find_by_tokens(&["carbon", "pro"]) {
+                push_unique(&mut picked, m, "旗舰");
+            }
+            if let Some(m) = find_by_tokens(&["neon"]) {
+                push_unique(&mut picked, m, "日常");
+            }
+            if let Some(m) = find_by_tokens(&["hydrogen", "flash"]) {
+                push_unique(&mut picked, m, "普通");
+            }
+        }
+        _ => {}
+    }
+
+    if picked.is_empty() {
+        for m in ranked.iter().take(3) {
+            let tier = infer_probe_tier_label(agent, m);
+            push_unique(&mut picked, m, &tier);
+        }
+    }
+    picked
+}
+
+fn find_authorized_match(authorized: &[String], curated_id: &str) -> Option<String> {
+    let target = curated_id.trim();
+    if target.is_empty() {
+        return None;
+    }
+    if let Some(exact) = authorized
+        .iter()
+        .find(|cand| cand.eq_ignore_ascii_case(target))
+    {
+        return Some(exact.clone());
+    }
+    let target_base = model_basename(target);
+    authorized
+        .iter()
+        .find(|cand| model_basename(cand) == target_base)
+        .cloned()
+}
+
+fn apply_curated_to_agent(
+    agent: ComponentId,
+    agent_plan: &mut AgentModelPlan,
+    curated: &[CuratedProbeModel],
+) {
+    if !agent_plan.authorized || agent_plan.candidate_models.is_empty() {
+        return;
+    }
+    let mut matched: Vec<ProbeModelSpec> = Vec::new();
+    for item in curated {
+        if let Some(auth_id) = find_authorized_match(&agent_plan.candidate_models, &item.id) {
+            if !matched.iter().any(|m| m.id.eq_ignore_ascii_case(&auth_id)) {
+                let tier = if item.tier.trim().is_empty() {
+                    infer_probe_tier_label(agent, &auth_id)
+                } else {
+                    item.tier.trim().to_owned()
+                };
+                matched.push(ProbeModelSpec { id: auth_id, tier });
+            }
+        }
+    }
+
+    if matched.is_empty() {
+        agent_plan.probe_models = select_fallback_probe_models(agent, &agent_plan.candidate_models);
+        return;
+    }
+
+    // 将后台精选主模型按管理员配置顺序置顶，其余已授权模型保序跟在后面
+    let mut reordered: Vec<String> = matched.iter().map(|m| m.id.clone()).collect();
+    for cand in &agent_plan.candidate_models {
+        if !reordered.iter().any(|r| r.eq_ignore_ascii_case(cand)) {
+            reordered.push(cand.clone());
+        }
+    }
+    agent_plan.candidate_models = reordered;
+
+    // 同步首选模型：Claude 优先精选 Sonnet（无则取首位精选），Codex / Antigravity 取首位精选（旗舰）
+    agent_plan.preferred_model = match agent {
+        ComponentId::Claude => matched
+            .iter()
+            .find(|m| {
+                model_basename(&m.id)
+                    .split(['-', '.', '_'])
+                    .any(|tok| tok == "sonnet")
+            })
+            .or_else(|| matched.first())
+            .map(|m| m.id.clone()),
+        _ => matched.first().map(|m| m.id.clone()),
+    };
+
+    agent_plan.probe_models = matched;
+}
+
+/// 将服务端管理员维护的主模型清单（旗舰 / 日常 / 普通）与当前 API Key 实际授权模型取交集，
+/// 同步置顶到 `candidate_models`、更新 `preferred_model` / `probe_models` / `doctor_model`。
+pub fn apply_curated_probe_models(plan: &mut ModelPlan, curated: &ProbeModelsByFamily) {
+    apply_curated_to_agent(ComponentId::Codex, &mut plan.codex, &curated.gpt);
+    apply_curated_to_agent(ComponentId::Claude, &mut plan.claude, &curated.claude);
+    apply_curated_to_agent(ComponentId::Agy, &mut plan.agy, &curated.gemini);
+    if plan.codex.authorized {
+        if let Some(pref) = &plan.codex.preferred_model {
+            plan.doctor_model = Some(pref.clone());
+        }
     }
 }
 
@@ -888,10 +1096,9 @@ fn parse_strict_digits(part: &str) -> Option<u32> {
     part.parse::<u32>().ok()
 }
 
-fn select_claude_tier_models(
-    ranked_candidates: &[String],
-    fallback: Option<&str>,
-) -> ClaudeTierModels {
+/// 严格按家族关键词映射 Claude 各档位默认模型：
+/// 绝不将 sonnet 回填进 opus/haiku，也绝不将 fable 混入 opus。
+fn select_claude_tier_models(ranked_candidates: &[String]) -> ClaudeTierModels {
     let pick = |keywords: &[&str]| -> Option<String> {
         ranked_candidates
             .iter()
@@ -902,12 +1109,12 @@ fn select_claude_tier_models(
                     .any(|tok| keywords.iter().any(|kw| tok == *kw))
             })
             .cloned()
-            .or_else(|| fallback.map(str::to_owned))
     };
     ClaudeTierModels {
-        opus: pick(&["opus", "fable"]),
+        opus: pick(&["opus"]),
         sonnet: pick(&["sonnet"]),
         haiku: pick(&["haiku"]),
+        fable: pick(&["fable"]),
     }
 }
 
@@ -1085,7 +1292,84 @@ mod tests {
                 opus: Some("claude-opus-5-5".into()),
                 sonnet: Some("claude-sonnet-5-5".into()),
                 haiku: Some("claude-haiku-5-5".into()),
+                fable: Some("claude-fable-5-1".into()),
             }
+        );
+    }
+
+    #[test]
+    fn claude_tier_mapping_never_cross_fills_sonnet_or_fable_into_opus() {
+        let catalog = json!({
+            "data": [
+                { "id": "claude-sonnet-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-fable-5-1", "family": "claude", "tools": ["Claude Code"] }
+            ]
+        });
+        let plan = plan_models_from_catalog(&catalog).unwrap();
+        let selection = plan.to_agent_selection();
+        assert_eq!(
+            selection.claude_tiers,
+            ClaudeTierModels {
+                opus: None,
+                sonnet: Some("claude-sonnet-5-5".into()),
+                haiku: None,
+                fable: Some("claude-fable-5-1".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn applies_curated_probe_models_intersecting_authorized_catalog_and_reordering_candidates() {
+        let catalog = json!({
+            "data": [
+                { "id": "gpt-6.3-luna", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-6.3-sol", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-6.3-astra", "family": "gpt", "tools": ["Codex"] },
+                { "id": "gpt-5.2-codex", "family": "gpt", "tools": ["Codex"] },
+                { "id": "claude-haiku-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-opus-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "claude-sonnet-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "gemini-4-hydrogen", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "gemini-4-neon", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "gemini-4-carbon", "family": "gemini", "tools": ["Antigravity CLI"] }
+            ]
+        });
+        let mut plan = plan_models_from_catalog(&catalog).unwrap();
+        let curated = ProbeModelsByFamily {
+            gpt: vec![
+                CuratedProbeModel { id: "gpt-6.3-astra".into(), name: "Astra".into(), tier: "旗舰".into() },
+                CuratedProbeModel { id: "gpt-6.3-sol".into(), name: "Sol".into(), tier: "日常".into() },
+                CuratedProbeModel { id: "gpt-unauthorized".into(), name: "No".into(), tier: "普通".into() },
+                CuratedProbeModel { id: "gpt-6.3-luna".into(), name: "Luna".into(), tier: "普通".into() },
+            ],
+            claude: vec![
+                CuratedProbeModel { id: "claude-opus-5-5".into(), name: "Opus".into(), tier: "旗舰".into() },
+                CuratedProbeModel { id: "claude-sonnet-5-5".into(), name: "Sonnet".into(), tier: "日常".into() },
+                CuratedProbeModel { id: "claude-haiku-5-5".into(), name: "Haiku".into(), tier: "普通".into() },
+            ],
+            gemini: vec![
+                CuratedProbeModel { id: "gemini-4-carbon".into(), name: "Carbon".into(), tier: "旗舰".into() },
+                CuratedProbeModel { id: "gemini-4-neon".into(), name: "Neon".into(), tier: "日常".into() },
+                CuratedProbeModel { id: "gemini-4-hydrogen".into(), name: "Hydrogen".into(), tier: "普通".into() },
+            ],
+        };
+        apply_curated_probe_models(&mut plan, &curated);
+
+        assert_eq!(
+            plan.codex.probe_models.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["gpt-6.3-astra", "gpt-6.3-sol", "gpt-6.3-luna"]
+        );
+        assert_eq!(plan.codex.candidate_models[0], "gpt-6.3-astra");
+        assert_eq!(plan.codex.candidate_models[1], "gpt-6.3-sol");
+        assert_eq!(plan.codex.candidate_models[2], "gpt-6.3-luna");
+        assert_eq!(plan.claude.preferred_model.as_deref(), Some("claude-sonnet-5-5"));
+        assert_eq!(
+            plan.claude.probe_models.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+        );
+        assert_eq!(
+            plan.agy.probe_models.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
         );
     }
 

@@ -5,10 +5,15 @@ import BrandLogo from "./BrandLogo.vue";
 import PlatformMark from "./PlatformMark.vue";
 import {
   api,
+  FALLBACK_REPAIR_COMPONENTS,
   formatError,
   parseLoginError,
+  type AiRepairResult,
   type CliComponentId,
   type ComponentRow,
+  type InstallerRepairComponentPreset,
+  type InstallerRepairConfig,
+  type RepairImageAttachment,
   type SetupSnapshot,
   type StepStatus,
   type UpdateInfo,
@@ -81,6 +86,27 @@ const uninstallTarget = ref<ComponentRow | null>(null);
 const uninstalling = ref(false);
 const uninstallNotice = ref("");
 let uninstallNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+interface LocalRepairImage extends RepairImageAttachment {
+  previewUrl: string;
+}
+
+const MAX_REPAIR_IMAGES = 3;
+const MAX_REPAIR_IMAGE_BYTES = 2 * 1024 * 1024;
+const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
+
+const showAiRepair = ref(false);
+const repairConfig = ref<InstallerRepairConfig | null>(null);
+const repairConfigLoading = ref(false);
+const repairComponent = ref("claude");
+const repairIssueIds = ref<string[]>([]);
+const repairCustomDesc = ref("");
+const repairImages = ref<LocalRepairImage[]>([]);
+const repairDragOver = ref(false);
+const repairInputError = ref("");
+const aiRepairBusy = ref(false);
+const aiRepairResult = ref<AiRepairResult | null>(null);
+const repairFileInputRef = ref<HTMLInputElement | null>(null);
 
 const emailInputRef = ref<HTMLInputElement | null>(null);
 const totpInputRef = ref<HTMLInputElement | null>(null);
@@ -233,6 +259,30 @@ const highlightLaunchButton = computed(
     primaryLaunchApp.value !== null
 );
 
+const showAiRepairEntry = computed(() => {
+  if (!state.value || !isLoggedIn.value || state.value.running) return false;
+  return (
+    installPhase.value === "ready" ||
+    installPhase.value === "failed" ||
+    Boolean(state.value.hasInstalled) ||
+    installedCliRows.value.length > 0
+  );
+});
+
+const repairComponentPresets = computed<InstallerRepairComponentPreset[]>(() => {
+  const remote = repairConfig.value?.components;
+  return remote && remote.length > 0 ? remote : FALLBACK_REPAIR_COMPONENTS;
+});
+
+const activeRepairIssues = computed(() => {
+  const found = repairComponentPresets.value.find((c) => c.id === repairComponent.value);
+  return found?.issues ?? [];
+});
+
+const aiRepairRunning = computed(
+  () => aiRepairBusy.value || Boolean(state.value?.aiRepair?.running)
+);
+
 function markGuideDone(key: keyof GuideProgress) {
   if (!guide[key]) {
     guide[key] = true;
@@ -301,8 +351,30 @@ async function confirmUninstall() {
 }
 
 function handleKeydown(ev: KeyboardEvent) {
-  if (ev.key === "Escape" && uninstallTarget.value && !uninstalling.value) {
-    uninstallTarget.value = null;
+  if (ev.key === "Escape") {
+    if (uninstallTarget.value && !uninstalling.value) {
+      uninstallTarget.value = null;
+    } else if (showAiRepair.value && !aiRepairRunning.value) {
+      showAiRepair.value = false;
+    }
+  }
+}
+
+function handlePaste(ev: ClipboardEvent) {
+  if (!showAiRepair.value || aiRepairRunning.value) return;
+  const items = ev.clipboardData?.items;
+  if (!items) return;
+  const files: File[] = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const item = items[i];
+    if (item.kind === "file" && item.type.startsWith("image/")) {
+      const f = item.getAsFile();
+      if (f) files.push(f);
+    }
+  }
+  if (files.length > 0) {
+    ev.preventDefault();
+    void appendRepairImageFiles(files);
   }
 }
 
@@ -326,7 +398,7 @@ async function refresh() {
   }
   pollTimer = setTimeout(
     refresh,
-    state.value?.running || uninstalling.value ? 500 : 2000
+    state.value?.running || uninstalling.value || aiRepairRunning.value ? 500 : 2000
   );
 }
 
@@ -373,6 +445,7 @@ watch(
       showMore.value = false;
       showLogs.value = false;
       showFeedback.value = false;
+      showAiRepair.value = false;
       await nextTick();
       emailInputRef.value?.focus();
     }
@@ -382,6 +455,7 @@ watch(
 
 onMounted(async () => {
   window.addEventListener("keydown", handleKeydown);
+  window.addEventListener("paste", handlePaste);
   await refresh();
   if (!updateInfo.value) {
     void checkForUpdate(false);
@@ -394,6 +468,7 @@ onMounted(async () => {
 
 onUnmounted(() => {
   window.removeEventListener("keydown", handleKeydown);
+  window.removeEventListener("paste", handlePaste);
   if (pollTimer) clearTimeout(pollTimer);
   if (uninstallNoticeTimer) clearTimeout(uninstallNoticeTimer);
 });
@@ -466,14 +541,141 @@ async function startInstall() {
   }
 }
 
-async function toggleInstallOrca(ev: Event) {
-  if (busy.value || state.value?.running) return;
-  const checked = (ev.target as HTMLInputElement).checked;
-  errorText.value = "";
+async function openAiRepairModal() {
+  if (state.value?.running) return;
+  const firstFailed = failedRows.value[0];
+  repairComponent.value = firstFailed ? firstFailed.id : "claude";
+  repairIssueIds.value = [];
+  repairInputError.value = "";
+  aiRepairResult.value = null;
+  showAiRepair.value = true;
+
+  if (!repairConfigLoading.value) {
+    repairConfigLoading.value = true;
+    try {
+      const cfg = await api.getRepairConfig();
+      if (cfg && Array.isArray(cfg.components) && cfg.components.length > 0) {
+        repairConfig.value = cfg;
+        if (!cfg.components.some((c) => c.id === repairComponent.value)) {
+          repairComponent.value = cfg.components[0].id;
+        }
+      }
+    } catch {
+      // 拉取失败静默使用内置预设，不阻塞修复弹窗
+    } finally {
+      repairConfigLoading.value = false;
+    }
+  }
+}
+
+function closeAiRepairModal() {
+  if (aiRepairRunning.value) return;
+  showAiRepair.value = false;
+}
+
+function selectRepairComponent(id: string) {
+  if (aiRepairRunning.value || repairComponent.value === id) return;
+  repairComponent.value = id;
+  repairIssueIds.value = [];
+  repairInputError.value = "";
+}
+
+function toggleRepairIssue(issueId: string) {
+  if (aiRepairRunning.value) return;
+  const idx = repairIssueIds.value.indexOf(issueId);
+  if (idx >= 0) {
+    repairIssueIds.value.splice(idx, 1);
+  } else {
+    repairIssueIds.value.push(issueId);
+  }
+}
+
+function readFileAsDataUrl(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ""));
+    reader.onerror = () => reject(new Error(`读取图片 ${file.name} 失败`));
+    reader.readAsDataURL(file);
+  });
+}
+
+async function appendRepairImageFiles(files: File[]) {
+  repairInputError.value = "";
+  for (const file of files) {
+    if (repairImages.value.length >= MAX_REPAIR_IMAGES) {
+      repairInputError.value = `最多支持上传 ${MAX_REPAIR_IMAGES} 张截图`;
+      break;
+    }
+    const mime = file.type.toLowerCase();
+    if (!ALLOWED_IMAGE_MIMES.has(mime)) {
+      repairInputError.value = "仅支持 PNG、JPEG、WebP 格式截图";
+      continue;
+    }
+    if (file.size > MAX_REPAIR_IMAGE_BYTES) {
+      repairInputError.value = `图片 ${file.name} 超过 2 MB 上限`;
+      continue;
+    }
+    try {
+      const dataUrl = await readFileAsDataUrl(file);
+      const base64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : dataUrl;
+      repairImages.value.push({
+        name: file.name || `screenshot-${repairImages.value.length + 1}.png`,
+        mimeType: mime,
+        dataBase64: base64,
+        previewUrl: dataUrl,
+      });
+    } catch (err) {
+      repairInputError.value = formatError(err);
+    }
+  }
+}
+
+function onRepairFileSelect(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const files = input.files ? Array.from(input.files) : [];
+  input.value = "";
+  if (files.length > 0) {
+    void appendRepairImageFiles(files);
+  }
+}
+
+function onRepairDrop(ev: DragEvent) {
+  repairDragOver.value = false;
+  if (aiRepairRunning.value) return;
+  const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+  if (files.length > 0) {
+    void appendRepairImageFiles(files);
+  }
+}
+
+function removeRepairImage(index: number) {
+  if (aiRepairRunning.value) return;
+  repairImages.value.splice(index, 1);
+  repairInputError.value = "";
+}
+
+async function startManualAiRepair() {
+  if (aiRepairRunning.value || state.value?.running) return;
+  aiRepairBusy.value = true;
+  repairInputError.value = "";
+  aiRepairResult.value = null;
   try {
-    state.value = await api.setInstallOrca(checked);
+    const res = await api.runAiRepair({
+      component: repairComponent.value,
+      issueIds: [...repairIssueIds.value],
+      customDescription: repairCustomDesc.value.trim(),
+      images: repairImages.value.map((img) => ({
+        name: img.name,
+        mimeType: img.mimeType,
+        dataBase64: img.dataBase64,
+      })),
+    });
+    aiRepairResult.value = res;
+    state.value = await api.snapshot();
   } catch (err) {
-    errorText.value = formatError(err);
+    repairInputError.value = formatError(err);
+  } finally {
+    aiRepairBusy.value = false;
   }
 }
 
@@ -900,7 +1102,7 @@ async function copyText(text: string, label: string) {
           </div>
         </div>
 
-        <!-- 单一主操作区 -->
+        <!-- 主操作区 -->
         <div class="hero-actions">
           <template v-if="installPhase === 'ready' && primaryLaunchApp">
             <button
@@ -936,6 +1138,19 @@ async function copyText(text: string, label: string) {
               <span>{{ state.running ? "正在安装..." : "一键安装" }}</span>
             </button>
           </template>
+        </div>
+
+        <!-- 安装后常驻「AI 修复」入口（成功、失败或本机已安装 CLI 时均可见） -->
+        <div v-if="showAiRepairEntry" class="hero-secondary-actions">
+          <button
+            type="button"
+            class="btn btn-sm btn-repair"
+            :disabled="busy || uninstalling || state.running"
+            @click="openAiRepairModal"
+          >
+            <span class="repair-spark" aria-hidden="true">✦</span>
+            <span>AI 修复</span>
+          </button>
         </div>
       </div>
 
@@ -1057,15 +1272,6 @@ async function copyText(text: string, label: string) {
         <div v-if="showMore" class="card more-body">
           <div class="more-head">
             <span class="more-section-label">安装详情</span>
-            <label class="orca-switch">
-              <input
-                type="checkbox"
-                :checked="state.installOrca"
-                :disabled="state.running || busy"
-                @change="toggleInstallOrca"
-              />
-              <span>含 Orca</span>
-            </label>
           </div>
 
           <div class="comp-list">
@@ -1109,6 +1315,20 @@ async function copyText(text: string, label: string) {
                 class="row-bar"
               >
                 <div class="row-bar-fill" :style="{ width: `${row.progressPercent}%` }" />
+              </div>
+
+              <div v-if="row.modelProbes && row.modelProbes.length > 0" class="probe-pills">
+                <span
+                  v-for="probe in row.modelProbes"
+                  :key="probe.model"
+                  class="probe-pill"
+                  :class="probe.ok ? 'is-ok' : 'is-fail'"
+                  :title="probe.error || `${probe.tier} · ${probe.model}`"
+                >
+                  <span v-if="probe.tier" class="probe-tier">{{ probe.tier }}</span>
+                  <span class="probe-model">{{ probe.model }}</span>
+                  <span aria-hidden="true">{{ probe.ok ? "✓" : "✕" }}</span>
+                </span>
               </div>
 
               <div v-if="row.status === 'failed' && row.detail" class="comp-err-line">
@@ -1219,6 +1439,182 @@ async function copyText(text: string, label: string) {
         </button>
       </template>
     </footer>
+
+    <!-- AI 修复弹窗 -->
+    <div
+      v-if="showAiRepair"
+      class="modal-backdrop"
+      @click.self="closeAiRepairModal"
+    >
+      <div
+        class="card repair-dialog"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="ai-repair-dialog-title"
+      >
+        <div class="repair-header">
+          <div>
+            <h2 id="ai-repair-dialog-title" class="confirm-title">AI 修复</h2>
+            <p class="repair-subtitle">选择工具与常见现象，AI 自动排查配置并实测验收</p>
+          </div>
+          <button
+            type="button"
+            class="update-close"
+            aria-label="关闭 AI 修复"
+            :disabled="aiRepairRunning"
+            @click="closeAiRepairModal"
+          >
+            ×
+          </button>
+        </div>
+
+        <div class="repair-section">
+          <div class="repair-section-label">1. 哪个工具遇到问题？</div>
+          <div class="chip-row">
+            <button
+              v-for="comp in repairComponentPresets"
+              :key="comp.id"
+              type="button"
+              class="chip"
+              :class="{ active: repairComponent === comp.id }"
+              :disabled="aiRepairRunning"
+              @click="selectRepairComponent(comp.id)"
+            >
+              {{ comp.label }}
+            </button>
+          </div>
+        </div>
+
+        <div v-if="activeRepairIssues.length > 0" class="repair-section">
+          <div class="repair-section-label">2. 点选遇到的问题（可多选）</div>
+          <div class="chip-row">
+            <button
+              v-for="opt in activeRepairIssues"
+              :key="opt.id"
+              type="button"
+              class="chip"
+              :class="{ active: repairIssueIds.includes(opt.id) }"
+              :title="opt.description"
+              :disabled="aiRepairRunning"
+              @click="toggleRepairIssue(opt.id)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
+        </div>
+
+        <div class="repair-section">
+          <div class="repair-section-label">3. 补充说明或截图（选填，最多 3 张）</div>
+          <textarea
+            v-model="repairCustomDesc"
+            class="feedback-textarea"
+            rows="2"
+            maxlength="1000"
+            placeholder="选填：粘贴报错片段或描述现象（也可直接 Ctrl/Cmd+V 粘贴截图）"
+            :disabled="aiRepairRunning"
+          />
+
+          <div
+            class="repair-upload-zone"
+            :class="{ 'is-drag': repairDragOver, 'is-disabled': aiRepairRunning || repairImages.length >= MAX_REPAIR_IMAGES }"
+            @dragover.prevent="repairDragOver = true"
+            @dragleave.prevent="repairDragOver = false"
+            @drop.prevent="onRepairDrop"
+            @click="!aiRepairRunning && repairImages.length < MAX_REPAIR_IMAGES && repairFileInputRef?.click()"
+          >
+            <input
+              ref="repairFileInputRef"
+              type="file"
+              accept="image/png,image/jpeg,image/webp"
+              multiple
+              hidden
+              :disabled="aiRepairRunning || repairImages.length >= MAX_REPAIR_IMAGES"
+              @change="onRepairFileSelect"
+            />
+            <span>
+              {{
+                repairImages.length >= MAX_REPAIR_IMAGES
+                  ? `已达上限（${MAX_REPAIR_IMAGES}/${MAX_REPAIR_IMAGES}）`
+                  : `点击上传 / 拖入 / 粘贴截图（${repairImages.length}/${MAX_REPAIR_IMAGES}，PNG/JPEG/WebP ≤ 2MB）`
+              }}
+            </span>
+          </div>
+
+          <div v-if="repairImages.length > 0" class="repair-thumbs">
+            <div v-for="(img, idx) in repairImages" :key="idx" class="repair-thumb">
+              <img :src="img.previewUrl" :alt="img.name" class="repair-thumb-img" />
+              <button
+                type="button"
+                class="repair-thumb-remove"
+                aria-label="移除截图"
+                :disabled="aiRepairRunning"
+                @click.stop="removeRepairImage(idx)"
+              >
+                ×
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="repairInputError" class="msg-banner is-error" role="alert">
+          <span>{{ repairInputError }}</span>
+        </div>
+
+        <div v-if="aiRepairRunning" class="msg-banner is-warn repair-live-box" role="status">
+          <div class="repair-live-row">
+            <span class="spinner spinner-warn" aria-hidden="true" />
+            <span>
+              {{
+                state?.aiRepair?.message ||
+                "AI 正在排查环境与配置，请稍候..."
+              }}
+            </span>
+          </div>
+          <span v-if="state?.aiRepair?.round" class="repair-round-badge">
+            {{ state.aiRepair.engine ? `${state.aiRepair.engine} · ` : "" }}第 {{ state.aiRepair.round }}/{{ state.aiRepair.maxRounds || 3 }} 轮
+          </span>
+        </div>
+
+        <div
+          v-if="aiRepairResult && !aiRepairRunning"
+          class="msg-banner repair-result-box"
+          :class="aiRepairResult.ok ? 'is-ok' : 'is-error'"
+          role="status"
+        >
+          <div class="repair-result-content">
+            <div class="repair-result-title">
+              {{ aiRepairResult.ok ? "修复完成并通过验收" : "修复未通过验收" }}
+              <span v-if="aiRepairResult.engine" class="repair-result-meta">
+                （{{ aiRepairResult.engine }} · {{ aiRepairResult.rounds }} 轮）
+              </span>
+            </div>
+            <div class="repair-result-summary">
+              {{ aiRepairResult.ok ? aiRepairResult.summary : (aiRepairResult.error || aiRepairResult.summary) }}
+            </div>
+          </div>
+        </div>
+
+        <div class="confirm-actions">
+          <button
+            type="button"
+            class="btn btn-sm"
+            :disabled="aiRepairRunning"
+            @click="closeAiRepairModal"
+          >
+            关闭
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary btn-sm"
+            :disabled="aiRepairRunning || state?.running"
+            @click="startManualAiRepair"
+          >
+            <span v-if="aiRepairRunning" class="spinner" aria-hidden="true" />
+            <span>{{ aiRepairRunning ? "AI 修复中..." : "开始 AI 修复" }}</span>
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- 二次确认卸载弹窗 -->
     <div

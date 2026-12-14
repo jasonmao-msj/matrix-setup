@@ -1,10 +1,13 @@
 use crate::bundle::ComponentId;
 use crate::diagnostics::Diagnostics;
+use crate::installer::{ccswitch, cli, env as setup_env};
+use crate::models::{effective_gateway_openai_v1, effective_gateway_root};
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
+use toml_edit::DocumentMut;
 
 #[derive(Debug, Clone)]
 pub struct ProbeOutcome {
@@ -62,10 +65,11 @@ pub async fn verify_cli_version(id: ComponentId, binary: &Path) -> Result<String
 }
 
 fn expected_config_path(id: ComponentId, home_dir: &Path) -> Option<PathBuf> {
+    let dirs = ccswitch::resolve_ccswitch_config_dir_overrides(home_dir);
     match id {
-        ComponentId::Codex => Some(home_dir.join(".codex").join("config.toml")),
-        ComponentId::Claude => Some(home_dir.join(".claude").join("settings.json")),
-        ComponentId::Agy => Some(home_dir.join(".gemini").join("config").join("config.json")),
+        ComponentId::Codex => Some(dirs.codex_dir.join("config.toml")),
+        ComponentId::Claude => Some(dirs.claude_dir.join("settings.json")),
+        ComponentId::Agy => Some(dirs.agy_config_dir.join("config.json")),
         _ => None,
     }
 }
@@ -160,10 +164,11 @@ fn format_probe_env_context(
     )
 }
 
-/// 为 Antigravity 探针准备隔离的临时 HOME 目录，仅拷贝已落盘的 `~/.gemini/config/config.json`，
+/// 为 Antigravity 探针准备隔离的临时 HOME 目录，仅拷贝已落盘的 `config.json`，
 /// 避免用户本机第三方损坏的 `mcp_config.json` 或外部插件阻塞连通性校验。
 fn prepare_isolated_agy_probe_home(home_dir: &Path, probe_root: &Path) -> Result<PathBuf, String> {
-    let src_cfg = home_dir.join(".gemini").join("config").join("config.json");
+    let cfg_dirs = ccswitch::resolve_ccswitch_config_dir_overrides(home_dir);
+    let src_cfg = cfg_dirs.agy_config_dir.join("config.json");
     let isolated_home = probe_root.join("agy-home");
     let dst_cfg_dir = isolated_home.join(".gemini").join("config");
     fs::create_dir_all(&dst_cfg_dir)
@@ -257,6 +262,326 @@ fn parse_agy_probe_json(stdout: &[u8]) -> Result<AgyProbeParsed, String> {
     })
 }
 
+/// 校验 Orca 桌面工作台启动后的三端 CLI 可发现性、持久化配置清洁度及宿主环境变量干扰。
+/// 返回 `Ok(warnings)` 表示硬性条件全部就绪（附带非致命宿主环境变量警告）；返回 `Err` 表示存在需要修复的配置或 PATH 冲突。
+pub fn verify_orca_cli_readiness(
+    bin_dir: &Path,
+    home_dir: &Path,
+    authorized_clis: &[ComponentId],
+    expected_codex_models: &[String],
+    expected_claude_tiers: &ccswitch::ClaudeTierModels,
+) -> Result<Vec<String>, String> {
+    let mut errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // 1. 校验 Orca 启动 PATH 能否将每个已授权 CLI 首位解析到受管目录
+    let launch_path = setup_env::build_desktop_launch_path(bin_dir, &[])?;
+    let search_dirs: Vec<PathBuf> = std::env::split_paths(&launch_path).collect();
+    let norm_path = |p: &Path| -> String {
+        let s = p.to_string_lossy().trim().to_owned();
+        if cfg!(windows) {
+            s.trim_end_matches(['\\', '/']).to_ascii_lowercase()
+        } else {
+            s.trim_end_matches('/').to_owned()
+        }
+    };
+    let managed_key = norm_path(bin_dir);
+
+    for &id in authorized_clis {
+        if !id.is_cli() {
+            continue;
+        }
+        let expected_name = cli::binary_filename(id);
+        let managed_bin = bin_dir.join(expected_name);
+        if !managed_bin.is_file() {
+            errors.push(format!(
+                "{} 受管程序缺失: {}",
+                id.title(),
+                managed_bin.display()
+            ));
+            continue;
+        }
+        let first_resolved = search_dirs.iter().find_map(|dir| {
+            let cand = dir.join(expected_name);
+            if cand.is_file() {
+                Some((norm_path(dir), cand))
+            } else {
+                None
+            }
+        });
+        match first_resolved {
+            Some((dir_key, _)) if dir_key == managed_key => {}
+            Some((_, other)) => {
+                errors.push(format!(
+                    "Orca 启动 PATH 优先解析到了外部 {} ({})，而非受管目录 {}",
+                    id.title(),
+                    other.display(),
+                    bin_dir.display()
+                ));
+            }
+            None => {
+                errors.push(format!(
+                    "Orca 启动 PATH 中未解析到 {} 可执行文件",
+                    id.title()
+                ));
+            }
+        }
+    }
+
+    // 2. 校验各已授权 CLI 的持久化配置文件清洁度与网关路由
+    let cfg_dirs = ccswitch::resolve_ccswitch_config_dir_overrides(home_dir);
+    let gw_root_lower = effective_gateway_root().to_ascii_lowercase();
+    let gw_v1_lower = effective_gateway_openai_v1().to_ascii_lowercase();
+
+    for &id in authorized_clis {
+        match id {
+            ComponentId::Claude => {
+                let path = cfg_dirs.claude_dir.join("settings.json");
+                match fs::read_to_string(&path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                {
+                    None => errors.push(format!(
+                        "Claude Code 配置文件缺失或 JSON 无效: {}",
+                        path.display()
+                    )),
+                    Some(doc) => {
+                        for bad_top in [
+                            "apiKeyHelper",
+                            "apiBaseUrl",
+                            "apiKey",
+                            "primaryModel",
+                            "smallFastModel",
+                            "model",
+                            "fallbackModel",
+                            "modelOverrides",
+                            "modelPicker",
+                        ] {
+                            if doc.get(bad_top).is_some() {
+                                errors.push(format!(
+                                    "Claude Code settings.json 残留冲突顶层键 `{bad_top}`"
+                                ));
+                            }
+                        }
+                        let Some(env_map) = doc.get("env").and_then(Value::as_object) else {
+                            errors.push("Claude Code settings.json 缺少 env 对象".into());
+                            continue;
+                        };
+                        let base_ok = env_map
+                            .get("ANTHROPIC_BASE_URL")
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.to_ascii_lowercase().starts_with(&gw_root_lower));
+                        if !base_ok {
+                            errors.push("Claude Code ANTHROPIC_BASE_URL 未指向 Token Matrix 网关".into());
+                        }
+                        let token_str = env_map
+                            .get("ANTHROPIC_AUTH_TOKEN")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if token_str.trim().is_empty()
+                            || token_str.to_ascii_uppercase().contains(ccswitch::PROXY_PLACEHOLDER)
+                        {
+                            errors.push("Claude Code ANTHROPIC_AUTH_TOKEN 缺失或残留代理占位符".into());
+                        }
+                        for forbidden in [
+                            "ANTHROPIC_MODEL",
+                            "ANTHROPIC_API_KEY",
+                            "ANTHROPIC_SMALL_FAST_MODEL",
+                        ] {
+                            if env_map.contains_key(forbidden) {
+                                errors.push(format!(
+                                    "Claude Code settings.json env 存在禁止冲突键 `{forbidden}`"
+                                ));
+                            }
+                        }
+                        for (env_key, expected_opt) in [
+                            ("ANTHROPIC_DEFAULT_OPUS_MODEL", &expected_claude_tiers.opus),
+                            ("ANTHROPIC_DEFAULT_SONNET_MODEL", &expected_claude_tiers.sonnet),
+                            ("ANTHROPIC_DEFAULT_HAIKU_MODEL", &expected_claude_tiers.haiku),
+                            ("ANTHROPIC_DEFAULT_FABLE_MODEL", &expected_claude_tiers.fable),
+                        ] {
+                            if let Some(expected) = expected_opt.as_deref() {
+                                let actual = env_map.get(env_key).and_then(Value::as_str);
+                                if actual != Some(expected) {
+                                    errors.push(format!(
+                                        "Claude Code {env_key} 与规划不符 (期望 {expected}，实际 {:?})",
+                                        actual
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ComponentId::Codex => {
+                let cfg_path = cfg_dirs.codex_dir.join("config.toml");
+                let auth_path = cfg_dirs.codex_dir.join("auth.json");
+                let catalog_path = cfg_dirs.codex_dir.join("token-matrix-model-catalog.json");
+
+                match fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|raw| raw.parse::<DocumentMut>().ok())
+                {
+                    None => errors.push(format!(
+                        "Codex CLI config.toml 缺失或 TOML 无效: {}",
+                        cfg_path.display()
+                    )),
+                    Some(doc) => {
+                        if doc.get("model_provider").and_then(|i| i.as_str()) != Some("token_matrix") {
+                            errors.push("Codex config.toml model_provider 未设置为 token_matrix".into());
+                        }
+                        let base_url = doc
+                            .get("model_providers")
+                            .and_then(|mp| mp.get("token_matrix"))
+                            .and_then(|tm| tm.get("base_url"))
+                            .and_then(|b| b.as_str())
+                            .unwrap_or("");
+                        if !base_url.to_ascii_lowercase().starts_with(&gw_v1_lower) {
+                            errors.push("Codex config.toml token_matrix base_url 未指向 Token Matrix 网关".into());
+                        }
+                        if doc.get("model_catalog_json").and_then(|i| i.as_str()).is_none() {
+                            errors.push("Codex config.toml 缺少 model_catalog_json 配置".into());
+                        }
+                    }
+                }
+
+                match fs::read_to_string(&auth_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                {
+                    None => errors.push(format!(
+                        "Codex CLI auth.json 缺失或 JSON 无效: {}",
+                        auth_path.display()
+                    )),
+                    Some(auth) => {
+                        let key = auth
+                            .get("OPENAI_API_KEY")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if key.trim().is_empty()
+                            || key.to_ascii_uppercase().contains(ccswitch::PROXY_PLACEHOLDER)
+                        {
+                            errors.push("Codex auth.json OPENAI_API_KEY 缺失或残留代理占位符".into());
+                        }
+                    }
+                }
+
+                if !expected_codex_models.is_empty() {
+                    match fs::read_to_string(&catalog_path)
+                        .ok()
+                        .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    {
+                        None => errors.push(format!(
+                            "Codex 模型目录文件缺失或 JSON 无效: {}",
+                            catalog_path.display()
+                        )),
+                        Some(cat) => {
+                            let slugs: Vec<&str> = cat
+                                .get("models")
+                                .and_then(Value::as_array)
+                                .map(|arr| {
+                                    arr.iter()
+                                        .filter_map(|m| m.get("slug").and_then(Value::as_str))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
+                            for exp in expected_codex_models {
+                                if !slugs.iter().any(|s| s.eq_ignore_ascii_case(exp)) {
+                                    errors.push(format!(
+                                        "Codex 模型目录缺少主模型 `{exp}`"
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ComponentId::Agy => {
+                let cfg_path = cfg_dirs.agy_config_dir.join("config.json");
+                match fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')).ok())
+                {
+                    None => errors.push(format!(
+                        "Antigravity CLI config.json 缺失或 JSON 无效: {}",
+                        cfg_path.display()
+                    )),
+                    Some(doc) => {
+                        let gw = doc.get("gateway");
+                        let enabled = gw.and_then(|g| g.get("enabled")).and_then(Value::as_bool) == Some(true);
+                        let url_ok = gw
+                            .and_then(|g| g.get("url"))
+                            .and_then(Value::as_str)
+                            .is_some_and(|u| u.to_ascii_lowercase().starts_with(&gw_root_lower));
+                        let key_str = gw
+                            .and_then(|g| g.get("apiKey"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !enabled || !url_ok {
+                            errors.push("Antigravity config.json gateway 未启用或未指向 Token Matrix".into());
+                        }
+                        if key_str.trim().is_empty()
+                            || key_str.to_ascii_uppercase().contains(ccswitch::PROXY_PLACEHOLDER)
+                        {
+                            errors.push("Antigravity config.json gateway.apiKey 缺失或残留代理占位符".into());
+                        }
+                    }
+                }
+                let agy_cli_settings = home_dir
+                    .join(".gemini")
+                    .join("antigravity-cli")
+                    .join("settings.json");
+                if let Ok(raw) = fs::read_to_string(&agy_cli_settings) {
+                    if let Ok(sdoc) =
+                        serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+                    {
+                        if sdoc.as_object().is_some_and(|m| m.contains_key("modelProvider")) {
+                            errors.push(
+                                "Antigravity settings.json 存在冲突键 `modelProvider`（会覆盖 gateway 鉴权）"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // 3. 检测宿主操作系统环境变量是否存在可能遮蔽落盘配置的 ANTHROPIC_* / OPENAI_*（非致命提醒）
+    let mut shadowing_env_keys: Vec<String> = std::env::vars()
+        .filter_map(|(k, v)| {
+            if v.trim().is_empty() {
+                return None;
+            }
+            let upper = k.to_ascii_uppercase();
+            if upper.starts_with("ANTHROPIC_")
+                || matches!(
+                    upper.as_str(),
+                    "OPENAI_API_KEY" | "OPENAI_BASE_URL" | "CODEX_API_KEY"
+                )
+            {
+                Some(k)
+            } else {
+                None
+            }
+        })
+        .collect();
+    shadowing_env_keys.sort();
+    if !shadowing_env_keys.is_empty() {
+        warnings.push(format!(
+            "检测到系统环境变量存在可能影响终端直连的变量（{}），建议在终端/系统环境变量中清理旧第三方变量",
+            shadowing_env_keys.join(", ")
+        ));
+    }
+
+    if errors.is_empty() {
+        Ok(warnings)
+    } else {
+        Err(errors.join("；"))
+    }
+}
+
 /// 使用客户端自身的持久化配置发起真实模型口令挑战，并返回可供诊断上报的完整脱敏元数据。
 pub async fn probe_agent_connection(
     id: ComponentId,
@@ -264,6 +589,7 @@ pub async fn probe_agent_connection(
     api_key: Option<&str>,
     model_hint: Option<&str>,
     home_dir: &Path,
+    probe_nonce: Option<&str>,
 ) -> Result<ProbeOutcome, ProbeFailure> {
     let started = Instant::now();
     let env_ctx = format_probe_env_context(id, binary, model_hint, home_dir, api_key);
@@ -284,14 +610,19 @@ pub async fn probe_agent_connection(
                 format!("tempdir_err={e}"),
             )
         })?;
-    let challenge = format!("OK-{}", dir.path().file_name().unwrap().to_string_lossy());
+    let clean_nonce = probe_nonce.map(str::trim).filter(|s| !s.is_empty());
+    let challenge = match clean_nonce {
+        Some(nonce) => format!("OK-{nonce}"),
+        None => format!("OK-{}", dir.path().file_name().unwrap().to_string_lossy()),
+    };
     let prompt = format!("Reply with only {challenge}");
 
+    let cfg_dirs = ccswitch::resolve_ccswitch_config_dir_overrides(home_dir);
     let explicit_model = model_hint.map(str::trim).filter(|m| !m.is_empty());
     let mut cmd = Command::new(binary);
     let outer_timeout = match id {
         ComponentId::Codex => {
-            // 剥离宿主环境可能残留的旧 OpenAI 变量，确保探针严格使用落盘的 ~/.codex/auth.json 与 config.toml
+            // 剥离宿主环境可能残留的旧 OpenAI 变量，确保探针严格使用落盘的 auth.json 与 config.toml
             for var in [
                 "OPENAI_API_KEY",
                 "OPENAI_BASE_URL",
@@ -300,6 +631,9 @@ pub async fn probe_agent_connection(
                 "CODEX_API_KEY",
             ] {
                 cmd.env_remove(var);
+            }
+            if cfg_dirs.codex_dir != home_dir.join(".codex") {
+                cmd.env("CODEX_HOME", &cfg_dirs.codex_dir);
             }
             cmd.args([
                 "exec",
@@ -318,18 +652,22 @@ pub async fn probe_agent_connection(
             Duration::from_secs(65)
         }
         ComponentId::Claude => {
-            // 剥离宿主环境可能残留的第三方中转变量，确保探针严格校验刚写入的 ~/.claude/settings.json
-            for var in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_MODEL",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                "ANTHROPIC_SMALL_FAST_MODEL",
-            ] {
-                cmd.env_remove(var);
+            // 彻底剥离宿主环境所有 ANTHROPIC_*（含 ANTHROPIC_DEFAULT_FABLE_MODEL / ANTHROPIC_CUSTOM_HEADERS / *_NAME / *_DESCRIPTION）
+            // 与 CLAUDE_CODE_* 变量，确保探针严格校验刚写入的 settings.json
+            for (k, _) in std::env::vars() {
+                let upper = k.to_ascii_uppercase();
+                if upper.starts_with("ANTHROPIC_") || upper.starts_with("CLAUDE_CODE_") {
+                    cmd.env_remove(&k);
+                }
+            }
+            if cfg_dirs.claude_dir != home_dir.join(".claude") {
+                cmd.env("CLAUDE_CONFIG_DIR", &cfg_dirs.claude_dir);
+            }
+            if let Some(nonce) = clean_nonce {
+                cmd.env(
+                    "ANTHROPIC_CUSTOM_HEADERS",
+                    format!("X-TM-Install-Probe: {nonce}"),
+                );
             }
             cmd.args([
                 "-p",
@@ -624,6 +962,61 @@ mod tests {
             "building toolbox: tool \"mcp_ctx_run_command\" advertises an invalid parameter schema",
         );
         assert!(hint.as_deref().is_some_and(|s| s.contains("第三方 MCP")));
+    }
+
+    #[test]
+    fn verifies_orca_cli_readiness_passes_on_clean_configs_and_catches_anthropic_model_conflict() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+            let bin = bin_dir.join(cli::binary_filename(id));
+            fs::write(&bin, b"#!/bin/sh\necho ok\n").unwrap();
+        }
+
+        let tiers = ccswitch::ClaudeTierModels {
+            opus: Some("claude-opus-5-5".into()),
+            sonnet: Some("claude-sonnet-5-5".into()),
+            haiku: Some("claude-haiku-5-5".into()),
+            fable: None,
+        };
+        let sel = ccswitch::AgentSelection {
+            codex_model: Some("gpt-6.3-astra".into()),
+            codex_models: vec!["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
+            claude_model: Some("claude-sonnet-5-5".into()),
+            claude_tiers: tiers.clone(),
+            agy_model: Some("gemini-4-carbon".into()),
+        };
+        ccswitch::seed_silent_configuration(&home, "sk-tm-ready-check", &sel).unwrap();
+
+        let ok = verify_orca_cli_readiness(
+            &bin_dir,
+            &home,
+            &[ComponentId::Codex, ComponentId::Claude, ComponentId::Agy],
+            &["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
+            &tiers,
+        );
+        assert!(ok.is_ok(), "expected readiness pass, got: {ok:?}");
+
+        // 注入冲突的 ANTHROPIC_MODEL，应被确定性校验拦截
+        let claude_path = home.join(".claude").join("settings.json");
+        let mut doc: Value =
+            serde_json::from_str(&fs::read_to_string(&claude_path).unwrap()).unwrap();
+        doc["env"]["ANTHROPIC_MODEL"] = serde_json::json!("claude-sonnet-5-5");
+        fs::write(&claude_path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        let err = verify_orca_cli_readiness(
+            &bin_dir,
+            &home,
+            &[ComponentId::Claude],
+            &[],
+            &tiers,
+        )
+        .unwrap_err();
+        assert!(err.contains("ANTHROPIC_MODEL"), "unexpected err: {err}");
     }
 }
 

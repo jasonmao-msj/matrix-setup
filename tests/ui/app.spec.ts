@@ -13,6 +13,16 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
       target: "windows-x64",
       bundleMode: "thin" as "offline" | "thin",
       installOrca: true,
+      hasInstalled: false,
+      aiRepair: {
+        running: false,
+        component: null as string | null,
+        engine: null as string | null,
+        round: 0,
+        maxRounds: 3,
+        message: "",
+        lastResult: null,
+      },
       installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
       stubBundle: false,
       running: false,
@@ -31,6 +41,13 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           selectedModel: null as string | null,
           installPath: null as string | null,
           detail: "",
+          modelProbes: [] as Array<{
+            model: string;
+            tier: string;
+            ok: boolean;
+            elapsedMs: number;
+            error: string | null;
+          }>,
         },
         {
           id: "claude",
@@ -42,6 +59,13 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           selectedModel: null as string | null,
           installPath: null as string | null,
           detail: "",
+          modelProbes: [] as Array<{
+            model: string;
+            tier: string;
+            ok: boolean;
+            elapsedMs: number;
+            error: string | null;
+          }>,
         },
         {
           id: "agy",
@@ -148,10 +172,50 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           mockState.planReady = false;
           return structuredClone(mockState);
         }
-        if (cmd === "setup_set_install_orca") {
-          mockState.installOrca = Boolean(args.enabled);
-          mockState.rows[4].status = mockState.installOrca ? "pending" : "skipped";
-          return structuredClone(mockState);
+        if (cmd === "setup_get_repair_config") {
+          return {
+            version: 2,
+            updatedAt: "2026-12-14T00:00:00Z",
+            skillMarkdown: "# Server Repair SKILL",
+            components: [
+              {
+                id: "claude",
+                label: "Claude Code",
+                issues: [
+                  {
+                    id: "claude-model-list",
+                    label: "模型列表不对 / 用不了 Opus",
+                    description: "档位映射异常",
+                    symptomPrompt: "检查 Claude 档位配置",
+                  },
+                ],
+              },
+              {
+                id: "codex",
+                label: "Codex CLI",
+                issues: [
+                  {
+                    id: "codex-auth-401",
+                    label: "提示 401 / 要求登录 ChatGPT",
+                    description: "旧 OAuth 残留",
+                    symptomPrompt: "清理 auth.json",
+                  },
+                ],
+              },
+            ],
+          };
+        }
+        if (cmd === "setup_run_ai_repair") {
+          const req = (args.request ?? {}) as { component?: string };
+          return {
+            ok: true,
+            component: req.component ?? "claude",
+            engine: "Codex CLI",
+            rounds: 1,
+            elapsedMs: 3200,
+            summary: "Claude Code 配置清洁度检查及 3/3 个主模型验收全部通过",
+            error: null,
+          };
         }
         if (cmd === "plugin:clipboard-manager|write_text") {
           clipboardText = String(args.text ?? "");
@@ -159,12 +223,20 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
         }
         if (cmd === "setup_start_install") {
           mockState.running = false;
+          mockState.hasInstalled = true;
           mockState.startedAt = 1000;
           mockState.elapsedMs = 38500;
           mockState.rows[0].status = "ready";
           mockState.rows[0].installed = true;
+          mockState.rows[0].modelProbes = [
+            { model: "gpt-6.3-astra", tier: "旗舰", ok: true, elapsedMs: 900, error: null },
+          ];
           mockState.rows[1].status = "ready";
           mockState.rows[1].installed = true;
+          mockState.rows[1].modelProbes = [
+            { model: "claude-opus-5-5", tier: "旗舰", ok: true, elapsedMs: 1100, error: null },
+            { model: "claude-sonnet-5-5", tier: "日常", ok: true, elapsedMs: 850, error: null },
+          ];
           mockState.rows[3].status = "ready";
           mockState.rows[3].installed = true;
           mockState.rows[4].status = "ready";
@@ -253,43 +325,53 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
   await totpInput.fill("123456");
   await loginBtn.click();
 
-  // 4. 安装主视口极致干净：默认隐藏全部技术组件名、版本号、模型 ID、含 Orca 开关
+  // 4. 安装主视口极致干净：默认隐藏全部技术组件名、版本号、模型 ID，且不存在任何跳过 Orca 的开关
   await expect(page.getByRole("heading", { name: "准备就绪" })).toBeVisible();
   await expect(page.getByText("2fa@example.com")).toBeVisible();
   await expect(page.getByText("Codex CLI")).toHaveCount(0);
   await expect(page.getByText("gpt-5.3-codex")).toHaveCount(0);
   await expect(page.getByText("v0.177.3")).toHaveCount(0);
-  await expect(page.getByLabel("含 Orca")).toHaveCount(0);
+  await expect(page.locator("input[type='checkbox']")).toHaveCount(0);
 
   const installBtn = page.getByRole("button", { name: "一键安装" });
   await expect(installBtn).toHaveClass(/guide-cta/);
 
-  // 5. 一键安装完成后：单一高亮「打开 Orca」主按钮，不堆砌 CC Switch / 重新检查
+  // 5. 一键安装完成后：单一高亮「打开 Orca」主按钮 + 常驻「AI 修复」入口，不堆砌 CC Switch / 重新检查
   await installBtn.click();
   await expect(page.getByRole("heading", { name: "安装完成" })).toBeVisible();
   const openOrcaBtn = page.getByRole("button", { name: "打开 Orca" });
   await expect(openOrcaBtn).toBeVisible();
   await expect(openOrcaBtn).toHaveClass(/guide-cta/);
+  await expect(page.getByRole("button", { name: "AI 修复" })).toBeVisible();
   await expect(page.getByRole("button", { name: "打开 CC Switch" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "重新检查" })).toHaveCount(0);
 
   await openOrcaBtn.click();
   await expect(openOrcaBtn).not.toHaveClass(/guide-cta/);
 
-  // 6. 展开底部「更多选项」后，专业明细、Orca 开关、CC Switch、安装目录、恢复原配置、日志全部可用
+  // 5B. 点击常驻「AI 修复」按钮，打开弹窗并点选服务端预设问题执行修复
+  await page.getByRole("button", { name: "AI 修复" }).click();
+  const repairDialog = page.getByRole("dialog");
+  await expect(repairDialog).toBeVisible();
+  await expect(repairDialog.getByRole("button", { name: "模型列表不对 / 用不了 Opus" })).toBeVisible();
+  await repairDialog.getByRole("button", { name: "模型列表不对 / 用不了 Opus" }).click();
+  await repairDialog.getByRole("button", { name: "开始 AI 修复" }).click();
+  await expect(repairDialog).toContainText("修复完成并通过验收");
+  await expect(repairDialog).toContainText("3/3 个主模型验收全部通过");
+  await repairDialog.getByRole("button", { name: "关闭", exact: true }).click();
+  await expect(repairDialog).toHaveCount(0);
+
+  // 6. 展开底部「更多选项」后，专业明细、主模型验收胶囊、Orca 必装条目、CC Switch、安装目录、恢复原配置、日志全部可用，且无 Orca 开关
   await page.getByRole("button", { name: /更多选项/ }).click();
   await expect(page.getByText("gpt-5.3-codex")).toBeVisible();
   await expect(page.getByText("claude-sonnet-4-6")).toBeVisible();
+  await expect(page.getByText("claude-opus-5-5")).toBeVisible();
   await expect(page.getByText("未开通")).toBeVisible();
+  await expect(page.locator(".comp-list .comp-item", { hasText: "Orca" })).toContainText("已完成");
+  await expect(page.locator("input[type='checkbox']")).toHaveCount(0);
   await expect(page.getByText("C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin")).toBeVisible();
   await expect(page.getByRole("button", { name: "打开 CC Switch" })).toBeVisible();
   await expect(page.getByRole("button", { name: "重新检查" })).toBeVisible();
-
-  const orcaCheckbox = page.getByLabel("含 Orca");
-  await orcaCheckbox.uncheck();
-  await expect(orcaCheckbox).not.toBeChecked();
-  await orcaCheckbox.check();
-  await expect(orcaCheckbox).toBeChecked();
 
   await page.getByRole("button", { name: "恢复原配置" }).click();
   await page.getByRole("button", { name: "确认恢复原配置" }).click();

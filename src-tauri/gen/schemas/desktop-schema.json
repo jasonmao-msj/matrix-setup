@@ -195,6 +195,12 @@
           "markdownDescription": "Enables the setup_disconnect_key command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_get_repair_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-get-repair-config",
+          "markdownDescription": "Enables the setup_get_repair_config command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_login_email command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-login-email",
@@ -225,10 +231,10 @@
           "markdownDescription": "Enables the setup_restore_configs command without any pre-configured scope."
         },
         {
-          "description": "Enables the setup_set_install_orca command without any pre-configured scope.",
+          "description": "Enables the setup_run_ai_repair command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-setup-set-install-orca",
-          "markdownDescription": "Enables the setup_set_install_orca command without any pre-configured scope."
+          "const": "allow-setup-run-ai-repair",
+          "markdownDescription": "Enables the setup_run_ai_repair command without any pre-configured scope."
         },
         {
           "description": "Enables the setup_snapshot command without any pre-configured scope.",
@@ -273,6 +279,12 @@
           "markdownDescription": "Denies the setup_disconnect_key command without any pre-configured scope."
         },
         {
+          "description": "Denies the setup_get_repair_config command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-get-repair-config",
+          "markdownDescription": "Denies the setup_get_repair_config command without any pre-configured scope."
+        },
+        {
           "description": "Denies the setup_login_email command without any pre-configured scope.",
           "type": "string",
           "const": "deny-setup-login-email",
@@ -303,10 +315,10 @@
           "markdownDescription": "Denies the setup_restore_configs command without any pre-configured scope."
         },
         {
-          "description": "Denies the setup_set_install_orca command without any pre-configured scope.",
+          "description": "Denies the setup_run_ai_repair command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-setup-set-install-orca",
-          "markdownDescription": "Denies the setup_set_install_orca command without any pre-configured scope."
+          "const": "deny-setup-run-ai-repair",
+          "markdownDescription": "Denies the setup_run_ai_repair command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_snapshot command without any pre-configured scope.",

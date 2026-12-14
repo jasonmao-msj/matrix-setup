@@ -12,14 +12,19 @@ use crate::credential;
 use crate::diagnostics::{Diagnostics, DoctorTaskRecord};
 use crate::doctor::{self, ComponentProgressBrief, FaultContext, MAX_REPAIR_ROUNDS};
 use crate::feedback::{self, FeedbackReceipt, FeedbackRequest, FeedbackStage};
-use crate::models::{self, AgentModelPlan, ModelPlan};
+use crate::models::{self, AgentModelPlan, ModelPlan, ProbeModelSpec};
+use crate::repair::{self, AiRepairRequest, AiRepairResult, AiRepairState};
+use crate::site_config::{
+    self, InstallReportAiTask, InstallReportComponent, InstallReportDevice, InstallReportPayload,
+    InstallerRepairConfig, InstallerSiteConfig, ModelProbeResult,
+};
 use crate::update::{self, UpdateCheckResult, UpdateInfo};
 use desktop::{DesktopInspection, DetectedDesktopApp};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// 实际安装流水线与界面展示顺序：先 3 个编程助手 CLI，再配置工具 CC Switch，最后桌面工作台 Orca。
 const PIPELINE_ORDER: [ComponentId; 5] = [
@@ -29,8 +34,6 @@ const PIPELINE_ORDER: [ComponentId; 5] = [
     ComponentId::Ccswitch,
     ComponentId::Orca,
 ];
-
-const MAX_PROBE_FALLBACK_MODELS: usize = 3;
 
 enum PreloadedCli {
     Skipped,
@@ -76,6 +79,8 @@ pub struct ComponentRow {
     pub progress_percent: Option<u8>,
     pub install_path: Option<String>,
     pub detail: String,
+    #[serde(default)]
+    pub model_probes: Vec<ModelProbeResult>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -91,6 +96,8 @@ pub struct SetupSnapshot {
     pub target: String,
     pub bundle_mode: BundleMode,
     pub install_orca: bool,
+    pub has_installed: bool,
+    pub ai_repair: AiRepairState,
     pub install_dir: Option<String>,
     pub stub_bundle: bool,
     pub running: bool,
@@ -104,10 +111,11 @@ pub struct SetupSnapshot {
 
 struct InnerState {
     running: bool,
-    install_orca: bool,
     started_at: u64,
     finished_at: u64,
     active_plan: Option<ModelPlan>,
+    site_config: Option<InstallerSiteConfig>,
+    ai_repair: AiRepairState,
     update_cache: Option<UpdateCheckResult>,
     rows: BTreeMap<ComponentId, ComponentRow>,
     installed_paths: BTreeMap<ComponentId, PathBuf>,
@@ -135,10 +143,11 @@ impl SetupCoordinator {
             update_gate: tokio::sync::Mutex::new(()),
             state: Arc::new(Mutex::new(InnerState {
                 running: false,
-                install_orca: true,
                 started_at: 0,
                 finished_at: 0,
                 active_plan: None,
+                site_config: None,
+                ai_repair: AiRepairState::default(),
                 update_cache: None,
                 rows,
                 installed_paths: BTreeMap::new(),
@@ -191,6 +200,7 @@ impl SetupCoordinator {
                     } else {
                         "准备就绪".into()
                     },
+                    model_probes: Vec::new(),
                 },
             );
         }
@@ -254,6 +264,8 @@ impl SetupCoordinator {
             .log_file_path()
             .map(|p| Diagnostics::redact(&p.display().to_string(), None));
         let install_dir = bin_dir.as_ref().map(|p| p.display().to_string());
+        let has_installed = (guard.started_at > 0 && !guard.running)
+            || rows_vec.iter().any(|r| r.kind == "cli" && r.installed);
         SetupSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             update_info: guard.update_cache.as_ref().map(|u| u.info.clone()),
@@ -264,7 +276,9 @@ impl SetupCoordinator {
             authorized_agent_count,
             target: self.bundle.manifest.target.clone(),
             bundle_mode: self.bundle.manifest.mode,
-            install_orca: guard.install_orca,
+            install_orca: true,
+            has_installed,
+            ai_repair: guard.ai_repair.clone(),
             install_dir,
             stub_bundle: self.bundle.manifest.stub,
             running: guard.running,
@@ -348,27 +362,31 @@ impl SetupCoordinator {
     }
 
 
-    /// 切换是否安装可选的 Orca 桌面工作台（取消勾选可为纯 CLI 用户省去约 216 MB 下载流量）。
-    pub fn set_install_orca(&self, enabled: bool) -> Result<SetupSnapshot, String> {
-        {
-            let mut guard = self.state.lock().unwrap();
-            if guard.running {
-                return Err("安装流程正在执行中，无法切换 Orca 安装选项".into());
+    /// 拉取官网最新安装器动态配置（精选主模型清单 + AI 修复 SKILL），离线或异常时回退缓存/内置默认值。
+    async fn fetch_and_cache_site_config(&self) -> InstallerSiteConfig {
+        let site_root = auth::effective_website_root();
+        match site_config::fetch_installer_config(&site_root).await {
+            Ok(cfg) => {
+                let mut guard = self.state.lock().unwrap();
+                guard.site_config = Some(cfg.clone());
+                cfg
             }
-            guard.install_orca = enabled;
-            if let Some(row) = guard.rows.get_mut(&ComponentId::Orca) {
-                if !enabled {
-                    row.status = StepStatus::Skipped;
-                    row.progress_percent = None;
-                    row.detail = "已跳过安装".into();
-                } else {
-                    row.status = StepStatus::Pending;
-                    row.progress_percent = None;
-                    row.detail = "准备就绪".into();
-                }
+            Err(err) => {
+                self.log.write_stage(
+                    "INFO",
+                    "site_config",
+                    format!("拉取官网安装器配置未连通，使用内置默认配置: {err}"),
+                    None,
+                );
+                let guard = self.state.lock().unwrap();
+                guard.site_config.clone().unwrap_or_default()
             }
         }
-        Ok(self.snapshot())
+    }
+
+    /// 获取前端「AI 修复」弹窗所需的最新服务端 SKILL 与可点选故障预设。
+    pub async fn get_repair_config(&self) -> InstallerRepairConfig {
+        self.fetch_and_cache_site_config().await.repair
     }
 
     /// 使用 C 端官网邮箱与密码登录，自动拉取用户专属 API Key 并完成模型规划后安全落盘。
@@ -381,7 +399,7 @@ impl SetupCoordinator {
         })?;
 
         let auth_res = auth::login_and_fetch_api_key(&req, &self.log).await?;
-        let plan = models::verify_key_and_plan(&auth_res.api_key, &self.log)
+        let mut plan = models::verify_key_and_plan(&auth_res.api_key, &self.log)
             .await
             .map_err(|msg| {
                 if msg.contains("额度") || msg.contains("余额") {
@@ -390,6 +408,8 @@ impl SetupCoordinator {
                     LoginErrorPayload::new("GATEWAY_VERIFY_FAILED", msg)
                 }
             })?;
+        let site_cfg = self.fetch_and_cache_site_config().await;
+        models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
 
         credential::save_api_key(&auth_res.api_key)
             .map_err(|msg| LoginErrorPayload::new("OTHER", msg))?;
@@ -413,7 +433,9 @@ impl SetupCoordinator {
             .map_err(|_| "安装流程正在执行中，请待完成后再切换账号".to_string())?;
 
         let validated = credential::validate_api_key(raw_key)?;
-        let plan = models::verify_key_and_plan(&validated, &self.log).await?;
+        let mut plan = models::verify_key_and_plan(&validated, &self.log).await?;
+        let site_cfg = self.fetch_and_cache_site_config().await;
+        models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
         credential::delete_account_email();
         credential::save_api_key(&validated)?;
         self.apply_model_plan_with_secret(plan, Some(&validated));
@@ -441,7 +463,9 @@ impl SetupCoordinator {
                 return;
             }
         }
-        if let Ok(plan) = models::verify_key_and_plan(&stored, &self.log).await {
+        if let Ok(mut plan) = models::verify_key_and_plan(&stored, &self.log).await {
+            let site_cfg = self.fetch_and_cache_site_config().await;
+            models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
             self.apply_model_plan_with_secret(plan, Some(&stored));
         }
     }
@@ -534,16 +558,11 @@ impl SetupCoordinator {
         }
 
         let mut guard = self.state.lock().unwrap();
-        let install_orca = guard.install_orca;
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
             if let Some(row) = guard.rows.get_mut(&id) {
                 row.selected_model = None;
                 row.progress_percent = None;
-                if id == ComponentId::Orca && !install_orca {
-                    row.status = StepStatus::Skipped;
-                    row.detail = "已跳过安装".into();
-                    continue;
-                }
+                row.model_probes.clear();
                 row.status = StepStatus::Pending;
                 if let Some((ver, detail, path)) = desktop_hints.remove(&id) {
                     row.version = ver;
@@ -625,10 +644,10 @@ impl SetupCoordinator {
         }
     }
 
-    fn update_row_model(&self, id: ComponentId, model: String) {
+    fn update_row_probes(&self, id: ComponentId, probes: Vec<ModelProbeResult>) {
         let mut guard = self.state.lock().unwrap();
         if let Some(row) = guard.rows.get_mut(&id) {
-            row.selected_model = Some(model);
+            row.model_probes = probes;
         }
     }
 
@@ -1084,12 +1103,15 @@ impl SetupCoordinator {
         let api_key = credential::load_api_key()?
             .ok_or_else(|| "请先登录 Token Matrix 账号".to_string())?;
 
-        self.log.clear_last_task();
+        self.log.clear_run_tasks();
         {
             let mut s = self.state.lock().unwrap();
             s.running = true;
             s.started_at = now_ms();
             s.finished_at = 0;
+            for row in s.rows.values_mut() {
+                row.model_probes.clear();
+            }
         }
 
         let result = self.execute_pipeline(&api_key).await;
@@ -1109,6 +1131,7 @@ impl SetupCoordinator {
                         stage: "pipeline".into(),
                         deterministic_error: err.clone(),
                         doctor_triggered: false,
+                        doctor_engine: None,
                         doctor_model: self
                             .state
                             .lock()
@@ -1117,6 +1140,7 @@ impl SetupCoordinator {
                             .as_ref()
                             .and_then(|p| p.primary_doctor_model().map(str::to_owned)),
                         outcome: "pipeline_failed".into(),
+                        rounds: 0,
                         exit_code: None,
                         elapsed_ms: 0,
                         summary: err.clone(),
@@ -1131,6 +1155,130 @@ impl SetupCoordinator {
 
         result?;
         Ok(snap)
+    }
+
+    /// 构造提交至 `POST /api/installer/reports` 的结构化量化报告。
+    fn build_quantitative_report(
+        &self,
+        api_key: &str,
+        snap: &SetupSnapshot,
+        pipeline_err: Option<&str>,
+        force_ai_fallback: bool,
+        override_elapsed_ms: Option<u64>,
+        override_outcome: Option<&str>,
+        override_summary: Option<String>,
+    ) -> InstallReportPayload {
+        let tasks = self.log.run_tasks_snapshot();
+        let failed_rows: Vec<&ComponentRow> = snap
+            .rows
+            .iter()
+            .filter(|r| r.status == StepStatus::Failed)
+            .collect();
+        let has_failure = pipeline_err.is_some() || !failed_rows.is_empty();
+        let outcome = override_outcome
+            .map(str::to_owned)
+            .unwrap_or_else(|| if has_failure { "failed" } else { "success" }.to_owned());
+
+        let ai_triggered_tasks: Vec<&DoctorTaskRecord> =
+            tasks.iter().filter(|t| t.doctor_triggered).collect();
+        let ai_fallback = force_ai_fallback || !ai_triggered_tasks.is_empty();
+        let ai_fallback_count = ai_triggered_tasks.len().max(usize::from(force_ai_fallback));
+        let ai_fallback_healed = if ai_triggered_tasks.is_empty() {
+            force_ai_fallback && outcome == "success"
+        } else {
+            ai_triggered_tasks.iter().any(|t| t.outcome == "healed")
+        };
+
+        let components: Vec<InstallReportComponent> = snap
+            .rows
+            .iter()
+            .map(|r| InstallReportComponent {
+                id: r.id.as_str().to_owned(),
+                title: r.title.to_owned(),
+                kind: r.kind.to_owned(),
+                status: step_status_str(r.status).to_owned(),
+                version: r.version.clone(),
+                selected_model: r.selected_model.clone(),
+                detail: r.detail.clone(),
+                model_probes: r.model_probes.clone(),
+            })
+            .collect();
+
+        let ai_tasks: Vec<InstallReportAiTask> = tasks
+            .iter()
+            .map(|t| InstallReportAiTask {
+                component: t.component.clone(),
+                stage: t.stage.clone(),
+                engine: t.doctor_engine.clone(),
+                model: t.doctor_model.clone(),
+                triggered: t.doctor_triggered,
+                outcome: t.outcome.clone(),
+                rounds: t.rounds,
+                elapsed_ms: t.elapsed_ms,
+                error: if t.deterministic_error.trim().is_empty() {
+                    None
+                } else {
+                    Some(t.deterministic_error.clone())
+                },
+                summary: t.summary.clone(),
+            })
+            .collect();
+
+        let error_message = if outcome == "failed" {
+            pipeline_err.map(str::to_owned).or_else(|| {
+                let joined = failed_rows
+                    .iter()
+                    .map(|r| format!("{}({})", r.title, r.detail))
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                if joined.is_empty() {
+                    tasks
+                        .last()
+                        .map(|t| t.deterministic_error.clone())
+                        .filter(|s| !s.is_empty())
+                } else {
+                    Some(joined)
+                }
+            })
+        } else {
+            None
+        };
+
+        let summary = override_summary.unwrap_or_else(|| {
+            if outcome == "success" {
+                if ai_fallback {
+                    "安装完成（含 AI 兜底修复）".into()
+                } else {
+                    "安装与模型验收全部完成".into()
+                }
+            } else {
+                error_message
+                    .clone()
+                    .unwrap_or_else(|| "安装未完成".into())
+            }
+        });
+
+        InstallReportPayload {
+            report_key: site_config::generate_report_uuid(),
+            app_version: snap.app_version.clone(),
+            outcome,
+            ai_fallback,
+            ai_fallback_count,
+            ai_fallback_healed,
+            elapsed_ms: override_elapsed_ms.unwrap_or(snap.elapsed_ms),
+            device: InstallReportDevice {
+                os: std::env::consts::OS.to_owned(),
+                arch: std::env::consts::ARCH.to_owned(),
+                os_version: format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+                target: snap.target.clone(),
+                install_orca: true,
+            },
+            components,
+            ai_tasks,
+            summary,
+            error_message,
+            logs: self.log.report_logs(Some(api_key)),
+        }
     }
 
     fn build_auto_install_report(
@@ -1256,6 +1404,37 @@ impl SetupCoordinator {
         snap: &SetupSnapshot,
         pipeline_err: Option<&str>,
     ) {
+        let quant_payload =
+            self.build_quantitative_report(api_key, snap, pipeline_err, false, None, None, None);
+
+        if !(self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none()) {
+            let site_root = auth::effective_website_root();
+            let secret_q = api_key.to_owned();
+            let log_q = self.log.clone();
+            tokio::spawn(async move {
+                match site_config::submit_install_report(&site_root, &secret_q, &quant_payload)
+                    .await
+                {
+                    Ok(id) => {
+                        log_q.write_stage(
+                            "INFO",
+                            "report.auto",
+                            format!("结构化安装报告上报成功 (id={id})"),
+                            Some(&secret_q),
+                        );
+                    }
+                    Err(err) => {
+                        log_q.write_stage(
+                            "WARN",
+                            "report.auto",
+                            format!("结构化安装报告未送达（不影响安装结果）: {err}"),
+                            Some(&secret_q),
+                        );
+                    }
+                }
+            });
+        }
+
         if self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_none() {
             return;
         }
@@ -1285,6 +1464,400 @@ impl SetupCoordinator {
         });
     }
 
+    /// 安装后常驻「AI 修复」入口：
+    /// 拉取最新服务端 SKILL -> 解码截图附件 -> 优先调度其他健康 CLI -> 执行组件对应的确定性验收
+    /// -> 绝不调用一次性探针补贴窗口（正常计费防滥用）-> 上报量化报告。
+    pub async fn run_ai_repair(&self, req: AiRepairRequest) -> Result<AiRepairResult, String> {
+        let _guard = self
+            .gate
+            .try_lock()
+            .map_err(|_| "当前正在执行安装或卸载操作，请待完成后再使用 AI 修复".to_string())?;
+
+        let component_key = repair::normalize_repair_component(&req.component)?;
+        let api_key = credential::load_api_key()?
+            .ok_or_else(|| "请先登录 Token Matrix 账号后再使用 AI 修复".to_string())?;
+
+        let attachments_tmp = tempfile::Builder::new()
+            .prefix("tm-repair-attachments-")
+            .tempdir()
+            .map_err(|e| format!("创建附件临时目录失败: {e}"))?;
+        let image_paths =
+            repair::materialize_repair_attachments(&req.images, attachments_tmp.path())?;
+
+        let started = Instant::now();
+        self.log.clear_run_tasks();
+        {
+            let mut s = self.state.lock().unwrap();
+            s.ai_repair = AiRepairState {
+                running: true,
+                component: Some(component_key.to_owned()),
+                engine: None,
+                round: 0,
+                max_rounds: MAX_REPAIR_ROUNDS,
+                message: format!(
+                    "正在准备 {} 的 AI 修复环境...",
+                    repair::repair_component_label(component_key)
+                ),
+                last_result: None,
+            };
+        }
+
+        let finish_state = |res: &AiRepairResult| {
+            let mut s = self.state.lock().unwrap();
+            s.ai_repair.running = false;
+            s.ai_repair.engine = res.engine.clone();
+            s.ai_repair.round = res.rounds;
+            s.ai_repair.message = if res.ok {
+                "AI 修复已完成并通过验收".into()
+            } else {
+                res.error
+                    .clone()
+                    .unwrap_or_else(|| "AI 修复未通过最终验收".into())
+            };
+            s.ai_repair.last_result = Some(res.clone());
+        };
+
+        let run_res: Result<AiRepairResult, String> = async {
+            let bin_dir = preflight::managed_bin_dir()?;
+            let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+            let plan = self.ensure_active_plan(&api_key).await?;
+            let repair_config = self.fetch_and_cache_site_config().await.repair;
+            let doctor_candidates = plan.doctor_candidates();
+            if doctor_candidates.is_empty() {
+                return Err("当前账号暂无可用于 AI 修复的模型授权，请检查账号权限".into());
+            }
+
+            let broken_id = repair::repair_component_to_id(component_key);
+            let broken_cli = broken_id.filter(|id| id.is_cli());
+
+            // 占位测试包模式直接返回确定性成功回执，方便前端/自动化验证
+            if self.bundle.manifest.stub {
+                let res = AiRepairResult {
+                    ok: true,
+                    component: component_key.to_owned(),
+                    engine: Some("codex".into()),
+                    rounds: 1,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary: "测试模式模拟 AI 修复完成".into(),
+                    error: None,
+                };
+                return Ok(res);
+            }
+
+            let engines = repair::resolve_manual_repair_engines(
+                &self.bundle,
+                &bin_dir,
+                &doctor_candidates,
+                broken_cli,
+            )
+            .await;
+            if engines.is_empty() {
+                return Err(
+                    "本机暂无可运行的 AI 修复工具（Codex / Claude Code / Antigravity CLI 均未就绪），请先重新一键安装"
+                        .into(),
+                );
+            }
+
+            let fallback_id = plan
+                .authorized_agents()
+                .into_iter()
+                .next()
+                .unwrap_or(ComponentId::Codex);
+            let fault = repair::build_manual_repair_fault(
+                component_key,
+                &req,
+                &repair_config,
+                &bin_dir,
+                &home,
+                self.log.log_file_path().map(PathBuf::from),
+                self.progress_briefs(),
+                image_paths,
+                fallback_id,
+            );
+
+            let state_arc = Arc::clone(&self.state);
+            let comp_label = repair::repair_component_label(component_key);
+            let bd_c = bin_dir.clone();
+            let home_c = home.clone();
+            let key_c = api_key.clone();
+            let plan_c = plan.clone();
+
+            let loop_res = doctor::repair_with_ai_loop_using_engines_with_engine_cb(
+                &engines,
+                fault,
+                &api_key,
+                &self.log,
+                || self.progress_briefs(),
+                move |round, max_rounds, engine_id| {
+                    let mut s = state_arc.lock().unwrap();
+                    s.ai_repair.running = true;
+                    s.ai_repair.engine = Some(engine_id.title().to_owned());
+                    s.ai_repair.round = round;
+                    s.ai_repair.max_rounds = max_rounds;
+                    s.ai_repair.message = format!(
+                        "正在使用 {} 修复 {}（第 {round}/{max_rounds} 轮）...",
+                        engine_id.title(),
+                        comp_label
+                    );
+                },
+                |_| {
+                    let bd_i = bd_c.clone();
+                    let home_i = home_c.clone();
+                    let key_i = key_c.clone();
+                    let plan_i = plan_c.clone();
+                    async move {
+                        self.verify_after_manual_repair(
+                            component_key,
+                            &bd_i,
+                            &home_i,
+                            &key_i,
+                            &plan_i,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await;
+
+            match loop_res {
+                Ok((verify_summary, engine_id, rounds)) => Ok(AiRepairResult {
+                    ok: true,
+                    component: component_key.to_owned(),
+                    engine: Some(engine_id.title().to_owned()),
+                    rounds,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary: verify_summary,
+                    error: None,
+                }),
+                Err(err) => {
+                    let last = self.log.last_task();
+                    Ok(AiRepairResult {
+                        ok: false,
+                        component: component_key.to_owned(),
+                        engine: last.as_ref().and_then(|t| t.doctor_engine.clone()),
+                        rounds: last.as_ref().map(|t| t.rounds).unwrap_or(MAX_REPAIR_ROUNDS),
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: last
+                            .as_ref()
+                            .map(|t| t.summary.clone())
+                            .unwrap_or_else(|| err.clone()),
+                        error: Some(err),
+                    })
+                }
+            }
+        }
+        .await;
+
+        let final_res = match run_res {
+            Ok(res) => res,
+            Err(err) => AiRepairResult {
+                ok: false,
+                component: component_key.to_owned(),
+                engine: None,
+                rounds: 0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                summary: err.clone(),
+                error: Some(err),
+            },
+        };
+
+        finish_state(&final_res);
+
+        // 上报手动 AI 修复量化记录（强制 aiFallback = true）
+        let snap = self.snapshot();
+        if !(self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none()) {
+            let report_payload = self.build_quantitative_report(
+                &api_key,
+                &snap,
+                final_res.error.as_deref(),
+                true,
+                Some(final_res.elapsed_ms),
+                Some(if final_res.ok { "success" } else { "failed" }),
+                Some(format!(
+                    "[手动 AI 修复:{}] {}",
+                    repair::repair_component_label(component_key),
+                    final_res.summary
+                )),
+            );
+            let site_root = auth::effective_website_root();
+            let secret_r = api_key.to_owned();
+            let log_r = self.log.clone();
+            tokio::spawn(async move {
+                let _ = site_config::submit_install_report(&site_root, &secret_r, &report_payload)
+                    .await
+                    .map_err(|e| {
+                        log_r.write_stage(
+                            "WARN",
+                            "report.repair",
+                            format!("AI 修复报告未送达（不影响修复结果）: {e}"),
+                            Some(&secret_r),
+                        );
+                    });
+            });
+        }
+
+        Ok(final_res)
+    }
+
+    async fn verify_after_manual_repair(
+        &self,
+        component_key: &str,
+        bin_dir: &std::path::Path,
+        home: &std::path::Path,
+        api_key: &str,
+        plan: &ModelPlan,
+    ) -> Result<String, String> {
+        let selection = plan.to_agent_selection();
+        let expected_codex_models = Self::probe_model_ids(&plan.codex);
+
+        match component_key {
+            "claude" | "codex" | "agy" => {
+                let id = repair::repair_component_to_id(component_key)
+                    .ok_or_else(|| "未知 CLI 组件".to_string())?;
+                let agent_plan = plan
+                    .plan_for(id)
+                    .filter(|p| p.authorized)
+                    .ok_or_else(|| format!("当前账号未授权 {}", id.title()))?;
+                let bin = cli::detect_managed_cli(id, bin_dir)
+                    .ok_or_else(|| format!("受管目录中未检测到 {}", id.title()))?;
+                verify::verify_cli_version(id, &bin).await?;
+                verify::verify_orca_cli_readiness(
+                    bin_dir,
+                    home,
+                    &[id],
+                    if id == ComponentId::Codex {
+                        &expected_codex_models
+                    } else {
+                        &[]
+                    },
+                    &selection.claude_tiers,
+                )?;
+                let specs = Self::effective_probe_specs(agent_plan);
+                // 注意：手动 AI 修复绝不开启一次性免用量探针窗口（nonce = None）
+                let results = self
+                    .probe_cli_models_seq(id, &bin, api_key, &specs, home, None)
+                    .await;
+                self.update_row_probes(id, results.clone());
+                let failed: Vec<&ModelProbeResult> = results.iter().filter(|r| !r.ok).collect();
+                if !failed.is_empty() {
+                    let msg = failed
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{}({})",
+                                f.model,
+                                f.error.as_deref().unwrap_or("验证失败")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    return Err(format!("{} 主模型验收未通过：{msg}", id.title()));
+                }
+                self.update_row(
+                    id,
+                    StepStatus::Ready,
+                    format!("已就绪 · 已验收 {}/{} 个主要模型", results.len(), results.len()),
+                );
+                Ok(format!(
+                    "{} 配置清洁度检查及 {}/{} 个主模型验收全部通过",
+                    id.title(),
+                    results.len(),
+                    results.len()
+                ))
+            }
+            "orca" | "ccswitch" => {
+                let id = repair::repair_component_to_id(component_key)
+                    .ok_or_else(|| "未知桌面组件".to_string())?;
+                if let Some(meta) = self.bundle.manifest.components.get(&id) {
+                    let floor = if id == ComponentId::Orca {
+                        meta.version.as_str()
+                    } else {
+                        meta.minimum_version.as_str()
+                    };
+                    match desktop::inspect_installed_desktop(id, floor) {
+                        DesktopInspection::Satisfied(app) => {
+                            self.record_path(id, app.executable);
+                        }
+                        DesktopInspection::NeedsUpgrade { reason, .. } => {
+                            return Err(format!("{} 版本未达标: {reason}", id.title()));
+                        }
+                        DesktopInspection::Missing => {
+                            return Err(format!("本机未检测到已安装的 {}", id.title()));
+                        }
+                    }
+                }
+                let cc_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
+                ccswitch::ensure_ccswitch_safe_for_sync(home, cc_running)?;
+                let installed_auth: Vec<ComponentId> = plan
+                    .authorized_agents()
+                    .into_iter()
+                    .filter(|cid| cli::detect_managed_cli(*cid, bin_dir).is_some())
+                    .collect();
+                if !installed_auth.is_empty() {
+                    verify::verify_orca_cli_readiness(
+                        bin_dir,
+                        home,
+                        &installed_auth,
+                        &expected_codex_models,
+                        &selection.claude_tiers,
+                    )?;
+                }
+                self.update_row(id, StepStatus::Ready, "已完成，可直接使用");
+                Ok(format!("{} 与关联 CLI 环境校验全部通过", id.title()))
+            }
+            _ => {
+                let cc_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
+                ccswitch::ensure_ccswitch_safe_for_sync(home, cc_running)?;
+                let installed_auth: Vec<ComponentId> = plan
+                    .authorized_agents()
+                    .into_iter()
+                    .filter(|cid| cli::detect_managed_cli(*cid, bin_dir).is_some())
+                    .collect();
+                if installed_auth.is_empty() {
+                    return Err("本机尚未安装任何已授权的编程助手 CLI".into());
+                }
+                verify::verify_orca_cli_readiness(
+                    bin_dir,
+                    home,
+                    &installed_auth,
+                    &expected_codex_models,
+                    &selection.claude_tiers,
+                )?;
+                let mut verified_titles = Vec::new();
+                for cid in installed_auth {
+                    let bin = cli::detect_managed_cli(cid, bin_dir)
+                        .ok_or_else(|| format!("未找到 {}", cid.title()))?;
+                    let agent_plan = plan.plan_for(cid).unwrap();
+                    let specs = Self::effective_probe_specs(agent_plan);
+                    let results = self
+                        .probe_cli_models_seq(cid, &bin, api_key, &specs, home, None)
+                        .await;
+                    self.update_row_probes(cid, results.clone());
+                    let failed: Vec<&ModelProbeResult> =
+                        results.iter().filter(|r| !r.ok).collect();
+                    if !failed.is_empty() {
+                        let names = failed
+                            .iter()
+                            .map(|f| f.model.as_str())
+                            .collect::<Vec<_>>()
+                            .join("、");
+                        return Err(format!("{} 模型验收未通过: {names}", cid.title()));
+                    }
+                    self.update_row(
+                        cid,
+                        StepStatus::Ready,
+                        format!("已就绪 · 已验收 {}/{} 个主要模型", results.len(), results.len()),
+                    );
+                    verified_titles.push(cid.title());
+                }
+                Ok(format!(
+                    "通用环境体检通过（已验证 {}）",
+                    verified_titles.join(" / ")
+                ))
+            }
+        }
+    }
+
     async fn ensure_active_plan(&self, api_key: &str) -> Result<ModelPlan, String> {
         let fp = credential::key_fingerprint(api_key);
         {
@@ -1297,8 +1870,10 @@ impl SetupCoordinator {
         }
 
         match models::verify_key_and_plan(api_key, &self.log).await {
-            Ok(plan) => {
-                self.apply_model_plan(plan.clone());
+            Ok(mut plan) => {
+                let site_cfg = self.fetch_and_cache_site_config().await;
+                models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
+                self.apply_model_plan_with_secret(plan.clone(), Some(api_key));
                 Ok(plan)
             }
             Err(err) if self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_none() => {
@@ -1317,18 +1892,30 @@ impl SetupCoordinator {
                         preferred_model: Some("gpt-5.2-codex".into()),
                         candidate_count: 1,
                         candidate_models: vec!["gpt-5.2-codex".into()],
+                        probe_models: vec![ProbeModelSpec {
+                            id: "gpt-5.2-codex".into(),
+                            tier: "旗舰".into(),
+                        }],
                     },
                     claude: AgentModelPlan {
                         authorized: true,
                         preferred_model: Some("claude-sonnet-4-5".into()),
                         candidate_count: 1,
                         candidate_models: vec!["claude-sonnet-4-5".into()],
+                        probe_models: vec![ProbeModelSpec {
+                            id: "claude-sonnet-4-5".into(),
+                            tier: "日常".into(),
+                        }],
                     },
                     agy: AgentModelPlan {
                         authorized: true,
                         preferred_model: Some("gemini-2.5-pro".into()),
                         candidate_count: 1,
                         candidate_models: vec!["gemini-2.5-pro".into()],
+                        probe_models: vec![ProbeModelSpec {
+                            id: "gemini-2.5-pro".into(),
+                            tier: "旗舰".into(),
+                        }],
                     },
                     doctor_model: Some("gpt-5.2-codex".into()),
                 };
@@ -1347,19 +1934,14 @@ impl SetupCoordinator {
         let doctor_candidates = plan.doctor_candidates();
         let has_doctor = !doctor_candidates.is_empty();
 
-        // 开发占位包模式：按新流水线顺序核验清单 SHA-256，未授权 Agent 与取消勾选的 Orca 保持 Skipped。
+        // 开发占位包模式：按新流水线顺序核验清单 SHA-256（Orca 始终必装），未授权 Agent 保持 Skipped。
         if self.bundle.manifest.stub {
             preflight::prepare_managed_bin_dir(&bin_dir)?;
-            let install_orca = self.state.lock().unwrap().install_orca;
             self.log.record(
                 "当前为开发占位包 (--stub)，按模型授权规划执行清单校验",
                 Some(api_key),
             );
             for id in PIPELINE_ORDER {
-                if id == ComponentId::Orca && !install_orca {
-                    self.update_row(id, StepStatus::Skipped, "已跳过安装");
-                    continue;
-                }
                 if id.is_cli() && !plan.is_agent_authorized(id) {
                     self.update_row(id, StepStatus::Skipped, "当前密钥未包含，已跳过");
                     continue;
@@ -1419,16 +2001,10 @@ impl SetupCoordinator {
             Some(api_key),
         );
 
-        let install_orca = self.state.lock().unwrap().install_orca;
         for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
             if !plan.is_agent_authorized(id) {
                 self.update_row(id, StepStatus::Skipped, "当前密钥未包含，已跳过");
             }
-        }
-        if !install_orca {
-            self.update_row(ComponentId::Orca, StepStatus::Skipped, "已跳过安装");
-            self.log
-                .record("已按用户选择跳过 Orca 桌面工作台下载与安装", Some(api_key));
         }
 
         // 先行安装首选自愈引擎 Codex CLI（含 3 次退避重试 + 多 CLI 兜底自愈）；
@@ -1569,7 +2145,7 @@ impl SetupCoordinator {
             );
         }
 
-        // 阶段 0B：并行预下载其余组件（Claude Code + Antigravity CLI + CC Switch + 若勾选则含 Orca）
+        // 阶段 0B：并行预下载其余组件（Claude Code + Antigravity CLI + CC Switch + 必装 Orca）
         let (pre_claude, pre_agy, pre_ccswitch, pre_orca) = tokio::join!(
             self.preload_cli_artifact_with_retries(
                 ComponentId::Claude,
@@ -1599,7 +2175,7 @@ impl SetupCoordinator {
             ),
             self.preload_desktop_artifact(
                 ComponentId::Orca,
-                install_orca,
+                true,
                 &bin_dir,
                 &home,
                 api_key,
@@ -1754,7 +2330,7 @@ impl SetupCoordinator {
             )
             .await;
 
-        let mut selection = plan.to_agent_selection();
+        let selection = plan.to_agent_selection();
         // 若 CC Switch 正在后台托盘运行且未启用本地代理接管，先温和退出旧进程再同步 DB 与 settings.json，
         // 避免运行中托盘进程的内存旧态覆盖新激活的 token-matrix 配置。
         let mut ccswitch_running_now = desktop::is_desktop_process_running(ComponentId::Ccswitch);
@@ -1855,8 +2431,10 @@ impl SetupCoordinator {
                         stage: "seed_config".into(),
                         deterministic_error: err.clone(),
                         doctor_triggered: has_doctor,
+                        doctor_engine: None,
                         doctor_model: plan.primary_doctor_model().map(str::to_owned),
                         outcome: "seed_failed".into(),
+                        rounds: 0,
                         exit_code: None,
                         elapsed_ms: 0,
                         summary: format!("写入客户端配置文件失败: {err}"),
@@ -1878,104 +2456,65 @@ impl SetupCoordinator {
             }
         };
 
-        // 阶段 3：对安装成功的已授权 CLI 并发执行连接自检（主模型异常自动切换备用模型；若仍失败则由 Codex AI 多轮排障复验）
+        // 阶段 3：Orca 三端就绪度校验 + 一次性探针窗口 + 并发多模型（旗舰/日常/普通）真实验收
         if config_seeded {
-            for (id, bin_opt) in [
-                (ComponentId::Codex, &codex_bin),
-                (ComponentId::Claude, &claude_bin),
-                (ComponentId::Agy, &agy_bin),
-            ] {
-                if bin_opt.is_some() {
-                    self.update_row(id, StepStatus::Verifying, "正在检查连接...");
-                }
-            }
+            let installed_clis: Vec<ComponentId> = [
+                (ComponentId::Codex, codex_bin.is_some()),
+                (ComponentId::Claude, claude_bin.is_some()),
+                (ComponentId::Agy, agy_bin.is_some()),
+            ]
+            .into_iter()
+            .filter_map(|(id, ok)| ok.then_some(id))
+            .collect();
 
-            let codex_candidates = Self::agent_candidates(&plan.codex);
-            let claude_candidates = Self::agent_candidates(&plan.claude);
-            let agy_candidates = Self::agent_candidates(&plan.agy);
+            let codex_specs = Self::effective_probe_specs(&plan.codex);
+            let claude_specs = Self::effective_probe_specs(&plan.claude);
+            let agy_specs = Self::effective_probe_specs(&plan.agy);
+            let expected_codex_models: Vec<String> =
+                codex_specs.iter().map(|s| s.id.clone()).collect();
 
-            let (p_codex, p_claude, p_agy) = tokio::join!(
-                self.probe_cli_with_fallback(
-                    ComponentId::Codex,
-                    codex_bin.as_deref(),
-                    api_key,
-                    &codex_candidates,
+            // 3A. Orca 启动 PATH 与持久化配置清洁度校验（异常时触发 AI 自愈）
+            if !installed_clis.is_empty() {
+                match verify::verify_orca_cli_readiness(
+                    &bin_dir,
                     &home,
-                ),
-                self.probe_cli_with_fallback(
-                    ComponentId::Claude,
-                    claude_bin.as_deref(),
-                    api_key,
-                    &claude_candidates,
-                    &home,
-                ),
-                self.probe_cli_with_fallback(
-                    ComponentId::Agy,
-                    agy_bin.as_deref(),
-                    api_key,
-                    &agy_candidates,
-                    &home,
-                ),
-            );
-
-            let mut selection_updated = false;
-            let probe_items: [(
-                ComponentId,
-                Option<&std::path::Path>,
-                &[String],
-                Option<Result<(verify::ProbeOutcome, Option<String>, bool), verify::ProbeFailure>>,
-            ); 3] = [
-                (ComponentId::Codex, codex_bin.as_deref(), &codex_candidates, p_codex),
-                (ComponentId::Claude, claude_bin.as_deref(), &claude_candidates, p_claude),
-                (ComponentId::Agy, agy_bin.as_deref(), &agy_candidates, p_agy),
-            ];
-
-            for (id, bin_opt, candidates, maybe_res) in probe_items {
-                let Some(res) = maybe_res else {
-                    continue;
-                };
-                let final_res = match res {
-                    Ok(ok) => Ok(ok),
-                    Err(failure) => {
+                    &installed_clis,
+                    &expected_codex_models,
+                    &selection.claude_tiers,
+                ) {
+                    Ok(warnings) => {
+                        for warn in warnings {
+                            self.log.record(format!("[环境提醒] {warn}"), Some(api_key));
+                        }
+                    }
+                    Err(readiness_err) => {
+                        self.log.record(
+                            format!("[配置校验异常] {readiness_err}"),
+                            Some(api_key),
+                        );
                         if has_doctor {
-                            if let Some(bin_path) = bin_opt {
-                            let cfg_hint = match id {
-                                ComponentId::Codex => home.join(".codex").join("config.toml"),
-                                ComponentId::Claude => home.join(".claude").join("settings.json"),
-                                ComponentId::Agy => {
-                                    home.join(".gemini").join("config").join("config.json")
-                                }
-                                _ => home.clone(),
-                            };
+                            let primary_cli = installed_clis[0];
                             let fault = self.build_fault_context(
-                                id,
-                                "verify_probe",
-                                format!(
-                                    "排查并修复本机阻碍 {} 正常连接 Token Matrix 并回复口令的环境/配置/运行库问题",
-                                    id.title()
-                                ),
+                                primary_cli,
+                                "verify_readiness",
+                                "修复 Orca 启动 PATH 优先级或已授权 CLI 持久化配置残留冲突，使配置清洁度校验通过".into(),
                                 vec![
-                                    format!("{} 配置文件 {} 有效且指向 Token Matrix 网关", id.title(), cfg_hint.display()),
-                                    format!("独立探针调用 {} 可正常通过真实模型口令校验", id.title()),
+                                    "Orca 启动 PATH 首位解析到受管目录中的各 CLI 可执行文件".into(),
+                                    "Claude settings.json 无 ANTHROPIC_MODEL / ANTHROPIC_API_KEY / ANTHROPIC_SMALL_FAST_MODEL 等冲突键".into(),
+                                    "Codex / Antigravity 配置文件合法且指向 Token Matrix 网关".into(),
                                 ],
-                                format!(
-                                    "{} | detail={}",
-                                    failure.user_message, failure.diagnostic_detail
-                                ),
-                                Some(bin_path.to_path_buf()),
-                                self.bundle
-                                    .manifest
-                                    .components
-                                    .get(&id)
-                                    .map(|m| m.sha256.clone()),
+                                readiness_err,
+                                None,
+                                None,
                                 &bin_dir,
                                 &home,
                             );
-                            let cands = candidates.to_vec();
-                            let bin_owned = bin_path.to_path_buf();
+                            let bd_c = bin_dir.clone();
                             let home_c = home.clone();
-                            let key_c = api_key.to_owned();
-                            let healed = doctor::repair_with_ai_loop(
+                            let clis_c = installed_clis.clone();
+                            let codex_m_c = expected_codex_models.clone();
+                            let tiers_c = selection.claude_tiers.clone();
+                            if let Ok(warnings) = doctor::repair_with_ai_loop(
                                 &self.bundle,
                                 fault,
                                 api_key,
@@ -1985,167 +2524,359 @@ impl SetupCoordinator {
                                 || self.progress_briefs(),
                                 |r, max| {
                                     self.update_row(
-                                        id,
+                                        primary_cli,
                                         StepStatus::Healing,
-                                        format!("正在自动处理连接异常 ({r}/{max})..."),
+                                        format!("正在自动修复配置冲突 ({r}/{max})..."),
                                     );
                                 },
                                 |_| {
-                                    let bin_p = bin_owned.clone();
-                                    let hc = home_c.clone();
-                                    let kc = key_c.clone();
-                                    let cands_c = cands.clone();
+                                    let bd_i = bd_c.clone();
+                                    let home_i = home_c.clone();
+                                    let clis_i = clis_c.clone();
+                                    let cm_i = codex_m_c.clone();
+                                    let t_i = tiers_c.clone();
                                     async move {
-                                        match self
-                                            .probe_cli_with_fallback(
-                                                id,
-                                                Some(bin_p.as_path()),
-                                                &kc,
-                                                &cands_c,
-                                                &hc,
-                                            )
-                                            .await
-                                        {
-                                            Some(Ok(val)) => Ok(val),
-                                            Some(Err(f)) => Err(format!(
-                                                "{} | {}",
-                                                f.user_message, f.diagnostic_detail
-                                            )),
-                                            None => Err("未找到待验证的客户端程序".into()),
-                                        }
+                                        verify::verify_orca_cli_readiness(
+                                            &bd_i, &home_i, &clis_i, &cm_i, &t_i,
+                                        )
                                     }
                                 },
                             )
-                            .await;
-                            match healed {
-                                Ok(ok) => Ok(ok),
-                                Err(heal_err) => Err(verify::ProbeFailure {
-                                    user_message: failure.user_message,
-                                    diagnostic_detail: format!(
-                                        "{} | ai_repair={heal_err}",
-                                        failure.diagnostic_detail
-                                    ),
-                                    exit_code: failure.exit_code,
-                                    elapsed_ms: failure.elapsed_ms,
-                                }),
-                            }
-                            } else {
-                                Err(failure)
-                            }
-                        } else {
-                            Err(failure)
-                        }
-                    }
-                };
-
-                match final_res {
-                    Ok((outcome, verified_model, switched)) => {
-                        self.log.write_stage(
-                            "INFO",
-                            "verify.probe",
-                            format!(
-                                "component={} model={} switched={} outcome=ok elapsedMs={} stdoutB={} stderrB={}",
-                                id.as_str(),
-                                verified_model.as_deref().unwrap_or("default"),
-                                switched,
-                                outcome.elapsed_ms,
-                                outcome.stdout_bytes,
-                                outcome.stderr_bytes
-                            ),
-                            Some(api_key),
-                        );
-                        if let Some(m) = verified_model {
-                            if switched {
-                                selection_updated = true;
-                                match id {
-                                    ComponentId::Codex => {
-                                        selection.codex_model = Some(m.clone());
-                                        selection
-                                            .codex_models
-                                            .retain(|x| !x.eq_ignore_ascii_case(&m));
-                                        selection.codex_models.insert(0, m.clone());
-                                    }
-                                    ComponentId::Claude => selection.claude_model = Some(m.clone()),
-                                    ComponentId::Agy => selection.agy_model = Some(m.clone()),
-                                    _ => {}
+                            .await
+                            {
+                                for warn in warnings {
+                                    self.log.record(format!("[环境提醒] {warn}"), Some(api_key));
                                 }
-                                self.update_row_model(id, m.clone());
-                                self.log.record(
-                                    format!(
-                                        "[验证切换] {} 主模型暂不可用，已自动切换并验证可用模型 {}",
-                                        id.title(),
-                                        m
-                                    ),
-                                    Some(api_key),
-                                );
                             }
                         }
-                        self.update_row(id, StepStatus::Ready, "已完成，可直接使用");
-                    }
-                    Err(failure) => {
-                        self.log.record_task_summary(
-                            DoctorTaskRecord {
-                                component: id.as_str().to_owned(),
-                                stage: "verify_probe".into(),
-                                deterministic_error: failure.user_message.clone(),
-                                doctor_triggered: has_doctor,
-                                doctor_model: plan.primary_doctor_model().map(str::to_owned),
-                                outcome: "probe_failed".into(),
-                                exit_code: failure.exit_code,
-                                elapsed_ms: failure.elapsed_ms,
-                                summary: failure.diagnostic_detail.clone(),
-                            },
-                            Some(api_key),
-                        );
-                        self.update_row(id, StepStatus::Failed, "连接检查未通过");
-                        self.log.record(
-                            format!(
-                                "[验证提示] {} ({}ms): {}",
-                                id.title(),
-                                failure.elapsed_ms,
-                                failure.user_message
-                            ),
-                            Some(api_key),
-                        );
                     }
                 }
             }
 
-            if selection_updated {
-                let ccswitch_running_now =
-                    desktop::is_desktop_process_running(ComponentId::Ccswitch);
-                if let Err(err) = ccswitch::seed_silent_configuration_with_state(
-                    &home,
-                    api_key,
-                    &selection,
-                    ccswitch_running_now,
-                ) {
-                    self.log.record(
-                        format!("[配置提示] 回写已验证的备用默认模型失败: {err}"),
-                        Some(api_key),
+            // 3B. 开启一次性安装验收窗口（汇总三端精选主模型 ID；不可达/不满足资格时优雅降级继续验收）
+            let mut all_probe_models: Vec<String> = Vec::new();
+            for (present, specs) in [
+                (codex_bin.is_some(), &codex_specs),
+                (claude_bin.is_some(), &claude_specs),
+                (agy_bin.is_some(), &agy_specs),
+            ] {
+                if !present {
+                    continue;
+                }
+                for spec in specs {
+                    if !all_probe_models
+                        .iter()
+                        .any(|m| m.eq_ignore_ascii_case(&spec.id))
+                    {
+                        all_probe_models.push(spec.id.clone());
+                    }
+                }
+            }
+
+            let site_root = auth::effective_website_root();
+            let probe_session =
+                site_config::start_probe_window(&site_root, api_key, &all_probe_models, &self.log)
+                    .await;
+            let probe_nonce = probe_session.as_ref().map(|s| s.nonce.as_str());
+
+            for (id, bin_opt) in [
+                (ComponentId::Codex, &codex_bin),
+                (ComponentId::Claude, &claude_bin),
+                (ComponentId::Agy, &agy_bin),
+            ] {
+                if bin_opt.is_some() {
+                    self.update_row(id, StepStatus::Verifying, "正在验收主要模型...");
+                }
+            }
+
+            // 3C. 三端并发验收，每端内部按顺序逐一验收全部精选主模型（旗舰 / 日常 / 普通）
+            let (r_codex, r_claude, r_agy) = tokio::join!(
+                async {
+                    match codex_bin.as_deref() {
+                        Some(bin) => Some(
+                            self.probe_cli_models_seq(
+                                ComponentId::Codex,
+                                bin,
+                                api_key,
+                                &codex_specs,
+                                &home,
+                                probe_nonce,
+                            )
+                            .await,
+                        ),
+                        None => None,
+                    }
+                },
+                async {
+                    match claude_bin.as_deref() {
+                        Some(bin) => Some(
+                            self.probe_cli_models_seq(
+                                ComponentId::Claude,
+                                bin,
+                                api_key,
+                                &claude_specs,
+                                &home,
+                                probe_nonce,
+                            )
+                            .await,
+                        ),
+                        None => None,
+                    }
+                },
+                async {
+                    match agy_bin.as_deref() {
+                        Some(bin) => Some(
+                            self.probe_cli_models_seq(
+                                ComponentId::Agy,
+                                bin,
+                                api_key,
+                                &agy_specs,
+                                &home,
+                                probe_nonce,
+                            )
+                            .await,
+                        ),
+                        None => None,
+                    }
+                },
+            );
+
+            // 3D. 如有任一主模型失败，触发 AI 多轮排障并仅复测失败模型，最终汇总状态
+            let probe_items: [(
+                ComponentId,
+                Option<&std::path::Path>,
+                &[ProbeModelSpec],
+                Option<Vec<ModelProbeResult>>,
+            ); 3] = [
+                (ComponentId::Codex, codex_bin.as_deref(), &codex_specs, r_codex),
+                (ComponentId::Claude, claude_bin.as_deref(), &claude_specs, r_claude),
+                (ComponentId::Agy, agy_bin.as_deref(), &agy_specs, r_agy),
+            ];
+
+            for (id, bin_opt, specs, maybe_results) in probe_items {
+                let Some(mut results) = maybe_results else {
+                    continue;
+                };
+                let failed_specs: Vec<ProbeModelSpec> = specs
+                    .iter()
+                    .filter(|sp| {
+                        results
+                            .iter()
+                            .find(|r| r.model.eq_ignore_ascii_case(&sp.id))
+                            .is_none_or(|r| !r.ok)
+                    })
+                    .cloned()
+                    .collect();
+
+                if !failed_specs.is_empty() && has_doctor {
+                    if let Some(bin_path) = bin_opt {
+                        let cfg_dirs = ccswitch::resolve_ccswitch_config_dir_overrides(&home);
+                        let cfg_hint = match id {
+                            ComponentId::Codex => cfg_dirs.codex_dir.join("config.toml"),
+                            ComponentId::Claude => cfg_dirs.claude_dir.join("settings.json"),
+                            ComponentId::Agy => cfg_dirs.agy_config_dir.join("config.json"),
+                            _ => home.clone(),
+                        };
+                        let failed_desc = results
+                            .iter()
+                            .filter(|r| !r.ok)
+                            .map(|r| {
+                                format!(
+                                    "{}({})",
+                                    r.model,
+                                    r.error.as_deref().unwrap_or("验证失败")
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("；");
+                        let fault = self.build_fault_context(
+                            id,
+                            "verify_probe",
+                            format!(
+                                "排查并修复本机阻碍 {} 验收主模型（{}）的环境/配置/运行库问题",
+                                id.title(),
+                                failed_specs
+                                    .iter()
+                                    .map(|s| s.id.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                            vec![
+                                format!(
+                                    "{} 配置文件 {} 有效且指向 Token Matrix 网关，无冲突残留键",
+                                    id.title(),
+                                    cfg_hint.display()
+                                ),
+                                format!(
+                                    "独立探针调用 {} 全部失败主模型均可通过真实口令校验",
+                                    id.title()
+                                ),
+                            ],
+                            failed_desc,
+                            Some(bin_path.to_path_buf()),
+                            self.bundle
+                                .manifest
+                                .components
+                                .get(&id)
+                                .map(|m| m.sha256.clone()),
+                            &bin_dir,
+                            &home,
+                        );
+                        let bin_owned = bin_path.to_path_buf();
+                        let home_c = home.clone();
+                        let key_c = api_key.to_owned();
+                        let failed_c = failed_specs.clone();
+                        let nonce_owned = probe_nonce.map(str::to_owned);
+
+                        if let Ok(reprobed) = doctor::repair_with_ai_loop(
+                            &self.bundle,
+                            fault,
+                            api_key,
+                            &doctor_candidates,
+                            None,
+                            &self.log,
+                            || self.progress_briefs(),
+                            |r, max| {
+                                self.update_row(
+                                    id,
+                                    StepStatus::Healing,
+                                    format!("正在自动处理模型验收异常 ({r}/{max})..."),
+                                );
+                            },
+                            |_| {
+                                let bin_p = bin_owned.clone();
+                                let hc = home_c.clone();
+                                let kc = key_c.clone();
+                                let fs_c = failed_c.clone();
+                                let n_c = nonce_owned.clone();
+                                async move {
+                                    let re = self
+                                        .probe_cli_models_seq(
+                                            id,
+                                            bin_p.as_path(),
+                                            &kc,
+                                            &fs_c,
+                                            &hc,
+                                            n_c.as_deref(),
+                                        )
+                                        .await;
+                                    let still_bad: Vec<String> = re
+                                        .iter()
+                                        .filter(|r| !r.ok)
+                                        .map(|r| {
+                                            format!(
+                                                "{}: {}",
+                                                r.model,
+                                                r.error.as_deref().unwrap_or("验证失败")
+                                            )
+                                        })
+                                        .collect();
+                                    if still_bad.is_empty() {
+                                        Ok(re)
+                                    } else {
+                                        Err(still_bad.join("；"))
+                                    }
+                                }
+                            },
+                        )
+                        .await
+                        {
+                            for fixed in reprobed {
+                                if let Some(slot) = results
+                                    .iter_mut()
+                                    .find(|r| r.model.eq_ignore_ascii_case(&fixed.model))
+                                {
+                                    *slot = fixed;
+                                } else {
+                                    results.push(fixed);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                self.update_row_probes(id, results.clone());
+                let total = results.len();
+                let ok_count = results.iter().filter(|r| r.ok).count();
+                if total > 0 && ok_count == total {
+                    self.update_row(
+                        id,
+                        StepStatus::Ready,
+                        format!("已就绪 · 已验收 {ok_count}/{total} 个主要模型"),
                     );
                 } else {
+                    let failed_names: Vec<&str> = results
+                        .iter()
+                        .filter(|r| !r.ok)
+                        .map(|r| r.model.as_str())
+                        .collect();
+                    let failed_summary = results
+                        .iter()
+                        .filter(|r| !r.ok)
+                        .map(|r| {
+                            format!(
+                                "{}({})",
+                                r.model,
+                                r.error.as_deref().unwrap_or("连接检查未通过")
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("；");
+                    self.log.record_task_summary(
+                        DoctorTaskRecord {
+                            component: id.as_str().to_owned(),
+                            stage: "verify_probe".into(),
+                            deterministic_error: failed_summary.clone(),
+                            doctor_triggered: has_doctor,
+                            doctor_engine: None,
+                            doctor_model: plan.primary_doctor_model().map(str::to_owned),
+                            outcome: "probe_failed".into(),
+                            rounds: 0,
+                            exit_code: None,
+                            elapsed_ms: results.iter().map(|r| r.elapsed_ms).sum(),
+                            summary: failed_summary.clone(),
+                        },
+                        Some(api_key),
+                    );
+                    self.update_row(
+                        id,
+                        StepStatus::Failed,
+                        if failed_names.is_empty() {
+                            "模型验收未通过".into()
+                        } else {
+                            format!("模型验收未通过: {}", failed_names.join("、"))
+                        },
+                    );
                     self.log.record(
-                        "已将验证通过的可用默认模型同步写入客户端与 CC Switch 配置",
+                        format!("[验证提示] {} 验收未通过: {failed_summary}", id.title()),
                         Some(api_key),
                     );
                 }
             }
-        }
 
-        // 阶段 4（最后）：安装 Orca 桌面工作台（直接复用阶段 0 并行下载的安装包，异常不影响前面已就绪的 CLI 与 CC Switch）
-        if install_orca {
-            let _ = self
-                .install_preloaded_desktop(
-                    ComponentId::Orca,
-                    pre_orca,
-                    &bin_dir,
-                    &home,
+            // 3E. 无论验收通过与否，始终关闭一次性探针窗口以完成结算
+            if let Some(session) = probe_session {
+                let _ = site_config::finish_probe_window(
+                    &site_root,
                     api_key,
-                    &doctor_candidates,
+                    &session.session_id,
+                    &self.log,
                 )
                 .await;
+            }
         }
+
+        // 阶段 4（最后）：安装必装 Orca 桌面工作台（直接复用阶段 0 并行下载的安装包，异常不影响前面已就绪的 CLI 与 CC Switch）
+        let _ = self
+            .install_preloaded_desktop(
+                ComponentId::Orca,
+                pre_orca,
+                &bin_dir,
+                &home,
+                api_key,
+                &doctor_candidates,
+            )
+            .await;
 
         Ok(())
     }
@@ -2211,73 +2942,108 @@ impl SetupCoordinator {
             round: 1,
             max_rounds: MAX_REPAIR_ROUNDS,
             previous_attempts: Vec::new(),
+            skill_markdown: None,
+            image_paths: Vec::new(),
         }
     }
 
-    fn agent_candidates(plan: &AgentModelPlan) -> Vec<String> {
-        if !plan.candidate_models.is_empty() {
-            return plan.candidate_models.clone();
+    fn effective_probe_specs(plan: &AgentModelPlan) -> Vec<ProbeModelSpec> {
+        if !plan.probe_models.is_empty() {
+            return plan.probe_models.clone();
         }
-        plan.preferred_model.clone().into_iter().collect()
+        if let Some(pref) = &plan.preferred_model {
+            return vec![ProbeModelSpec {
+                id: pref.clone(),
+                tier: "主模型".into(),
+            }];
+        }
+        Vec::new()
     }
 
-    async fn probe_cli_with_fallback(
+    fn probe_model_ids(plan: &AgentModelPlan) -> Vec<String> {
+        Self::effective_probe_specs(plan)
+            .into_iter()
+            .map(|s| s.id)
+            .collect()
+    }
+
+    async fn probe_cli_models_seq(
         &self,
         id: ComponentId,
-        bin: Option<&std::path::Path>,
+        bin: &std::path::Path,
         api_key: &str,
-        candidates: &[String],
+        specs: &[ProbeModelSpec],
         home: &std::path::Path,
-    ) -> Option<Result<(verify::ProbeOutcome, Option<String>, bool), verify::ProbeFailure>> {
-        let bin = bin?;
-        let attempt_models: Vec<Option<&str>> = if candidates.is_empty() {
-            vec![None]
-        } else {
-            candidates
-                .iter()
-                .take(MAX_PROBE_FALLBACK_MODELS)
-                .map(|m| Some(m.as_str()))
-                .collect()
-        };
-
-        let mut last_err: Option<verify::ProbeFailure> = None;
-        for (idx, model_opt) in attempt_models.iter().enumerate() {
-            if idx > 0 {
-                self.update_row(
-                    id,
-                    StepStatus::Verifying,
-                    format!(
-                        "切换备用模型 {} 检查中...",
-                        model_opt.unwrap_or("默认")
-                    ),
-                );
-            }
-            match verify::probe_agent_connection(id, bin, Some(api_key), *model_opt, home).await {
+        probe_nonce: Option<&str>,
+    ) -> Vec<ModelProbeResult> {
+        let mut results: Vec<ModelProbeResult> = Vec::with_capacity(specs.len());
+        let total = specs.len();
+        for (idx, spec) in specs.iter().enumerate() {
+            self.update_row(
+                id,
+                StepStatus::Verifying,
+                format!("正在验收模型 ({}/{total}): {}...", idx + 1, spec.id),
+            );
+            match verify::probe_agent_connection(
+                id,
+                bin,
+                Some(api_key),
+                Some(&spec.id),
+                home,
+                probe_nonce,
+            )
+            .await
+            {
                 Ok(outcome) => {
-                    return Some(Ok((outcome, model_opt.map(str::to_owned), idx > 0)));
+                    self.log.write_stage(
+                        "INFO",
+                        "verify.probe",
+                        format!(
+                            "component={} model={} tier={} outcome=ok elapsedMs={} stdoutB={} stderrB={}",
+                            id.as_str(),
+                            spec.id,
+                            spec.tier,
+                            outcome.elapsed_ms,
+                            outcome.stdout_bytes,
+                            outcome.stderr_bytes
+                        ),
+                        Some(api_key),
+                    );
+                    results.push(ModelProbeResult {
+                        model: spec.id.clone(),
+                        tier: spec.tier.clone(),
+                        ok: true,
+                        elapsed_ms: outcome.elapsed_ms,
+                        error: None,
+                    });
                 }
                 Err(failure) => {
-                    let has_next = idx + 1 < attempt_models.len();
-                    if has_next && verify::should_try_fallback_model(&failure) {
-                        let next_model = attempt_models[idx + 1].unwrap_or("默认");
-                        self.log.record(
-                            format!(
-                                "[验证切换] {} 模型 {} 暂不可用（{}），尝试备用模型 {}",
-                                id.title(),
-                                model_opt.unwrap_or("默认"),
-                                failure.user_message,
-                                next_model
-                            ),
-                            Some(api_key),
-                        );
-                        last_err = Some(failure);
-                        continue;
-                    }
-                    return Some(Err(failure));
+                    self.log.write_stage(
+                        "WARN",
+                        "verify.probe",
+                        format!(
+                            "component={} model={} tier={} outcome=failed elapsedMs={} err={} detail={}",
+                            id.as_str(),
+                            spec.id,
+                            spec.tier,
+                            failure.elapsed_ms,
+                            failure.user_message,
+                            failure.diagnostic_detail
+                        ),
+                        Some(api_key),
+                    );
+                    results.push(ModelProbeResult {
+                        model: spec.id.clone(),
+                        tier: spec.tier.clone(),
+                        ok: false,
+                        elapsed_ms: failure.elapsed_ms,
+                        error: Some(failure.user_message),
+                    });
                 }
             }
+            self.update_row_probes(id, results.clone());
         }
-        last_err.map(Err)
+        results
     }
 
     async fn preload_cli_artifact_with_retries(
@@ -2768,8 +3534,10 @@ impl SetupCoordinator {
                 stage: stage.to_owned(),
                 deterministic_error: err.to_owned(),
                 doctor_triggered: false,
+                doctor_engine: None,
                 doctor_model: doctor_model.map(str::to_owned),
                 outcome: "failed".into(),
+                rounds: 0,
                 exit_code: None,
                 elapsed_ms: 0,
                 summary: err.to_owned(),
@@ -3150,6 +3918,19 @@ fn display_install_location(id: ComponentId, path: &std::path::Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn step_status_str(status: StepStatus) -> &'static str {
+    match status {
+        StepStatus::Pending => "pending",
+        StepStatus::Downloading => "downloading",
+        StepStatus::Installing => "installing",
+        StepStatus::Healing => "healing",
+        StepStatus::Verifying => "verifying",
+        StepStatus::Ready => "ready",
+        StepStatus::Skipped => "skipped",
+        StepStatus::Failed => "failed",
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3212,9 +3993,9 @@ mod tests {
         assert_eq!(guard.rows[&ComponentId::Agy].selected_model, None);
         drop(guard);
 
-        // 取消勾选 Orca 后应立即标记为 Skipped，避免下载 216 MB 桌面端
-        let snap = coord.set_install_orca(false).unwrap();
-        assert!(!snap.install_orca);
+        // Orca 始终必装，不可跳过
+        let snap = coord.snapshot();
+        assert!(snap.install_orca);
         // 界面与流水线展示顺序：3 个 CLI -> CC Switch -> Orca（最后安装）
         let row_order: Vec<ComponentId> = snap.rows.iter().map(|r| r.id).collect();
         assert_eq!(
@@ -3228,7 +4009,7 @@ mod tests {
             ]
         );
         let orca_row = snap.rows.iter().find(|r| r.id == ComponentId::Orca).unwrap();
-        assert_eq!(orca_row.status, StepStatus::Skipped);
+        assert_ne!(orca_row.status, StepStatus::Skipped);
     }
 
     #[test]
@@ -3283,8 +4064,10 @@ mod tests {
                 stage: "verify_probe".into(),
                 deterministic_error: "Codex 401 Unauthorized".into(),
                 doctor_triggered: false,
+                doctor_engine: None,
                 doctor_model: Some("gpt-5.2-codex".into()),
                 outcome: "probe_failed".into(),
+                rounds: 0,
                 exit_code: Some(1),
                 elapsed_ms: 4200,
                 summary: "401".into(),

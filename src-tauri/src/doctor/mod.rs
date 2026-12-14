@@ -86,6 +86,10 @@ pub struct FaultContext {
     pub round: u32,
     pub max_rounds: u32,
     pub previous_attempts: Vec<RepairAttemptRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skill_markdown: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_paths: Vec<PathBuf>,
 }
 
 fn codex_bin_filename() -> &'static str {
@@ -269,11 +273,9 @@ fn prepare_claude_sandbox(
         "env": {
             "ANTHROPIC_AUTH_TOKEN": api_key,
             "ANTHROPIC_BASE_URL": gateway_root,
-            "ANTHROPIC_MODEL": engine.model,
             "ANTHROPIC_DEFAULT_OPUS_MODEL": engine.model,
             "ANTHROPIC_DEFAULT_SONNET_MODEL": engine.model,
             "ANTHROPIC_DEFAULT_HAIKU_MODEL": engine.model,
-            "ANTHROPIC_SMALL_FAST_MODEL": engine.model,
         }
     });
     fs::write(
@@ -342,8 +344,13 @@ fn build_engine_command(
                     "cli_auth_credentials_store=\"file\"",
                     "--output-last-message",
                 ])
-                .arg(summary_file)
-                .arg(prompt);
+                .arg(summary_file);
+            for img in &fault.image_paths {
+                if img.is_file() {
+                    c.arg("--image").arg(img);
+                }
+            }
+            c.arg(prompt);
             c
         }
         ComponentId::Claude => {
@@ -351,22 +358,15 @@ fn build_engine_command(
                 prepare_claude_sandbox(engine, sandbox_root, api_key)?;
             let gateway_root = models::effective_gateway_root();
             let mut c = Command::new(&engine.binary);
-            for var in [
-                "ANTHROPIC_API_KEY",
-                "ANTHROPIC_AUTH_TOKEN",
-                "ANTHROPIC_BASE_URL",
-                "ANTHROPIC_MODEL",
-                "ANTHROPIC_DEFAULT_SONNET_MODEL",
-                "ANTHROPIC_DEFAULT_OPUS_MODEL",
-                "ANTHROPIC_DEFAULT_HAIKU_MODEL",
-                "ANTHROPIC_SMALL_FAST_MODEL",
-            ] {
-                c.env_remove(var);
+            for (k, _) in std::env::vars() {
+                let upper = k.to_ascii_uppercase();
+                if upper.starts_with("ANTHROPIC_") || upper.starts_with("CLAUDE_CODE_") {
+                    c.env_remove(&k);
+                }
             }
             c.env("CLAUDE_CONFIG_DIR", &claude_home)
                 .env("ANTHROPIC_AUTH_TOKEN", api_key)
                 .env("ANTHROPIC_BASE_URL", &gateway_root)
-                .env("ANTHROPIC_MODEL", &engine.model)
                 .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
                 .args([
                     "-p",
@@ -385,6 +385,15 @@ fn build_engine_command(
             }
             if fault.managed_bin_dir.is_dir() {
                 c.arg("--add-dir").arg(&fault.managed_bin_dir);
+            }
+            let mut added_img_dirs: Vec<PathBuf> = Vec::new();
+            for img in &fault.image_paths {
+                if let Some(parent) = img.parent().filter(|p| p.is_dir()) {
+                    if !added_img_dirs.iter().any(|d| d == parent) {
+                        c.arg("--add-dir").arg(parent);
+                        added_img_dirs.push(parent.to_path_buf());
+                    }
+                }
             }
             c
         }
@@ -421,6 +430,15 @@ fn build_engine_command(
             }
             if fault.managed_bin_dir.is_dir() {
                 c.arg("--add-dir").arg(&fault.managed_bin_dir);
+            }
+            let mut added_img_dirs: Vec<PathBuf> = Vec::new();
+            for img in &fault.image_paths {
+                if let Some(parent) = img.parent().filter(|p| p.is_dir()) {
+                    if !added_img_dirs.iter().any(|d| d == parent) {
+                        c.arg("--add-dir").arg(parent);
+                        added_img_dirs.push(parent.to_path_buf());
+                    }
+                }
             }
             c
         }
@@ -567,6 +585,31 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
             .join("\n")
     };
 
+    let skill_clause = if fault
+        .skill_markdown
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+    {
+        "- **排障规范 SKILL（必读）**：当前沙箱内 `REPAIR_SKILL.md` 包含服务端下发的最新 Token Matrix 排障手册与配置规范，请先阅读并严格遵循其中步骤！\n"
+            .to_owned()
+    } else {
+        String::new()
+    };
+
+    let image_clause = if !fault.image_paths.is_empty() {
+        let paths = fault
+            .image_paths
+            .iter()
+            .map(|p| format!("`{}`", p.display()))
+            .collect::<Vec<_>>()
+            .join("、");
+        format!(
+            "- **用户附带的问题截图（请务必查看分析）**：{paths}（请直接读取/查看这些截图中的报错与界面信息）\n"
+        )
+    } else {
+        String::new()
+    };
+
     let retry_clause = if fault.round > 1 {
         format!(
             "\n重要：当前已是第 {}/{} 轮自愈尝试！请务必先阅读 `fault-context.json` 中的 `previousAttempts`，\
@@ -591,7 +634,7 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
          \n\
          【你可以查看的现场信息】\n\
          - `fault-context.json`：包含全部组件实时安装进度（`installProgress`）、历史尝试记录（`previousAttempts`）、受管目录 `{}`、用户主目录 `{}`\n\
-         {}{}{}{}\
+         {}{}{}{}{}{}\
          \n\
          【严格约束】\n\
          1. 直接在本机实际排查并动手修复根因（例如清理残留进程锁、修复目录/文件权限、修复损坏配置冲突、排除异常代理/环境变量/第三方 MCP 干扰、或使用本地制品完成部署）；\n\
@@ -608,6 +651,8 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         criteria_lines,
         fault.managed_bin_dir.display(),
         fault.home_dir.display(),
+        skill_clause,
+        image_clause,
         home_path_clause,
         log_clause,
         artifact_clause,
@@ -670,16 +715,44 @@ where
 
 pub async fn repair_with_ai_loop_using_engines<T, P, R, F, Fut>(
     engines: &[ResolvedDoctorEngine],
+    fault: FaultContext,
+    api_key: &str,
+    log: &Diagnostics,
+    progress_provider: P,
+    on_round_start: R,
+    verify_fn: F,
+) -> Result<T, String>
+where
+    P: Fn() -> Vec<ComponentProgressBrief>,
+    R: Fn(u32, u32),
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    repair_with_ai_loop_using_engines_with_engine_cb(
+        engines,
+        fault,
+        api_key,
+        log,
+        progress_provider,
+        |r, max, _| on_round_start(r, max),
+        verify_fn,
+    )
+    .await
+    .map(|(val, _, _)| val)
+}
+
+pub async fn repair_with_ai_loop_using_engines_with_engine_cb<T, P, R, F, Fut>(
+    engines: &[ResolvedDoctorEngine],
     mut fault: FaultContext,
     api_key: &str,
     log: &Diagnostics,
     progress_provider: P,
     on_round_start: R,
     mut verify_fn: F,
-) -> Result<T, String>
+) -> Result<(T, ComponentId, u32), String>
 where
     P: Fn() -> Vec<ComponentProgressBrief>,
-    R: Fn(u32, u32),
+    R: Fn(u32, u32, ComponentId),
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
@@ -691,6 +764,14 @@ where
         .prefix("tm-ai-doctor-")
         .tempdir()
         .map_err(|e| format!("创建 AI 隔离排障沙箱失败: {e}"))?;
+
+    if let Some(skill_md) = fault
+        .skill_markdown
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let _ = fs::write(sandbox.path().join("REPAIR_SKILL.md"), skill_md);
+    }
 
     let max_rounds = fault.max_rounds.max(1);
     fault.max_rounds = max_rounds;
@@ -704,7 +785,7 @@ where
 
     while round <= max_rounds && engine_idx < engines.len() {
         let active = &engines[engine_idx];
-        on_round_start(round, max_rounds);
+        on_round_start(round, max_rounds, active.engine);
 
         fault.round = round;
         fault.deterministic_error = current_error.clone();
@@ -823,8 +904,10 @@ where
                         stage: fault.stage.to_owned(),
                         deterministic_error: current_error.clone(),
                         doctor_triggered: true,
+                        doctor_engine: Some(active.engine.as_str().to_owned()),
                         doctor_model: Some(active.model.clone()),
                         outcome: "spawn_error".into(),
+                        rounds: round,
                         exit_code: None,
                         elapsed_ms,
                         summary: msg.clone(),
@@ -850,8 +933,10 @@ where
                         stage: fault.stage.to_owned(),
                         deterministic_error: fault.deterministic_error.clone(),
                         doctor_triggered: true,
+                        doctor_engine: Some(active.engine.as_str().to_owned()),
                         doctor_model: Some(active.model.clone()),
                         outcome: "healed".into(),
+                        rounds: round,
                         exit_code,
                         elapsed_ms: total_started.elapsed().as_millis() as u64,
                         summary: format!(
@@ -873,7 +958,7 @@ where
                     ),
                     Some(api_key),
                 );
-                return Ok(verified);
+                return Ok((verified, active.engine, round));
             }
             Err(verify_err) => {
                 let safe_verify_err = Diagnostics::redact(&verify_err, Some(api_key));
@@ -930,8 +1015,10 @@ where
                             stage: fault.stage.to_owned(),
                             deterministic_error: safe_verify_err,
                             doctor_triggered: true,
+                            doctor_engine: Some(active.engine.as_str().to_owned()),
                             doctor_model: Some(active.model.clone()),
                             outcome: "doctor_auth_failed".into(),
+                            rounds: round,
                             exit_code,
                             elapsed_ms: total_started.elapsed().as_millis() as u64,
                             summary: msg.clone(),
@@ -959,9 +1046,9 @@ where
         })
         .collect::<Vec<_>>()
         .join(" -> ");
-    let last_model = engines
-        .get(engine_idx.min(engines.len().saturating_sub(1)))
-        .map(|e| e.model.clone());
+    let last_engine = engines.get(engine_idx.min(engines.len().saturating_sub(1)));
+    let last_model = last_engine.map(|e| e.model.clone());
+    let last_engine_id = last_engine.map(|e| e.engine.as_str().to_owned());
     let final_err = format!(
         "经 {max_rounds} 轮 AI 自愈仍未通过确定性验证: {}",
         Diagnostics::excerpt(&current_error, Some(api_key), 260)
@@ -972,8 +1059,10 @@ where
             stage: fault.stage.to_owned(),
             deterministic_error: current_error,
             doctor_triggered: true,
+            doctor_engine: last_engine_id,
             doctor_model: last_model,
             outcome: "exhausted".into(),
+            rounds: history.len() as u32,
             exit_code: history.last().and_then(|h| h.exit_code),
             elapsed_ms: total_started.elapsed().as_millis() as u64,
             summary: format!("{final_err} | {final_summary}"),
@@ -1162,6 +1251,8 @@ exit 0
             round: 1,
             max_rounds: MAX_REPAIR_ROUNDS,
             previous_attempts: Vec::new(),
+            skill_markdown: None,
+            image_paths: Vec::new(),
         };
 
         let marker_for_verify = target_marker.clone();
@@ -1257,6 +1348,8 @@ exit 0
             round: 1,
             max_rounds: MAX_REPAIR_ROUNDS,
             previous_attempts: Vec::new(),
+            skill_markdown: None,
+            image_paths: Vec::new(),
         };
 
         let rounds_seen = Arc::new(AtomicU32::new(0));
@@ -1338,6 +1431,8 @@ exit 0
             round: 1,
             max_rounds: 3,
             previous_attempts: Vec::new(),
+            skill_markdown: None,
+            image_paths: Vec::new(),
         };
 
         let verify_calls = Arc::new(AtomicU32::new(0));
