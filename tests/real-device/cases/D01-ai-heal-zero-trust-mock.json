@@ -30,18 +30,19 @@
     },
     {
       "block": "place_dir_collision",
-      "path": "$MANAGED_BIN_DIR/claude$EXE"
+      "path": "~/.claude/settings.json"
     }
   ],
   "action": {
     "mode": "autorun",
     "steps": [
-      "由执行器注入 TOKEN_MATRIX_GATEWAY_URL 与 TOKEN_MATRIX_SITE_URL（均指向本地 0 元回环服务）并启动安装助手",
-      "观察 Claude Code 安装遇阻后进入「自动修复 (1/3 -> 3/3)」，验证真 Codex 沙箱连入本地 Mock 网关且绝不产生线上 Token 消耗"
+      "由执行器在 ~/.claude/settings.json 放置同名目录占坑并注入本地 0 元 Mock 网关（TOKEN_MATRIX_GATEWAY_URL / TOKEN_MATRIX_SITE_URL）后启动安装助手",
+      "观察配置落盘阶段遇阻后进入「自动修复 (1/3 -> 3/3)」，Mock AI 嘴硬报成功但不清目录，确定性复验零信任拦截并标失败"
     ]
   },
   "verifyAuto": [
-    { "block": "file_not_executable", "path": "$MANAGED_BIN_DIR/claude$EXE" },
+    { "block": "file_not_executable", "path": "~/.claude/settings.json" },
+    { "block": "autorun_result_assert", "expectOutcome": "failed" },
     { "block": "log_contains", "patterns": ["doctor.trigger", "outcome=exhausted"] },
     {
       "block": "mock_gateway_assert",

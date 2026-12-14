@@ -50,7 +50,7 @@
   "verifyAuto": [
     { "block": "file_exists", "path": "~/.tm-custom-claude/settings.json" },
     { "block": "file_exists", "path": "~/.tm-custom-codex/config.toml" },
-    { "block": "file_exists", "path": "~/.tm-custom-agy/config/config.json" },
+    { "block": "file_exists", "path": "~/.tm-custom-agy/config.json" },
     {
       "block": "json_keys_present",
       "path": "~/.tm-custom-claude/settings.json",
