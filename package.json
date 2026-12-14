@@ -20,6 +20,7 @@
     "test:ui": "playwright test",
     "test:plan": "node tests/real-device/run-plan.mjs plan",
     "test:real-device": "node tests/real-device/run-plan.mjs run",
+    "test:cloud-e2e": "node tests/real-device/run-plan.mjs run --cloud",
     "test:draft-case": "node scripts/draft-case-from-report.mjs"
   },
   "dependencies": {

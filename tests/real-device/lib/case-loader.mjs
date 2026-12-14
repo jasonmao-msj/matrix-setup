@@ -57,6 +57,18 @@ export const PRESETS = {
     tags: ["ai-repair", "site-config"],
     includeAiLive: false,
   },
+  cloud: {
+    description: "GitHub 云端 VM 全自动验收（0 元 Mock 网关，覆盖全部 cloudAuto=true 非付费项）",
+    includeAllActive: true,
+    onlyCloudAuto: true,
+    includeAiLive: false,
+  },
+  "device-only": {
+    description: "发版前真机不可替代清单（仅需人工在真实 Win/macOS 过一遍的 5~6 项，约 5 分钟）",
+    includeAllActive: true,
+    excludeCloudAuto: true,
+    includeAiLive: false,
+  },
   full: {
     description: "大版本全量真机验收：覆盖所有启用用例（默认仍跳过真实 AI 付费项，需显式 --include-ai-live）",
     includeAllActive: true,
@@ -108,6 +120,7 @@ const ALLOWED_TOP_KEYS = new Set([
   "deprecatedReason",
   "platforms",
   "alwaysRunOnRelease",
+  "cloudAuto",
   "watchPaths",
   "tags",
   "aiMode",
@@ -248,6 +261,10 @@ export async function validateCaseObject(
     errors.push('liveSelected=true 仅允许用于 aiMode="live" 的用例');
   }
 
+  if (doc.cloudAuto !== undefined && typeof doc.cloudAuto !== "boolean") {
+    errors.push("cloudAuto 必须为布尔值");
+  }
+
   if (doc.accountProfile !== undefined && !VALID_ACCOUNT_PROFILES.includes(doc.accountProfile)) {
     errors.push(`accountProfile "${doc.accountProfile}" 非法`);
   }
@@ -275,6 +292,25 @@ export async function validateCaseObject(
   } else {
     if (doc.action.mode !== "manual" && doc.action.mode !== "autorun") {
       errors.push(`action.mode "${doc.action.mode}" 必须是 manual 或 autorun`);
+    }
+    if (
+      doc.action.autorunAction !== undefined &&
+      (typeof doc.action.autorunAction !== "string" || !doc.action.autorunAction.trim())
+    ) {
+      errors.push("action.autorunAction 必须为非空字符串");
+    }
+    if (
+      doc.action.repairIssueIds !== undefined &&
+      (!Array.isArray(doc.action.repairIssueIds) ||
+        doc.action.repairIssueIds.some((s) => typeof s !== "string" || !s.trim()))
+    ) {
+      errors.push("action.repairIssueIds 必须为非空字符串数组");
+    }
+    if (
+      doc.action.repairDescription !== undefined &&
+      typeof doc.action.repairDescription !== "string"
+    ) {
+      errors.push("action.repairDescription 必须为字符串");
     }
     if (!Array.isArray(doc.action.steps) || doc.action.steps.length === 0) {
       errors.push("action.steps 必须为非空字符串数组");
@@ -379,6 +415,8 @@ export function selectCases(
     ids = [],
     includeAiLive = false,
     includeDraft = false,
+    onlyCloudAuto = false,
+    excludeCloudAuto = false,
   } = {}
 ) {
   const normPlatform = platform === "all" ? "all" : normalizePlatformName(platform);
@@ -387,6 +425,8 @@ export function selectCases(
   if (preset && !presetSpec) {
     throw new Error(`未知预设套餐 "${preset}"，可选: ${Object.keys(PRESETS).join(", ")}`);
   }
+  const filterOnlyCloud = onlyCloudAuto || Boolean(presetSpec?.onlyCloudAuto);
+  const filterExcludeCloud = excludeCloudAuto || Boolean(presetSpec?.excludeCloudAuto);
 
   const selected = [];
   const skippedLive = [];
@@ -416,6 +456,15 @@ export function selectCases(
         continue;
       }
       selected.push({ caseData: c, reasons: ["[指定 ID]"] });
+      continue;
+    }
+
+    if (filterOnlyCloud && c.cloudAuto !== true) {
+      skippedOther.push({ id: c.id, reason: "device-manual-only" });
+      continue;
+    }
+    if (filterExcludeCloud && c.cloudAuto === true) {
+      skippedOther.push({ id: c.id, reason: "covered-by-cloud-vm" });
       continue;
     }
 

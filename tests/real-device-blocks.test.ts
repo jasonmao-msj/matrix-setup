@@ -501,3 +501,174 @@ test("进阶积木边界：corrupt_file、place_shadow_cli_on_path、isolate_com
     await cleanup();
   }
 });
+
+test("云端 VM 自动模式：Mock 网关多账号画像、/v1beta/models、真实 thin 组件源、裸 CLI 名与日志偏移隔离", async () => {
+  const { root, ctx, cleanup } = await makeIsolatedCtx({ caseId: "cloud-vm-e2e" });
+  try {
+    // 1. Bare CLI name ("codex") resolves inside $MANAGED_BIN_DIR
+    const managedCodex = resolvePathTemplate("$MANAGED_BIN_DIR/codex$EXE", ctx);
+    await fs.writeFile(
+      managedCodex,
+      ctx.isWindows ? "@echo off\r\necho codex-cli 0.159.3\r\n" : "#!/bin/sh\necho codex-cli 0.159.3\n",
+      "utf8"
+    );
+    if (!ctx.isWindows) await fs.chmod(managedCodex, 0o755);
+    const bareVer = await runBlock("verifyAuto", {
+      block: "cli_version_ok",
+      binary: "codex",
+      expectContains: "0.159.3",
+    }, ctx);
+    assert.equal(bareVer.ok, true, bareVer.detail);
+
+    // 2. Mock gateway accountProfile=partial & GET /v1beta/models + fresh-subsidy two-call gating
+    const gwPartial = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      accountProfile: "partial",
+    }, ctx);
+    assert.equal(gwPartial.ok, true, gwPartial.detail);
+    const partialModels = await (await fetch(`${ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL}/v1/models`)).json();
+    assert.ok(partialModels.data.some((m: { family: string }) => m.family === "claude"));
+    assert.ok(!partialModels.data.some((m: { family: string }) => m.family === "gemini"));
+    assert.ok(ctx.childEnv.NO_PROXY.includes("127.0.0.1"));
+
+    const gwFresh = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      accountProfile: "fresh-subsidy",
+    }, ctx);
+    assert.equal(gwFresh.ok, true, gwFresh.detail);
+    const v1beta = await (await fetch(`${ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL}/v1beta/models`)).json();
+    assert.ok(v1beta.models.some((m: { name: string }) => m.name === "models/gemini-4-carbon"));
+    const probe1 = await (await fetch(`${ctx.childEnv.TOKEN_MATRIX_SITE_URL}/api/installer/probe/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ models: ["gpt-6.3-astra"] }),
+    })).json();
+    const probe2 = await (await fetch(`${ctx.childEnv.TOKEN_MATRIX_SITE_URL}/api/installer/probe/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ models: ["gpt-6.3-astra"] }),
+    })).json();
+    assert.equal(probe1.eligible, true);
+    assert.equal(probe2.eligible, false);
+    assert.equal(probe2.reason, "already_subsidized");
+
+    // 3. Real thin components directory backed start_mock_download_origin (504 -> fallback 206)
+    const thinExportDir = path.join(root, "thin-export");
+    const targetDir = path.join(thinExportDir, "macos-arm64");
+    await fs.mkdir(targetDir, { recursive: true });
+    const fakeGz = Buffer.from("REAL_THIN_COMPONENT_STREAM_PAYLOAD_0123456789");
+    await fs.writeFile(path.join(targetDir, "codex-0.159.3-macos-arm64.gz"), fakeGz);
+    await fs.writeFile(
+      path.join(targetDir, "target-components.json"),
+      JSON.stringify({
+        target: "macos-arm64",
+        components: {
+          codex: {
+            version: "0.159.3",
+            filename: "codex",
+            assetName: "codex-0.159.3-macos-arm64.gz",
+            sha256: "a".repeat(64),
+            size: 100,
+            compression: "gzip",
+            compressedSha256: "b".repeat(64),
+            compressedSize: fakeGz.length,
+          },
+        },
+      }),
+      "utf8"
+    );
+    const dlReal = await runBlock("setup", {
+      block: "start_mock_download_origin",
+      mode: "cos_timeout_fallback_upstream",
+      componentsDir: thinExportDir,
+    }, ctx);
+    assert.equal(dlReal.ok, true, dlReal.detail);
+    assert.equal(ctx.mockDownloadOrigin.state.realComponentsBacked, true);
+    const realMeta = await (await fetch(`${ctx.childEnv.TOKEN_MATRIX_DOWNLOAD_BASE_URL}/api/downloads/components/macos-arm64`)).json();
+    assert.equal(realMeta.components.codex.version, "0.159.3");
+    const failResp = await fetch(realMeta.components.codex.urls[0]);
+    assert.equal(failResp.status, 504);
+    const rangeResp = await fetch(realMeta.components.codex.urls[1], {
+      headers: { range: "bytes=0-15" },
+    });
+    assert.equal(rangeResp.status, 206);
+    assert.equal(await rangeResp.text(), "REAL_THIN_COMPON");
+
+    // 4. executeSingleCase cloudMode auto-starts mock gateway + isolates logStartOffset
+    const preLogPath = path.join(root, "logs", "setup.log");
+    await fs.mkdir(path.dirname(preLogPath), { recursive: true });
+    await fs.writeFile(preLogPath, "[OLD_CASE] stale marker OLD_MARKER_SHOULD_NOT_MATCH\n", "utf8");
+
+    const cloudCase = {
+      schemaVersion: 1,
+      id: "B97-cloud-auto-isolated",
+      title: "云端自动模式自启 Mock 网关且隔离旧日志",
+      scene: "B-老用户脏电脑",
+      tier: "device-core",
+      status: "active",
+      platforms: ["windows", "macos"],
+      alwaysRunOnRelease: false,
+      cloudAuto: true,
+      watchPaths: ["src-tauri/src/lib.rs"],
+      accountProfile: "partial",
+      setup: [{ block: "snapshot_home_paths", paths: ["~/.claude"] }],
+      action: { mode: "manual", steps: ["模拟云端自动执行"] },
+      verifyAuto: [
+        { block: "log_contains", patterns: ["NEW_CASE_MARKER"] },
+        { block: "log_no_secret_leak" },
+      ],
+      cleanup: [{ block: "restore_home_snapshot" }],
+    };
+
+    let sawCloudGateway = "";
+    const cloudRes = await executeSingleCase(cloudCase, {
+      cloudMode: true,
+      nonInteractive: true,
+      contextOptions: {
+        homeDir: path.join(root, "home"),
+        managedBinDir: path.join(root, "bin"),
+        appLogFile: preLogPath,
+        tmpDir: path.join(root, "tmp"),
+      },
+      actionRunner: async (_c, runCtx) => {
+        sawCloudGateway = runCtx.childEnv.TOKEN_MATRIX_GATEWAY_URL || "";
+        await fs.appendFile(preLogPath, "[NEW_CASE] NEW_CASE_MARKER ok\n", "utf8");
+        return { ok: true, detail: "cloud mock action ok" };
+      },
+      logger: () => {},
+    });
+    assert.equal(cloudRes.passed, true, JSON.stringify(cloudRes, null, 2));
+    assert.match(sawCloudGateway, /^http:\/\/127\.0\.0\.1:\d+$/);
+
+    // Verify stale marker from before logStartOffset does NOT satisfy log_contains
+    const staleCheckCase = {
+      ...cloudCase,
+      id: "B96-stale-log-isolation",
+      verifyAuto: [{ block: "log_contains", patterns: ["OLD_MARKER_SHOULD_NOT_MATCH"] }],
+    };
+    const staleRes = await executeSingleCase(staleCheckCase, {
+      cloudMode: true,
+      nonInteractive: true,
+      contextOptions: {
+        homeDir: path.join(root, "home"),
+        managedBinDir: path.join(root, "bin"),
+        appLogFile: preLogPath,
+        tmpDir: path.join(root, "tmp"),
+      },
+      actionRunner: async () => {
+        await fs.appendFile(preLogPath, "[ANOTHER_CASE] clean line\n", "utf8");
+        return { ok: true, detail: "ok" };
+      },
+      logger: () => {},
+    });
+    assert.equal(staleRes.passed, false, "旧 Case 残留日志不应命中当前 Case 的 log_contains");
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});

@@ -15,7 +15,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -27,6 +27,7 @@ import {
   REPO_ROOT,
   createBlockContext,
   normalizePlatformName,
+  resolvePathTemplate,
 } from "./blocks/paths.mjs";
 import { runBlock } from "./blocks/registry.mjs";
 import { PRESETS, loadAllCases, selectCases } from "./lib/case-loader.mjs";
@@ -48,6 +49,9 @@ export function parseCliArgs(argv) {
     json: false,
     allowHostMutation: process.env.TM_REAL_DEVICE_TEST === "1",
     nonInteractive: false,
+    cloudMode: false,
+    liveGateway: false,
+    componentsDir: process.env.TM_THIN_COMPONENTS_DIR || "",
     executable: process.env.DESKTOP_EXECUTABLE || "",
     apiKey: "",
     help: false,
@@ -81,6 +85,12 @@ export function parseCliArgs(argv) {
     else if (a === "--json") opts.json = true;
     else if (a === "--allow-host-mutation") opts.allowHostMutation = true;
     else if (a === "--non-interactive") opts.nonInteractive = true;
+    else if (a === "--cloud") {
+      opts.cloudMode = true;
+      opts.nonInteractive = true;
+      opts.allowHostMutation = true;
+    } else if (a === "--live-gateway") opts.liveGateway = true;
+    else if (a === "--components-dir" && args[i + 1]) opts.componentsDir = args[++i];
     else if (a === "--executable" && args[i + 1]) opts.executable = args[++i];
     else if (a === "--api-key-env" && args[i + 1]) {
       const envName = args[++i];
@@ -147,13 +157,14 @@ export function renderPlanMarkdown(plan, meta = {}) {
   lines.push(`- **预估费用**：${estimateCostSummary(plan.selected)}`);
   lines.push("");
 
-  lines.push("| 勾选 | 编号 | 场景 | 档位 | 模式 | 账号 | 命中原因 | 标题 |");
+  lines.push("| 勾选 | 编号 | 场景 | 档位 | 执行方式 | 账号 | 命中原因 | 标题 |");
   lines.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
   for (const item of plan.selected) {
     const c = item.caseData;
     const tierBadge = c.aiMode ? `${c.tier}(${c.aiMode})` : c.tier;
+    const execMode = c.cloudAuto ? `云端VM/${c.action.mode}` : `真机/${c.action.mode}`;
     lines.push(
-      `| [ ] | \`${c.id}\` | ${c.scene} | ${tierBadge} | ${c.action.mode} | ${c.accountProfile || "-"} | ${item.reasons.join(" ")} | ${c.title} |`
+      `| [ ] | \`${c.id}\` | ${c.scene} | ${tierBadge} | ${execMode} | ${c.accountProfile || "-"} | ${item.reasons.join(" ")} | ${c.title} |`
     );
   }
   lines.push("");
@@ -177,7 +188,11 @@ async function sha256FileShort(filePath) {
   return hash.digest("hex");
 }
 
-function runAutorunExecutable(executablePath, ctx, { apiKey, testFeedback, timeoutMs }) {
+function runAutorunExecutable(
+  executablePath,
+  ctx,
+  { apiKey, testFeedback, autorunAction, repairIssueIds, repairDescription, timeoutMs }
+) {
   return new Promise((resolve) => {
     const resultPath = path.join(ctx.tmpDir, `tm-rd-autorun-${ctx.caseId}-${Date.now()}.json`);
     ctx.autorunResultPath = resultPath;
@@ -190,6 +205,15 @@ function runAutorunExecutable(executablePath, ctx, { apiKey, testFeedback, timeo
     };
     if (testFeedback) {
       env.MATRIX_SETUP_AUTORUN_TEST_FEEDBACK = "1";
+    }
+    if (autorunAction) {
+      env.MATRIX_SETUP_AUTORUN_ACTION = autorunAction;
+    }
+    if (Array.isArray(repairIssueIds) && repairIssueIds.length > 0) {
+      env.MATRIX_SETUP_AUTORUN_REPAIR_ISSUE = repairIssueIds.join(",");
+    }
+    if (repairDescription) {
+      env.MATRIX_SETUP_AUTORUN_REPAIR_DESC = repairDescription;
     }
     if (ctx.prependPathDirs.length > 0) {
       const sep = ctx.isWindows ? ";" : ":";
@@ -210,7 +234,7 @@ function runAutorunExecutable(executablePath, ctx, { apiKey, testFeedback, timeo
     child.stderr?.on("data", (d) => {
       stderr += d.toString("utf8");
     });
-    child.stdin?.end(`${apiKey || "mock-test-key-for-local-gateway"}\n`);
+    child.stdin?.end(`${apiKey || "sk-tm-mock-local-gateway-000000"}\n`);
 
     let settled = false;
     const timer = setTimeout(() => {
@@ -250,6 +274,20 @@ function runAutorunExecutable(executablePath, ctx, { apiKey, testFeedback, timeo
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      let autorunError = "";
+      if (existsSync(resultPath)) {
+        try {
+          const parsed = JSON.parse(readFileSync(resultPath, "utf8"));
+          if (typeof parsed.logFilePath === "string" && parsed.logFilePath.trim()) {
+            ctx.appLogFile = parsed.logFilePath.trim();
+          }
+          if (typeof parsed.error === "string" && parsed.error.trim()) {
+            autorunError = parsed.error.trim();
+          }
+        } catch {
+          // ignore parse error; autorun_result_assert will validate details
+        }
+      }
       resolve({
         ok: code === 0 && existsSync(resultPath),
         timedOut: false,
@@ -257,8 +295,8 @@ function runAutorunExecutable(executablePath, ctx, { apiKey, testFeedback, timeo
         resultPath,
         detail:
           code === 0
-            ? `autorun 退出 0 (result=${existsSync(resultPath) ? "ok" : "missing"})`
-            : `autorun 退出码 ${code}`,
+            ? `autorun 退出 0 (result=${existsSync(resultPath) ? "ok" : "missing"}${autorunError ? `, err=${autorunError.slice(0, 180)}` : ""})`
+            : `autorun 退出码 ${code}${stderr.trim() ? ` (${stderr.trim().slice(-200)})` : ""}`,
         stdoutTail: stdout.slice(-800),
         stderrTail: stderr.slice(-800),
       });
@@ -275,6 +313,9 @@ export async function executeSingleCase(
   {
     allowHostMutation = false,
     nonInteractive = false,
+    cloudMode = false,
+    liveGateway = false,
+    componentsDir = "",
     executable = "",
     apiKey = "",
     contextOptions = {},
@@ -295,6 +336,16 @@ export async function executeSingleCase(
     caseId: caseData.id,
     allowHostMutation: allowHostMutation || isIsolated,
   });
+
+  // Capture current setup.log length before this case starts so log assertions only inspect this case's output
+  const initialLogPath = resolvePathTemplate("$APP_LOG_FILE", ctx);
+  if (existsSync(initialLogPath)) {
+    try {
+      ctx.logStartOffset = statSync(initialLogPath).size;
+    } catch {
+      ctx.logStartOffset = 0;
+    }
+  }
 
   const startedAt = Date.now();
   const setupResults = [];
@@ -338,14 +389,62 @@ export async function executeSingleCase(
       }
     }
 
+    // In --cloud mode, automatically supply 0-cost local Mock gateway/site & local thin components origin
+    // for cases that do not declare their own mock servers (unless --live-gateway or live AI is requested)
+    if (cloudMode && !liveGateway && caseData.aiMode !== "live") {
+      const hasExplicitGateway = setupList.some((s) => s.block === "start_mock_gateway");
+      if (!hasExplicitGateway) {
+        const gwRes = await runBlock(
+          "setup",
+          {
+            block: "start_mock_gateway",
+            behavior: "probe_ok",
+            mockSite: true,
+            accountProfile: caseData.accountProfile || "full",
+          },
+          ctx
+        );
+        setupResults.push({ block: "start_mock_gateway (cloud-auto)", ...gwRes });
+        if (!gwRes.ok) {
+          throw new Error(`云端自动 Mock 网关启动失败: ${gwRes.detail}`);
+        }
+      }
+
+      const effectiveComponentsDir = componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
+      const hasExplicitDownload = setupList.some(
+        (s) => s.block === "start_mock_download_origin"
+      );
+      if (effectiveComponentsDir && !hasExplicitDownload) {
+        const dlRes = await runBlock(
+          "setup",
+          {
+            block: "start_mock_download_origin",
+            mode: "range_resume",
+            componentsDir: effectiveComponentsDir,
+          },
+          ctx
+        );
+        setupResults.push({ block: "start_mock_download_origin (cloud-auto)", ...dlRes });
+        if (!dlRes.ok) {
+          throw new Error(`云端自动本地组件下载源启动失败: ${dlRes.detail}`);
+        }
+      }
+    }
+
     // 2. Action phase
     const timeoutMs = (caseData.timeoutSeconds || 300) * 1000;
+    const shouldAutorun =
+      Boolean(executable) &&
+      (caseData.action.mode === "autorun" || (cloudMode && caseData.cloudAuto === true));
     if (typeof actionRunner === "function") {
       actionResult = await actionRunner(caseData, ctx);
-    } else if (caseData.action.mode === "autorun" && executable) {
+    } else if (shouldAutorun) {
       actionResult = await runAutorunExecutable(executable, ctx, {
         apiKey,
         testFeedback: Boolean(caseData.action.testFeedback),
+        autorunAction: caseData.action.autorunAction || "",
+        repairIssueIds: caseData.action.repairIssueIds || [],
+        repairDescription: caseData.action.repairDescription || "",
         timeoutMs,
       });
     } else {
@@ -458,9 +557,14 @@ export function renderRunReportMarkdown(results, meta = {}) {
   const ranLiveAi = results.some((r) => r.aiMode === "live");
 
   const lines = [];
-  lines.push("# Token Matrix 真机发版验收报告");
+  lines.push(
+    meta.cloudMode
+      ? "# Token Matrix GitHub 云端 VM 自动验收报告"
+      : "# Token Matrix 真机发版验收报告"
+  );
   lines.push("");
   lines.push(`- **验收时间**：${new Date().toISOString()}`);
+  lines.push(`- **运行模式**：${meta.cloudMode ? (meta.liveGateway ? "云端 VM 自动验收（线上真实网关）" : "云端 VM 全自动验收（0 元本地 Mock 网关）") : "本地真机验收"}`);
   lines.push(`- **测试机环境**：${os.platform()} ${os.arch()} (${os.release()})`);
   if (meta.executable) {
     lines.push(`- **安装包/可执行文件**：\`${path.basename(meta.executable)}\`${meta.executableSha256 ? ` (sha256: \`${meta.executableSha256.slice(0, 16)}...\`)` : ""}`);
@@ -528,6 +632,9 @@ function printHelp() {
   --out <path>               plan 模式输出 Markdown 勾选清单路径
   --json                     plan 模式输出结构化 JSON
   --allow-host-mutation      run 模式安全锁（等价于 TM_REAL_DEVICE_TEST=1）
+  --cloud                    云端 VM 自动模式（自动筛选 cloudAuto=true、启动 0 元 Mock 网关、非交互执行）
+  --live-gateway             配合 --cloud 时强制连线上真实网关（需配合 --api-key-env）
+  --components-dir <dir>     thin 模式本地预压缩组件导出目录（等价于 TM_THIN_COMPONENTS_DIR）
   --executable <path>        run 模式被测桌面安装包可执行文件路径
   --api-key-env <ENV_NAME>   run 模式从指定环境变量读取测试 API Key（不落命令行历史）
   --non-interactive          run 模式不阻塞等待键盘确认
@@ -552,13 +659,17 @@ async function main() {
   const platform =
     opts.platform || (opts.command === "run" ? normalizePlatformName(process.platform) : "all");
 
+  const effectivePreset =
+    opts.preset || (opts.cloudMode && opts.ids.length === 0 && changedFiles.length === 0 ? "cloud" : "");
+
   const plan = selectCases(allCases, {
     platform,
     changedFiles,
-    preset: opts.preset,
+    preset: effectivePreset,
     ids: opts.ids,
     includeAiLive: opts.includeAiLive,
     includeDraft: opts.includeDraft,
+    onlyCloudAuto: opts.cloudMode && opts.ids.length === 0,
   });
 
   if (opts.command === "plan") {
@@ -612,6 +723,9 @@ async function main() {
       const res = await executeSingleCase(item.caseData, {
         allowHostMutation: opts.allowHostMutation,
         nonInteractive: opts.nonInteractive,
+        cloudMode: opts.cloudMode,
+        liveGateway: opts.liveGateway,
+        componentsDir: opts.componentsDir,
         executable: opts.executable,
         apiKey: opts.apiKey,
       });
@@ -627,10 +741,12 @@ async function main() {
       opts.report || path.join(REPORTS_DIR, `report-${plan.platform}-${stamp}.md`);
     await fs.mkdir(path.dirname(path.resolve(reportPath)), { recursive: true });
     const reportMd = renderRunReportMarkdown(results, {
+      cloudMode: opts.cloudMode,
+      liveGateway: opts.liveGateway,
       executable: opts.executable,
       executableSha256: exeSha,
-      filterSummary: opts.preset
-        ? `preset=${opts.preset}`
+      filterSummary: effectivePreset
+        ? `preset=${effectivePreset}`
         : opts.since
           ? `since=${opts.since}`
           : `ids=${opts.ids.join(",")}`,

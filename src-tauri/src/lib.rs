@@ -183,9 +183,60 @@ fn resolve_bundle_root(app: &tauri::AppHandle) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("resources/bundle")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AutorunAction {
+    Install,
+    ConnectOnly,
+    InstallThenRestore,
+    InstallThenUninstall(ComponentId),
+    InstallThenRepair(String),
+    Uninstall(ComponentId),
+    Repair(String),
+}
+
+fn parse_cli_component_arg(raw: &str) -> Result<ComponentId, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "codex" => Ok(ComponentId::Codex),
+        "claude" => Ok(ComponentId::Claude),
+        "agy" | "antigravity" => Ok(ComponentId::Agy),
+        other => Err(format!("不支持的 CLI 组件参数: {other}")),
+    }
+}
+
+fn parse_autorun_action(raw: &str) -> Result<AutorunAction, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("install") {
+        return Ok(AutorunAction::Install);
+    }
+    if trimmed.eq_ignore_ascii_case("connect_only") {
+        return Ok(AutorunAction::ConnectOnly);
+    }
+    if trimmed.eq_ignore_ascii_case("install_then_restore") {
+        return Ok(AutorunAction::InstallThenRestore);
+    }
+    if let Some(rest) = trimmed.strip_prefix("install_then_uninstall:") {
+        return Ok(AutorunAction::InstallThenUninstall(
+            parse_cli_component_arg(rest)?,
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("install_then_repair:") {
+        let comp = repair::normalize_repair_component(rest)?;
+        return Ok(AutorunAction::InstallThenRepair(comp.to_owned()));
+    }
+    if let Some(rest) = trimmed.strip_prefix("uninstall:") {
+        return Ok(AutorunAction::Uninstall(parse_cli_component_arg(rest)?));
+    }
+    if let Some(rest) = trimmed.strip_prefix("repair:") {
+        let comp = repair::normalize_repair_component(rest)?;
+        return Ok(AutorunAction::Repair(comp.to_owned()));
+    }
+    Err(format!("不支持的 MATRIX_SETUP_AUTORUN_ACTION: {trimmed}"))
+}
+
 /// 面向一次性 CI 运行机端到端验收的自动执行通道：
 /// 仅当显式传入 `MATRIX_SETUP_AUTORUN_RESULT` 结果文件路径时激活，
-/// 从标准输入管道安全读取测试密钥，完整执行“网关鉴权与动态规划 -> 全量离线静默安装 -> CC Switch 零弹窗落盘 -> 三路并发探针”，
+/// 从标准输入管道安全读取测试密钥，按 `MATRIX_SETUP_AUTORUN_ACTION`（默认 `install`）
+/// 完整执行对应动作（安装、配置恢复、单项卸载或手动 AI 修复），
 /// 并将脱敏验收回执原子写入结果文件后退出进程。
 fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoordinator>) -> bool {
     let Some(result_path_os) = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT") else {
@@ -199,6 +250,14 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
     let read_from_stdin = std::env::var("MATRIX_SETUP_E2E_KEY_STDIN").as_deref() == Ok("1");
     let test_feedback =
         std::env::var("MATRIX_SETUP_AUTORUN_TEST_FEEDBACK").as_deref() == Ok("1");
+    let raw_action = std::env::var("MATRIX_SETUP_AUTORUN_ACTION").unwrap_or_default();
+    let repair_issues: Vec<String> = std::env::var("MATRIX_SETUP_AUTORUN_REPAIR_ISSUE")
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let repair_desc = std::env::var("MATRIX_SETUP_AUTORUN_REPAIR_DESC").unwrap_or_default();
 
     tauri::async_runtime::spawn(async move {
         let wall_start = Instant::now();
@@ -216,13 +275,77 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
 
         let mut error_msg: Option<String> = None;
         let mut feedback_id: Option<String> = None;
+        let mut repair_result: Option<AiRepairResult> = None;
+        let action_label = if raw_action.trim().is_empty() {
+            "install".to_owned()
+        } else {
+            raw_action.trim().to_owned()
+        };
+
+        let parsed_action = parse_autorun_action(&raw_action);
 
         if raw_key.is_empty() {
             error_msg = Some("未从标准输入管道收到 E2E 测试密钥".into());
+        } else if let Err(e) = &parsed_action {
+            error_msg = Some(e.clone());
         } else if let Err(e) = coord.connect_and_plan_key(&raw_key).await {
             error_msg = Some(format!("connect_and_plan_key failed: {e}"));
-        } else if let Err(e) = coord.run_full_install().await {
-            error_msg = Some(format!("run_full_install failed: {e}"));
+        } else if let Ok(action) = parsed_action.as_ref() {
+            match action {
+                AutorunAction::Install => {
+                    if let Err(e) = coord.run_full_install().await {
+                        error_msg = Some(format!("run_full_install failed: {e}"));
+                    }
+                }
+                AutorunAction::ConnectOnly => {}
+                AutorunAction::InstallThenRestore => {
+                    if let Err(e) = coord.run_full_install().await {
+                        error_msg = Some(format!("run_full_install failed: {e}"));
+                    } else if let Err(e) = coord.restore_original_configs() {
+                        error_msg = Some(format!("restore_original_configs failed: {e}"));
+                    }
+                }
+                AutorunAction::InstallThenUninstall(comp) => {
+                    if let Err(e) = coord.run_full_install().await {
+                        error_msg = Some(format!("run_full_install failed: {e}"));
+                    } else if let Err(e) = coord.uninstall_cli(*comp).await {
+                        error_msg = Some(format!("uninstall_cli failed: {e}"));
+                    }
+                }
+                AutorunAction::InstallThenRepair(comp) => {
+                    if let Err(e) = coord.run_full_install().await {
+                        error_msg = Some(format!("run_full_install failed: {e}"));
+                    } else {
+                        let req = AiRepairRequest {
+                            component: comp.clone(),
+                            issue_ids: repair_issues.clone(),
+                            custom_description: repair_desc.clone(),
+                            images: Vec::new(),
+                        };
+                        match coord.run_ai_repair(req).await {
+                            Ok(res) => repair_result = Some(res),
+                            Err(e) => error_msg = Some(format!("run_ai_repair failed: {e}")),
+                        }
+                    }
+                }
+                AutorunAction::Uninstall(comp) => {
+                    if let Err(e) = coord.uninstall_cli(*comp).await {
+                        error_msg = Some(format!("uninstall_cli failed: {e}"));
+                    }
+                }
+                AutorunAction::Repair(comp) => {
+                    let req = AiRepairRequest {
+                        component: comp.clone(),
+                        issue_ids: repair_issues.clone(),
+                        custom_description: repair_desc.clone(),
+                        images: Vec::new(),
+                    };
+                    match coord.run_ai_repair(req).await {
+                        Ok(res) => repair_result = Some(res),
+                        Err(e) => error_msg = Some(format!("run_ai_repair failed: {e}")),
+                    }
+                }
+            }
         }
 
         if test_feedback && !raw_key.is_empty() {
@@ -234,7 +357,6 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                     api_key_override: Some(raw_key.clone()),
                 })
                 .await
-
             {
                 Ok(receipt) => feedback_id = Some(receipt.id),
                 Err(e) if error_msg.is_none() => {
@@ -246,12 +368,30 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
 
         let total_elapsed_ms = wall_start.elapsed().as_millis() as u64;
         let snap = coord.snapshot();
-        let all_ready = error_msg.is_none()
-            && snap.rows.iter().any(|r| r.status == StepStatus::Ready)
+        let rows_all_ready = snap.rows.iter().any(|r| r.status == StepStatus::Ready)
             && snap
                 .rows
                 .iter()
                 .all(|r| matches!(r.status, StepStatus::Ready | StepStatus::Skipped));
+        let action_ok = match parsed_action.as_ref() {
+            Ok(AutorunAction::Install) => error_msg.is_none() && rows_all_ready,
+            Ok(AutorunAction::ConnectOnly) => error_msg.is_none() && snap.plan_ready,
+            Ok(AutorunAction::InstallThenRestore) => error_msg.is_none() && rows_all_ready,
+            Ok(AutorunAction::InstallThenUninstall(_)) | Ok(AutorunAction::Uninstall(_)) => {
+                error_msg.is_none()
+            }
+            Ok(AutorunAction::InstallThenRepair(_)) | Ok(AutorunAction::Repair(_)) => {
+                error_msg.is_none() && repair_result.as_ref().is_some_and(|r| r.ok)
+            }
+            Err(_) => false,
+        };
+        let all_ready = match parsed_action.as_ref() {
+            Ok(AutorunAction::Install) => error_msg.is_none() && rows_all_ready,
+            _ => action_ok,
+        };
+
+        let probe_count: usize = snap.rows.iter().map(|r| r.model_probes.len()).sum();
+        let ai_tasks = coord.log.run_tasks_snapshot();
 
         let authorized_agents: Vec<&str> = snap
             .rows
@@ -273,12 +413,17 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
 
         let report = json!({
             "ready": all_ready,
+            "action": action_label,
+            "actionOk": action_ok,
             "stubBundle": snap.stub_bundle,
             "target": snap.target,
             "elapsedMs": total_elapsed_ms,
+            "probeCount": probe_count,
             "authorizedAgents": authorized_agents,
             "skippedAgents": skipped_agents,
             "rows": snap.rows,
+            "aiTasks": ai_tasks,
+            "repairResult": repair_result,
             "logFilePath": disk_log_path,
             "feedbackReceiptId": feedback_id,
             "error": error_msg.map(|e| Diagnostics::redact(&e, Some(&raw_key))),
@@ -392,6 +537,7 @@ pub fn run() {
 
 #[cfg(test)]
 mod acl_consistency_tests {
+    use super::{parse_autorun_action, AutorunAction, ComponentId};
     use serde_json::Value;
     use std::collections::BTreeSet;
 
@@ -481,6 +627,41 @@ mod acl_consistency_tests {
                 "命令 {cmd} 缺少在 src-tauri/capabilities/default.json 中的权限 {expected_perm}"
             );
         }
+    }
+
+    #[test]
+    fn parses_autorun_actions_for_cloud_vm_e2e() {
+        assert_eq!(parse_autorun_action("").unwrap(), AutorunAction::Install);
+        assert_eq!(
+            parse_autorun_action("install").unwrap(),
+            AutorunAction::Install
+        );
+        assert_eq!(
+            parse_autorun_action("connect_only").unwrap(),
+            AutorunAction::ConnectOnly
+        );
+        assert_eq!(
+            parse_autorun_action("install_then_restore").unwrap(),
+            AutorunAction::InstallThenRestore
+        );
+        assert_eq!(
+            parse_autorun_action("install_then_uninstall:codex").unwrap(),
+            AutorunAction::InstallThenUninstall(ComponentId::Codex)
+        );
+        assert_eq!(
+            parse_autorun_action("uninstall:agy").unwrap(),
+            AutorunAction::Uninstall(ComponentId::Agy)
+        );
+        assert_eq!(
+            parse_autorun_action("repair:claude").unwrap(),
+            AutorunAction::Repair("claude".into())
+        );
+        assert_eq!(
+            parse_autorun_action("install_then_repair:general").unwrap(),
+            AutorunAction::InstallThenRepair("general".into())
+        );
+        assert!(parse_autorun_action("uninstall:orca").is_err());
+        assert!(parse_autorun_action("unknown_action").is_err());
     }
 }
 

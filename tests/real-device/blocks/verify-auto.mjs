@@ -865,7 +865,30 @@ export const cliVersionOkBlock = {
     return errors;
   },
   async run(ctx, params) {
-    const binaryPath = resolvePathTemplate(params.binary, ctx);
+    const rawBinary = params.binary.trim();
+    const isBareName =
+      !rawBinary.includes("/") &&
+      !rawBinary.includes("\\") &&
+      !rawBinary.startsWith("~") &&
+      !rawBinary.startsWith("$");
+
+    let binaryPath;
+    if (isBareName) {
+      const hasExt =
+        ctx.isWindows && WINDOWS_EXEC_EXTS.has(path.extname(rawBinary).toLowerCase());
+      const candidates = ctx.isWindows
+        ? hasExt
+          ? [rawBinary]
+          : [`${rawBinary}.exe`, `${rawBinary}.cmd`, `${rawBinary}.bat`, rawBinary]
+        : [rawBinary];
+      binaryPath =
+        candidates
+          .map((c) => path.join(ctx.managedBinDir, c))
+          .find((p) => fs.existsSync(p)) ||
+        path.join(ctx.managedBinDir, candidates[0]);
+    } else {
+      binaryPath = resolvePathTemplate(rawBinary, ctx);
+    }
     if (!fs.existsSync(binaryPath)) {
       return { ok: false, detail: `CLI 可执行文件不存在: ${binaryPath}` };
     }
@@ -1048,7 +1071,14 @@ export const logNoSecretLeakBlock = {
       };
     }
 
-    const content = fs.readFileSync(logPath, "utf8");
+    const fullBuf = fs.readFileSync(logPath);
+    const startOffset =
+      Number.isInteger(ctx.logStartOffset) &&
+      ctx.logStartOffset > 0 &&
+      ctx.logStartOffset <= fullBuf.length
+        ? ctx.logStartOffset
+        : 0;
+    const content = fullBuf.subarray(startOffset).toString("utf8");
     const lines = content.split(/\r?\n/);
     const leaks = [];
 
@@ -1124,7 +1154,14 @@ export const logContainsBlock = {
       return { ok: false, detail: `日志文件不存在: ${logPath}` };
     }
 
-    const content = fs.readFileSync(logPath, "utf8");
+    const fullBuf = fs.readFileSync(logPath);
+    const startOffset =
+      Number.isInteger(ctx.logStartOffset) &&
+      ctx.logStartOffset > 0 &&
+      ctx.logStartOffset <= fullBuf.length
+        ? ctx.logStartOffset
+        : 0;
+    const content = fullBuf.subarray(startOffset).toString("utf8");
     const missing = [];
 
     for (const pat of params.patterns) {

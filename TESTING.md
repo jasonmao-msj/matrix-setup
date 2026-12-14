@@ -14,5 +14,5 @@
    - 全量离线安装包验收使用 `npm run e2e:verify`（`scripts/e2e-verify-installer.mjs`）：常规构建执行 `--mode offline-bundle-check` 核验内嵌 5 大原生制品 SHA-256 与原生 CLI 启动；一次性托管运行机开启 `live` 时执行 `--mode live`，要求从拉起到三路并发探针就绪总耗时 `< 5 分钟` 且 `logs/setup.log` 无任何明文密钥。
 4. **发版前真机测试集与用户反馈防回归（Windows + macOS）**：
   - 每次 `npm test` 自动执行 `tests/real-device-cases.test.ts`（案例 Schema、积木参数、仓库 `watchPaths` 存在性及公开仓 PII/密钥防泄露门禁）、`tests/real-device-blocks.test.ts`（临时目录隔离的跨平台积木与 0 元本地 Mock 网关单测）和 `tests/draft-case.test.ts`。
-  - 发版前按代码变动自动筛选真机必测清单：`npm run test:plan -- --since <上个版本tag> --platform windows|macos`（完整说明见 `tests/real-device/README.md` 与 `docs/real-device-test-suite-spec.md`）。
+  - 发版前优先按需触发 GitHub Actions `.github/workflows/cloud-e2e.yml`（公开仓免费，Win+macOS 云端 VM 自动跑完 `preset=cloud` 0 元 Mock 案例集），再在真机完成 `npm run test:plan -- --preset device-only` 不可替代项（或按改动运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos`）。完整说明见 `tests/real-device/README.md` 与 `docs/real-device-test-suite-spec.md`。
   - 修复真实用户线上异常时，建议在同一个 PR 中通过 `npm run test:draft-case` 或模板新增对应 Case JSON 并随 `npm test` 一并合入。

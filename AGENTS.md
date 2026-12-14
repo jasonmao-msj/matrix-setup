@@ -19,7 +19,7 @@
 - **修复真实用户线上异常必须沉淀 Case**：每次修复来自用户反馈、`/api/admin/downloads/metrics` 或 `/v1/feedback` 的真实线上问题时，应在**同一个 PR** 中新增或加强 `tests/real-device/cases/` 下的对应 Case JSON（优先用 `npm run test:draft-case` 起草脱敏草稿后人工完善转正），并补齐精准的 `watchPaths` 与 `fromFeedback` 溯源。若现有 30 块积木无法表达新环境故障，在 `tests/real-device/blocks/` 新增跨平台积木、注册到 `registry.mjs` 并补隔离单测。
 - **改源码后必须过静态契约门禁**：重构、重命名或删除被 `watchPaths` 引用的文件后，运行 `npm test` 确保全部 Case Schema、积木参数、夹具与 `watchPaths` 存在性校验通过。
 - **发版前点将与 CI / AI 控费**：
-  - 发版前运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos` 生成本次必测真机清单。
+  - 发版前优先按需触发 GitHub Actions 工作流 `.github/workflows/cloud-e2e.yml`（公开仓托管 VM 免费，默认 0 元本地 Mock 网关自动跑完 `preset=cloud` 全部 `cloudAuto: true` 项），随后仅在真机过完 `npm run test:plan -- --preset device-only` 的不可替代项（或按代码变动运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos`）。
   - AI 救火编排测试默认通过本地 0 元 Mock HTTP 网关（`TOKEN_MATRIX_GATEWAY_URL` / `TOKEN_MATRIX_SITE_URL`）执行；真实大模型付费项仅在大版本且显式加 `--include-ai-live` 时运行。
   - 严守案例库控费上限：`alwaysRunOnRelease <= 10`、`liveSelected <= 3`（由 `npm test` 强制校验）。
 - **公开仓库 PII 与密钥防泄露红线**：本仓为**公开仓库**，严禁向 `tests/real-device/cases/`、`fixtures/`、测试或 PR 提交任何真实 `userId`、`userEmail`、`keyFingerprint`、原始运行日志、`sk-` 密钥、Bearer Token 或个人本机绝对路径（路径一律使用 `~` / `$MANAGED_BIN_DIR` / `$APP_LOG_FILE` 占位符）。

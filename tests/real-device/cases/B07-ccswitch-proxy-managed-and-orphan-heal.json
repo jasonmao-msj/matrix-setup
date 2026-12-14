@@ -7,6 +7,7 @@
   "status": "active",
   "platforms": ["windows", "macos"],
   "alwaysRunOnRelease": false,
+  "cloudAuto": true,
   "watchPaths": [
     "src-tauri/src/installer/ccswitch.rs",
     "src-tauri/src/installer/mod.rs",
@@ -48,7 +49,7 @@
       "expectProxyDisabled": true,
       "checkSettingsJsonPointer": true
     },
-    { "block": "file_exists", "path": "~/.claude/settings.json.proxy-managed.bak" },
+    { "block": "file_exists", "path": "~/.cc-switch/matrix-setup-backups/claude-settings.json.proxy-managed.bak" },
     {
       "block": "json_keys_present",
       "path": "~/.claude/settings.json",

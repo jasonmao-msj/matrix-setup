@@ -1,0 +1,226 @@
+name: 云端 VM 自动 E2E 验收（Windows + macOS）
+
+on:
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 目标云端 VM 平台（公开仓托管机免费）
+        type: choice
+        default: both
+        options:
+          - both
+          - windows-x64
+          - macos-arm64
+      preset:
+        description: 预设验收套餐（默认 cloud 覆盖全部云端自动化 Case，0 元 Mock 网关）
+        type: choice
+        default: cloud
+        options:
+          - cloud
+          - smoke
+          - installer
+          - upgrade
+          - ai-repair
+      bundle_mode:
+        description: 安装包形态（thin 10MB 瘦包 + 本地高速预压缩组件源；offline 全量离线包）
+        type: choice
+        default: thin
+        options:
+          - thin
+          - offline
+      case_ids:
+        description: 可选：逗号分隔指定单条或多条 Case ID（留空则按 preset 执行）
+        type: string
+        default: ""
+      include_ai_live:
+        description: 显式开启精选真实大模型付费项（需仓库已配置 TOKEN_MATRIX_E2E_KEY，默认关闭防烧钱）
+        type: boolean
+        default: false
+
+concurrency:
+  group: cloud-e2e-${{ github.ref }}-${{ inputs.targets }}-${{ inputs.preset }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan_targets:
+    name: 规划云端 VM 矩阵
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set_matrix.outputs.matrix }}
+    steps:
+      - id: set_matrix
+        shell: bash
+        run: |
+          targets="${{ inputs.targets }}"
+          if [[ "$targets" == "windows-x64" ]]; then
+            matrix='{"include":[{"bundle_target":"windows-x64","platform":"windows","runner":"windows-latest","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis"}]}'
+          elif [[ "$targets" == "macos-arm64" ]]; then
+            matrix='{"include":[{"bundle_target":"macos-arm64","platform":"macos","runner":"macos-latest","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg"}]}'
+          else
+            matrix='{"include":[{"bundle_target":"windows-x64","platform":"windows","runner":"windows-latest","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis"},{"bundle_target":"macos-arm64","platform":"macos","runner":"macos-latest","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg"}]}'
+          fi
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
+  cloud_e2e:
+    name: 云端 VM 验收 (${{ matrix.bundle_target }})
+    needs: [plan_targets]
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.plan_targets.outputs.matrix) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+          key: ${{ matrix.rust_target }}
+
+      - name: 缓存 5 大官方上游原生制品
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/matrix-bundle-cache
+          key: offline-payload-${{ matrix.bundle_target }}-${{ hashFiles('scripts/bundle-catalog.json') }}
+
+      - name: 安装依赖并运行静态契约与单测
+        run: |
+          npm ci
+          npm test
+
+      - name: 准备 5 大官方原生制品 (${{ inputs.bundle_mode }})
+        shell: bash
+        env:
+          MATRIX_BUNDLE_CACHE_DIR: ${{ runner.temp }}/matrix-bundle-cache
+          BUNDLE_MODE: ${{ inputs.bundle_mode }}
+        run: |
+          if [[ "$BUNDLE_MODE" == "thin" ]]; then
+            export_dir="${{ runner.temp }}/thin-components"
+            npm run bundle:prepare -- --mode thin --target ${{ matrix.bundle_target }} --export-components "$export_dir"
+            echo "TM_THIN_COMPONENTS_DIR=$export_dir" >> "$GITHUB_ENV"
+          else
+            npm run bundle:prepare -- --mode offline --target ${{ matrix.bundle_target }}
+          fi
+
+      - name: 构建真实桌面安装包 (${{ inputs.bundle_mode }} / ${{ matrix.bundle_kind }})
+        shell: bash
+        run: |
+          npm run tauri -- build --ci --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundle_kind }} -- --locked
+
+      - name: 静默释放 Windows 安装包并定位主程序
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $pkgs = @(Get-ChildItem "src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe")
+          if ($pkgs.Count -ne 1) {
+            throw "预期唯一 NSIS 安装包，实际数量: $($pkgs.Count)"
+          }
+          $dest = Join-Path $env:RUNNER_TEMP "matrix-setup-cloud-e2e"
+          if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+          $proc = Start-Process -FilePath $pkgs[0].FullName -ArgumentList "/S /D=$dest" -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "NSIS 静默释放失败，退出码: $($proc.ExitCode)"
+          }
+          $appExe = Get-ChildItem -Path $dest -Filter "*.exe" -File |
+            Where-Object { $_.Name -notmatch "(?i)uninst" } |
+            Select-Object -First 1
+          if (-not $appExe) {
+            throw "未在 $dest 找到主程序 .exe"
+          }
+          Write-Host "[cloud-e2e] Windows 主程序就绪: $($appExe.FullName)"
+          "DESKTOP_EXECUTABLE=$($appExe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: 挂载并释放 macOS DMG 安装包并定位主程序
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          dmgs=(src-tauri/target/${{ matrix.rust_target }}/release/bundle/dmg/*.dmg)
+          [[ ${#dmgs[@]} -eq 1 ]] || { echo "预期唯一 DMG 安装包，实际: ${#dmgs[@]}"; exit 1; }
+          mnt="$RUNNER_TEMP/tm-cloud-dmg-mount"
+          app_dest="$RUNNER_TEMP/Token Matrix.app"
+          rm -rf "$mnt" "$app_dest"
+          mkdir -p "$mnt"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mnt" "${dmgs[0]}"
+          ditto "$mnt/Token Matrix.app" "$app_dest"
+          hdiutil detach "$mnt"
+          xattr -cr "$app_dest" || true
+          codesign --force --deep --sign - "$app_dest"
+          codesign --verify --deep "$app_dest"
+          exe_name=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app_dest/Contents/Info.plist")
+          echo "[cloud-e2e] macOS 主程序就绪: $app_dest/Contents/MacOS/$exe_name"
+          echo "DESKTOP_EXECUTABLE=$app_dest/Contents/MacOS/$exe_name" >> "$GITHUB_ENV"
+
+      - name: 核验安装包内嵌清单与制品完整性
+        run: npm run e2e:verify -- --mode offline-bundle-check
+
+      - name: 执行云端 VM 自动验收案例集 (0 元 Mock 网关)
+        id: run_cloud_suite
+        shell: bash
+        env:
+          TOKEN_MATRIX_E2E_KEY: ${{ secrets.TOKEN_MATRIX_E2E_KEY }}
+          PRESET_INPUT: ${{ inputs.preset }}
+          CASE_IDS_INPUT: ${{ inputs.case_ids }}
+          INCLUDE_AI_LIVE: ${{ inputs.include_ai_live }}
+        run: |
+          mkdir -p tests/real-device/reports
+          report_file="tests/real-device/reports/cloud-e2e-${{ matrix.bundle_target }}.md"
+          echo "CLOUD_REPORT_PATH=$report_file" >> "$GITHUB_ENV"
+
+          cmd=(node tests/real-device/run-plan.mjs run --cloud --platform "${{ matrix.platform }}" --executable "$DESKTOP_EXECUTABLE" --report "$report_file")
+          if [[ -n "$CASE_IDS_INPUT" ]]; then
+            cmd+=(--ids "$CASE_IDS_INPUT")
+          else
+            cmd+=(--preset "$PRESET_INPUT")
+          fi
+          if [[ -n "${TM_THIN_COMPONENTS_DIR:-}" ]]; then
+            cmd+=(--components-dir "$TM_THIN_COMPONENTS_DIR")
+          fi
+          if [[ "$INCLUDE_AI_LIVE" == "true" ]]; then
+            if [[ -z "${TOKEN_MATRIX_E2E_KEY:-}" ]]; then
+              echo "::error::已勾选 include_ai_live 但未配置 TOKEN_MATRIX_E2E_KEY Secret"
+              exit 1
+            fi
+            cmd+=(--include-ai-live --api-key-env TOKEN_MATRIX_E2E_KEY)
+          fi
+
+          echo "[cloud-e2e] 运行命令: ${cmd[*]}"
+          "${cmd[@]}"
+
+      - name: 输出验收单与剩余真机手工清单至 Job Summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -n "${CLOUD_REPORT_PATH:-}" && -f "$CLOUD_REPORT_PATH" ]]; then
+            cat "$CLOUD_REPORT_PATH" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "## 云端 VM 自动验收未能生成报告（请检查上一步构建/执行日志）" >> "$GITHUB_STEP_SUMMARY"
+          fi
+          {
+            echo ""
+            echo "---"
+            echo "## 剩余建议发版前真机手工核对项（约 5 分钟）"
+            echo ""
+            node tests/real-device/run-plan.mjs plan --preset device-only --platform "${{ matrix.platform }}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传轻量 Markdown 验收报告
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cloud-e2e-report-${{ matrix.bundle_target }}
+          path: tests/real-device/reports/cloud-e2e-${{ matrix.bundle_target }}.md
+          if-no-files-found: warn
+          retention-days: 14
