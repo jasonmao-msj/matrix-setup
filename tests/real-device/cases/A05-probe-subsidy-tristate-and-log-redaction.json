@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "A05-probe-subsidy-tristate-and-log-redaction",
-  "title": "探针补贴三态分流（免用量+静默平台红包/老号与未充够静默降级）及日志脱敏",
+  "title": "探针免扣三态分流（模型钱包零扣减零流水/老号与未充够静默降级）及日志脱敏",
   "scene": "A-新用户",
   "tier": "device-core",
   "status": "active",
@@ -10,7 +10,9 @@
   "cloudAuto": true,
   "watchPaths": [
     "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs",
     "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/doctor/mod.rs",
     "src-tauri/src/diagnostics.rs",
     "src-tauri/src/credential.rs"
   ],
@@ -39,7 +41,7 @@
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [
-    "首次达标新号探针期间 C 端 consumer_payg_usage_daily 零用量记录，结束后静默收到 kind=redpack、title=平台红包 退款（上限 5 元，不含安装/补贴文案）且单用户最多 2 次开窗保护生效",
+    "首次达标新号在完整安装与自动排障期间模型钱包余额保持原整数分毫不减，consumer_payg_usage_daily、零钱与平台红包均零流水记录，内部 installer_subsidies 记录实际探针成本（上限 5 元）且单用户最多 2 次开窗保护生效",
     "已补贴老号与未充够 10 元账号均静默降级为常规探针，界面无报错且不阻断安装"
   ],
   "cleanup": [
