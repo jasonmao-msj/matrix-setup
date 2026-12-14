@@ -382,6 +382,7 @@ pub fn build_manual_repair_fault(
         previous_attempts: Vec::new(),
         skill_markdown: Some(repair_config.skill_markdown.clone()),
         image_paths,
+        probe_nonce: None,
     }
 }
 

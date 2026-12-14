@@ -90,6 +90,8 @@ pub struct FaultContext {
     pub skill_markdown: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_paths: Vec<PathBuf>,
+    #[serde(skip)]
+    pub probe_nonce: Option<String>,
 }
 
 fn codex_bin_filename() -> &'static str {
@@ -364,6 +366,17 @@ fn build_engine_command(
                     c.env_remove(&k);
                 }
             }
+            if let Some(nonce) = fault
+                .probe_nonce
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                c.env(
+                    "ANTHROPIC_CUSTOM_HEADERS",
+                    format!("X-TM-Install-Probe: {nonce}"),
+                );
+            }
             c.env("CLAUDE_CONFIG_DIR", &claude_home)
                 .env("ANTHROPIC_AUTH_TOKEN", api_key)
                 .env("ANTHROPIC_BASE_URL", &gateway_root)
@@ -621,8 +634,16 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         String::new()
     };
 
+    let probe_tag = fault
+        .probe_nonce
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| format!("（安装诊断会话标识：`{n}`）"))
+        .unwrap_or_default();
+
     format!(
-        "你是 Token Matrix 桌面安装器的 AI 兜底自愈引擎（当前执行引擎：{}），当前为第 {}/{} 轮排障。\n\
+        "你是 Token Matrix 桌面安装器的 AI 兜底自愈引擎（当前执行引擎：{}），当前为第 {}/{} 轮排障{}。\n\
          \n\
          【要解决的目标】\n\
          - 组件：{}（阶段：`{}`）\n\
@@ -644,6 +665,7 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         engine.title(),
         fault.round,
         fault.max_rounds,
+        probe_tag,
         fault.component_title,
         fault.stage,
         fault.goal,
@@ -1253,6 +1275,7 @@ exit 0
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            probe_nonce: None,
         };
 
         let marker_for_verify = target_marker.clone();
@@ -1350,6 +1373,7 @@ exit 0
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            probe_nonce: None,
         };
 
         let rounds_seen = Arc::new(AtomicU32::new(0));
@@ -1433,6 +1457,7 @@ exit 0
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            probe_nonce: None,
         };
 
         let verify_calls = Arc::new(AtomicU32::new(0));
@@ -1466,5 +1491,38 @@ exit 0
         assert_eq!(verify_calls.load(Ordering::SeqCst), 3);
         assert!(err.contains("经 3 轮 AI 自愈"));
         assert_eq!(diag.last_task().unwrap().outcome, "exhausted");
+    }
+
+    #[test]
+    fn embeds_probe_nonce_in_prompt_without_serializing_to_fault_context_json() {
+        let fault = FaultContext {
+            component: ComponentId::Claude,
+            component_title: "Claude Code",
+            stage: "verify_probe",
+            goal: "修复连接配置".into(),
+            acceptance_criteria: vec!["探针通过".into()],
+            deterministic_error: "HTTP 400".into(),
+            offline_artifact_path: None,
+            expected_sha256: None,
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            managed_bin_dir: PathBuf::from("/tmp/bin"),
+            home_dir: PathBuf::from("/tmp/home"),
+            log_file_path: None,
+            recent_log_file: "recent-install.log".into(),
+            install_progress: Vec::new(),
+            round: 1,
+            max_rounds: 3,
+            previous_attempts: Vec::new(),
+            skill_markdown: None,
+            image_paths: Vec::new(),
+            probe_nonce: Some("tmprobe-abc12345".into()),
+        };
+
+        let prompt = build_round_prompt(&fault, ComponentId::Codex);
+        assert!(prompt.contains("tmprobe-abc12345"));
+
+        let serialized = serde_json::to_string(&fault).unwrap();
+        assert!(!serialized.contains("tmprobe-abc12345"));
     }
 }
