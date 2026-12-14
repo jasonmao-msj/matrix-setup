@@ -10,6 +10,8 @@ import {
   parseLoginError,
   type AiRepairResult,
   type CliComponentId,
+  type CliProviderOption,
+  type ComponentId,
   type ComponentRow,
   type InstallerRepairComponentPreset,
   type InstallerRepairConfig,
@@ -20,38 +22,7 @@ import {
   type WebsitePath,
 } from "./setup";
 
-const GUIDE_STORAGE_KEY = "token-matrix.setup.guide.v1";
-
-interface GuideProgress {
-  loginFocused: boolean;
-  installStarted: boolean;
-  launchedApp: boolean;
-}
-
-function loadGuideProgress(): GuideProgress {
-  try {
-    const raw = localStorage.getItem(GUIDE_STORAGE_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as Partial<GuideProgress>;
-      return {
-        loginFocused: Boolean(parsed.loginFocused),
-        installStarted: Boolean(parsed.installStarted),
-        launchedApp: Boolean(parsed.launchedApp),
-      };
-    }
-  } catch {
-    // 忽略本地存储受限场景
-  }
-  return { loginFocused: false, installStarted: false, launchedApp: false };
-}
-
-function persistGuideProgress(progress: GuideProgress) {
-  try {
-    localStorage.setItem(GUIDE_STORAGE_KEY, JSON.stringify(progress));
-  } catch {
-    // 忽略本地存储受限场景
-  }
-}
+const DOCK_ORDER: ComponentId[] = ["codex", "claude", "agy", "ccswitch", "orca"];
 
 const state = ref<SetupSnapshot | null>(null);
 const emailInput = ref("");
@@ -63,6 +34,8 @@ const busy = ref(false);
 
 const errorText = ref("");
 const errorActionPath = ref<string | null>(null);
+const toastText = ref("");
+let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 const updateInfo = ref<UpdateInfo | null>(null);
 const updateDismissed = ref(false);
@@ -70,7 +43,8 @@ const updateChecking = ref(false);
 const updateCheckFailed = ref(false);
 const updateDownloadStarted = ref(false);
 
-const showMore = ref(false);
+const showDetails = ref(false);
+const showAccountMenu = ref(false);
 const showLogs = ref(false);
 const showFeedback = ref(false);
 const feedbackPlatform = ref("");
@@ -81,11 +55,17 @@ const feedbackReceiptId = ref("");
 const feedbackError = ref("");
 const copiedHint = ref("");
 const confirmingRestore = ref(false);
-const showLoginInstalled = ref(false);
+const switchingCli = ref<CliComponentId | null>(null);
 const uninstallTarget = ref<ComponentRow | null>(null);
 const uninstalling = ref(false);
-const uninstallNotice = ref("");
-let uninstallNoticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+// 水球弹跳状态与安装轮播心跳
+const bouncingMap = reactive<Record<string, boolean>>({});
+const bounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const prevStatuses = new Map<string, StepStatus>();
+let welcomeBounced = false;
+const tickerTick = ref(0);
+let tickerTimer: ReturnType<typeof setInterval> | undefined;
 
 interface LocalRepairImage extends RepairImageAttachment {
   previewUrl: string;
@@ -110,7 +90,6 @@ const repairFileInputRef = ref<HTMLInputElement | null>(null);
 
 const emailInputRef = ref<HTMLInputElement | null>(null);
 const totpInputRef = ref<HTMLInputElement | null>(null);
-const guide = reactive<GuideProgress>(loadGuideProgress());
 
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -120,12 +99,11 @@ const statusLabels: Record<StepStatus, string> = {
   installing: "安装中",
   healing: "修复中",
   verifying: "检查中",
-  ready: "已完成",
-  skipped: "已跳过",
-  failed: "未完成",
+  ready: "已就绪",
+  skipped: "未开通",
+  failed: "异常",
 };
 
-// id 严格对应网关 POST /v1/feedback 分类白名单，label 面向普通用户去技术黑话
 const categoryOptions = [
   { id: "下载与安装", label: "下载与安装" },
   { id: "客户端连接", label: "客户端连接" },
@@ -151,6 +129,21 @@ const accountLabel = computed(() => {
   return state.value.accountEmail || "已登录";
 });
 
+const accountShortLabel = computed(() => {
+  const raw = accountLabel.value;
+  if (!raw) return "";
+  const at = raw.indexOf("@");
+  if (at > 0 && raw.length > 18) {
+    return `${raw.slice(0, Math.min(at, 10))}@…`;
+  }
+  return raw;
+});
+
+const accountInitial = computed(() => {
+  const raw = accountLabel.value.trim();
+  return raw ? raw.charAt(0).toUpperCase() : "T";
+});
+
 const canSubmitLogin = computed(() => {
   if (busy.value) return false;
   if (!emailInput.value.trim() || !passwordInput.value) return false;
@@ -158,17 +151,30 @@ const canSubmitLogin = computed(() => {
   return true;
 });
 
-// 首次打开高亮引导状态
-const highlightEmailField = computed(
-  () => !isLoggedIn.value && !guide.loginFocused && !emailInput.value.trim()
+const orderedRows = computed<ComponentRow[]>(() => {
+  const rows = state.value?.rows ?? [];
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const sorted: ComponentRow[] = [];
+  for (const id of DOCK_ORDER) {
+    const found = byId.get(id);
+    if (found) sorted.push(found);
+  }
+  for (const r of rows) {
+    if (!DOCK_ORDER.includes(r.id)) sorted.push(r);
+  }
+  return sorted;
+});
+
+const activeRows = computed(() =>
+  orderedRows.value.filter((r) => r.status !== "skipped")
 );
-const highlightLoginButton = computed(
-  () => !isLoggedIn.value && !guide.installStarted && canSubmitLogin.value
-);
-const highlightSiteButton = computed(() => !isLoggedIn.value && !guide.loginFocused);
 
 const installedCliRows = computed(() =>
-  (state.value?.rows ?? []).filter((r) => r.kind === "cli" && Boolean(r.installed))
+  orderedRows.value.filter((r) => r.kind === "cli" && Boolean(r.installed))
+);
+
+const hasAnyOriginalConfig = computed(() =>
+  orderedRows.value.some((r) => r.kind === "cli" && Boolean(r.hasOriginalConfig))
 );
 
 const uninstallLiveRow = computed(() => {
@@ -177,20 +183,38 @@ const uninstallLiveRow = computed(() => {
   return state.value?.rows.find((r) => r.id === target.id) ?? target;
 });
 
-const activeRows = computed(() =>
-  (state.value?.rows ?? []).filter((r) => r.status !== "skipped")
-);
-
 const failedRows = computed(() =>
   activeRows.value.filter((r) => r.status === "failed")
 );
 
 const failedCount = computed(() => failedRows.value.length);
 
+const readyOrInstalledCount = computed(
+  () =>
+    activeRows.value.filter((r) => r.status === "ready" || Boolean(r.installed)).length
+);
+
+const missingRows = computed(() =>
+  activeRows.value.filter((r) => r.status !== "ready" && !r.installed)
+);
+
 const allReady = computed(() => {
   const rows = activeRows.value;
   return rows.length > 0 && rows.every((r) => r.status === "ready");
 });
+
+const allInstalled = computed(() => {
+  const rows = activeRows.value;
+  return rows.length > 0 && rows.every((r) => Boolean(r.installed) || r.status === "ready");
+});
+
+const isPartialInstalled = computed(
+  () =>
+    !state.value?.running &&
+    failedCount.value === 0 &&
+    !allInstalled.value &&
+    readyOrInstalledCount.value > 0
+);
 
 const overallPercent = computed(() => {
   const rows = activeRows.value;
@@ -200,73 +224,112 @@ const overallPercent = computed(() => {
     if (r.status === "ready" || r.status === "failed") {
       sum += 100;
     } else if (r.status === "verifying") {
-      sum += 85;
+      sum += 86;
     } else if (r.status === "installing" || r.status === "healing") {
-      sum += 65;
+      sum += 64;
     } else if (r.status === "downloading") {
-      sum += Math.round((r.progressPercent ?? 20) * 0.55);
+      sum += Math.round((r.progressPercent ?? 24) * 0.52);
     }
   }
-  return Math.round(sum / rows.length);
+  return Math.max(8, Math.round(sum / rows.length));
 });
 
-type InstallPhase = "idle" | "running" | "ready" | "failed";
+type VisualStage = "idle" | "running" | "ready" | "partial" | "failed";
 
-const installPhase = computed<InstallPhase>(() => {
+const visualStage = computed<VisualStage>(() => {
   if (state.value?.running) return "running";
   if (failedCount.value > 0) return "failed";
-  if (allReady.value) return "ready";
+  if (allReady.value || allInstalled.value) return "ready";
+  if (isPartialInstalled.value) return "partial";
   return "idle";
 });
 
-const runningStageLabel = computed(() => {
-  const rows = activeRows.value;
-  if (rows.some((r) => r.status === "downloading")) return "正在下载...";
-  if (rows.some((r) => r.status === "healing")) return "正在自动处理异常...";
-  if (rows.some((r) => r.status === "installing")) return "正在配置环境...";
-  if (rows.some((r) => r.status === "verifying")) return "正在验证...";
-  return "正在准备...";
-});
-
-const orcaReady = computed(() =>
-  (state.value?.rows ?? []).some((r) => r.id === "orca" && r.status === "ready")
+const orcaAvailable = computed(() =>
+  orderedRows.value.some(
+    (r) => r.id === "orca" && (r.status === "ready" || Boolean(r.installed))
+  )
 );
 
-const ccswitchReady = computed(() =>
-  (state.value?.rows ?? []).some((r) => r.id === "ccswitch" && r.status === "ready")
+const ccswitchAvailable = computed(() =>
+  orderedRows.value.some(
+    (r) => r.id === "ccswitch" && (r.status === "ready" || Boolean(r.installed))
+  )
 );
 
 const primaryLaunchApp = computed<"orca" | "ccswitch" | null>(() => {
-  if (!allReady.value) return null;
-  if (orcaReady.value) return "orca";
-  if (ccswitchReady.value) return "ccswitch";
+  if (visualStage.value !== "ready") return null;
+  if (orcaAvailable.value) return "orca";
+  if (ccswitchAvailable.value) return "ccswitch";
   return null;
 });
 
-const highlightInstallButton = computed(
-  () =>
-    isLoggedIn.value &&
-    installPhase.value === "idle" &&
-    !guide.installStarted &&
-    (state.value?.startedAt ?? 0) === 0
-);
+// 安装进行中的动态轮播步骤计数与活泼播报短句
+const runningStepCount = computed(() => {
+  const rows = activeRows.value;
+  const total = rows.length || 5;
+  const done = rows.filter((r) => r.status === "ready").length;
+  const working = rows.some((r) => isRowActive(r));
+  return `${Math.min(total, done + (working ? 1 : 0))} / ${total}`;
+});
 
-const highlightLaunchButton = computed(
-  () =>
-    isLoggedIn.value &&
-    installPhase.value === "ready" &&
-    !guide.launchedApp &&
-    primaryLaunchApp.value !== null
-);
+const runningTickerMessages = computed<string[]>(() => {
+  const rows = activeRows.value;
+  const list: string[] = [];
 
-const showAiRepairEntry = computed(() => {
-  if (!state.value || !isLoggedIn.value || state.value.running) return false;
-  return (
-    installPhase.value === "ready" ||
-    installPhase.value === "failed" ||
-    Boolean(state.value.hasInstalled) ||
-    installedCliRows.value.length > 0
-  );
+  for (const r of rows) {
+    if (r.status === "downloading") {
+      const pct = r.progressPercent != null ? ` ${r.progressPercent}%` : "";
+      list.push(`正在拉取 ${r.title}${pct}…`);
+      list.push(`努力下载 ${r.title} 中…`);
+    } else if (r.status === "installing") {
+      list.push(`正在安装 ${r.title}…`);
+      list.push(`努力配置 ${r.title}…`);
+    } else if (r.status === "healing") {
+      list.push(`自动修复 ${r.title} 异常…`);
+    } else if (r.status === "verifying") {
+      list.push(`正在检查 ${r.title} 连通性…`);
+    }
+  }
+
+  const readyRows = rows.filter((r) => r.status === "ready");
+  if (readyRows.length > 0) {
+    const latestReady = readyRows[readyRows.length - 1];
+    list.push(`${latestReady.title} 已就绪！`);
+  }
+
+  if (list.length === 0) {
+    list.push("正在准备安装环境…");
+  }
+  return list;
+});
+
+const currentTickerMessage = computed(() => {
+  const pool = runningTickerMessages.value;
+  return pool[tickerTick.value % pool.length] || "正在准备安装环境…";
+});
+
+const statusLineRatio = computed(() => {
+  const total = activeRows.value.length;
+  if (visualStage.value === "running") return runningStepCount.value;
+  if (visualStage.value === "failed") return `${failedCount.value} 项异常`;
+  if (visualStage.value === "ready") return `${total} / ${total}`;
+  if (visualStage.value === "partial") return `${readyOrInstalledCount.value} / ${total}`;
+  return "";
+});
+
+const statusLineText = computed(() => {
+  if (visualStage.value === "running") return currentTickerMessage.value;
+  if (visualStage.value === "failed") {
+    const first = failedRows.value[0];
+    return first ? `${first.title} 待处理` : "安装未完成";
+  }
+  if (visualStage.value === "ready") return "全部已就绪";
+  if (visualStage.value === "partial") {
+    const miss = missingRows.value;
+    if (miss.length === 1) return `还差 ${miss[0].title}`;
+    return `还差 ${miss.length} 个组件`;
+  }
+  return `${activeRows.value.length || 5} 个组件待就绪`;
 });
 
 const repairComponentPresets = computed<InstallerRepairComponentPreset[]>(() => {
@@ -283,18 +346,75 @@ const aiRepairRunning = computed(
   () => aiRepairBusy.value || Boolean(state.value?.aiRepair?.running)
 );
 
-function markGuideDone(key: keyof GuideProgress) {
-  if (!guide[key]) {
-    guide[key] = true;
-    persistGuideProgress(guide);
+function triggerBounce(id: string) {
+  bouncingMap[id] = false;
+  const old = bounceTimers.get(id);
+  if (old) clearTimeout(old);
+  requestAnimationFrame(() => {
+    bouncingMap[id] = true;
+    const t = setTimeout(() => {
+      bouncingMap[id] = false;
+      bounceTimers.delete(id);
+    }, 920);
+    bounceTimers.set(id, t);
+  });
+}
+
+function isRowActive(row: ComponentRow): boolean {
+  return (
+    row.status === "downloading" ||
+    row.status === "installing" ||
+    row.status === "healing" ||
+    row.status === "verifying"
+  );
+}
+
+function isRowReady(row: ComponentRow): boolean {
+  if (state.value?.running) {
+    return row.status === "ready";
   }
+  return row.status === "ready" || Boolean(row.installed);
+}
+
+function dockOrbStateClass(row: ComponentRow): string {
+  if (row.status === "skipped") return "state-skipped";
+  if (row.status === "failed") return "state-failed";
+  if (isRowActive(row)) return "state-working";
+  if (isRowReady(row)) return "state-ready";
+  if (state.value?.running) return "state-queued";
+  return "state-idle";
+}
+
+function dockBadgeKind(row: ComponentRow): "ok" | "alt" | "fail" | null {
+  if (row.status === "failed") return "fail";
+  if (!isRowReady(row)) return null;
+  if (
+    row.kind === "cli" &&
+    (row.configMode === "original" || row.configMode === "external")
+  ) {
+    return "alt";
+  }
+  return "ok";
+}
+
+function dockOrbTooltip(row: ComponentRow): string {
+  if (row.status === "failed") return `${row.title}：异常（点击查看详情）`;
+  if (isRowActive(row)) return `${row.title}：${rowStatusText(row)}`;
+  if (isRowReady(row)) {
+    const activeName = row.activeProviderName;
+    if (row.kind === "cli" && activeName && row.configMode !== "tokenMatrix") {
+      return `${row.title}：已安装 · 当前 ${activeName}（点击展开）`;
+    }
+    return `${row.title}：已安装（点击展开详情）`;
+  }
+  return `${row.title}：待安装（点击展开详情）`;
 }
 
 function rowStatusText(row: ComponentRow): string {
   if (row.status === "downloading" && row.progressPercent != null) {
-    return `下载 ${row.progressPercent}%`;
+    return `${row.progressPercent}%`;
   }
-  if (row.kind === "cli" && row.installed && row.status === "pending") {
+  if (row.installed && row.status === "pending") {
     return "已安装";
   }
   if (row.status === "skipped" && row.kind === "cli") {
@@ -303,15 +423,96 @@ function rowStatusText(row: ComponentRow): string {
   return statusLabels[row.status];
 }
 
-function rowPillClass(row: ComponentRow): string {
-  if (row.kind === "cli" && row.installed && row.status === "pending") {
-    return "ready";
-  }
-  return row.status;
-}
-
 function isUninstallableCli(row: ComponentRow): boolean {
   return row.kind === "cli" && Boolean(row.installed);
+}
+
+function effectiveProviders(row: ComponentRow): CliProviderOption[] {
+  if (row.kind !== "cli" || !row.installed) return [];
+  if (row.providers && row.providers.length > 0) {
+    return row.providers;
+  }
+  if (row.hasOriginalConfig) {
+    const isOrig = row.configMode === "original";
+    return [
+      {
+        id: "token-matrix",
+        name: "Token Matrix",
+        isCurrent: !isOrig && row.configMode !== "external",
+        isTokenMatrix: true,
+        isOriginal: false,
+      },
+      {
+        id: "pre-install-backup",
+        name: "原配置",
+        isCurrent: isOrig,
+        isTokenMatrix: false,
+        isOriginal: true,
+      },
+    ];
+  }
+  return [];
+}
+
+function shortProviderLabel(opt: CliProviderOption): string {
+  if (opt.isTokenMatrix) return "TM";
+  if (opt.isOriginal) return "原配置";
+  return opt.name.length > 8 ? `${opt.name.slice(0, 7)}…` : opt.name;
+}
+
+function activeProviderSelectValue(row: ComponentRow): string {
+  const list = effectiveProviders(row);
+  const current = list.find((p) => p.isCurrent);
+  return current ? current.id : "";
+}
+
+function showToast(message: string) {
+  toastText.value = message;
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => {
+    toastText.value = "";
+  }, 3200);
+}
+
+async function selectCliProvider(row: ComponentRow, providerId: string) {
+  if (
+    row.kind !== "cli" ||
+    !row.installed ||
+    !providerId ||
+    busy.value ||
+    uninstalling.value ||
+    switchingCli.value !== null ||
+    state.value?.running
+  ) {
+    return;
+  }
+  const current = effectiveProviders(row).find((p) => p.isCurrent);
+  if (current && current.id === providerId) return;
+
+  const cliId = row.id as CliComponentId;
+  switchingCli.value = cliId;
+  errorText.value = "";
+  try {
+    const snap = await api.switchCliConfig(cliId, providerId);
+    state.value = snap;
+    triggerBounce(cliId);
+    const updated = snap.rows.find((r) => r.id === cliId);
+    const activeName =
+      updated?.activeProviderName ||
+      effectiveProviders(row).find((p) => p.id === providerId)?.name ||
+      "目标配置";
+    showToast(`${row.title} 已切换为「${activeName}」`);
+  } catch (err) {
+    errorText.value = formatError(err);
+  } finally {
+    switchingCli.value = null;
+  }
+}
+
+function onProviderSelectChange(row: ComponentRow, ev: Event) {
+  const target = ev.target as HTMLSelectElement | null;
+  if (!target?.value) return;
+  void selectCliProvider(row, target.value);
 }
 
 function requestUninstall(row: ComponentRow) {
@@ -337,11 +538,7 @@ async function confirmUninstall() {
   try {
     state.value = await api.uninstallCli(target.id as CliComponentId);
     uninstallTarget.value = null;
-    uninstallNotice.value = `已卸载 ${target.title}`;
-    if (uninstallNoticeTimer) clearTimeout(uninstallNoticeTimer);
-    uninstallNoticeTimer = setTimeout(() => {
-      uninstallNotice.value = "";
-    }, 4000);
+    showToast(`已卸载 ${target.title}`);
   } catch (err) {
     errorText.value = formatError(err);
     uninstallTarget.value = null;
@@ -352,11 +549,22 @@ async function confirmUninstall() {
 
 function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === "Escape") {
+    showAccountMenu.value = false;
     if (uninstallTarget.value && !uninstalling.value) {
       uninstallTarget.value = null;
     } else if (showAiRepair.value && !aiRepairRunning.value) {
       showAiRepair.value = false;
+    } else if (showLogs.value) {
+      showLogs.value = false;
+    } else if (showFeedback.value && !feedbackBusy.value) {
+      showFeedback.value = false;
     }
+  }
+}
+
+function handleWindowClick() {
+  if (showAccountMenu.value) {
+    showAccountMenu.value = false;
   }
 }
 
@@ -378,18 +586,37 @@ function handlePaste(ev: ClipboardEvent) {
   }
 }
 
-function isRowActive(row: ComponentRow): boolean {
-  return (
-    row.status === "downloading" ||
-    row.status === "installing" ||
-    row.status === "verifying"
-  );
+function observeRowTransitions(snap: SetupSnapshot) {
+  for (const row of snap.rows) {
+    const prev = prevStatuses.get(row.id);
+    if (prev && prev !== "ready" && row.status === "ready") {
+      triggerBounce(row.id);
+    }
+    prevStatuses.set(row.id, row.status);
+  }
+
+  // 首次启动时若全部已安装就绪，播放一遍轻盈的错峰水球欢迎弹跳
+  if (
+    !welcomeBounced &&
+    snap.connected &&
+    !snap.running &&
+    snap.rows.length > 0 &&
+    snap.rows
+      .filter((r) => r.status !== "skipped")
+      .every((r) => Boolean(r.installed) || r.status === "ready")
+  ) {
+    welcomeBounced = true;
+    DOCK_ORDER.forEach((id, i) => {
+      setTimeout(() => triggerBounce(id), 100 + i * 75);
+    });
+  }
 }
 
 async function refresh() {
   try {
     const snap = await api.snapshot();
     state.value = snap;
+    observeRowTransitions(snap);
     if (snap.updateInfo) {
       updateInfo.value = snap.updateInfo;
     }
@@ -417,7 +644,6 @@ async function checkForUpdate(force = false) {
       updateCheckFailed.value = true;
     }
   } catch {
-    // 版本检查失败静默降级，不阻塞用户正常登录或安装
     if (force) {
       updateCheckFailed.value = true;
     }
@@ -437,12 +663,30 @@ async function downloadUpdate() {
 }
 
 watch(
+  () => state.value?.running,
+  (isRunning) => {
+    if (tickerTimer) {
+      clearInterval(tickerTimer);
+      tickerTimer = undefined;
+    }
+    if (isRunning) {
+      tickerTick.value = 0;
+      tickerTimer = setInterval(() => {
+        tickerTick.value += 1;
+      }, 2400);
+    }
+  },
+  { immediate: true }
+);
+
+watch(
   isLoggedIn,
   async (loggedIn) => {
     errorText.value = "";
     errorActionPath.value = null;
+    showAccountMenu.value = false;
     if (!loggedIn) {
-      showMore.value = false;
+      showDetails.value = false;
       showLogs.value = false;
       showFeedback.value = false;
       showAiRepair.value = false;
@@ -456,6 +700,7 @@ watch(
 onMounted(async () => {
   window.addEventListener("keydown", handleKeydown);
   window.addEventListener("paste", handlePaste);
+  window.addEventListener("click", handleWindowClick);
   await refresh();
   if (!updateInfo.value) {
     void checkForUpdate(false);
@@ -469,11 +714,15 @@ onMounted(async () => {
 onUnmounted(() => {
   window.removeEventListener("keydown", handleKeydown);
   window.removeEventListener("paste", handlePaste);
+  window.removeEventListener("click", handleWindowClick);
   if (pollTimer) clearTimeout(pollTimer);
-  if (uninstallNoticeTimer) clearTimeout(uninstallNoticeTimer);
+  if (toastTimer) clearTimeout(toastTimer);
+  if (tickerTimer) clearInterval(tickerTimer);
+  for (const t of bounceTimers.values()) clearTimeout(t);
 });
 
 async function openWebsite(path: WebsitePath | string = "home") {
+  showAccountMenu.value = false;
   try {
     await api.openWebsite(path);
   } catch (err) {
@@ -483,7 +732,6 @@ async function openWebsite(path: WebsitePath | string = "home") {
 
 async function submitLogin() {
   if (!canSubmitLogin.value) return;
-  markGuideDone("loginFocused");
   busy.value = true;
   errorText.value = "";
   errorActionPath.value = null;
@@ -512,6 +760,7 @@ async function submitLogin() {
 }
 
 async function logout() {
+  showAccountMenu.value = false;
   if (busy.value || state.value?.running) return;
   busy.value = true;
   errorText.value = "";
@@ -529,7 +778,6 @@ async function logout() {
 
 async function startInstall() {
   if (busy.value || state.value?.running) return;
-  markGuideDone("installStarted");
   busy.value = true;
   errorText.value = "";
   try {
@@ -561,7 +809,7 @@ async function openAiRepairModal() {
         }
       }
     } catch {
-      // 拉取失败静默使用内置预设，不阻塞修复弹窗
+      // 静默使用内置预设
     } finally {
       repairConfigLoading.value = false;
     }
@@ -680,7 +928,6 @@ async function startManualAiRepair() {
 }
 
 async function openTarget(app: "orca" | "ccswitch") {
-  markGuideDone("launchedApp");
   errorText.value = "";
   try {
     await api.openApp(app);
@@ -703,6 +950,7 @@ async function restoreConfigs() {
   errorText.value = "";
   try {
     state.value = await api.restoreConfigs();
+    showToast("已恢复安装前原配置");
   } catch (err) {
     errorText.value = formatError(err);
   } finally {
@@ -719,7 +967,7 @@ function toggleCategory(id: string) {
   }
 }
 
-function openFeedbackPanel() {
+function openFeedbackModal() {
   showFeedback.value = true;
   feedbackError.value = "";
   const failedRow = state.value?.rows.find((r) => r.status === "failed");
@@ -758,6 +1006,7 @@ async function copyText(text: string, label: string) {
   try {
     await writeText(text);
     copiedHint.value = label;
+    showToast(label === "dir" ? "已复制安装目录" : label === "logs" ? "已复制运行日志" : "已复制");
     setTimeout(() => {
       if (copiedHint.value === label) copiedHint.value = "";
     }, 2000);
@@ -768,438 +1017,683 @@ async function copyText(text: string, label: string) {
 </script>
 
 <template>
-  <main class="shell">
-    <header class="topbar">
-      <div class="topbar-left">
-        <BrandLogo size="sm" />
-        <span v-if="state?.stubBundle" class="stub-tag">测试</span>
-      </div>
+  <main class="shell" :class="{ 'is-failed-ambient': visualStage === 'failed' }">
+    <!-- 流动环境极光（托出液态玻璃质感） -->
+    <div class="ambient-layer" aria-hidden="true">
+      <span class="ambient-blob blob-a" />
+      <span class="ambient-blob blob-b" />
+      <span class="ambient-blob blob-c" />
+    </div>
 
-      <div class="topbar-right">
-        <template v-if="!isLoggedIn">
-          <button
-            type="button"
-            class="site-btn"
-            :class="{ 'guide-site': highlightSiteButton }"
-            @click="openWebsite('home')"
-          >
-            <span>前往官网</span>
-            <span aria-hidden="true">↗</span>
-          </button>
-        </template>
-        <template v-else>
-          <span class="account-pill" :title="accountLabel">
-            <span class="account-dot" aria-hidden="true" />
-            <span class="account-label">{{ accountLabel }}</span>
-          </span>
-          <button
-            type="button"
-            class="site-btn is-ghost"
-            :disabled="busy || state?.running"
-            @click="logout"
-          >
-            切换
-          </button>
-          <button
-            type="button"
-            class="site-btn is-ghost"
-            title="打开官网"
-            @click="openWebsite('/console/center')"
-          >
-            官网 ↗
-          </button>
-        </template>
-      </div>
-    </header>
+    <!-- 悬浮轻提示 -->
+    <div class="toast-float" :class="{ show: Boolean(toastText) }" role="status" aria-live="polite">
+      {{ toastText }}
+    </div>
 
-    <section
-      v-if="showUpdateBanner && updateInfo"
-      class="update-banner"
-      role="status"
-      aria-live="polite"
-    >
-      <div class="update-banner-main">
-        <div class="update-banner-title">
-          <span>发现新版本 v{{ updateInfo.latestVersion }}</span>
-          <span class="update-cur-tag">当前 v{{ updateInfo.currentVersion }}</span>
+    <div class="canvas">
+      <!-- 极简顶栏：全屏唯一 TokenMatrix 品牌标识 -->
+      <header class="topbar">
+        <div class="topbar-left">
+          <BrandLogo size="sm" />
+          <span v-if="state?.stubBundle" class="stub-tag">测试</span>
         </div>
-        <div class="update-banner-desc">
-          {{
-            updateDownloadStarted
-              ? "已在浏览器开始下载，完成后直接运行安装即可"
-              : "推荐升级：下载新版重新安装可自动修复旧版本问题"
-          }}
-        </div>
-        <div v-if="updateDownloadStarted && updateInfo.installNote" class="update-banner-note">
-          {{ updateInfo.installNote }}
-        </div>
-      </div>
-      <div class="update-banner-actions">
-        <button
-          type="button"
-          class="btn btn-sm update-cta"
-          @click="downloadUpdate"
-        >
-          {{ updateDownloadStarted ? "重新下载 ↗" : "下载新版 ↗" }}
-        </button>
-        <button
-          type="button"
-          class="update-close"
-          aria-label="暂不升级"
-          title="暂不升级"
-          @click="updateDismissed = true"
-        >
-          ×
-        </button>
-      </div>
-    </section>
 
-    <nav class="stepper" aria-label="步骤">
-      <span class="step-node" :class="isLoggedIn ? 'done' : 'active'">
-        <span class="step-index">{{ isLoggedIn ? "✓" : "1" }}</span>
-        <span>登录</span>
-      </span>
-      <span class="step-line" :class="{ done: isLoggedIn }" aria-hidden="true" />
-      <span
-        class="step-node"
-        :class="allReady ? 'done' : isLoggedIn ? 'active' : ''"
-      >
-        <span class="step-index">{{ allReady ? "✓" : "2" }}</span>
-        <span>{{ allReady ? "完成" : "安装" }}</span>
-      </span>
-    </nav>
-
-    <!-- 阶段 1：登录 -->
-    <section v-if="!isLoggedIn" key="login" class="stage view-enter">
-      <div class="card focus-card">
-        <h1 class="card-heading">登录账号</h1>
-
-        <form class="login-form" novalidate @submit.prevent="submitLogin">
-          <div class="field">
-            <input
-              ref="emailInputRef"
-              v-model="emailInput"
-              type="email"
-              class="input"
-              :class="{ 'guide-field': highlightEmailField }"
-              autocomplete="email"
-              placeholder="邮箱"
-              :disabled="busy"
-              @input="markGuideDone('loginFocused')"
-            />
-          </div>
-
-          <div class="field">
-            <input
-              v-model="passwordInput"
-              :type="showPassword ? 'text' : 'password'"
-              class="input has-suffix"
-              autocomplete="current-password"
-              placeholder="密码"
-              :disabled="busy"
-            />
+        <div class="topbar-right">
+          <template v-if="!isLoggedIn">
             <button
               type="button"
-              class="pwd-toggle"
-              :aria-label="showPassword ? '隐藏密码' : '显示密码'"
-              @click="showPassword = !showPassword"
+              class="glass-pill top-text-pill"
+              @click="openWebsite('home')"
             >
-              <svg v-if="!showPassword" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z" />
-                <circle cx="12" cy="12" r="3" />
-              </svg>
-              <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 3l18 18" />
-                <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8" />
-                <path d="M9.9 5.2A10.4 10.4 0 0 1 12 5c6 0 9.5 7 9.5 7a16.8 16.8 0 0 1-3.1 4.1" />
-                <path d="M6.4 6.4A16.5 16.5 0 0 0 2.5 12s3.5 7 9.5 7a9.7 9.7 0 0 0 4.6-1.1" />
+              <span>官网</span>
+              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
               </svg>
             </button>
-          </div>
-
-          <div v-if="needTotp" class="field">
-            <input
-              ref="totpInputRef"
-              v-model="totpInput"
-              type="text"
-              inputmode="numeric"
-              autocomplete="one-time-code"
-              maxlength="6"
-              class="input is-mono"
-              placeholder="6 位两步验证码"
-              :disabled="busy"
-            />
-          </div>
-
-          <div v-if="errorText" class="msg-banner is-error" role="alert">
-            <span>{{ errorText }}</span>
-            <button
-              v-if="errorActionPath"
-              type="button"
-              class="msg-action"
-              @click="openWebsite(errorActionPath)"
-            >
-              前往官网 ↗
-            </button>
-          </div>
-
-          <button
-            type="submit"
-            class="btn btn-primary btn-lg btn-block"
-            :class="{ 'guide-cta': highlightLoginButton }"
-            :disabled="!canSubmitLogin"
-          >
-            <span v-if="busy" class="spinner" aria-hidden="true" />
-            <span>{{ busy ? "登录中..." : "登录" }}</span>
-          </button>
-        </form>
-
-        <div class="login-links">
-          <button
-            type="button"
-            class="text-link is-brand"
-            @click="openWebsite('register')"
-          >
-            注册账号 ↗
-          </button>
-          <button
-            type="button"
-            class="text-link"
-            @click="openWebsite('forgot')"
-          >
-            忘记密码
-          </button>
-        </div>
-      </div>
-
-      <div v-if="installedCliRows.length > 0" class="more-panel">
-        <button
-          type="button"
-          class="more-trigger"
-          :aria-expanded="showLoginInstalled"
-          @click="showLoginInstalled = !showLoginInstalled"
-        >
-          <span class="chevron" :class="{ open: showLoginInstalled }" aria-hidden="true">▸</span>
-          <span>已安装工具 ({{ installedCliRows.length }})</span>
-        </button>
-
-        <section v-if="showLoginInstalled" class="card installed-card">
-          <div class="installed-list">
-            <div v-for="row in installedCliRows" :key="row.id" class="installed-item">
-              <div class="comp-left">
-                <PlatformMark :platform="row.id" />
-                <span class="comp-name">{{ row.title }}</span>
-                <span class="pill ready">已安装</span>
-              </div>
+          </template>
+          <template v-else>
+            <div class="account-menu-wrap" @click.stop>
               <button
                 type="button"
-                class="btn btn-sm btn-danger-ghost"
-                :disabled="busy || uninstalling"
-                @click="requestUninstall(row)"
+                class="glass-pill acct-pill"
+                :title="accountLabel"
+                :aria-expanded="showAccountMenu"
+                aria-label="账号菜单"
+                @click="showAccountMenu = !showAccountMenu"
               >
-                卸载
+                <span class="avatar-dot" aria-hidden="true">{{ accountInitial }}</span>
+                <span class="acct-text">{{ accountShortLabel }}</span>
               </button>
+              <div v-if="showAccountMenu" class="glass-popover account-popover" role="menu">
+                <div class="popover-email">{{ accountLabel }}</div>
+                <button
+                  type="button"
+                  class="popover-item"
+                  role="menuitem"
+                  @click="openWebsite('/console/center')"
+                >
+                  <span>官网控制台</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
+                <div class="popover-sep" />
+                <button
+                  type="button"
+                  class="popover-item"
+                  role="menuitem"
+                  :disabled="busy || state?.running"
+                  @click="logout"
+                >
+                  <span>切换 / 退出账号</span>
+                </button>
+              </div>
             </div>
-          </div>
-        </section>
-      </div>
-    </section>
 
-    <!-- 阶段 2：安装（极简主视口，所有专业细节收进底部更多选项） -->
-    <section
-      v-else-if="state"
-      key="install"
-      class="stage view-enter"
-      :class="{ 'is-expanded': showMore || showFeedback }"
-    >
-      <div v-if="errorText" class="msg-banner is-error stage-alert" role="alert">
-        <span>{{ errorText }}</span>
-      </div>
-
-      <div v-if="uninstallNotice" class="msg-banner is-ok stage-alert" role="status">
-        <span>{{ uninstallNotice }}</span>
-      </div>
-
-      <div class="card focus-card install-hero-card">
-        <!-- 状态徽章 -->
-        <div class="hero-orb" :class="`is-${installPhase}`" aria-hidden="true">
-          <span v-if="installPhase === 'running'" class="orb-ring" />
-          <svg v-if="installPhase === 'ready'" viewBox="0 0 28 28" fill="none">
-            <path
-              d="M7 14.5 12 19.5 21 9.5"
-              stroke="currentColor"
-              stroke-width="2.6"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            />
-          </svg>
-          <svg v-else-if="installPhase === 'failed'" viewBox="0 0 28 28" fill="none">
-            <path
-              d="M14 8.5v7.5"
-              stroke="currentColor"
-              stroke-width="2.5"
-              stroke-linecap="round"
-            />
-            <circle cx="14" cy="19.5" r="1.6" fill="currentColor" />
-          </svg>
-          <svg v-else viewBox="0 0 28 28" fill="none">
-            <circle cx="9.5" cy="9.5" r="2.7" fill="#ffffff" />
-            <circle cx="18.5" cy="9.5" r="2.7" fill="#4ac984" />
-            <circle cx="9.5" cy="18.5" r="2.7" fill="#4ac984" />
-            <circle cx="18.5" cy="18.5" r="2.7" fill="#ffffff" />
-          </svg>
-        </div>
-
-        <!-- 状态标题 -->
-        <h1 class="hero-title">
-          {{
-            installPhase === "ready"
-              ? "安装完成"
-              : installPhase === "running"
-                ? "正在安装"
-                : installPhase === "failed"
-                  ? "安装未完成"
-                  : "准备就绪"
-          }}
-        </h1>
-
-        <!-- 安装中：仅展示干净总进度条与当前轻动作 -->
-        <div v-if="installPhase === 'running'" class="hero-progress">
-          <div class="hero-progress-meta">
-            <span>{{ runningStageLabel }}</span>
-            <span class="hero-percent">{{ overallPercent }}%</span>
-          </div>
-          <div
-            class="overall-bar"
-            role="progressbar"
-            :aria-valuenow="overallPercent"
-            aria-valuemin="0"
-            aria-valuemax="100"
-          >
-            <div class="overall-bar-fill" :style="{ width: `${overallPercent}%` }" />
-          </div>
-        </div>
-
-        <!-- 异常时仅精简列出未完成项（失败已自动上报，无需用户手动提交） -->
-        <div v-if="installPhase === 'failed'" class="failed-brief">
-          <div v-for="row in failedRows" :key="row.id" class="failed-row">
-            <span class="failed-name">{{ row.title }}</span>
-            <span v-if="row.detail" class="failed-detail">{{ row.detail }}</span>
-          </div>
-          <div v-if="updateAvailable && updateInfo" class="failed-upgrade-tip">
-            <span>
-              当前安装器版本较旧（v{{ updateInfo.currentVersion }}），推荐下载 v{{
-                updateInfo.latestVersion
-              }} 重新安装以修复问题
-            </span>
             <button
               type="button"
-              class="msg-action"
-              @click="downloadUpdate"
+              class="glass-pill top-ico-btn"
+              title="打开官网控制台"
+              aria-label="打开官网"
+              @click="openWebsite('/console/center')"
             >
-              下载新版 ↗
-            </button>
-          </div>
-        </div>
-
-        <!-- 主操作区 -->
-        <div class="hero-actions">
-          <template v-if="installPhase === 'ready' && primaryLaunchApp">
-            <button
-              type="button"
-              class="btn btn-primary btn-lg btn-block"
-              :class="{ 'guide-cta': highlightLaunchButton }"
-              @click="openTarget(primaryLaunchApp)"
-            >
-              {{ primaryLaunchApp === "orca" ? "打开 Orca" : "打开 CC Switch" }}
-            </button>
-          </template>
-
-          <template v-else-if="installPhase === 'failed'">
-            <button
-              type="button"
-              class="btn btn-primary btn-lg btn-block"
-              :disabled="busy"
-              @click="startInstall"
-            >
-              重试安装
-            </button>
-          </template>
-
-          <template v-else>
-            <button
-              type="button"
-              class="btn btn-primary btn-lg btn-block"
-              :class="{ 'guide-cta': highlightInstallButton }"
-              :disabled="state.running || busy"
-              @click="startInstall"
-            >
-              <span v-if="state.running" class="spinner" aria-hidden="true" />
-              <span>{{ state.running ? "正在安装..." : "一键安装" }}</span>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                <polyline points="15 3 21 3 21 9" />
+                <line x1="10" y1="14" x2="21" y2="3" />
+              </svg>
             </button>
           </template>
         </div>
+      </header>
 
-        <!-- 安装后常驻「AI 修复」入口（成功、失败或本机已安装 CLI 时均可见） -->
-        <div v-if="showAiRepairEntry" class="hero-secondary-actions">
+      <!-- 新版本提示横幅（液态玻璃薄条，有更新时出现） -->
+      <section
+        v-if="showUpdateBanner && updateInfo"
+        class="glass-surface update-banner"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="update-banner-main">
+          <div class="update-banner-title">
+            <span>发现新版本 v{{ updateInfo.latestVersion }}</span>
+            <span class="update-cur-tag">v{{ updateInfo.currentVersion }}</span>
+          </div>
+          <div class="update-banner-desc">
+            {{
+              updateDownloadStarted
+                ? "已在浏览器开始下载，完成后运行安装即可"
+                : "下载新版重新安装可自动修复旧版本问题"
+            }}
+          </div>
+          <div v-if="updateDownloadStarted && updateInfo.installNote" class="update-banner-note">
+            {{ updateInfo.installNote }}
+          </div>
+        </div>
+        <div class="update-banner-actions">
+          <button type="button" class="btn-glass-accent" @click="downloadUpdate">
+            {{ updateDownloadStarted ? "重新下载 ↗" : "下载新版 ↗" }}
+          </button>
           <button
             type="button"
-            class="btn btn-sm btn-repair"
-            :disabled="busy || uninstalling || state.running"
-            @click="openAiRepairModal"
+            class="icon-close"
+            aria-label="暂不升级"
+            title="暂不升级"
+            @click="updateDismissed = true"
           >
-            <span class="repair-spark" aria-hidden="true">✦</span>
-            <span>AI 修复</span>
+            ×
           </button>
         </div>
-      </div>
+      </section>
 
-      <!-- 已安装命令行工具管理区（仅针对 CLI 提供卸载；Orca / CC Switch 使用系统自带卸载） -->
-      <section
-        v-if="!state.running && installedCliRows.length > 0"
-        class="card installed-card"
-        aria-label="已安装命令行工具"
-      >
-        <div class="installed-head">
-          <span class="more-section-label">已安装工具</span>
-          <span class="installed-count">{{ installedCliRows.length }} 项</span>
-        </div>
-        <div class="installed-list">
-          <div v-for="row in installedCliRows" :key="row.id" class="installed-item">
-            <div class="comp-left">
-              <PlatformMark :platform="row.id" />
-              <span class="comp-name">{{ row.title }}</span>
-              <span class="pill ready">已安装</span>
+      <!-- 阶段 1：极简液态玻璃登录 -->
+      <section v-if="!isLoggedIn" key="login" class="stage login-stage view-enter">
+        <div class="glass-surface login-box">
+          <h1 class="login-heading">登录账号</h1>
+
+          <form class="login-form" novalidate @submit.prevent="submitLogin">
+            <div class="field">
+              <input
+                ref="emailInputRef"
+                v-model="emailInput"
+                type="email"
+                class="glass-input"
+                autocomplete="email"
+                placeholder="邮箱"
+                :disabled="busy"
+              />
             </div>
+
+            <div class="field">
+              <input
+                v-model="passwordInput"
+                :type="showPassword ? 'text' : 'password'"
+                class="glass-input has-suffix"
+                autocomplete="current-password"
+                placeholder="密码"
+                :disabled="busy"
+              />
+              <button
+                type="button"
+                class="pwd-toggle"
+                :aria-label="showPassword ? '隐藏密码' : '显示密码'"
+                @click="showPassword = !showPassword"
+              >
+                <svg v-if="!showPassword" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.5 12s3.5-6.5 9.5-6.5 9.5 6.5 9.5 6.5-3.5 6.5-9.5 6.5S2.5 12 2.5 12Z" />
+                  <circle cx="12" cy="12" r="3" />
+                </svg>
+                <svg v-else viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 3l18 18" />
+                  <path d="M10.6 10.6a2 2 0 0 0 2.8 2.8" />
+                  <path d="M9.9 5.2A10.4 10.4 0 0 1 12 5c6 0 9.5 7 9.5 7a16.8 16.8 0 0 1-3.1 4.1" />
+                  <path d="M6.4 6.4A16.5 16.5 0 0 0 2.5 12s3.5 7 9.5 7a9.7 9.7 0 0 0 4.6-1.1" />
+                </svg>
+              </button>
+            </div>
+
+            <div v-if="needTotp" class="field">
+              <input
+                ref="totpInputRef"
+                v-model="totpInput"
+                type="text"
+                inputmode="numeric"
+                autocomplete="one-time-code"
+                maxlength="6"
+                class="glass-input is-mono"
+                placeholder="6 位两步验证码"
+                :disabled="busy"
+              />
+            </div>
+
+            <div v-if="errorText" class="msg-banner is-error" role="alert">
+              <span>{{ errorText }}</span>
+              <button
+                v-if="errorActionPath"
+                type="button"
+                class="msg-action"
+                @click="openWebsite(errorActionPath)"
+              >
+                前往官网 ↗
+              </button>
+            </div>
+
             <button
-              type="button"
-              class="btn btn-sm btn-danger-ghost"
-              :disabled="busy || uninstalling || state.running"
-              @click="requestUninstall(row)"
+              type="submit"
+              class="liquid-cta is-full"
+              :disabled="!canSubmitLogin"
             >
-              卸载
+              <span v-if="busy" class="spinner" aria-hidden="true" />
+              <span>{{ busy ? "登录中..." : "登录" }}</span>
+            </button>
+          </form>
+
+          <div class="login-links">
+            <button type="button" class="text-link is-brand" @click="openWebsite('register')">
+              注册账号 ↗
+            </button>
+            <button type="button" class="text-link" @click="openWebsite('forgot')">
+              忘记密码
             </button>
           </div>
         </div>
       </section>
 
-      <!-- 精简反馈区（按需展开） -->
-      <section v-if="showFeedback" class="card feedback-card">
-        <div class="feedback-head">
-          <span class="feedback-title">问题反馈</span>
+      <!-- 阶段 2：扁平无框液态玻璃主舞台（5 枚官方大 Logo 作主角） -->
+      <section v-else-if="state" key="workspace" class="stage workspace-stage view-enter">
+        <div v-if="errorText" class="msg-banner is-error stage-error" role="alert">
+          <span>{{ errorText }}</span>
+        </div>
+
+        <!-- 5 枚官方大号图标阵列（无冗余大框，完成时水球压扁弹起落下 + 水波涟漪） -->
+        <div class="logo-dock" role="list" aria-label="组件状态">
+          <button
+            v-for="(row, idx) in orderedRows"
+            :key="row.id"
+            type="button"
+            role="listitem"
+            class="logo-orb"
+            :class="[dockOrbStateClass(row), { 'water-bounce': bouncingMap[row.id] }]"
+            :style="{ '--i': idx }"
+            :title="dockOrbTooltip(row)"
+            :aria-label="dockOrbTooltip(row)"
+            @click="showDetails = !showDetails"
+          >
+            <span class="water-ripple" aria-hidden="true" />
+            <span class="logo-mark-box">
+              <PlatformMark :platform="row.id" />
+            </span>
+            <span
+              class="drop-badge"
+              :class="[dockBadgeKind(row) ? `show is-${dockBadgeKind(row)}` : '']"
+              aria-hidden="true"
+            >
+              <svg v-if="dockBadgeKind(row) === 'ok'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M3.5 8.5 6.8 11.8 12.8 4.8" />
+              </svg>
+              <svg v-else-if="dockBadgeKind(row) === 'alt'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                <path d="M4 6h8l-2-2M12 10H4l2 2" />
+              </svg>
+              <svg v-else-if="dockBadgeKind(row) === 'fail'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+                <path d="M8 4v4.5" />
+                <circle cx="8" cy="11.5" r="0.8" fill="currentColor" />
+              </svg>
+            </span>
+          </button>
+        </div>
+
+        <!-- 核心动作与实时进度区（扁平直铺画布，状态间丝滑过渡） -->
+        <div class="action-zone">
+          <!-- 安装中：液态流光进度条 + 一句话活泼轮播（点该行展开详情） -->
+          <div v-if="visualStage === 'running'" class="progress-stage">
+            <div
+              class="liquid-bar-track"
+              role="progressbar"
+              :aria-valuenow="overallPercent"
+              aria-valuemin="0"
+              aria-valuemax="100"
+            >
+              <div class="liquid-bar-fill" :style="{ width: `${overallPercent}%` }" />
+            </div>
+            <button
+              type="button"
+              class="status-line-btn"
+              :aria-expanded="showDetails"
+              @click="showDetails = !showDetails"
+            >
+              <span class="status-ratio">{{ statusLineRatio }}</span>
+              <span :key="currentTickerMessage" class="ticker-text">{{ currentTickerMessage }}</span>
+              <svg class="chev-svg" :class="{ open: showDetails }" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4.5 6.5 8 10l3.5-3.5" />
+              </svg>
+            </button>
+          </div>
+
+          <!-- 非安装态：唯一清晰主动作 + 轻触展开行 -->
+          <template v-else>
+            <div v-if="visualStage === 'failed' && updateAvailable && updateInfo" class="failed-upgrade-tip glass-surface">
+              <span>推荐下载 v{{ updateInfo.latestVersion }} 重新安装以修复问题</span>
+              <button type="button" class="msg-action" @click="downloadUpdate">下载新版 ↗</button>
+            </div>
+
+            <div class="cta-wrap">
+              <template v-if="visualStage === 'ready' && primaryLaunchApp">
+                <button
+                  type="button"
+                  class="liquid-cta"
+                  @click="openTarget(primaryLaunchApp)"
+                >
+                  {{ primaryLaunchApp === "orca" ? "打开 Orca" : "打开 CC Switch" }}
+                </button>
+              </template>
+
+              <template v-else-if="visualStage === 'failed'">
+                <button
+                  type="button"
+                  class="liquid-cta"
+                  :disabled="busy || uninstalling || switchingCli !== null"
+                  @click="openAiRepairModal"
+                >
+                  <span aria-hidden="true">✦</span>
+                  <span>AI 修复</span>
+                </button>
+                <button
+                  type="button"
+                  class="glass-pill liquid-cta-ghost"
+                  :disabled="busy"
+                  @click="startInstall"
+                >
+                  重试安装
+                </button>
+              </template>
+
+              <template v-else-if="visualStage === 'partial'">
+                <button
+                  type="button"
+                  class="liquid-cta"
+                  :disabled="busy"
+                  @click="startInstall"
+                >
+                  一键补全
+                </button>
+              </template>
+
+              <template v-else>
+                <button
+                  type="button"
+                  class="liquid-cta"
+                  :disabled="busy"
+                  @click="startInstall"
+                >
+                  一键安装
+                </button>
+              </template>
+            </div>
+
+            <button
+              type="button"
+              class="status-line-btn"
+              :aria-expanded="showDetails"
+              @click="showDetails = !showDetails"
+            >
+              <span
+                v-if="statusLineRatio"
+                class="status-ratio"
+                :class="{ 'is-fail': visualStage === 'failed' }"
+              >
+                {{ statusLineRatio }}
+              </span>
+              <span>{{ statusLineText }}</span>
+              <svg class="chev-svg" :class="{ open: showDetails }" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M4.5 6.5 8 10l3.5-3.5" />
+              </svg>
+            </button>
+          </template>
+        </div>
+
+        <!-- 高阶详情抽屉（默认收起，点击轮播行或任意大图标丝滑展开，内置 CC Switch 统一切换器） -->
+        <div class="drawer-shell" :class="{ open: showDetails }" :aria-hidden="!showDetails">
+          <div class="drawer-inner" :inert="!showDetails">
+            <div class="glass-surface glass-sheet" aria-label="安装详情">
+              <div
+                v-for="row in orderedRows"
+                :key="row.id"
+                class="sheet-row"
+                :class="{ 'is-failed': row.status === 'failed', 'is-skipped': row.status === 'skipped' }"
+              >
+                <div class="sheet-left">
+                  <span class="sheet-ico">
+                    <PlatformMark :platform="row.id" />
+                  </span>
+                  <div class="sheet-info">
+                    <div class="sheet-name-line">
+                      <span class="sheet-name">{{ row.title }}</span>
+                      <span v-if="row.version" class="sheet-ver">v{{ row.version }}</span>
+                    </div>
+                    <div v-if="row.status === 'failed' && row.detail" class="sheet-err">
+                      {{ row.detail }}
+                    </div>
+                    <div v-else-if="row.modelProbes && row.modelProbes.length > 0" class="probe-pills">
+                      <span
+                        v-for="probe in row.modelProbes"
+                        :key="probe.model"
+                        class="probe-pill"
+                        :class="probe.ok ? 'is-ok' : 'is-fail'"
+                        :title="probe.error || `${probe.tier} · ${probe.model}`"
+                      >
+                        {{ probe.model }} {{ probe.ok ? "✓" : "✕" }}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="sheet-right">
+                  <!-- 运行中或失败或未装 -->
+                  <template v-if="state.running || !isRowReady(row) || row.status === 'failed' || row.status === 'skipped'">
+                    <span
+                      class="sheet-status"
+                      :class="{
+                        'is-ok': isRowReady(row) && row.status !== 'failed',
+                        'is-active': isRowActive(row),
+                        'is-fail': row.status === 'failed',
+                      }"
+                    >
+                      {{ rowStatusText(row) }}
+                    </span>
+                  </template>
+
+                  <!-- 已安装的命令行工具：自适应 CC Switch 配置切换器 + 卸载图标 -->
+                  <template v-else-if="row.kind === 'cli'">
+                    <!-- 3 个及以上供应商（CC Switch 多供应商）：轻量液态下拉 -->
+                    <select
+                      v-if="effectiveProviders(row).length >= 3"
+                      class="glass-select"
+                      :value="activeProviderSelectValue(row)"
+                      :aria-label="`${row.title} 配置切换`"
+                      :disabled="busy || uninstalling || switchingCli !== null"
+                      @change="onProviderSelectChange(row, $event)"
+                    >
+                      <option v-if="!activeProviderSelectValue(row)" value="" disabled>
+                        {{ row.activeProviderName || "自定义配置" }}
+                      </option>
+                      <option
+                        v-for="opt in effectiveProviders(row)"
+                        :key="opt.id"
+                        :value="opt.id"
+                      >
+                        {{ opt.name }}
+                      </option>
+                    </select>
+
+                    <!-- 恰好 2 个供应商（Token Matrix + 原配置）：两段液态开关 -->
+                    <div
+                      v-else-if="effectiveProviders(row).length === 2"
+                      class="glass-seg"
+                      role="group"
+                      :aria-label="`${row.title} 配置切换`"
+                    >
+                      <button
+                        v-for="opt in effectiveProviders(row)"
+                        :key="opt.id"
+                        type="button"
+                        class="seg-btn"
+                        :class="{
+                          active: opt.isCurrent,
+                          'is-tm': opt.isTokenMatrix,
+                          'is-orig': !opt.isTokenMatrix,
+                        }"
+                        :title="opt.name"
+                        :disabled="busy || uninstalling || switchingCli !== null"
+                        @click="selectCliProvider(row, opt.id)"
+                      >
+                        {{ shortProviderLabel(opt) }}
+                      </button>
+                    </div>
+
+                    <!-- 无多配置：简洁已安装绿勾 -->
+                    <span v-else class="sheet-status is-ok">已安装</span>
+
+                    <button
+                      v-if="isUninstallableCli(row)"
+                      type="button"
+                      class="flat-ico-btn danger"
+                      :title="`卸载 ${row.title}`"
+                      :aria-label="`卸载 ${row.title}`"
+                      :disabled="busy || uninstalling || switchingCli !== null"
+                      @click="requestUninstall(row)"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <polyline points="3 6 5 6 21 6" />
+                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
+                        <path d="M10 11v6M14 11v6" />
+                      </svg>
+                    </button>
+                  </template>
+
+                  <!-- 已安装的桌面应用（CC Switch / Orca）：快捷打开图标 -->
+                  <template v-else>
+                    <span class="sheet-status is-ok">已安装</span>
+                    <button
+                      type="button"
+                      class="flat-ico-btn"
+                      :title="`打开 ${row.title}`"
+                      :aria-label="`打开 ${row.title}`"
+                      @click="openTarget(row.id as 'orca' | 'ccswitch')"
+                    >
+                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
+                        <polyline points="15 3 21 3 21 9" />
+                        <line x1="10" y1="14" x2="21" y2="3" />
+                      </svg>
+                    </button>
+                  </template>
+                </div>
+              </div>
+
+              <!-- 抽屉底栏：安装目录 + 轻量重装与恢复原配置 -->
+              <div class="sheet-meta">
+                <span v-if="state.installDir" class="sheet-path" :title="state.installDir">
+                  {{ state.installDir }}
+                </span>
+                <span v-else class="sheet-path">Token Matrix</span>
+
+                <div class="sheet-meta-actions">
+                  <button
+                    v-if="state.installDir"
+                    type="button"
+                    class="flat-ico-btn"
+                    title="复制安装目录"
+                    aria-label="复制安装目录"
+                    @click="copyText(state.installDir, 'dir')"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                      <rect x="9" y="9" width="13" height="13" rx="2" />
+                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+                    </svg>
+                  </button>
+                  <button
+                    v-if="!state.running && visualStage === 'ready'"
+                    type="button"
+                    class="flat-ico-btn"
+                    title="重新检查 / 重装"
+                    aria-label="重新安装"
+                    :disabled="busy"
+                    @click="startInstall"
+                  >
+                    <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                      <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+                      <polyline points="21 3 21 8 16 8" />
+                    </svg>
+                  </button>
+                  <button
+                    v-if="!state.running && hasAnyOriginalConfig"
+                    type="button"
+                    class="meta-text-btn"
+                    :class="{ 'is-confirm': confirmingRestore }"
+                    :disabled="busy"
+                    @click="restoreConfigs"
+                  >
+                    {{ confirmingRestore ? "确认恢复" : "恢复原配置" }}
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 极简底栏：版本更新 + 低存在感工具图标 -->
+      <footer class="shell-footer" aria-label="版本与工具">
+        <div class="footer-left">
+          <span v-if="currentAppVersion" class="footer-version">v{{ currentAppVersion }}</span>
+          <template v-if="updateChecking">
+            <span class="footer-sep" aria-hidden="true">·</span>
+            <span class="footer-status">检查中…</span>
+          </template>
+          <template v-else-if="updateAvailable && updateInfo">
+            <span class="footer-sep" aria-hidden="true">·</span>
+            <button type="button" class="footer-action is-warn" @click="downloadUpdate">
+              有新版 v{{ updateInfo.latestVersion }} ↗
+            </button>
+          </template>
+          <template v-else-if="currentAppVersion">
+            <span class="footer-sep" aria-hidden="true">·</span>
+            <button
+              type="button"
+              class="footer-action"
+              :disabled="updateChecking"
+              @click="checkForUpdate(true)"
+            >
+              {{ updateCheckFailed ? "重试检查" : "检查更新" }}
+            </button>
+          </template>
+        </div>
+
+        <div v-if="isLoggedIn && state" class="footer-tools">
+          <button
+            v-if="state.hasInstalled || installedCliRows.length > 0 || visualStage === 'failed'"
+            type="button"
+            class="foot-ico-btn is-repair"
+            title="AI 修复"
+            aria-label="AI 修复"
+            :disabled="busy || uninstalling || switchingCli !== null || state.running"
+            @click="openAiRepairModal"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z" />
+            </svg>
+          </button>
           <button
             type="button"
-            class="text-link"
+            class="foot-ico-btn"
+            :title="`运行日志 (${state.events.length})`"
+            aria-label="运行日志"
+            @click="showLogs = true"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M4 6h16M4 12h12M4 18h8" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="foot-ico-btn"
+            title="问题反馈"
+            aria-label="问题反馈"
+            @click="openFeedbackModal"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
+            </svg>
+          </button>
+        </div>
+      </footer>
+    </div>
+
+    <!-- 运行日志弹窗 -->
+    <div v-if="showLogs && state" class="modal-backdrop" @click.self="showLogs = false">
+      <div class="glass-modal log-dialog" role="dialog" aria-modal="true" aria-labelledby="log-dialog-title">
+        <div class="modal-header">
+          <h2 id="log-dialog-title" class="modal-title">运行日志 ({{ state.events.length }})</h2>
+          <div class="modal-header-right">
+            <button
+              v-if="state.events.length > 0"
+              type="button"
+              class="text-link is-brand"
+              @click="copyText(state.events.join('\n'), 'logs')"
+            >
+              {{ copiedHint === "logs" ? "已复制" : "复制" }}
+            </button>
+            <button type="button" class="icon-close" aria-label="关闭日志" @click="showLogs = false">
+              ×
+            </button>
+          </div>
+        </div>
+        <div v-if="state.events.length > 0" class="log-box">
+          <div v-for="(line, idx) in state.events" :key="idx">{{ line }}</div>
+        </div>
+        <p v-else class="modal-empty">暂无运行记录</p>
+      </div>
+    </div>
+
+    <!-- 问题反馈弹窗 -->
+    <div v-if="showFeedback" class="modal-backdrop" @click.self="!feedbackBusy && (showFeedback = false)">
+      <div class="glass-modal feedback-dialog" role="dialog" aria-modal="true" aria-labelledby="feedback-dialog-title">
+        <div class="modal-header">
+          <h2 id="feedback-dialog-title" class="modal-title">问题反馈</h2>
+          <button
+            type="button"
+            class="icon-close"
+            aria-label="关闭反馈"
             :disabled="feedbackBusy"
             @click="showFeedback = false"
           >
-            关闭
+            ×
           </button>
         </div>
 
         <div class="feedback-controls">
-          <select v-model="feedbackPlatform" class="feedback-select">
-            <option value="">自动识别</option>
+          <select v-model="feedbackPlatform" class="glass-select is-wide">
+            <option value="">自动识别组件</option>
             <option value="codex">Codex CLI</option>
             <option value="claude">Claude Code</option>
             <option value="agy">Antigravity CLI</option>
@@ -1223,10 +1717,10 @@ async function copyText(text: string, label: string) {
 
         <textarea
           v-model="feedbackDesc"
-          class="feedback-textarea"
+          class="glass-textarea"
           maxlength="1000"
-          rows="2"
-          placeholder="选填：简述现象"
+          rows="3"
+          placeholder="选填：简述遇到的现象"
         />
 
         <div v-if="feedbackError" class="msg-banner is-error">
@@ -1235,231 +1729,31 @@ async function copyText(text: string, label: string) {
 
         <div v-if="feedbackReceiptId" class="msg-banner is-ok">
           <span>编号：<code>{{ feedbackReceiptId }}</code></span>
-          <button
-            type="button"
-            class="msg-action"
-            @click="copyText(feedbackReceiptId, 'receipt')"
-          >
+          <button type="button" class="msg-action" @click="copyText(feedbackReceiptId, 'receipt')">
             {{ copiedHint === "receipt" ? "已复制" : "复制" }}
           </button>
         </div>
 
-        <div class="more-row">
-          <span class="progress-meta">{{ feedbackDesc.length }} / 1000</span>
-          <button
-            type="button"
-            class="btn btn-primary btn-sm"
-            :disabled="feedbackBusy"
-            @click="sendFeedback"
-          >
-            {{ feedbackBusy ? "提交中..." : "提交" }}
+        <div class="modal-actions">
+          <span class="char-meta">{{ feedbackDesc.length }} / 1000</span>
+          <button type="button" class="btn-modal-primary" :disabled="feedbackBusy" @click="sendFeedback">
+            {{ feedbackBusy ? "提交中..." : "提交反馈" }}
           </button>
         </div>
-      </section>
-
-      <!-- 底部折叠抽屉（所有专业明细、开关与高级工具集中隐藏于此） -->
-      <div class="more-panel">
-        <button
-          type="button"
-          class="more-trigger"
-          :aria-expanded="showMore"
-          @click="showMore = !showMore"
-        >
-          <span class="chevron" :class="{ open: showMore }" aria-hidden="true">▸</span>
-          <span>{{ showMore ? "收起更多" : "更多选项" }}</span>
-        </button>
-
-        <div v-if="showMore" class="card more-body">
-          <div class="more-head">
-            <span class="more-section-label">安装详情</span>
-          </div>
-
-          <div class="comp-list">
-            <div
-              v-for="row in state.rows"
-              :key="row.id"
-              class="comp-item"
-              :class="{
-                'is-active': isRowActive(row),
-                'is-failed': row.status === 'failed',
-                'is-skipped': row.status === 'skipped',
-              }"
-            >
-              <div class="comp-main">
-                <div class="comp-left">
-                  <PlatformMark :platform="row.id" />
-                  <div class="comp-name-line">
-                    <span class="comp-name">{{ row.title }}</span>
-                    <span v-if="row.version" class="comp-ver">v{{ row.version }}</span>
-                    <span v-if="row.selectedModel" class="model-chip">{{ row.selectedModel }}</span>
-                  </div>
-                </div>
-                <div class="comp-right">
-                  <span class="pill" :class="rowPillClass(row)">
-                    {{ rowStatusText(row) }}
-                  </span>
-                  <button
-                    v-if="isUninstallableCli(row) && !state.running"
-                    type="button"
-                    class="btn-inline-danger"
-                    :disabled="busy || uninstalling"
-                    @click="requestUninstall(row)"
-                  >
-                    卸载
-                  </button>
-                </div>
-              </div>
-
-              <div
-                v-if="row.status === 'downloading' && row.progressPercent != null"
-                class="row-bar"
-              >
-                <div class="row-bar-fill" :style="{ width: `${row.progressPercent}%` }" />
-              </div>
-
-              <div v-if="row.modelProbes && row.modelProbes.length > 0" class="probe-pills">
-                <span
-                  v-for="probe in row.modelProbes"
-                  :key="probe.model"
-                  class="probe-pill"
-                  :class="probe.ok ? 'is-ok' : 'is-fail'"
-                  :title="probe.error || `${probe.tier} · ${probe.model}`"
-                >
-                  <span v-if="probe.tier" class="probe-tier">{{ probe.tier }}</span>
-                  <span class="probe-model">{{ probe.model }}</span>
-                  <span aria-hidden="true">{{ probe.ok ? "✓" : "✕" }}</span>
-                </span>
-              </div>
-
-              <div v-if="row.status === 'failed' && row.detail" class="comp-err-line">
-                {{ row.detail }}
-              </div>
-            </div>
-          </div>
-
-          <div v-if="state.installDir" class="dir-bar">
-            <span class="dir-label">安装目录</span>
-            <code class="path-mono" :title="state.installDir">{{ state.installDir }}</code>
-            <button
-              type="button"
-              class="text-link is-brand"
-              @click="copyText(state.installDir, 'dir')"
-            >
-              {{ copiedHint === "dir" ? "已复制" : "复制" }}
-            </button>
-          </div>
-
-          <div class="more-row">
-            <div class="more-tools">
-              <button
-                v-if="allReady && primaryLaunchApp === 'orca' && ccswitchReady"
-                type="button"
-                class="btn btn-sm"
-                :disabled="state.running"
-                @click="openTarget('ccswitch')"
-              >
-                打开 CC Switch
-              </button>
-              <button
-                v-if="allReady"
-                type="button"
-                class="btn btn-sm"
-                :disabled="state.running || busy"
-                @click="startInstall"
-              >
-                重新检查
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                :disabled="busy || state.running"
-                @click="restoreConfigs"
-              >
-                {{ confirmingRestore ? "确认恢复原配置" : "恢复原配置" }}
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                @click="showLogs = !showLogs"
-              >
-                {{ showLogs ? "收起日志" : `日志 (${state.events.length})` }}
-              </button>
-              <button
-                type="button"
-                class="btn btn-sm"
-                @click="showFeedback ? (showFeedback = false) : openFeedbackPanel()"
-              >
-                问题反馈
-              </button>
-            </div>
-
-            <button
-              v-if="showLogs && state.events.length"
-              type="button"
-              class="text-link is-brand"
-              @click="copyText(state.events.join('\n'), 'logs')"
-            >
-              {{ copiedHint === "logs" ? "已复制" : "复制日志" }}
-            </button>
-          </div>
-
-          <div v-if="showLogs && state.events.length" class="log-box">
-            <div v-for="(line, idx) in state.events" :key="idx">{{ line }}</div>
-          </div>
-        </div>
       </div>
-    </section>
-
-    <footer v-if="currentAppVersion" class="shell-footer" aria-label="版本与更新">
-      <span class="footer-version">v{{ currentAppVersion }}</span>
-      <span class="footer-sep" aria-hidden="true">·</span>
-      <span v-if="updateChecking" class="footer-status">正在检查更新...</span>
-      <template v-else-if="updateAvailable && updateInfo">
-        <span class="footer-status is-warn">有新版 v{{ updateInfo.latestVersion }}</span>
-        <span class="footer-sep" aria-hidden="true">·</span>
-        <button
-          type="button"
-          class="footer-action is-warn"
-          @click="downloadUpdate"
-        >
-          下载新版 ↗
-        </button>
-      </template>
-      <template v-else>
-        <span v-if="updateInfo" class="footer-status">已是最新</span>
-        <span v-else-if="updateCheckFailed" class="footer-status">检查失败</span>
-        <span v-if="updateInfo || updateCheckFailed" class="footer-sep" aria-hidden="true">·</span>
-        <button
-          type="button"
-          class="footer-action"
-          :disabled="updateChecking"
-          @click="checkForUpdate(true)"
-        >
-          {{ updateCheckFailed ? "重试" : "检查更新" }}
-        </button>
-      </template>
-    </footer>
+    </div>
 
     <!-- AI 修复弹窗 -->
-    <div
-      v-if="showAiRepair"
-      class="modal-backdrop"
-      @click.self="closeAiRepairModal"
-    >
-      <div
-        class="card repair-dialog"
-        role="dialog"
-        aria-modal="true"
-        aria-labelledby="ai-repair-dialog-title"
-      >
-        <div class="repair-header">
+    <div v-if="showAiRepair" class="modal-backdrop" @click.self="closeAiRepairModal">
+      <div class="glass-modal repair-dialog" role="dialog" aria-modal="true" aria-labelledby="ai-repair-dialog-title">
+        <div class="modal-header">
           <div>
-            <h2 id="ai-repair-dialog-title" class="confirm-title">AI 修复</h2>
-            <p class="repair-subtitle">选择工具与常见现象，AI 自动排查配置并实测验收</p>
+            <h2 id="ai-repair-dialog-title" class="modal-title">✦ AI 修复</h2>
+            <p class="modal-subtitle">选择工具与现象，AI 自动排查配置并实测验收</p>
           </div>
           <button
             type="button"
-            class="update-close"
+            class="icon-close"
             aria-label="关闭 AI 修复"
             :disabled="aiRepairRunning"
             @click="closeAiRepairModal"
@@ -1469,7 +1763,7 @@ async function copyText(text: string, label: string) {
         </div>
 
         <div class="repair-section">
-          <div class="repair-section-label">1. 哪个工具遇到问题？</div>
+          <div class="repair-label">1. 哪个工具遇到问题？</div>
           <div class="chip-row">
             <button
               v-for="comp in repairComponentPresets"
@@ -1486,7 +1780,7 @@ async function copyText(text: string, label: string) {
         </div>
 
         <div v-if="activeRepairIssues.length > 0" class="repair-section">
-          <div class="repair-section-label">2. 点选遇到的问题（可多选）</div>
+          <div class="repair-label">2. 遇到的现象（可多选）</div>
           <div class="chip-row">
             <button
               v-for="opt in activeRepairIssues"
@@ -1504,13 +1798,13 @@ async function copyText(text: string, label: string) {
         </div>
 
         <div class="repair-section">
-          <div class="repair-section-label">3. 补充说明或截图（选填，最多 3 张）</div>
+          <div class="repair-label">3. 补充说明或截图（选填，最多 3 张）</div>
           <textarea
             v-model="repairCustomDesc"
-            class="feedback-textarea"
+            class="glass-textarea"
             rows="2"
             maxlength="1000"
-            placeholder="选填：粘贴报错片段或描述现象（也可直接 Ctrl/Cmd+V 粘贴截图）"
+            placeholder="选填：粘贴报错片段或 Ctrl/Cmd+V 粘贴截图"
             :disabled="aiRepairRunning"
           />
 
@@ -1535,7 +1829,7 @@ async function copyText(text: string, label: string) {
               {{
                 repairImages.length >= MAX_REPAIR_IMAGES
                   ? `已达上限（${MAX_REPAIR_IMAGES}/${MAX_REPAIR_IMAGES}）`
-                  : `点击上传 / 拖入 / 粘贴截图（${repairImages.length}/${MAX_REPAIR_IMAGES}，PNG/JPEG/WebP ≤ 2MB）`
+                  : `点击上传 / 拖入 / 粘贴截图（${repairImages.length}/${MAX_REPAIR_IMAGES}）`
               }}
             </span>
           </div>
@@ -1563,12 +1857,7 @@ async function copyText(text: string, label: string) {
         <div v-if="aiRepairRunning" class="msg-banner is-warn repair-live-box" role="status">
           <div class="repair-live-row">
             <span class="spinner spinner-warn" aria-hidden="true" />
-            <span>
-              {{
-                state?.aiRepair?.message ||
-                "AI 正在排查环境与配置，请稍候..."
-              }}
-            </span>
+            <span>{{ state?.aiRepair?.message || "AI 正在排查环境与配置，请稍候..." }}</span>
           </div>
           <span v-if="state?.aiRepair?.round" class="repair-round-badge">
             {{ state.aiRepair.engine ? `${state.aiRepair.engine} · ` : "" }}第 {{ state.aiRepair.round }}/{{ state.aiRepair.maxRounds || 3 }} 轮
@@ -1594,18 +1883,13 @@ async function copyText(text: string, label: string) {
           </div>
         </div>
 
-        <div class="confirm-actions">
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="aiRepairRunning"
-            @click="closeAiRepairModal"
-          >
+        <div class="modal-actions">
+          <button type="button" class="btn-modal-ghost" :disabled="aiRepairRunning" @click="closeAiRepairModal">
             关闭
           </button>
           <button
             type="button"
-            class="btn btn-primary btn-sm"
+            class="btn-modal-primary"
             :disabled="aiRepairRunning || state?.running"
             @click="startManualAiRepair"
           >
@@ -1617,26 +1901,13 @@ async function copyText(text: string, label: string) {
     </div>
 
     <!-- 二次确认卸载弹窗 -->
-    <div
-      v-if="uninstallTarget"
-      class="modal-backdrop"
-      @click.self="cancelUninstall"
-    >
-      <div
-        class="card confirm-dialog"
-        role="alertdialog"
-        aria-modal="true"
-        aria-labelledby="uninstall-dialog-title"
-      >
-        <h2 id="uninstall-dialog-title" class="confirm-title">
-          确认卸载 {{ uninstallTarget.title }}？
-        </h2>
+    <div v-if="uninstallTarget" class="modal-backdrop" @click.self="cancelUninstall">
+      <div class="glass-modal confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="uninstall-dialog-title">
+        <h2 id="uninstall-dialog-title" class="modal-title">确认卸载 {{ uninstallTarget.title }}？</h2>
         <p class="confirm-desc">
-          将从安装目录移除 {{ uninstallTarget.title }} 程序文件，并清理 Token Matrix 关联配置（若安装前有原配置备份将自动恢复）。
+          将移除 {{ uninstallTarget.title }} 受管程序，并清理 Token Matrix 配置（若安装前有原配置将自动恢复，原账号登录态不受影响）。
         </p>
-        <p class="confirm-note">
-          不会影响 Orca 与 CC Switch，后续可随时重新一键安装。
-        </p>
+        <p class="confirm-note">不影响 Orca 与 CC Switch，后续可随时一键补全。</p>
         <div
           v-if="uninstalling && uninstallLiveRow?.status === 'healing' && uninstallLiveRow.detail"
           class="msg-banner is-warn"
@@ -1644,21 +1915,11 @@ async function copyText(text: string, label: string) {
         >
           <span>{{ uninstallLiveRow.detail }}</span>
         </div>
-        <div class="confirm-actions">
-          <button
-            type="button"
-            class="btn btn-sm"
-            :disabled="uninstalling"
-            @click="cancelUninstall"
-          >
+        <div class="modal-actions">
+          <button type="button" class="btn-modal-ghost" :disabled="uninstalling" @click="cancelUninstall">
             取消
           </button>
-          <button
-            type="button"
-            class="btn btn-sm btn-danger"
-            :disabled="uninstalling"
-            @click="confirmUninstall"
-          >
+          <button type="button" class="btn-modal-danger" :disabled="uninstalling" @click="confirmUninstall">
             <span v-if="uninstalling" class="spinner" aria-hidden="true" />
             <span>{{
               uninstalling
@@ -1673,4 +1934,3 @@ async function copyText(text: string, label: string) {
     </div>
   </main>
 </template>
-

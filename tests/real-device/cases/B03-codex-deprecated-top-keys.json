@@ -38,7 +38,7 @@
     "mode": "autorun",
     "steps": [
       "在 ~/.codex/config.toml 预置含 3 个废弃顶层键的旧配置并自动运行安装流",
-      "确认安装器清理废弃键并正确写入 token_matrix 供应商与模型目录配置"
+      "确认安装器清理废弃键并正确写入 OpenAI 供应商指向 Token Matrix 网关与模型目录配置"
     ]
   },
   "verifyAuto": [
@@ -52,7 +52,7 @@
       ],
       "presentKeys": ["model_provider", "model_catalog_json"],
       "equals": {
-        "model_provider": "token_matrix",
+        "model_provider": "OpenAI",
         "model_catalog_json": "token-matrix-model-catalog.json"
       }
     },

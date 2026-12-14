@@ -119,6 +119,21 @@ fn setup_open_update_download(coord: State<'_, Arc<SetupCoordinator>>) -> Result
 }
 
 #[tauri::command]
+async fn setup_switch_cli_config(
+    component: String,
+    provider_id: Option<String>,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    let id = match component.as_str() {
+        "codex" => ComponentId::Codex,
+        "claude" => ComponentId::Claude,
+        "agy" => ComponentId::Agy,
+        _ => return Err("仅支持切换命令行工具的配置".into()),
+    };
+    coord.switch_cli_config(id, provider_id).await
+}
+
+#[tauri::command]
 async fn setup_uninstall_cli(
     component: String,
     coord: State<'_, Arc<SetupCoordinator>>,
@@ -188,6 +203,7 @@ enum AutorunAction {
     Install,
     ConnectOnly,
     InstallThenRestore,
+    InstallThenSwitch(ComponentId),
     InstallThenUninstall(ComponentId),
     InstallThenRepair(String),
     Uninstall(ComponentId),
@@ -213,6 +229,11 @@ fn parse_autorun_action(raw: &str) -> Result<AutorunAction, String> {
     }
     if trimmed.eq_ignore_ascii_case("install_then_restore") {
         return Ok(AutorunAction::InstallThenRestore);
+    }
+    if let Some(rest) = trimmed.strip_prefix("install_then_switch:") {
+        return Ok(AutorunAction::InstallThenSwitch(
+            parse_cli_component_arg(rest)?,
+        ));
     }
     if let Some(rest) = trimmed.strip_prefix("install_then_uninstall:") {
         return Ok(AutorunAction::InstallThenUninstall(
@@ -305,6 +326,13 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                         error_msg = Some(format!("restore_original_configs failed: {e}"));
                     }
                 }
+                AutorunAction::InstallThenSwitch(comp) => {
+                    if let Err(e) = coord.run_full_install().await {
+                        error_msg = Some(format!("run_full_install failed: {e}"));
+                    } else if let Err(e) = coord.switch_cli_config(*comp, None).await {
+                        error_msg = Some(format!("switch_cli_config failed: {e}"));
+                    }
+                }
                 AutorunAction::InstallThenUninstall(comp) => {
                     if let Err(e) = coord.run_full_install().await {
                         error_msg = Some(format!("run_full_install failed: {e}"));
@@ -376,7 +404,9 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
         let action_ok = match parsed_action.as_ref() {
             Ok(AutorunAction::Install) => error_msg.is_none() && rows_all_ready,
             Ok(AutorunAction::ConnectOnly) => error_msg.is_none() && snap.plan_ready,
-            Ok(AutorunAction::InstallThenRestore) => error_msg.is_none() && rows_all_ready,
+            Ok(AutorunAction::InstallThenRestore) | Ok(AutorunAction::InstallThenSwitch(_)) => {
+                error_msg.is_none() && rows_all_ready
+            }
             Ok(AutorunAction::InstallThenUninstall(_)) | Ok(AutorunAction::Uninstall(_)) => {
                 error_msg.is_none()
             }
@@ -529,6 +559,7 @@ pub fn run() {
             setup_run_ai_repair,
             setup_check_update,
             setup_open_update_download,
+            setup_switch_cli_config,
             setup_uninstall_cli,
         ])
         .run(tauri::generate_context!())
@@ -643,6 +674,10 @@ mod acl_consistency_tests {
         assert_eq!(
             parse_autorun_action("install_then_restore").unwrap(),
             AutorunAction::InstallThenRestore
+        );
+        assert_eq!(
+            parse_autorun_action("install_then_switch:codex").unwrap(),
+            AutorunAction::InstallThenSwitch(ComponentId::Codex)
         );
         assert_eq!(
             parse_autorun_action("install_then_uninstall:codex").unwrap(),

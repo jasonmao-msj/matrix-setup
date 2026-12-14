@@ -152,10 +152,24 @@ test("CC Switch 脏库积木与配置清洁度核验：覆盖 SQLite、PROXY_MAN
       block: "toml_assert",
       path: "~/.codex/config.toml",
       absentTopKeys: ["disable_response_storage", "network_access", "windows_wsl_setup_acknowledged"],
+      absentKeys: ["computer_use.windows.always_allowed_app_ids"],
       presentKeys: ["model_provider", "model_catalog_json", "model_providers.token_matrix.wire_api"],
       equals: { model_provider: "token_matrix" },
     }, ctx);
     assert.equal(goodTomlCheck.ok, true, goodTomlCheck.detail);
+
+    // Nested table / subkey forbidden check (e.g. [computer_use.windows.always_allowed_app_ids])
+    await runBlock("setup", {
+      block: "write_file",
+      path: "~/.codex/config.toml",
+      content: 'model_provider = "token_matrix"\n[computer_use.windows.always_allowed_app_ids]\n"msedge.exe" = true\n',
+    }, ctx);
+    const badNestedToml = await runBlock("verifyAuto", {
+      block: "toml_assert",
+      path: "~/.codex/config.toml",
+      absentKeys: ["computer_use.windows.always_allowed_app_ids"],
+    }, ctx);
+    assert.equal(badNestedToml.ok, false, "含未识别的 computer_use 子表时 toml_assert 必须判失败");
   } finally {
     await cleanup();
   }

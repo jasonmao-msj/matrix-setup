@@ -352,6 +352,35 @@ impl Diagnostics {
                         continue 'outer;
                     }
                 }
+                // 脱敏 TOML / JSON 中任意 experimental_bearer_token 凭据值（不依赖前缀或当前 active_secret）
+                const BEARER_KEY: &str = "experimental_bearer_token";
+                if rest.len() > BEARER_KEY.len()
+                    && rest.as_bytes()[..BEARER_KEY.len()].eq_ignore_ascii_case(BEARER_KEY.as_bytes())
+                {
+                    let after_key = &rest[BEARER_KEY.len()..];
+                    let mut idx = 0usize;
+                    let bytes = after_key.as_bytes();
+                    while idx < bytes.len() && matches!(bytes[idx], b'"' | b'\'' | b' ' | b'\t') {
+                        idx += 1;
+                    }
+                    if idx < bytes.len() && matches!(bytes[idx], b'=' | b':') {
+                        idx += 1;
+                        while idx < bytes.len() && matches!(bytes[idx], b' ' | b'\t') {
+                            idx += 1;
+                        }
+                        if idx < bytes.len() && matches!(bytes[idx], b'"' | b'\'') {
+                            let quote = bytes[idx];
+                            let val_start = idx + 1;
+                            if let Some(rel_end) = after_key[val_start..].find(quote as char) {
+                                scanned.push_str(&rest[..BEARER_KEY.len() + val_start]);
+                                scanned.push_str(HIDDEN);
+                                scanned.push(quote as char);
+                                rest = &after_key[val_start + rel_end + 1..];
+                                continue 'outer;
+                            }
+                        }
+                    }
+                }
                 for prefix in ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AIza"] {
                     if let Some(body) = rest.strip_prefix(prefix) {
                         let len = body
@@ -438,6 +467,14 @@ mod tests {
         assert!(!events[0].contains(secret));
         assert!(!events[0].contains("sk-proj-1234567890abcdef"));
         assert!(events[0].contains("[已隐藏]"));
+
+        // 无常见前缀的 experimental_bearer_token 凭据也必须自动脱敏
+        let toml_err = "experimental_bearer_token = \"txxxCustomSecretToken99\" and {\"experimental_bearer_token\":\"anotherSecretVal\"}";
+        let clean = Diagnostics::redact(toml_err, None);
+        assert!(!clean.contains("txxxCustomSecretToken99"));
+        assert!(!clean.contains("anotherSecretVal"));
+        assert!(clean.contains("experimental_bearer_token = \"[已隐藏]\""));
+        assert!(clean.contains("\"experimental_bearer_token\":\"[已隐藏]\""));
     }
 
     #[test]

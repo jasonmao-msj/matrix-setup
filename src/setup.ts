@@ -2,7 +2,16 @@ import { invoke } from "@tauri-apps/api/core";
 
 export type ComponentId = "ccswitch" | "orca" | "codex" | "claude" | "agy";
 export type CliComponentId = "codex" | "claude" | "agy";
+export type CliConfigMode = "tokenMatrix" | "original" | "external";
 export type BundleMode = "offline" | "thin";
+
+export interface CliProviderOption {
+  id: string;
+  name: string;
+  isCurrent: boolean;
+  isTokenMatrix: boolean;
+  isOriginal: boolean;
+}
 
 export type StepStatus =
   | "pending"
@@ -28,6 +37,11 @@ export interface ComponentRow {
   kind: "desktop" | "cli";
   status: StepStatus;
   installed?: boolean;
+  hasOriginalConfig?: boolean;
+  configMode?: CliConfigMode | null;
+  activeProviderId?: string | null;
+  activeProviderName?: string | null;
+  providers?: CliProviderOption[];
   version: string | null;
   selectedModel: string | null;
   progressPercent?: number | null;
@@ -297,6 +311,11 @@ export const api = {
   checkUpdate: (force = false) =>
     invoke<UpdateInfo | null>("setup_check_update", { force }),
   openUpdateDownload: () => invoke<void>("setup_open_update_download"),
+  switchCliConfig: (component: CliComponentId, providerId?: string | null) =>
+    invoke<SetupSnapshot>("setup_switch_cli_config", {
+      component,
+      providerId: providerId ?? null,
+    }),
   uninstallCli: (component: CliComponentId) =>
     invoke<SetupSnapshot>("setup_uninstall_cli", { component }),
 };

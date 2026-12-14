@@ -12,21 +12,25 @@
 use crate::bundle::ComponentId;
 use crate::models::{effective_gateway_openai_v1, effective_gateway_root};
 use rusqlite::{Connection, OpenFlags, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{DocumentMut, InlineTable, Item, Table, Value as TomlValue, value};
 
 pub const GATEWAY_ROOT: &str = "https://token-matrix.com";
 pub const GATEWAY_OPENAI_V1: &str = "https://token-matrix.com/v1";
 pub const PROXY_PLACEHOLDER: &str = "PROXY_MANAGED";
-const PROVIDER_ID: &str = "token-matrix";
+pub const PROVIDER_ID: &str = "token-matrix";
 const PROVIDER_NAME: &str = "Token Matrix";
-const PRE_INSTALL_PROVIDER_ID: &str = "pre-install-backup";
+pub const PRE_INSTALL_PROVIDER_ID: &str = "pre-install-backup";
 const PRE_INSTALL_PROVIDER_NAME: &str = "安装前原配置";
 const CODEX_MODEL_CATALOG_FILE: &str = "token-matrix-model-catalog.json";
+const CODEX_PROVIDER_ID: &str = "OpenAI";
+const CODEX_ACTOR_AUTH_HEADER: &str = "x-openai-actor-authorization";
+const CODEX_ACTOR_AUTH_VALUE: &str = "local-image-extension";
 const DEFAULT_CODEX_CONTEXT_WINDOW: u64 = 200_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -165,6 +169,479 @@ pub struct CliConfigCleanupSummary {
     pub restored_backup: bool,
     pub cleaned_live: bool,
     pub updated_db: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CliConfigMode {
+    TokenMatrix,
+    Original,
+    External,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CliProviderOption {
+    pub id: String,
+    pub name: String,
+    pub is_current: bool,
+    pub is_token_matrix: bool,
+    pub is_original: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliConfigState {
+    pub has_original_config: bool,
+    pub mode: CliConfigMode,
+    pub active_provider_id: Option<String>,
+    pub active_provider_name: Option<String>,
+    pub providers: Vec<CliProviderOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CliSwitchOutcome {
+    pub mode: CliConfigMode,
+    pub provider_id: String,
+    pub provider_name: String,
+}
+
+fn is_codex_toml_token_matrix(raw: &str, gw_lower: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    if let Ok(doc) = raw.parse::<DocumentMut>() {
+        let active_provider = doc.get("model_provider").and_then(|i| i.as_str());
+        if active_provider == Some("token_matrix") {
+            return true;
+        }
+        if let Some(mp) = doc.get("model_providers") {
+            if let Some(active_id) = active_provider {
+                if mp
+                    .get(active_id)
+                    .and_then(|tbl| tbl.get("base_url"))
+                    .and_then(|b| b.as_str())
+                    .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
+                {
+                    return true;
+                }
+            }
+            for candidate_key in [CODEX_PROVIDER_ID, "token_matrix"] {
+                if active_provider.is_none() || active_provider == Some(candidate_key) {
+                    if mp
+                        .get(candidate_key)
+                        .and_then(|tbl| tbl.get("base_url"))
+                        .and_then(|b| b.as_str())
+                        .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+    raw.contains("model_provider = \"token_matrix\"")
+        || raw.to_ascii_lowercase().contains(gw_lower)
+}
+
+fn is_claude_json_token_matrix(raw: &str, gw_lower: &str) -> bool {
+    let Ok(doc) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    doc.get("env")
+        .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
+}
+
+fn is_agy_json_token_matrix(raw: &str, gw_lower: &str) -> bool {
+    let Ok(doc) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return false;
+    };
+    let Some(gw) = doc.get("gateway") else {
+        return false;
+    };
+    if gw.get("enabled").and_then(Value::as_bool) == Some(false) {
+        return false;
+    }
+    gw.get("url")
+        .and_then(Value::as_str)
+        .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
+}
+
+/// 清理所有缓存的 `.tm` 临时配置快照（在退出账号时调用，确保磁盘不残留上一账号的密钥快照）。
+pub fn clear_cached_tm_snapshots(home_dir: &Path) {
+    let backup_dir = home_dir.join(".cc-switch").join("matrix-setup-backups");
+    for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+        clear_cached_tm_snapshots_for_cli(&backup_dir, id);
+    }
+}
+
+fn clear_cached_tm_snapshots_for_cli(backup_dir: &Path, id: ComponentId) {
+    let labels: &[&str] = match id {
+        ComponentId::Codex => &[
+            "codex-config.toml",
+            "codex-auth.json",
+            "codex-model-catalog.json",
+        ],
+        ComponentId::Claude => &["claude-settings.json"],
+        ComponentId::Agy => &["agy-config.json", "agy-cli-settings.json"],
+        _ => return,
+    };
+    for label in labels {
+        let tm_path = backup_dir.join(format!("{label}.tm"));
+        if tm_path.is_file() {
+            let _ = fs::remove_file(tm_path);
+        }
+    }
+}
+
+fn snapshot_live_tm_files_for_cli(
+    home_dir: &Path,
+    cfg_dirs: &CcSwitchConfigDirs,
+    backup_dir: &Path,
+    id: ComponentId,
+    gw_lower: &str,
+) -> Result<(), String> {
+    fs::create_dir_all(backup_dir).map_err(|e| format!("创建配置备份目录失败: {e}"))?;
+    match id {
+        ComponentId::Codex => {
+            let cfg_path = cfg_dirs.codex_dir.join("config.toml");
+            let raw_cfg = fs::read_to_string(&cfg_path).unwrap_or_default();
+            if !is_codex_toml_token_matrix(&raw_cfg, gw_lower) {
+                return Ok(());
+            }
+            for (label, path) in [
+                ("codex-config.toml", cfg_path),
+                ("codex-auth.json", cfg_dirs.codex_dir.join("auth.json")),
+                (
+                    "codex-model-catalog.json",
+                    cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE),
+                ),
+            ] {
+                if path.is_file() {
+                    if let Ok(bytes) = fs::read(&path) {
+                        atomic_write_bytes(&backup_dir.join(format!("{label}.tm")), &bytes)?;
+                    }
+                }
+            }
+        }
+        ComponentId::Claude => {
+            let settings_path = cfg_dirs.claude_dir.join("settings.json");
+            let raw = fs::read_to_string(&settings_path).unwrap_or_default();
+            if is_claude_json_token_matrix(&raw, gw_lower) {
+                atomic_write_bytes(
+                    &backup_dir.join("claude-settings.json.tm"),
+                    raw.as_bytes(),
+                )?;
+            }
+        }
+        ComponentId::Agy => {
+            let agy_path = cfg_dirs.agy_config_dir.join("config.json");
+            let raw = fs::read_to_string(&agy_path).unwrap_or_default();
+            if !is_agy_json_token_matrix(&raw, gw_lower) {
+                return Ok(());
+            }
+            atomic_write_bytes(&backup_dir.join("agy-config.json.tm"), raw.as_bytes())?;
+            let cli_settings = home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json");
+            if cli_settings.is_file() {
+                if let Ok(bytes) = fs::read(&cli_settings) {
+                    atomic_write_bytes(&backup_dir.join("agy-cli-settings.json.tm"), &bytes)?;
+                }
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn app_type_for_cli(id: ComponentId) -> Option<&'static str> {
+    match id {
+        ComponentId::Codex => Some("codex"),
+        ComponentId::Claude => Some("claude"),
+        ComponentId::Agy => Some("agy"),
+        _ => None,
+    }
+}
+
+fn settings_pointer_for_cli(id: ComponentId) -> Option<&'static str> {
+    match id {
+        ComponentId::Codex => Some("currentProviderCodex"),
+        ComponentId::Claude => Some("currentProviderClaude"),
+        ComponentId::Agy => Some("currentProviderAgy"),
+        _ => None,
+    }
+}
+
+fn provider_settings_points_to_tm(app_type: &str, settings_config: &str, gw_lower: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(settings_config) else {
+        return settings_config.to_ascii_lowercase().contains(gw_lower);
+    };
+    match app_type {
+        "codex" => val
+            .get("config")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| is_codex_toml_token_matrix(raw, gw_lower)),
+        "claude" => is_claude_json_token_matrix(settings_config, gw_lower),
+        "agy" => is_agy_json_token_matrix(settings_config, gw_lower),
+        _ => settings_config.to_ascii_lowercase().contains(gw_lower),
+    }
+}
+
+fn read_ccswitch_providers_for_app(
+    home_dir: &Path,
+    app_type: &str,
+    gw_lower: &str,
+) -> Vec<CliProviderOption> {
+    let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
+    if !db_path.is_file() {
+        return Vec::new();
+    }
+    let Ok(conn) = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return Vec::new();
+    };
+    let _ = conn.busy_timeout(Duration::from_millis(1500));
+    let has_providers: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='providers')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_providers {
+        return Vec::new();
+    }
+
+    let sql = "SELECT id, name, settings_config, is_current
+               FROM providers
+               WHERE app_type = ?1
+               ORDER BY COALESCE(sort_index, 999999) ASC, COALESCE(created_at, 0) ASC, rowid ASC";
+    let Ok(mut stmt) = conn.prepare(sql) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map(params![app_type], |row| {
+        let id: String = row.get(0)?;
+        let name: String = row.get(1)?;
+        let settings_cfg: String = row.get::<_, Option<String>>(2)?.unwrap_or_default();
+        let is_current: bool = row.get::<_, i64>(3).unwrap_or(0) != 0;
+        Ok((id, name, settings_cfg, is_current))
+    }) else {
+        return Vec::new();
+    };
+
+    let mut out = Vec::new();
+    for item in rows.flatten() {
+        let (id, name, settings_cfg, is_current) = item;
+        let is_token_matrix =
+            id == PROVIDER_ID || provider_settings_points_to_tm(app_type, &settings_cfg, gw_lower);
+        let is_original = id == PRE_INSTALL_PROVIDER_ID;
+        out.push(CliProviderOption {
+            id,
+            name,
+            is_current,
+            is_token_matrix,
+            is_original,
+        });
+    }
+    out
+}
+
+/// 探测单个受管 CLI 的真实配置状态（以 CC Switch 数据库为单一真相源，并核对磁盘 Live 配置，无数据库时兼容 `.orig` 降级）。
+pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigState {
+    let Some(app_type) = app_type_for_cli(id) else {
+        return CliConfigState {
+            has_original_config: false,
+            mode: CliConfigMode::TokenMatrix,
+            active_provider_id: None,
+            active_provider_name: None,
+            providers: Vec::new(),
+        };
+    };
+    let backup_dir = home_dir.join(".cc-switch").join("matrix-setup-backups");
+    let cfg_dirs = resolve_ccswitch_config_dir_overrides(home_dir);
+    let gw_lower = effective_gateway_root().to_ascii_lowercase();
+
+    let (has_orig_backup, live_is_tm, live_matches_orig, live_has_content) = match id {
+        ComponentId::Codex => {
+            let cfg_orig = backup_dir.join("codex-config.toml.orig");
+            let auth_orig = backup_dir.join("codex-auth.json.orig");
+            let orig_cfg_raw = fs::read_to_string(&cfg_orig).unwrap_or_default();
+            let orig_auth_raw = fs::read_to_string(&auth_orig).unwrap_or_default();
+            let orig_valid = (!orig_cfg_raw.trim().is_empty()
+                && !is_codex_toml_token_matrix(&orig_cfg_raw, &gw_lower))
+                || (!cfg_orig.is_file() && !orig_auth_raw.trim().is_empty());
+            let live_cfg = fs::read_to_string(cfg_dirs.codex_dir.join("config.toml"))
+                .unwrap_or_default();
+            let matches_orig = if cfg_orig.is_file() {
+                live_cfg.trim() == orig_cfg_raw.trim()
+            } else if orig_valid {
+                live_cfg.trim().is_empty()
+            } else {
+                false
+            };
+            (
+                orig_valid,
+                is_codex_toml_token_matrix(&live_cfg, &gw_lower),
+                matches_orig,
+                !live_cfg.trim().is_empty(),
+            )
+        }
+        ComponentId::Claude => {
+            let orig = backup_dir.join("claude-settings.json.orig");
+            let orig_raw = fs::read_to_string(&orig).unwrap_or_default();
+            let orig_valid = !orig_raw.trim().is_empty()
+                && !is_claude_json_token_matrix(&orig_raw, &gw_lower);
+            let live = fs::read_to_string(cfg_dirs.claude_dir.join("settings.json"))
+                .unwrap_or_default();
+            let matches_orig = orig_valid && live.trim() == orig_raw.trim();
+            (
+                orig_valid,
+                is_claude_json_token_matrix(&live, &gw_lower),
+                matches_orig,
+                !live.trim().is_empty(),
+            )
+        }
+        ComponentId::Agy => {
+            let agy_orig = backup_dir.join("agy-config.json.orig");
+            let cli_orig = backup_dir.join("agy-cli-settings.json.orig");
+            let agy_orig_raw = fs::read_to_string(&agy_orig).unwrap_or_default();
+            let agy_orig_valid = !agy_orig_raw.trim().is_empty()
+                && !is_agy_json_token_matrix(&agy_orig_raw, &gw_lower);
+            let cli_orig_valid = cli_orig.is_file()
+                && !fs::read_to_string(&cli_orig)
+                    .unwrap_or_default()
+                    .trim()
+                    .is_empty();
+            let live = fs::read_to_string(cfg_dirs.agy_config_dir.join("config.json"))
+                .unwrap_or_default();
+            let matches_orig = if agy_orig_valid {
+                live.trim() == agy_orig_raw.trim()
+            } else if cli_orig_valid {
+                live.trim().is_empty()
+            } else {
+                false
+            };
+            (
+                agy_orig_valid || cli_orig_valid,
+                is_agy_json_token_matrix(&live, &gw_lower),
+                matches_orig,
+                !live.trim().is_empty(),
+            )
+        }
+        _ => (false, false, false, false),
+    };
+
+    let mut providers = read_ccswitch_providers_for_app(home_dir, app_type, &gw_lower);
+
+    // 若存在 .orig 备份但 CC Switch 数据库中尚无其他非 Token Matrix 卡片，补齐原配置入口
+    if has_orig_backup
+        && !providers.is_empty()
+        && !providers.iter().any(|p| !p.is_token_matrix)
+    {
+        providers.push(CliProviderOption {
+            id: PRE_INSTALL_PROVIDER_ID.into(),
+            name: PRE_INSTALL_PROVIDER_NAME.into(),
+            is_current: !live_is_tm,
+            is_token_matrix: false,
+            is_original: true,
+        });
+    }
+
+    // 若本机无 CC Switch 数据库（如首次安装未启动过 CC Switch），基于 .orig 备份构造标准双项列表
+    if providers.is_empty() && has_orig_backup {
+        providers.push(CliProviderOption {
+            id: PROVIDER_ID.into(),
+            name: PROVIDER_NAME.into(),
+            is_current: live_is_tm,
+            is_token_matrix: true,
+            is_original: false,
+        });
+        providers.push(CliProviderOption {
+            id: PRE_INSTALL_PROVIDER_ID.into(),
+            name: PRE_INSTALL_PROVIDER_NAME.into(),
+            is_current: !live_is_tm,
+            is_token_matrix: false,
+            is_original: true,
+        });
+    }
+
+    // 结合真实磁盘 Live 状态与 DB is_current 对账，避免手改 Live 或进程缓存导致展示失真
+    if !providers.is_empty() {
+        if live_is_tm {
+            let tm_idx = providers
+                .iter()
+                .position(|p| p.id == PROVIDER_ID)
+                .or_else(|| providers.iter().position(|p| p.is_token_matrix));
+            if let Some(idx) = tm_idx {
+                for (i, p) in providers.iter_mut().enumerate() {
+                    p.is_current = i == idx;
+                }
+            }
+        } else if live_matches_orig {
+            let orig_idx = providers
+                .iter()
+                .position(|p| p.id == PRE_INSTALL_PROVIDER_ID)
+                .or_else(|| providers.iter().position(|p| !p.is_token_matrix && p.is_current));
+            if let Some(idx) = orig_idx {
+                for (i, p) in providers.iter_mut().enumerate() {
+                    p.is_current = i == idx;
+                }
+            }
+        } else {
+            // Live 非 TM 且不等于 .orig：如果 DB 里当前激活项仍是 TM，说明用户手动改了外部配置，取消 TM 高亮
+            if providers.iter().any(|p| p.is_current && p.is_token_matrix) {
+                for p in &mut providers {
+                    p.is_current = false;
+                }
+            }
+        }
+    }
+
+    let has_original_config = has_orig_backup
+        || providers.iter().any(|p| !p.is_token_matrix);
+
+    let active_opt = providers.iter().find(|p| p.is_current).cloned();
+    let (mode, active_provider_id, active_provider_name) = if live_is_tm {
+        (
+            CliConfigMode::TokenMatrix,
+            active_opt
+                .as_ref()
+                .map(|p| p.id.clone())
+                .or_else(|| Some(PROVIDER_ID.into())),
+            active_opt
+                .as_ref()
+                .map(|p| p.name.clone())
+                .or_else(|| Some(PROVIDER_NAME.into())),
+        )
+    } else if let Some(active) = active_opt {
+        let mode = if active.is_original || live_matches_orig {
+            CliConfigMode::Original
+        } else {
+            CliConfigMode::External
+        };
+        (mode, Some(active.id), Some(active.name))
+    } else if live_matches_orig {
+        (
+            CliConfigMode::Original,
+            Some(PRE_INSTALL_PROVIDER_ID.into()),
+            Some(PRE_INSTALL_PROVIDER_NAME.into()),
+        )
+    } else if live_has_content {
+        (CliConfigMode::External, None, Some("自定义配置".into()))
+    } else {
+        (CliConfigMode::TokenMatrix, None, None)
+    };
+
+    CliConfigState {
+        has_original_config,
+        mode,
+        active_provider_id,
+        active_provider_name,
+        providers,
+    }
 }
 
 fn contains_proxy_placeholder(raw: &str) -> bool {
@@ -388,6 +865,11 @@ pub fn restore_original_configs_with_state(
         ("cc-switch-settings.json", ccswitch_settings_path.clone()),
     ];
 
+    let gw_lower = effective_gateway_root().to_ascii_lowercase();
+    for cli_id in [ComponentId::Claude, ComponentId::Codex, ComponentId::Agy] {
+        let _ = snapshot_live_tm_files_for_cli(home_dir, &cfg_dirs, &backup_dir, cli_id, &gw_lower);
+    }
+
     let mut restored_count = 0usize;
     let mut restored_ccswitch_settings = false;
     for (label, live_path) in &pairs {
@@ -400,6 +882,27 @@ pub fn restore_original_configs_with_state(
             if *label == "cc-switch-settings.json" {
                 restored_ccswitch_settings = true;
             }
+        }
+    }
+
+    // 若用户安装前无 config.toml（仅有 auth.json），还原时清理 Token Matrix 写入的 config.toml；
+    // 新版安装器绝不修改或创建 auth.json，因此此处严禁删除用户原有的 auth.json（避免误删 ChatGPT OAuth 凭据）。
+    let codex_cfg_orig = backup_dir.join("codex-config.toml.orig");
+    let codex_live_cfg = cfg_dirs.codex_dir.join("config.toml");
+    if !codex_cfg_orig.is_file() && codex_live_cfg.is_file() {
+        let raw = fs::read_to_string(&codex_live_cfg).unwrap_or_default();
+        if is_codex_toml_token_matrix(&raw, &gw_lower) {
+            let _ = fs::remove_file(&codex_live_cfg);
+        }
+    }
+
+    let agy_cfg_orig = backup_dir.join("agy-config.json.orig");
+    let agy_cli_orig = backup_dir.join("agy-cli-settings.json.orig");
+    let agy_live_cfg = cfg_dirs.agy_config_dir.join("config.json");
+    if !agy_cfg_orig.is_file() && agy_cli_orig.is_file() && agy_live_cfg.is_file() {
+        let raw = fs::read_to_string(&agy_live_cfg).unwrap_or_default();
+        if is_agy_json_token_matrix(&raw, &gw_lower) {
+            let _ = fs::remove_file(&agy_live_cfg);
         }
     }
 
@@ -445,9 +948,11 @@ pub fn restore_original_configs_with_state(
                             "UPDATE providers SET is_current = 1
                              WHERE rowid = (
                                SELECT rowid FROM providers WHERE app_type = ?1
-                               ORDER BY created_at DESC LIMIT 1
+                               ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END ASC,
+                                        created_at DESC
+                               LIMIT 1
                              )",
-                            params![app_type],
+                            params![app_type, PRE_INSTALL_PROVIDER_ID],
                         )?;
                     }
                 }
@@ -540,12 +1045,9 @@ pub fn cleanup_cli_config_with_state(
             let auth_orig = backup_dir.join("codex-auth.json.orig");
             let catalog_orig = backup_dir.join("codex-model-catalog.json.orig");
 
-            let mut was_tm_config = false;
-            if let Ok(raw) = fs::read_to_string(&cfg_path) {
-                let lower = raw.to_ascii_lowercase();
-                was_tm_config = lower.contains(&gw_lower)
-                    || raw.contains("model_provider = \"token_matrix\"");
-            }
+            let was_tm_config = fs::read_to_string(&cfg_path)
+                .map(|raw| is_codex_toml_token_matrix(&raw, &gw_lower))
+                .unwrap_or(false);
 
             if cfg_orig.is_file() {
                 let bytes = fs::read(&cfg_orig)
@@ -557,14 +1059,12 @@ pub fn cleanup_cli_config_with_state(
                 summary.cleaned_live = true;
             }
 
+            // 仅当存在历史 .orig 备份（旧版本安装器备份过）时才恢复 auth.json；新版安装器不修改 auth.json，卸载时绝不误删用户原有 OAuth/API 凭据
             if auth_orig.is_file() {
                 let bytes = fs::read(&auth_orig)
                     .map_err(|e| format!("读取备份文件 {} 失败: {e}", auth_orig.display()))?;
                 atomic_write_bytes(&auth_path, &bytes)?;
                 summary.restored_backup = true;
-            } else if was_tm_config && auth_path.is_file() {
-                let _ = fs::remove_file(&auth_path);
-                summary.cleaned_live = true;
             }
 
             if catalog_orig.is_file() {
@@ -674,6 +1174,8 @@ pub fn cleanup_cli_config_with_state(
         _ => unreachable!(),
     }
 
+    clear_cached_tm_snapshots_for_cli(&backup_dir, id);
+
     let app_type = match id {
         ComponentId::Codex => "codex",
         ComponentId::Claude => "claude",
@@ -726,9 +1228,11 @@ pub fn cleanup_cli_config_with_state(
                         "UPDATE providers SET is_current = 1
                          WHERE rowid = (
                            SELECT rowid FROM providers WHERE app_type = ?1
-                           ORDER BY created_at DESC LIMIT 1
+                           ORDER BY CASE WHEN id = ?2 THEN 0 ELSE 1 END ASC,
+                                    created_at DESC
+                           LIMIT 1
                          )",
-                        params![app_type],
+                        params![app_type, PRE_INSTALL_PROVIDER_ID],
                     )?;
                 }
                 Ok(deleted)
@@ -786,6 +1290,784 @@ pub fn cleanup_cli_config_with_state(
     }
 
     Ok(summary)
+}
+
+/// 兼容旧调用：无指定目标时在 Token Matrix 与原配置之间一键切换。
+pub fn switch_cli_config(
+    home_dir: &Path,
+    id: ComponentId,
+    fallback_seed: Option<(&str, &AgentSelection)>,
+) -> Result<CliConfigMode, String> {
+    let ccswitch_running =
+        crate::installer::desktop::is_desktop_process_running(ComponentId::Ccswitch);
+    switch_cli_provider_with_state(home_dir, id, None, fallback_seed, ccswitch_running)
+        .map(|o| o.mode)
+}
+
+#[cfg(test)]
+pub fn switch_cli_config_with_state(
+    home_dir: &Path,
+    id: ComponentId,
+    fallback_seed: Option<(&str, &AgentSelection)>,
+    ccswitch_running: bool,
+) -> Result<CliConfigMode, String> {
+    switch_cli_provider_with_state(home_dir, id, None, fallback_seed, ccswitch_running)
+        .map(|o| o.mode)
+}
+
+/// 统一切换指定 CLI 的生效供应商（以 CC Switch 数据库为单一真相源，同步落盘 Live 文件、`is_current` 与 `settings.json` 指针）。
+pub fn switch_cli_provider(
+    home_dir: &Path,
+    id: ComponentId,
+    target_provider_id: Option<&str>,
+    fallback_seed: Option<(&str, &AgentSelection)>,
+) -> Result<CliSwitchOutcome, String> {
+    let ccswitch_running =
+        crate::installer::desktop::is_desktop_process_running(ComponentId::Ccswitch);
+    switch_cli_provider_with_state(
+        home_dir,
+        id,
+        target_provider_id,
+        fallback_seed,
+        ccswitch_running,
+    )
+}
+
+pub fn switch_cli_provider_with_state(
+    home_dir: &Path,
+    id: ComponentId,
+    target_provider_id: Option<&str>,
+    fallback_seed: Option<(&str, &AgentSelection)>,
+    ccswitch_running: bool,
+) -> Result<CliSwitchOutcome, String> {
+    let Some(app_type) = app_type_for_cli(id) else {
+        return Err("仅支持切换命令行工具的配置".into());
+    };
+    let Some(pointer_field) = settings_pointer_for_cli(id) else {
+        return Err("仅支持切换命令行工具的配置".into());
+    };
+    let _ = ensure_ccswitch_safe_for_sync(home_dir, ccswitch_running)?;
+    let state = inspect_cli_config_state(home_dir, id);
+
+    let resolved_target = match target_provider_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(pid) => pid.to_owned(),
+        None => {
+            if !state.has_original_config {
+                return Err(format!("未检测到 {} 可切换的其他配置", id.title()));
+            }
+            if state.mode == CliConfigMode::TokenMatrix {
+                state
+                    .providers
+                    .iter()
+                    .find(|p| p.is_original)
+                    .or_else(|| state.providers.iter().find(|p| !p.is_token_matrix))
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| PRE_INSTALL_PROVIDER_ID.into())
+            } else {
+                state
+                    .providers
+                    .iter()
+                    .find(|p| p.id == PROVIDER_ID)
+                    .or_else(|| state.providers.iter().find(|p| p.is_token_matrix))
+                    .map(|p| p.id.clone())
+                    .unwrap_or_else(|| PROVIDER_ID.into())
+            }
+        }
+    };
+
+    let backup_dir = home_dir.join(".cc-switch").join("matrix-setup-backups");
+    let cfg_dirs = resolve_ccswitch_config_dir_overrides(home_dir);
+    let gateway_root = effective_gateway_root();
+    let gateway_v1 = effective_gateway_openai_v1();
+    let gw_lower = gateway_root.to_ascii_lowercase();
+    let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
+    let ccswitch_settings_path = home_dir.join(".cc-switch").join("settings.json");
+
+    // 若当前 Live 处于 Token Matrix 态，先缓存 .tm 快照以便无 CC Switch DB 场景可离线切回
+    if state.mode == CliConfigMode::TokenMatrix {
+        let _ = snapshot_live_tm_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id, &gw_lower);
+    }
+
+    // 查出 CC Switch DB 中的目标记录（若存在）
+    let db_target_row = read_ccswitch_provider_row(&db_path, app_type, &resolved_target);
+
+    if resolved_target == PRE_INSTALL_PROVIDER_ID {
+        if !state.has_original_config && db_target_row.is_none() {
+            return Err(format!("未检测到 {} 安装前的原有配置备份", id.title()));
+        }
+        // 保护性保留覆盖前的外来自定义 Live 配置，避免手滑覆盖用户近期改动
+        if state.mode == CliConfigMode::External {
+            let _ = snapshot_before_restore_live(&cfg_dirs, &backup_dir, id);
+        }
+
+        let restored_from_orig = restore_orig_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id)?;
+        if !restored_from_orig {
+            if let Some((_, ref settings_cfg)) = db_target_row {
+                apply_ccswitch_provider_settings_to_live(
+                    home_dir,
+                    &cfg_dirs,
+                    id,
+                    settings_cfg,
+                )?;
+            } else {
+                return Err(format!("未找到 {} 的安装前原配置备份", id.title()));
+            }
+        }
+
+        let active_id = activate_ccswitch_provider_in_db(
+            &db_path,
+            app_type,
+            Some(PRE_INSTALL_PROVIDER_ID),
+            true,
+        )?;
+        let ptr_id = active_id.as_deref().unwrap_or(PRE_INSTALL_PROVIDER_ID);
+        if ccswitch_settings_path.is_file() {
+            set_single_ccswitch_settings_pointer(
+                &ccswitch_settings_path,
+                &backup_dir,
+                pointer_field,
+                ptr_id,
+            )?;
+        }
+
+        let name = db_target_row
+            .map(|(n, _)| n)
+            .unwrap_or_else(|| PRE_INSTALL_PROVIDER_NAME.into());
+        return Ok(CliSwitchOutcome {
+            mode: CliConfigMode::Original,
+            provider_id: ptr_id.to_owned(),
+            provider_name: name,
+        });
+    }
+
+    if resolved_target == PROVIDER_ID {
+        let mut applied_live = false;
+        if let Some((api_key, selection)) = fallback_seed {
+            match id {
+                ComponentId::Codex => {
+                    let model = selection
+                        .codex_model
+                        .as_deref()
+                        .unwrap_or("gpt-5.2-codex");
+                    write_codex_live(
+                        &cfg_dirs.codex_dir,
+                        &backup_dir,
+                        api_key,
+                        model,
+                        &selection.codex_models,
+                        &gateway_v1,
+                    )?;
+                    applied_live = true;
+                }
+                ComponentId::Claude => {
+                    write_claude_live(
+                        &cfg_dirs.claude_dir,
+                        &backup_dir,
+                        api_key,
+                        &selection.claude_tiers,
+                        &gateway_root,
+                    )?;
+                    applied_live = true;
+                }
+                ComponentId::Agy => {
+                    let model = selection
+                        .agy_model
+                        .as_deref()
+                        .unwrap_or("gemini-2.5-pro");
+                    write_agy_live(
+                        home_dir,
+                        &cfg_dirs.agy_config_dir,
+                        &backup_dir,
+                        api_key,
+                        model,
+                        &gateway_root,
+                    )?;
+                    applied_live = true;
+                }
+                _ => unreachable!(),
+            }
+        } else if let Some((_, ref settings_cfg)) = db_target_row {
+            apply_ccswitch_provider_settings_to_live(home_dir, &cfg_dirs, id, settings_cfg)?;
+            applied_live = true;
+        }
+
+        if !applied_live {
+            let restored =
+                restore_tm_snapshot_for_cli(home_dir, &cfg_dirs, &backup_dir, id, &gateway_v1)?;
+            if !restored {
+                return Err(
+                    "未找到已缓存的 Token Matrix 配置，请先登录账号并执行一次安装".into(),
+                );
+            }
+        }
+
+        let mut updated_db = false;
+        if db_path.is_file() {
+            if let Some((api_key, selection)) = fallback_seed {
+                let single_sel = single_cli_selection(id, selection);
+                sync_existing_ccswitch_db(
+                    &db_path,
+                    api_key,
+                    &single_sel,
+                    &gateway_root,
+                    &gateway_v1,
+                    false,
+                    &PriorLiveConfigs::default(),
+                )?;
+                updated_db = true;
+            } else if db_target_row.is_some() {
+                let _ = activate_ccswitch_provider_in_db(&db_path, app_type, Some(PROVIDER_ID), false)?;
+                updated_db = true;
+            }
+        }
+        if updated_db || ccswitch_settings_path.is_file() {
+            set_single_ccswitch_settings_pointer(
+                &ccswitch_settings_path,
+                &backup_dir,
+                pointer_field,
+                PROVIDER_ID,
+            )?;
+        }
+
+        return Ok(CliSwitchOutcome {
+            mode: CliConfigMode::TokenMatrix,
+            provider_id: PROVIDER_ID.into(),
+            provider_name: PROVIDER_NAME.into(),
+        });
+    }
+
+    // 切换至 CC Switch 数据库中的任意第三方/自定义供应商卡片
+    let Some((provider_name, settings_cfg)) = db_target_row else {
+        return Err(format!(
+            "在 CC Switch 中未找到目标供应商 `{resolved_target}`"
+        ));
+    };
+    apply_ccswitch_provider_settings_to_live(home_dir, &cfg_dirs, id, &settings_cfg)?;
+    let _ = activate_ccswitch_provider_in_db(&db_path, app_type, Some(&resolved_target), false)?;
+    if ccswitch_settings_path.is_file() {
+        set_single_ccswitch_settings_pointer(
+            &ccswitch_settings_path,
+            &backup_dir,
+            pointer_field,
+            &resolved_target,
+        )?;
+    }
+
+    let is_tm = provider_settings_points_to_tm(app_type, &settings_cfg, &gw_lower);
+    let mode = if is_tm {
+        CliConfigMode::TokenMatrix
+    } else {
+        CliConfigMode::External
+    };
+    Ok(CliSwitchOutcome {
+        mode,
+        provider_id: resolved_target,
+        provider_name,
+    })
+}
+
+fn single_cli_selection(id: ComponentId, selection: &AgentSelection) -> AgentSelection {
+    match id {
+        ComponentId::Codex => AgentSelection {
+            codex_model: Some(
+                selection
+                    .codex_model
+                    .clone()
+                    .unwrap_or_else(|| "gpt-5.2-codex".into()),
+            ),
+            codex_models: selection.codex_models.clone(),
+            claude_model: None,
+            claude_tiers: ClaudeTierModels::default(),
+            agy_model: None,
+        },
+        ComponentId::Claude => AgentSelection {
+            codex_model: None,
+            codex_models: Vec::new(),
+            claude_model: Some(
+                selection
+                    .claude_model
+                    .clone()
+                    .unwrap_or_else(|| "claude-sonnet-4-5".into()),
+            ),
+            claude_tiers: selection.claude_tiers.clone(),
+            agy_model: None,
+        },
+        ComponentId::Agy => AgentSelection {
+            codex_model: None,
+            codex_models: Vec::new(),
+            claude_model: None,
+            claude_tiers: ClaudeTierModels::default(),
+            agy_model: Some(
+                selection
+                    .agy_model
+                    .clone()
+                    .unwrap_or_else(|| "gemini-2.5-pro".into()),
+            ),
+        },
+        _ => AgentSelection::default(),
+    }
+}
+
+fn read_ccswitch_provider_row(
+    db_path: &Path,
+    app_type: &str,
+    provider_id: &str,
+) -> Option<(String, String)> {
+    if !db_path.is_file() {
+        return None;
+    }
+    let conn = Connection::open_with_flags(db_path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(1500));
+    conn.query_row(
+        "SELECT name, settings_config FROM providers WHERE id = ?1 AND app_type = ?2 LIMIT 1",
+        params![provider_id, app_type],
+        |r| {
+            let name: String = r.get(0)?;
+            let cfg: String = r.get::<_, Option<String>>(1)?.unwrap_or_default();
+            Ok((name, cfg))
+        },
+    )
+    .ok()
+}
+
+fn activate_ccswitch_provider_in_db(
+    db_path: &Path,
+    app_type: &str,
+    target_id: Option<&str>,
+    fallback_to_non_tm: bool,
+) -> Result<Option<String>, String> {
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn =
+        Connection::open(db_path).map_err(|e| format!("连接 CC Switch 数据库失败: {e}"))?;
+    conn.busy_timeout(Duration::from_secs(5))
+        .map_err(|e| format!("设置 SQLite 锁等待失败: {e}"))?;
+    let has_providers: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='providers')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    if !has_providers {
+        return Ok(None);
+    }
+
+    conn.execute_batch("SAVEPOINT matrix_setup_activate_provider;")
+        .map_err(|e| format!("开启数据库切换事务失败: {e}"))?;
+    let tx_res = (|| -> Result<Option<String>, rusqlite::Error> {
+        let mut chosen: Option<String> = None;
+        if let Some(tid) = target_id {
+            let exists: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM providers WHERE id = ?1 AND app_type = ?2)",
+                params![tid, app_type],
+                |r| r.get(0),
+            )?;
+            if exists {
+                conn.execute(
+                    "UPDATE providers SET is_current = CASE WHEN id = ?2 THEN 1 ELSE 0 END
+                     WHERE app_type = ?1",
+                    params![app_type, tid],
+                )?;
+                chosen = Some(tid.to_owned());
+            }
+        }
+        if chosen.is_none() && fallback_to_non_tm {
+            conn.execute(
+                "UPDATE providers SET is_current = 0 WHERE app_type = ?1",
+                params![app_type],
+            )?;
+            conn.execute(
+                "UPDATE providers SET is_current = 1
+                 WHERE rowid = (
+                   SELECT rowid FROM providers
+                   WHERE app_type = ?1 AND id != ?2
+                   ORDER BY CASE WHEN id = ?3 THEN 0 ELSE 1 END ASC, created_at DESC
+                   LIMIT 1
+                 )",
+                params![app_type, PROVIDER_ID, PRE_INSTALL_PROVIDER_ID],
+            )?;
+            chosen = conn
+                .query_row(
+                    "SELECT id FROM providers WHERE app_type = ?1 AND is_current = 1 LIMIT 1",
+                    params![app_type],
+                    |r| r.get(0),
+                )
+                .ok();
+        }
+        Ok(chosen)
+    })();
+
+    match tx_res {
+        Ok(selected) => {
+            let _ = conn.execute_batch("RELEASE SAVEPOINT matrix_setup_activate_provider;");
+            Ok(selected)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT matrix_setup_activate_provider; RELEASE SAVEPOINT matrix_setup_activate_provider;",
+            );
+            Err(format!("切换 CC Switch 数据库供应商失败: {err}"))
+        }
+    }
+}
+
+fn snapshot_before_restore_live(
+    cfg_dirs: &CcSwitchConfigDirs,
+    backup_dir: &Path,
+    id: ComponentId,
+) -> Result<(), String> {
+    fs::create_dir_all(backup_dir).map_err(|e| format!("创建配置备份目录失败: {e}"))?;
+    let pairs: Vec<(&str, PathBuf)> = match id {
+        ComponentId::Codex => vec![("codex-config.toml", cfg_dirs.codex_dir.join("config.toml"))],
+        ComponentId::Claude => vec![(
+            "claude-settings.json",
+            cfg_dirs.claude_dir.join("settings.json"),
+        )],
+        ComponentId::Agy => vec![(
+            "agy-config.json",
+            cfg_dirs.agy_config_dir.join("config.json"),
+        )],
+        _ => Vec::new(),
+    };
+    for (label, src) in pairs {
+        if src.is_file() {
+            if let Ok(bytes) = fs::read(&src) {
+                let _ = atomic_write_bytes(&backup_dir.join(format!("{label}.before-restore.bak")), &bytes);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn restore_orig_files_for_cli(
+    home_dir: &Path,
+    cfg_dirs: &CcSwitchConfigDirs,
+    backup_dir: &Path,
+    id: ComponentId,
+) -> Result<bool, String> {
+    match id {
+        ComponentId::Codex => {
+            let codex_dir = &cfg_dirs.codex_dir;
+            let cfg_path = codex_dir.join("config.toml");
+            let auth_path = codex_dir.join("auth.json");
+            let catalog_path = codex_dir.join(CODEX_MODEL_CATALOG_FILE);
+
+            let cfg_orig = backup_dir.join("codex-config.toml.orig");
+            let auth_orig = backup_dir.join("codex-auth.json.orig");
+            let catalog_orig = backup_dir.join("codex-model-catalog.json.orig");
+            if !cfg_orig.is_file() && !auth_orig.is_file() {
+                return Ok(false);
+            }
+
+            if cfg_orig.is_file() {
+                let bytes = fs::read(&cfg_orig)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", cfg_orig.display()))?;
+                atomic_write_bytes(&cfg_path, &bytes)?;
+            } else if cfg_path.is_file() {
+                let _ = fs::remove_file(&cfg_path);
+            }
+
+            // 仅当存在历史 auth.json.orig 时才写回；新版安装器不修改 auth.json，因此无需改动用户原有 auth.json
+            if auth_orig.is_file() {
+                let bytes = fs::read(&auth_orig)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", auth_orig.display()))?;
+                atomic_write_bytes(&auth_path, &bytes)?;
+            }
+
+            if catalog_orig.is_file() {
+                let bytes = fs::read(&catalog_orig)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", catalog_orig.display()))?;
+                atomic_write_bytes(&catalog_path, &bytes)?;
+            } else if catalog_path.is_file() {
+                let _ = fs::remove_file(&catalog_path);
+            }
+            Ok(true)
+        }
+        ComponentId::Claude => {
+            let settings_path = cfg_dirs.claude_dir.join("settings.json");
+            let orig_path = backup_dir.join("claude-settings.json.orig");
+            if !orig_path.is_file() {
+                return Ok(false);
+            }
+            let bytes = fs::read(&orig_path)
+                .map_err(|e| format!("读取备份文件 {} 失败: {e}", orig_path.display()))?;
+            atomic_write_bytes(&settings_path, &bytes)?;
+            Ok(true)
+        }
+        ComponentId::Agy => {
+            let agy_path = cfg_dirs.agy_config_dir.join("config.json");
+            let agy_orig = backup_dir.join("agy-config.json.orig");
+            let agy_cli_settings = home_dir
+                .join(".gemini")
+                .join("antigravity-cli")
+                .join("settings.json");
+            let agy_cli_orig = backup_dir.join("agy-cli-settings.json.orig");
+            if !agy_orig.is_file() && !agy_cli_orig.is_file() {
+                return Ok(false);
+            }
+            if agy_orig.is_file() {
+                let bytes = fs::read(&agy_orig)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", agy_orig.display()))?;
+                atomic_write_bytes(&agy_path, &bytes)?;
+            } else if agy_path.is_file() {
+                let _ = fs::remove_file(&agy_path);
+            }
+            if agy_cli_orig.is_file() {
+                let bytes = fs::read(&agy_cli_orig)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", agy_cli_orig.display()))?;
+                atomic_write_bytes(&agy_cli_settings, &bytes)?;
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+/// 按 CC Switch 原生 `settings_config` 格式将指定供应商卡片精准落盘到对应 CLI 的 Live 配置文件。
+fn apply_ccswitch_provider_settings_to_live(
+    home_dir: &Path,
+    cfg_dirs: &CcSwitchConfigDirs,
+    id: ComponentId,
+    settings_config: &str,
+) -> Result<(), String> {
+    let val: Value = serde_json::from_str(settings_config)
+        .map_err(|e| format!("解析 CC Switch 供应商配置 JSON 失败: {e}"))?;
+    match id {
+        ComponentId::Codex => {
+            let cfg_path = cfg_dirs.codex_dir.join("config.toml");
+            let auth_path = cfg_dirs.codex_dir.join("auth.json");
+            let catalog_path = cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE);
+
+            if let Some(toml_str) = val.get("config").and_then(Value::as_str) {
+                if toml_str.trim().is_empty() {
+                    if cfg_path.is_file() {
+                        let _ = fs::remove_file(&cfg_path);
+                    }
+                } else {
+                    atomic_write_bytes(&cfg_path, toml_str.as_bytes())?;
+                }
+            }
+            // 仅当供应商卡片显式携带非空 auth 对象时才写 auth.json，空对象 `{}` 不破坏用户现有 ChatGPT OAuth / 官方凭据
+            if let Some(auth_obj) = val.get("auth").and_then(Value::as_object) {
+                if !auth_obj.is_empty() {
+                    let bytes = serde_json::to_vec_pretty(&Value::Object(auth_obj.clone()))
+                        .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
+                    atomic_write_bytes(&auth_path, &bytes)?;
+                }
+            }
+            if let Some(cat_val) = val.get("modelCatalog").filter(|v| !v.is_null()) {
+                let bytes = serde_json::to_vec_pretty(cat_val)
+                    .map_err(|e| format!("序列化 Codex 模型目录失败: {e}"))?;
+                atomic_write_bytes(&catalog_path, &bytes)?;
+            } else if let Some(toml_str) = val.get("config").and_then(Value::as_str) {
+                if !toml_str.contains(CODEX_MODEL_CATALOG_FILE) && catalog_path.is_file() {
+                    let _ = fs::remove_file(&catalog_path);
+                }
+            }
+            Ok(())
+        }
+        ComponentId::Claude => {
+            let settings_path = cfg_dirs.claude_dir.join("settings.json");
+            let mut live_doc: Value = if settings_path.is_file() {
+                fs::read_to_string(&settings_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            if !live_doc.is_object() {
+                live_doc = json!({});
+            }
+            if let (Some(live_map), Some(card_map)) =
+                (live_doc.as_object_mut(), val.as_object())
+            {
+                strip_legacy_claude_provider_keys(live_map);
+                if let Some(env_map) = live_map.get_mut("env").and_then(Value::as_object_mut) {
+                    env_map.retain(|k, _| !is_legacy_claude_provider_env_key(k));
+                }
+                for (k, v) in card_map {
+                    if k == "env" {
+                        if let Some(card_env) = v.as_object() {
+                            let target_env = live_map
+                                .entry("env")
+                                .or_insert_with(|| json!({}))
+                                .as_object_mut();
+                            if let Some(env_obj) = target_env {
+                                for (ek, ev) in card_env {
+                                    env_obj.insert(ek.clone(), ev.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        live_map.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+            let bytes = serde_json::to_vec_pretty(&live_doc)
+                .map_err(|e| format!("序列化 Claude settings.json 失败: {e}"))?;
+            atomic_write_bytes(&settings_path, &bytes)
+        }
+        ComponentId::Agy => {
+            let agy_path = cfg_dirs.agy_config_dir.join("config.json");
+            let mut live_doc: Value = if agy_path.is_file() {
+                fs::read_to_string(&agy_path)
+                    .ok()
+                    .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
+                    .unwrap_or_else(|| json!({}))
+            } else {
+                json!({})
+            };
+            if !live_doc.is_object() {
+                live_doc = json!({});
+            }
+            if let (Some(live_map), Some(card_map)) =
+                (live_doc.as_object_mut(), val.as_object())
+            {
+                for (k, v) in card_map {
+                    live_map.insert(k.clone(), v.clone());
+                }
+            }
+            let bytes = serde_json::to_vec_pretty(&live_doc)
+                .map_err(|e| format!("序列化 Antigravity config.json 失败: {e}"))?;
+            atomic_write_bytes(&agy_path, &bytes)?;
+            let _ = home_dir;
+            Ok(())
+        }
+        _ => Err("仅支持切换命令行工具的配置".into()),
+    }
+}
+
+fn restore_tm_snapshot_for_cli(
+    home_dir: &Path,
+    cfg_dirs: &CcSwitchConfigDirs,
+    backup_dir: &Path,
+    id: ComponentId,
+    gateway_v1: &str,
+) -> Result<bool, String> {
+    match id {
+        ComponentId::Codex => {
+            let cfg_tm = backup_dir.join("codex-config.toml.tm");
+            if !cfg_tm.is_file() {
+                return Ok(false);
+            }
+            let raw_toml = fs::read_to_string(&cfg_tm)
+                .map_err(|e| format!("读取缓存配置 {} 失败: {e}", cfg_tm.display()))?;
+            let parsed = raw_toml.parse::<DocumentMut>().ok();
+            let model = parsed
+                .as_ref()
+                .and_then(|d| d.get("model").and_then(|i| i.as_str()).map(str::to_owned))
+                .unwrap_or_else(|| "gpt-5.2-codex".into());
+            let review_model = parsed
+                .as_ref()
+                .and_then(|d| {
+                    d.get("review_model")
+                        .and_then(|i| i.as_str())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| model.clone());
+            let cached_key = parsed
+                .as_ref()
+                .and_then(|d| d.get("model_providers"))
+                .and_then(|mp| mp.get(CODEX_PROVIDER_ID))
+                .and_then(|p| p.get("experimental_bearer_token"))
+                .and_then(|v| v.as_str())
+                .map(str::to_owned)
+                .or_else(|| {
+                    let auth_tm = backup_dir.join("codex-auth.json.tm");
+                    fs::read_to_string(auth_tm)
+                        .ok()
+                        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
+                        .and_then(|v| {
+                            v.get("OPENAI_API_KEY")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                });
+            let Some(api_key) = cached_key.filter(|k| !k.trim().is_empty()) else {
+                return Ok(false);
+            };
+            let sanitized_toml =
+                build_codex_config_toml(&raw_toml, &api_key, &model, &review_model, gateway_v1)?;
+            atomic_write_bytes(
+                &cfg_dirs.codex_dir.join("config.toml"),
+                sanitized_toml.as_bytes(),
+            )?;
+
+            let catalog_tm = backup_dir.join("codex-model-catalog.json.tm");
+            let catalog_dst = cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE);
+            if catalog_tm.is_file() {
+                if let Ok(bytes) = fs::read(&catalog_tm) {
+                    atomic_write_bytes(&catalog_dst, &bytes)?;
+                }
+            } else if !catalog_dst.is_file() {
+                let catalog_doc = build_codex_model_catalog_json(&model, &[]);
+                if let Ok(bytes) = serde_json::to_vec_pretty(&catalog_doc) {
+                    atomic_write_bytes(&catalog_dst, &bytes)?;
+                }
+            }
+            Ok(true)
+        }
+        ComponentId::Claude => {
+            let claude_tm = backup_dir.join("claude-settings.json.tm");
+            if !claude_tm.is_file() {
+                return Ok(false);
+            }
+            let bytes = fs::read(&claude_tm)
+                .map_err(|e| format!("读取缓存配置 {} 失败: {e}", claude_tm.display()))?;
+            atomic_write_bytes(&cfg_dirs.claude_dir.join("settings.json"), &bytes)?;
+            Ok(true)
+        }
+        ComponentId::Agy => {
+            let agy_tm = backup_dir.join("agy-config.json.tm");
+            if !agy_tm.is_file() {
+                return Ok(false);
+            }
+            let bytes = fs::read(&agy_tm)
+                .map_err(|e| format!("读取缓存配置 {} 失败: {e}", agy_tm.display()))?;
+            atomic_write_bytes(&cfg_dirs.agy_config_dir.join("config.json"), &bytes)?;
+            let cli_tm = backup_dir.join("agy-cli-settings.json.tm");
+            if cli_tm.is_file() {
+                if let Ok(cli_bytes) = fs::read(&cli_tm) {
+                    let cli_dst = home_dir
+                        .join(".gemini")
+                        .join("antigravity-cli")
+                        .join("settings.json");
+                    atomic_write_bytes(&cli_dst, &cli_bytes)?;
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn set_single_ccswitch_settings_pointer(
+    settings_path: &Path,
+    backup_dir: &Path,
+    field: &str,
+    provider_id: &str,
+) -> Result<(), String> {
+    if settings_path.is_file() {
+        backup_once(settings_path, backup_dir, "cc-switch-settings.json")?;
+    }
+    let mut doc: Value = if settings_path.is_file() {
+        let raw = fs::read_to_string(settings_path).unwrap_or_default();
+        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+    } else {
+        json!({})
+    };
+    if !doc.is_object() {
+        doc = json!({});
+    }
+    if let Some(map) = doc.as_object_mut() {
+        map.insert(field.into(), json!(provider_id));
+    }
+    let bytes = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("序列化 CC Switch settings.json 失败: {e}"))?;
+    atomic_write_bytes(settings_path, &bytes)
 }
 
 /// 备份原配置文件：若原文件为 CC Switch 代理占位符 (`PROXY_MANAGED`)，隔离保存至 `.proxy-managed.bak`，避免污染真实 `.orig` 备份。
@@ -917,11 +2199,18 @@ fn write_claude_live(
     gateway_root: &str,
 ) -> Result<(), String> {
     let settings_path = claude_dir.join("settings.json");
-    backup_once(&settings_path, backup_dir, "claude-settings.json")?;
+    let existing_raw = if settings_path.is_file() {
+        fs::read_to_string(&settings_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let gw_lower = gateway_root.to_ascii_lowercase();
+    if !existing_raw.is_empty() && !is_claude_json_token_matrix(&existing_raw, &gw_lower) {
+        backup_once(&settings_path, backup_dir, "claude-settings.json")?;
+    }
 
-    let mut doc: Value = if settings_path.is_file() {
-        let raw = fs::read_to_string(&settings_path).unwrap_or_default();
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
+    let mut doc: Value = if !existing_raw.is_empty() {
+        serde_json::from_str(&existing_raw).unwrap_or_else(|_| json!({}))
     } else {
         json!({})
     };
@@ -1023,21 +2312,186 @@ pub fn build_codex_model_catalog_json(primary_model: &str, candidate_models: &[S
     json!({ "models": models })
 }
 
+/// 检查 Codex `config.toml` 中是否残留了 Codex Desktop 专属、但被 `codex-cli 0.177+` 严格 Schema
+/// 标记为未识别忽略的 `[computer_use]` 子字段（如 Windows 下的 `computer_use.windows.always_allowed_app_ids`）。
+pub fn has_unrecognized_codex_computer_use_keys(doc: &DocumentMut) -> bool {
+    let Some(cu_item) = doc.get("computer_use") else {
+        return false;
+    };
+    let check_subkeys = |keys: Vec<&str>, allowed: &[&str]| -> bool {
+        keys.into_iter().any(|k| !allowed.contains(&k))
+    };
+    let Some(cu_tbl) = cu_item.as_table_like() else {
+        return false;
+    };
+    if check_subkeys(
+        cu_tbl.iter().map(|(k, _)| k).collect(),
+        &["default_app_access", "macos", "windows"],
+    ) {
+        return true;
+    }
+    if let Some(win_tbl) = cu_tbl.get("windows").and_then(|i| i.as_table_like()) {
+        if check_subkeys(
+            win_tbl.iter().map(|(k, _)| k).collect(),
+            &["aumids", "exes"],
+        ) {
+            return true;
+        }
+    }
+    if let Some(mac_tbl) = cu_tbl.get("macos").and_then(|i| i.as_table_like()) {
+        if check_subkeys(
+            mac_tbl.iter().map(|(k, _)| k).collect(),
+            &["bundle_ids"],
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+/// 清理 Codex Desktop 客户端写入但 `codex-cli 0.177+` 未识别的 `[computer_use]` 字段
+/// （典型如 `computer_use.windows.always_allowed_app_ids`），同时保留合法的 `default_app_access`、`aumids`、`exes`、`bundle_ids`，
+/// 并在子表清空后移除空表头，消除 Orca / Codex CLI 启动时的 `unrecognized configuration setting` 告警。
+fn sanitize_codex_computer_use_table(doc: &mut DocumentMut) {
+    let mut remove_cu = false;
+    if let Some(cu_item) = doc.get_mut("computer_use") {
+        if let Some(cu_tbl) = cu_item.as_table_like_mut() {
+            let unknown_cu: Vec<String> = cu_tbl
+                .iter()
+                .map(|(k, _)| k.to_owned())
+                .filter(|k| !matches!(k.as_str(), "default_app_access" | "macos" | "windows"))
+                .collect();
+            for k in unknown_cu {
+                cu_tbl.remove(&k);
+            }
+
+            let mut remove_win = false;
+            if let Some(win_item) = cu_tbl.get_mut("windows") {
+                if let Some(win_tbl) = win_item.as_table_like_mut() {
+                    let unknown_win: Vec<String> = win_tbl
+                        .iter()
+                        .map(|(k, _)| k.to_owned())
+                        .filter(|k| !matches!(k.as_str(), "aumids" | "exes"))
+                        .collect();
+                    for k in unknown_win {
+                        win_tbl.remove(&k);
+                    }
+                    remove_win = win_tbl.is_empty();
+                }
+            }
+            if remove_win {
+                cu_tbl.remove("windows");
+            }
+
+            let mut remove_mac = false;
+            if let Some(mac_item) = cu_tbl.get_mut("macos") {
+                if let Some(mac_tbl) = mac_item.as_table_like_mut() {
+                    let unknown_mac: Vec<String> = mac_tbl
+                        .iter()
+                        .map(|(k, _)| k.to_owned())
+                        .filter(|k| k.as_str() != "bundle_ids")
+                        .collect();
+                    for k in unknown_mac {
+                        mac_tbl.remove(&k);
+                    }
+                    remove_mac = mac_tbl.is_empty();
+                }
+            }
+            if remove_mac {
+                cu_tbl.remove("macos");
+            }
+
+            remove_cu = cu_tbl.is_empty();
+        }
+    }
+    if remove_cu {
+        doc.remove("computer_use");
+    }
+}
+
+/// 兼容修复 Codex Windows 桌面端同步 Bug（openai/codex#60131）：
+/// 当文件内同时存在 `always_allowed_app_ids = [...]` 与 `[computer_use.windows.always_allowed_app_ids]` 导致重复键语法错误时，
+/// 仅剥离冲突的 `always_allowed_app_ids` 段落以挽救用户其余合法 TOML 配置。
+fn strip_malformed_codex_computer_use_blocks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut skipping_section = false;
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let header = trimmed
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .trim();
+            skipping_section = header == "computer_use.windows.always_allowed_app_ids"
+                || header.starts_with("computer_use.windows.always_allowed_app_ids.");
+            if skipping_section {
+                continue;
+            }
+        } else if skipping_section {
+            continue;
+        }
+        let key_candidate = trimmed.split('=').next().unwrap_or("").trim();
+        if key_candidate == "always_allowed_app_ids"
+            || key_candidate == "computer_use.windows.always_allowed_app_ids"
+        {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
+/// 从候选模型中挑选适合 `review_model` 的轻量/次选模型；若无独立候选则回退为主模型。
+pub fn pick_codex_review_model(primary_model: &str, candidate_models: &[String]) -> String {
+    let primary_trimmed = primary_model.trim();
+    if let Some(sol) = candidate_models.iter().find(|m| {
+        let s = m.trim();
+        !s.is_empty()
+            && !s.eq_ignore_ascii_case(primary_trimmed)
+            && (s.to_ascii_lowercase().contains("sol") || s.to_ascii_lowercase().contains("mini"))
+    }) {
+        return sol.trim().to_owned();
+    }
+    if let Some(second) = candidate_models.iter().find(|m| {
+        let s = m.trim();
+        !s.is_empty() && !s.eq_ignore_ascii_case(primary_trimmed)
+    }) {
+        return second.trim().to_owned();
+    }
+    primary_trimmed.to_owned()
+}
+
+/// 供无头 Codex 自愈沙箱复用：生成与生产环境完全一致的 Codex `config.toml`（不依赖 `auth.json`）。
+pub fn build_codex_config_toml_for_sandbox(
+    api_key: &str,
+    model: &str,
+    candidate_models: &[String],
+    gateway_v1: &str,
+) -> Result<String, String> {
+    let review_model = pick_codex_review_model(model, candidate_models);
+    build_codex_config_toml("", api_key, model, &review_model, gateway_v1)
+}
+
 fn build_codex_config_toml(
     existing_raw: &str,
+    api_key: &str,
     model: &str,
+    review_model: &str,
     gateway_v1: &str,
 ) -> Result<String, String> {
     let mut doc: DocumentMut = if existing_raw.trim().is_empty() {
         DocumentMut::new()
     } else {
-        existing_raw
-            .parse::<DocumentMut>()
-            .unwrap_or_else(|_| DocumentMut::new())
+        existing_raw.parse::<DocumentMut>().unwrap_or_else(|_| {
+            strip_malformed_codex_computer_use_blocks(existing_raw)
+                .parse::<DocumentMut>()
+                .unwrap_or_else(|_| DocumentMut::new())
+        })
     };
 
-    // 显式强制从 ~/.codex/auth.json 读取凭证，并清理旧配置中的路由冲突项及 Codex 0.177+ 已废弃顶层键
-    // 注意：DocumentMut::remove 仅移除根表顶层键，不会改动 [sandbox_workspace_write].network_access 等合法子表配置
+    // 清理旧配置中的路由冲突项及 Codex 0.177+ 已废弃顶层键；
+    // 注意：DocumentMut::remove 仅移除根表顶层键，不会改动 [sandbox_workspace_write].network_access 等合法子表配置。
     for conflict_key in [
         "profile",
         "base_url",
@@ -1049,22 +2503,56 @@ fn build_codex_config_toml(
     ] {
         doc.remove(conflict_key);
     }
-    doc["model_provider"] = value("token_matrix");
+    sanitize_codex_computer_use_table(&mut doc);
+
+    doc["model_provider"] = value(CODEX_PROVIDER_ID);
     doc["model"] = value(model);
+    if !review_model.trim().is_empty() {
+        doc["review_model"] = value(review_model.trim());
+    }
+    doc["web_search"] = value("live");
     doc["model_catalog_json"] = value(CODEX_MODEL_CATALOG_FILE);
-    doc["cli_auth_credentials_store"] = value("file");
+
+    if !doc.contains_table("sandbox_workspace_write") {
+        doc["sandbox_workspace_write"] = Item::Table(Table::new());
+    }
+    if let Some(sandbox_tbl) = doc["sandbox_workspace_write"].as_table_mut() {
+        sandbox_tbl["network_access"] = value(true);
+    }
 
     if !doc.contains_table("model_providers") {
         doc["model_providers"] = Item::Table(Table::new());
     }
     if let Some(providers) = doc["model_providers"].as_table_mut() {
-        let mut tm = Table::new();
-        tm["name"] = value(PROVIDER_NAME);
-        tm["base_url"] = value(gateway_v1);
-        tm["wire_api"] = value("responses");
-        tm["requires_openai_auth"] = value(true);
-        providers.insert("token_matrix", Item::Table(tm));
+        // 清理旧版安装器遗留的 token_matrix 供应商表，避免配置冗余
+        providers.remove("token_matrix");
+        let model_catalog_url = format!("{}/models", gateway_v1.trim_end_matches('/'));
+        let mut headers = InlineTable::new();
+        headers.insert(
+            CODEX_ACTOR_AUTH_HEADER,
+            TomlValue::from(CODEX_ACTOR_AUTH_VALUE),
+        );
+
+        let mut openai_tbl = Table::new();
+        openai_tbl["name"] = value(CODEX_PROVIDER_ID);
+        openai_tbl["base_url"] = value(gateway_v1);
+        openai_tbl["model_catalog_url"] = value(model_catalog_url);
+        openai_tbl["wire_api"] = value("responses");
+        openai_tbl["requires_openai_auth"] = value(false);
+        openai_tbl["experimental_bearer_token"] = value(api_key);
+        openai_tbl["http_headers"] = value(headers);
+        providers.insert(CODEX_PROVIDER_ID, Item::Table(openai_tbl));
     }
+
+    if !doc.contains_table("features") {
+        doc["features"] = Item::Table(Table::new());
+    }
+    if let Some(features_tbl) = doc["features"].as_table_mut() {
+        features_tbl["api_key_model_discovery"] = value(true);
+        features_tbl["image_generation"] = value(true);
+        features_tbl["goals"] = value(true);
+    }
+
     Ok(doc.to_string())
 }
 
@@ -1077,48 +2565,31 @@ fn write_codex_live(
     gateway_v1: &str,
 ) -> Result<(), String> {
     let config_path = codex_dir.join("config.toml");
-    let auth_path = codex_dir.join("auth.json");
     let catalog_path = codex_dir.join(CODEX_MODEL_CATALOG_FILE);
-    backup_once(&config_path, backup_dir, "codex-config.toml")?;
-    backup_once(&auth_path, backup_dir, "codex-auth.json")?;
-    backup_once(&catalog_path, backup_dir, "codex-model-catalog.json")?;
+    let existing_toml = fs::read_to_string(&config_path).unwrap_or_default();
+    let gw_root_lower = gateway_v1
+        .trim_end_matches("/v1")
+        .to_ascii_lowercase();
+    if !is_codex_toml_token_matrix(&existing_toml, &gw_root_lower) {
+        backup_once(&config_path, backup_dir, "codex-config.toml")?;
+        backup_once(&catalog_path, backup_dir, "codex-model-catalog.json")?;
+    }
 
     let catalog_doc = build_codex_model_catalog_json(model, candidate_models);
     let catalog_bytes = serde_json::to_vec_pretty(&catalog_doc)
         .map_err(|e| format!("序列化 Codex 模型目录失败: {e}"))?;
     atomic_write_bytes(&catalog_path, &catalog_bytes)?;
 
-    let existing_toml = fs::read_to_string(&config_path).unwrap_or_default();
-    let updated_toml = build_codex_config_toml(&existing_toml, model, gateway_v1)?;
-    atomic_write_bytes(&config_path, updated_toml.as_bytes())?;
-
-    let mut auth_doc: Value = if auth_path.is_file() {
-        let raw = fs::read_to_string(&auth_path).unwrap_or_default();
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
-    if !auth_doc.is_object() {
-        auth_doc = json!({});
-    }
-    // 清除旧 ChatGPT OAuth 登录态残留，避免 Codex 将 ChatGPT access_token 发往 Token Matrix 触发 401 INVALID_API_KEY
-    if let Some(map) = auth_doc.as_object_mut() {
-        for stale_key in [
-            "tokens",
-            "last_refresh",
-            "chatgpt_account_id",
-            "access_token",
-            "refresh_token",
-            "id_token",
-        ] {
-            map.remove(stale_key);
-        }
-        map.insert("auth_mode".into(), json!("apikey"));
-        map.insert("OPENAI_API_KEY".into(), json!(api_key));
-    }
-    let auth_bytes = serde_json::to_vec_pretty(&auth_doc)
-        .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
-    atomic_write_bytes(&auth_path, &auth_bytes)
+    let review_model = pick_codex_review_model(model, candidate_models);
+    let updated_toml = build_codex_config_toml(
+        &existing_toml,
+        api_key,
+        model,
+        &review_model,
+        gateway_v1,
+    )?;
+    // 采用 requires_openai_auth = false + experimental_bearer_token，全程不触碰、不清空用户原有 auth.json（保留 ChatGPT OAuth / 官方凭据）
+    atomic_write_bytes(&config_path, updated_toml.as_bytes())
 }
 
 /// 同步更新 `~/.cc-switch/settings.json` 中的当前激活供应商指针（`currentProviderClaude` / `currentProviderCodex`）。
@@ -1231,11 +2702,18 @@ fn write_agy_live(
     gateway_root: &str,
 ) -> Result<(), String> {
     let agy_path = agy_config_dir.join("config.json");
-    backup_once(&agy_path, backup_dir, "agy-config.json")?;
+    let existing_raw = if agy_path.is_file() {
+        fs::read_to_string(&agy_path).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let gw_lower = gateway_root.to_ascii_lowercase();
+    if !existing_raw.is_empty() && !is_agy_json_token_matrix(&existing_raw, &gw_lower) {
+        backup_once(&agy_path, backup_dir, "agy-config.json")?;
+    }
 
-    let mut doc: Value = if agy_path.is_file() {
-        let raw = fs::read_to_string(&agy_path).unwrap_or_default();
-        serde_json::from_str(raw.trim_start_matches('\u{feff}')).unwrap_or_else(|_| json!({}))
+    let mut doc: Value = if !existing_raw.is_empty() {
+        serde_json::from_str(existing_raw.trim_start_matches('\u{feff}')).unwrap_or_else(|_| json!({}))
     } else {
         json!({})
     };
@@ -1316,8 +2794,7 @@ fn capture_prior_live_configs(cfg_dirs: &CcSwitchConfigDirs, gateway_root: &str)
     if (!cfg_raw.trim().is_empty() || !auth_raw.trim().is_empty())
         && !contains_proxy_placeholder(&cfg_raw)
         && !contains_proxy_placeholder(&auth_raw)
-        && !cfg_raw.to_ascii_lowercase().contains(&gw_lower)
-        && !cfg_raw.contains("model_provider = \"token_matrix\"")
+        && !is_codex_toml_token_matrix(&cfg_raw, &gw_lower)
     {
         let auth_val = serde_json::from_str::<Value>(&auth_raw).unwrap_or_else(|_| json!({}));
         let cfg_obj = json!({
@@ -1336,6 +2813,7 @@ fn preserve_prior_provider_if_untracked(
     settings_json: &str,
     now_ms: i64,
 ) {
+    // 仅当 DB 中尚无任何已激活的非 Token Matrix 供应商且无其他历史卡片时，才补录「安装前原配置」卡片，避免重复或丢卡
     let existing_other: i64 = conn
         .query_row(
             "SELECT COUNT(1) FROM providers WHERE app_type = ?1 AND id != ?2",
@@ -1416,13 +2894,16 @@ fn sync_existing_ccswitch_db(
             if let Some(prior_codex) = &prior_live.codex_settings_json {
                 preserve_prior_provider_if_untracked(&conn, "codex", prior_codex, now_ms);
             }
-            let toml_str = build_codex_config_toml("", model, gateway_v1).unwrap_or_default();
+            let review_model = pick_codex_review_model(model, &selection.codex_models);
+            let toml_str =
+                build_codex_config_toml("", api_key, model, &review_model, gateway_v1)
+                    .unwrap_or_default();
+            let catalog_doc = build_codex_model_catalog_json(model, &selection.codex_models);
+            // auth 保留空对象：切入 Token Matrix 时不破坏用户原有 ~/.codex/auth.json（含 ChatGPT OAuth）
             let cfg = json!({
-                "auth": {
-                    "auth_mode": "apikey",
-                    "OPENAI_API_KEY": api_key,
-                },
+                "auth": {},
                 "config": toml_str,
+                "modelCatalog": catalog_doc,
             });
             upsert_provider_row(&conn, "codex", &cfg.to_string(), gateway_v1, gateway_root, now_ms)?;
         }
@@ -1597,7 +3078,8 @@ mod tests {
         assert_eq!(claude_live["env"]["ANTHROPIC_AUTH_TOKEN"], "sk-tm-new-secret-key");
 
         assert!(home.join(".codex/config.toml").is_file());
-        assert!(home.join(".codex/auth.json").is_file());
+        // 新版 Codex 配置采用 experimental_bearer_token，不强制创建或修改 auth.json
+        assert!(!home.join(".codex/auth.json").exists());
         assert!(home.join(".gemini/config/config.json").is_file());
 
         let verify_conn = Connection::open(&db_path).unwrap();
@@ -1774,21 +3256,22 @@ mod tests {
 
         seed_silent_configuration(home, "sk-tm-fresh-key", &AgentSelection::default()).unwrap();
 
-        // 1. Codex auth.json 必须彻底清理 ChatGPT OAuth 残留并置为 apikey 模式
+        // 1. 新版 Codex 配置采用 requires_openai_auth=false + experimental_bearer_token，原 ChatGPT OAuth auth.json 必须 100% 原样无损保留
         let auth: Value =
             serde_json::from_str(&fs::read_to_string(home.join(".codex/auth.json")).unwrap())
                 .unwrap();
-        assert_eq!(auth["auth_mode"], "apikey");
-        assert_eq!(auth["OPENAI_API_KEY"], "sk-tm-fresh-key");
-        assert!(auth.get("tokens").is_none());
-        assert!(auth.get("last_refresh").is_none());
+        assert_eq!(auth["auth_mode"], "chatgpt");
+        assert_eq!(auth["tokens"]["access_token"], "eyJ-old-chatgpt-jwt");
 
-        // 2. Codex config.toml 必须强制 file 凭据库、去掉冲突 profile，同时保留用户的其他段
+        // 2. Codex config.toml 必须配置 model_provider = "OpenAI"、experimental_bearer_token、清理冲突 profile，同时保留用户已有 [features] 字段
         let cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
-        assert!(cfg.contains("cli_auth_credentials_store = \"file\""));
-        assert!(cfg.contains("model_provider = \"token_matrix\""));
+        assert!(cfg.contains("model_provider = \"OpenAI\""));
+        assert!(cfg.contains("requires_openai_auth = false"));
+        assert!(cfg.contains("experimental_bearer_token = \"sk-tm-fresh-key\""));
+        assert!(cfg.contains("x-openai-actor-authorization"));
         assert!(!cfg.contains("profile = \"work\""));
         assert!(cfg.contains("code_mode = true"));
+        assert!(cfg.contains("api_key_model_discovery = true"));
 
         // 3. CC Switch settings.json 必须同步激活 token-matrix，并保留原有偏好字段
         let cc_settings: Value = serde_json::from_str(
@@ -1865,7 +3348,8 @@ mod tests {
 
         let codex_cfg = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
         assert!(!codex_cfg.contains("openai_base_url"));
-        assert!(codex_cfg.contains("model_provider = \"token_matrix\""));
+        assert!(codex_cfg.contains("model_provider = \"OpenAI\""));
+        assert!(codex_cfg.contains("experimental_bearer_token = \"sk-tm-clean-key\""));
 
         let agy_cli_settings: Value = serde_json::from_str(
             &fs::read_to_string(home.join(".gemini/antigravity-cli/settings.json")).unwrap(),
@@ -2139,14 +3623,41 @@ network_access = true
 [projects."C:\\work\\demo"]
 trust_level = "trusted"
 "#;
-        let out = build_codex_config_toml(legacy, "gpt-6.3-astra", GATEWAY_OPENAI_V1).unwrap();
+        let out = build_codex_config_toml(
+            legacy,
+            "sk-tm-unit",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            GATEWAY_OPENAI_V1,
+        )
+        .unwrap();
         let parsed: DocumentMut = out.parse().unwrap();
 
         assert!(parsed.get("disable_response_storage").is_none());
         assert!(parsed.get("network_access").is_none());
         assert!(parsed.get("windows_wsl_setup_acknowledged").is_none());
-        assert_eq!(parsed["model_provider"].as_str(), Some("token_matrix"));
+        assert_eq!(parsed["model_provider"].as_str(), Some("OpenAI"));
         assert_eq!(parsed["model"].as_str(), Some("gpt-6.3-astra"));
+        assert_eq!(parsed["review_model"].as_str(), Some("gpt-6.2-sol"));
+        assert_eq!(parsed["web_search"].as_str(), Some("live"));
+        assert_eq!(
+            parsed["model_providers"]["OpenAI"]["requires_openai_auth"].as_bool(),
+            Some(false)
+        );
+        assert_eq!(
+            parsed["model_providers"]["OpenAI"]["experimental_bearer_token"].as_str(),
+            Some("sk-tm-unit")
+        );
+        assert_eq!(
+            parsed["model_providers"]["OpenAI"]["model_catalog_url"].as_str(),
+            Some("https://token-matrix.com/v1/models")
+        );
+        assert_eq!(
+            parsed["features"]["api_key_model_discovery"].as_bool(),
+            Some(true)
+        );
+        assert_eq!(parsed["features"]["image_generation"].as_bool(), Some(true));
+        assert_eq!(parsed["features"]["goals"].as_bool(), Some(true));
         assert_eq!(parsed["model_reasoning_effort"].as_str(), Some("high"));
         assert_eq!(
             parsed["sandbox_workspace_write"]["network_access"].as_bool(),
@@ -2279,5 +3790,283 @@ trust_level = "trusted"
         assert!(!home.join(".codex/config.toml").exists());
         assert!(!home.join(".codex/auth.json").exists());
         assert!(!home.join(".codex").join(CODEX_MODEL_CATALOG_FILE).exists());
+    }
+
+    #[test]
+    fn codex_config_strips_windows_computer_use_always_allowed_app_ids_in_all_forms() {
+        // 1. Boolean table form written by Codex Windows Desktop -> completely pruned without empty headers
+        let table_form = r#"
+approval_policy = "on-request"
+
+[computer_use.windows.always_allowed_app_ids]
+"msedge.exe" = true
+"steam.exe" = true
+"#;
+        let out_table = build_codex_config_toml(
+            table_form,
+            "sk-tm-cu",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            GATEWAY_OPENAI_V1,
+        )
+        .unwrap();
+        let parsed_table: DocumentMut = out_table.parse().unwrap();
+        assert!(!has_unrecognized_codex_computer_use_keys(&parsed_table));
+        assert!(parsed_table.get("computer_use").is_none());
+        assert!(!out_table.contains("always_allowed_app_ids"));
+        assert!(!out_table.contains("[computer_use"));
+        assert_eq!(
+            parsed_table.get("approval_policy").and_then(|v| v.as_str()),
+            Some("on-request")
+        );
+
+        // 2. Array form + valid aumids/default_app_access -> strips always_allowed_app_ids, preserves valid keys
+        let mixed_form = r#"
+[computer_use]
+default_app_access = "deny"
+
+[computer_use.windows]
+always_allowed_app_ids = ["msedge.exe"]
+
+[computer_use.windows.aumids]
+"Microsoft.Paint_8wekyb3d8bbwe!App" = "deny"
+"#;
+        let out_mixed = build_codex_config_toml(
+            mixed_form,
+            "sk-tm-cu",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            GATEWAY_OPENAI_V1,
+        )
+        .unwrap();
+        let parsed_mixed: DocumentMut = out_mixed.parse().unwrap();
+        assert!(!has_unrecognized_codex_computer_use_keys(&parsed_mixed));
+        assert!(!out_mixed.contains("always_allowed_app_ids"));
+        assert_eq!(
+            parsed_mixed["computer_use"]["default_app_access"].as_str(),
+            Some("deny")
+        );
+        assert_eq!(
+            parsed_mixed["computer_use"]["windows"]["aumids"]["Microsoft.Paint_8wekyb3d8bbwe!App"]
+                .as_str(),
+            Some("deny")
+        );
+
+        // 3. Duplicate key malformed TOML (openai/codex#60131) -> salvages rest of config
+        let malformed_dup = r#"
+approval_policy = "never"
+
+[computer_use.windows]
+always_allowed_app_ids = ["qtcreator.exe"]
+
+[mcp_servers.demo]
+command = "npx"
+
+[computer_use.windows.always_allowed_app_ids]
+"msedge.exe" = true
+"#;
+        assert!(malformed_dup.parse::<DocumentMut>().is_err());
+        let out_salvaged = build_codex_config_toml(
+            malformed_dup,
+            "sk-tm-cu",
+            "gpt-6.3-astra",
+            "gpt-6.2-sol",
+            GATEWAY_OPENAI_V1,
+        )
+        .unwrap();
+        let parsed_salvaged: DocumentMut = out_salvaged.parse().unwrap();
+        assert!(!has_unrecognized_codex_computer_use_keys(&parsed_salvaged));
+        assert!(!out_salvaged.contains("always_allowed_app_ids"));
+        assert_eq!(
+            parsed_salvaged
+                .get("approval_policy")
+                .and_then(|v| v.as_str()),
+            Some("never")
+        );
+        assert_eq!(
+            parsed_salvaged["mcp_servers"]["demo"]["command"].as_str(),
+            Some("npx")
+        );
+    }
+
+    #[test]
+    fn repeated_seed_on_clean_machine_never_creates_fake_original_backup_and_preexisting_codex_toggles_bidirectionally() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // 仅 Codex 在安装前已有用户原配置（含 Windows Desktop 的 always_allowed_app_ids）；Claude 为全新安装
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let user_codex_toml = "model = \"gpt-5\"\n\n[computer_use.windows.always_allowed_app_ids]\n\"msedge.exe\" = true\n";
+        let user_codex_auth = "{\"OPENAI_API_KEY\":\"sk-user-own-openai\"}\n";
+        fs::write(home.join(".codex/config.toml"), user_codex_toml).unwrap();
+        fs::write(home.join(".codex/auth.json"), user_codex_auth).unwrap();
+
+        fs::create_dir_all(home.join(".cc-switch")).unwrap();
+        let db_path = home.join(".cc-switch/cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+        // 清掉 mock DB 预置的 claude legacy-provider，真实模拟 Claude 全新安装（无旧文件也无旧卡片）
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute("DELETE FROM providers WHERE app_type = 'claude'", [])
+                .unwrap();
+        }
+
+        // 连续执行两次静默落盘：验证全新安装的 Claude 不会在第二次落盘时把 Token Matrix 自身配置误存为 .orig
+        seed_silent_configuration_with_state(home, "sk-tm-first", &AgentSelection::default(), false)
+            .unwrap();
+        seed_silent_configuration_with_state(home, "sk-tm-second", &AgentSelection::default(), false)
+            .unwrap();
+
+        let claude_state = inspect_cli_config_state(home, ComponentId::Claude);
+        assert!(!claude_state.has_original_config);
+        assert_eq!(claude_state.mode, CliConfigMode::TokenMatrix);
+        assert!(
+            switch_cli_config_with_state(home, ComponentId::Claude, None, false).is_err(),
+            "无安装前原配置的 CLI 不应允许切换原配置"
+        );
+
+        let codex_state = inspect_cli_config_state(home, ComponentId::Codex);
+        assert!(codex_state.has_original_config);
+        assert_eq!(codex_state.mode, CliConfigMode::TokenMatrix);
+        let tm_toml = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(!tm_toml.contains("always_allowed_app_ids"));
+
+        // 一键切换回用户原配置：原 config.toml（含 always_allowed_app_ids）与 auth.json 完整恢复，Claude 不受影响
+        let mode_after_orig =
+            switch_cli_config_with_state(home, ComponentId::Codex, None, false).unwrap();
+        assert_eq!(mode_after_orig, CliConfigMode::Original);
+        assert_eq!(
+            inspect_cli_config_state(home, ComponentId::Codex).mode,
+            CliConfigMode::Original
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            user_codex_toml
+        );
+        assert_eq!(
+            fs::read_to_string(home.join(".codex/auth.json")).unwrap(),
+            user_codex_auth
+        );
+        assert!(!home.join(".codex").join(CODEX_MODEL_CATALOG_FILE).exists());
+
+        // 再次一键切回 Token Matrix（即使离线无 fallback_seed 也能从 .tm 快照无缝还原，且不含未识别配置告警）
+        let mode_back_tm =
+            switch_cli_config_with_state(home, ComponentId::Codex, None, false).unwrap();
+        assert_eq!(mode_back_tm, CliConfigMode::TokenMatrix);
+        assert_eq!(
+            inspect_cli_config_state(home, ComponentId::Codex).mode,
+            CliConfigMode::TokenMatrix
+        );
+        let restored_tm_toml = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(restored_tm_toml.contains("model_provider = \"OpenAI\""));
+        assert!(restored_tm_toml.contains("experimental_bearer_token = \"sk-tm-second\""));
+        assert!(!restored_tm_toml.contains("always_allowed_app_ids"));
+        assert!(home.join(".codex").join(CODEX_MODEL_CATALOG_FILE).is_file());
+    }
+
+    #[test]
+    fn ccswitch_single_source_of_truth_tracks_external_provider_and_switches_by_id_without_touching_auth_json() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+
+        // 安装前已有用户自己的 Codex 配置和 ChatGPT OAuth auth.json
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let orig_toml = "model_provider = \"openai\"\nmodel = \"o3\"\n";
+        let orig_oauth = r#"{"auth_mode":"chatgpt","tokens":{"access_token":"eyJ-keep-me"}}"#;
+        fs::write(home.join(".codex/config.toml"), orig_toml).unwrap();
+        fs::write(home.join(".codex/auth.json"), orig_oauth).unwrap();
+
+        fs::create_dir_all(home.join(".cc-switch")).unwrap();
+        let db_path = home.join(".cc-switch/cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+
+        seed_silent_configuration_with_state(home, "sk-tm-sot", &AgentSelection::default(), false)
+            .unwrap();
+
+        // 模拟用户在 CC Switch 中新增第三方供应商 B（relay-b）并切换过去
+        let relay_b_toml = "model_provider = \"relay_b\"\nmodel = \"gpt-5.4\"\n\n[model_providers.relay_b]\nname = \"Relay B\"\nbase_url = \"https://relay-b.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nexperimental_bearer_token = \"sk-relay-b\"\n";
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            let relay_b_cfg = json!({ "auth": {}, "config": relay_b_toml }).to_string();
+            conn.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, website_url, created_at, meta, is_current, in_failover_queue)
+                 VALUES ('relay-b', 'codex', 'Relay B', ?1, 'https://relay-b.example', 9999999999999, '{}', 1, 0)",
+                params![relay_b_cfg],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE providers SET is_current = 0 WHERE app_type = 'codex' AND id != 'relay-b'",
+                [],
+            )
+            .unwrap();
+        }
+        fs::write(home.join(".codex/config.toml"), relay_b_toml).unwrap();
+
+        // 1. 安装助手必须准确识别为 External（而非误判为 Original 或 TokenMatrix），且列出全部 3 张卡片
+        let state_ext = inspect_cli_config_state(home, ComponentId::Codex);
+        assert_eq!(state_ext.mode, CliConfigMode::External);
+        assert_eq!(state_ext.active_provider_id.as_deref(), Some("relay-b"));
+        assert_eq!(state_ext.active_provider_name.as_deref(), Some("Relay B"));
+        assert_eq!(state_ext.providers.len(), 3);
+
+        // 2. 在安装助手显式点选「原配置」：精确回到安装前配置，同时 DB 指向 pre-install-backup（不删除 Relay B 卡片），并保护性备份 Relay B Live 到 .before-restore.bak
+        let out_orig = switch_cli_provider_with_state(
+            home,
+            ComponentId::Codex,
+            Some(PRE_INSTALL_PROVIDER_ID),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_orig.mode, CliConfigMode::Original);
+        assert_eq!(out_orig.provider_id, PRE_INSTALL_PROVIDER_ID);
+        assert_eq!(
+            fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            orig_toml
+        );
+        assert!(
+            home.join(".cc-switch/matrix-setup-backups/codex-config.toml.before-restore.bak")
+                .is_file()
+        );
+        let conn = Connection::open(&db_path).unwrap();
+        let active_db_id: String = conn
+            .query_row(
+                "SELECT id FROM providers WHERE app_type = 'codex' AND is_current = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_db_id, PRE_INSTALL_PROVIDER_ID);
+
+        // 3. 在安装助手直接切回第三方 Relay B：Live 与 DB 同步切回 Relay B
+        let out_b =
+            switch_cli_provider_with_state(home, ComponentId::Codex, Some("relay-b"), None, false)
+                .unwrap();
+        assert_eq!(out_b.mode, CliConfigMode::External);
+        assert_eq!(out_b.provider_id, "relay-b");
+        assert_eq!(
+            fs::read_to_string(home.join(".codex/config.toml")).unwrap(),
+            relay_b_toml
+        );
+
+        // 4. 再直接切回 Token Matrix（离线无需 fallback_seed，直接从 DB 卡片落盘）：
+        let out_tm = switch_cli_provider_with_state(
+            home,
+            ComponentId::Codex,
+            Some(PROVIDER_ID),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_tm.mode, CliConfigMode::TokenMatrix);
+        let live_tm = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        assert!(live_tm.contains("model_provider = \"OpenAI\""));
+        assert!(live_tm.contains("experimental_bearer_token = \"sk-tm-sot\""));
+
+        // 全程用户的 ChatGPT OAuth auth.json 纹丝未动！
+        assert_eq!(
+            fs::read_to_string(home.join(".codex/auth.json")).unwrap(),
+            orig_oauth
+        );
     }
 }

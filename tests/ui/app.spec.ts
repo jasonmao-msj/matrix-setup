@@ -1,10 +1,11 @@
 import { expect, test } from "@playwright/test";
 
-test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 打开 Orca，专业细节折叠进更多选项", async ({
+test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进度轮播 -> 打开 Orca、AI 修复、展开高阶详情与日志反馈", async ({
   page,
 }) => {
   await page.addInitScript(() => {
     const mockState = {
+      appVersion: "0.4.2",
       connected: false,
       accountEmail: null as string | null,
       maskedKey: null as string | null,
@@ -37,8 +38,14 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           kind: "cli",
           status: "pending",
           installed: false,
+          hasOriginalConfig: true,
+          configMode: "tokenMatrix",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [],
           version: "0.177.3",
           selectedModel: null as string | null,
+          progressPercent: null as number | null,
           installPath: null as string | null,
           detail: "",
           modelProbes: [] as Array<{
@@ -55,8 +62,14 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           kind: "cli",
           status: "pending",
           installed: false,
+          hasOriginalConfig: false,
+          configMode: "tokenMatrix",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [],
           version: "2.1.334",
           selectedModel: null as string | null,
+          progressPercent: null as number | null,
           installPath: null as string | null,
           detail: "",
           modelProbes: [] as Array<{
@@ -73,8 +86,14 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           kind: "cli",
           status: "pending",
           installed: false,
-          version: "1.5.23",
+          hasOriginalConfig: false,
+          configMode: "tokenMatrix",
+          activeProviderId: null as string | null,
+          activeProviderName: null as string | null,
+          providers: [],
+          version: "1.5.30",
           selectedModel: null as string | null,
+          progressPercent: null as number | null,
           installPath: null as string | null,
           detail: "",
         },
@@ -84,8 +103,9 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           kind: "desktop",
           status: "pending",
           installed: false,
-          version: "4.0.51",
+          version: "4.0.54",
           selectedModel: null as string | null,
+          progressPercent: null as number | null,
           installPath: null as string | null,
           detail: "",
         },
@@ -97,6 +117,7 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           installed: false,
           version: "1.4.299",
           selectedModel: null as string | null,
+          progressPercent: null as number | null,
           installPath: null as string | null,
           detail: "",
         },
@@ -105,8 +126,6 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
     };
 
     const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-    let clipboardText = "";
-
     const mockWin = window as unknown as {
       __MOCK_CALLS__?: typeof calls;
       __SET_RUNNING__?: () => void;
@@ -116,8 +135,9 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
     mockWin.__MOCK_CALLS__ = calls;
     mockWin.__SET_RUNNING__ = () => {
       mockState.running = true;
-      mockState.rows[0].status = "downloading";
-      mockState.rows[0].progressPercent = 48;
+      mockState.rows[0].status = "ready";
+      mockState.rows[0].installed = true;
+      mockState.rows[1].status = "installing";
     };
     mockWin.__SET_FAILURE__ = () => {
       mockState.running = false;
@@ -130,12 +150,8 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
       transformCallback: () => 1,
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
         calls.push({ cmd, args });
-        if (cmd === "setup_snapshot") {
-          return structuredClone(mockState);
-        }
-        if (cmd === "setup_open_website") {
-          return null;
-        }
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_open_website") return null;
         if (cmd === "setup_login_email") {
           const req = (args.request ?? {}) as {
             email?: string;
@@ -160,16 +176,9 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           mockState.maskedKey = "sk-t••••3456";
           mockState.planReady = true;
           mockState.authorizedAgentCount = 2;
-          mockState.rows[0].selectedModel = "gpt-5.3-codex";
-          mockState.rows[1].selectedModel = "claude-sonnet-4-6";
+          mockState.rows[0].selectedModel = "gpt-6.3-astra";
+          mockState.rows[1].selectedModel = "claude-sonnet-5-5";
           mockState.rows[2].status = "skipped";
-          return structuredClone(mockState);
-        }
-        if (cmd === "setup_disconnect_key") {
-          mockState.connected = false;
-          mockState.accountEmail = null;
-          mockState.maskedKey = null;
-          mockState.planReady = false;
           return structuredClone(mockState);
         }
         if (cmd === "setup_get_repair_config") {
@@ -190,26 +199,13 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
                   },
                 ],
               },
-              {
-                id: "codex",
-                label: "Codex CLI",
-                issues: [
-                  {
-                    id: "codex-auth-401",
-                    label: "提示 401 / 要求登录 ChatGPT",
-                    description: "旧 OAuth 残留",
-                    symptomPrompt: "清理 auth.json",
-                  },
-                ],
-              },
             ],
           };
         }
         if (cmd === "setup_run_ai_repair") {
-          const req = (args.request ?? {}) as { component?: string };
           return {
             ok: true,
-            component: req.component ?? "claude",
+            component: "claude",
             engine: "Codex CLI",
             rounds: 1,
             elapsedMs: 3200,
@@ -218,8 +214,7 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           };
         }
         if (cmd === "plugin:clipboard-manager|write_text") {
-          clipboardText = String(args.text ?? "");
-          return clipboardText;
+          return String(args.text ?? "");
         }
         if (cmd === "setup_start_install") {
           mockState.running = false;
@@ -235,23 +230,12 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
           mockState.rows[1].installed = true;
           mockState.rows[1].modelProbes = [
             { model: "claude-opus-5-5", tier: "旗舰", ok: true, elapsedMs: 1100, error: null },
-            { model: "claude-sonnet-5-5", tier: "日常", ok: true, elapsedMs: 850, error: null },
           ];
           mockState.rows[3].status = "ready";
           mockState.rows[3].installed = true;
           mockState.rows[4].status = "ready";
           mockState.rows[4].installed = true;
           mockState.events.push("[12:00:38] 安装与连接检查全部完成");
-          return structuredClone(mockState);
-        }
-        if (cmd === "setup_uninstall_cli") {
-          const comp = String(args.component ?? "");
-          const row = mockState.rows.find((r) => r.id === comp);
-          if (row) {
-            row.installed = false;
-            row.status = "pending";
-            row.detail = "已卸载";
-          }
           return structuredClone(mockState);
         }
         if (cmd === "setup_restore_configs") {
@@ -261,22 +245,17 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
         if (cmd === "setup_submit_feedback") {
           return { id: "550e8400-e29b-41d4-a716-446655440000" };
         }
-        if (cmd === "setup_open_app") {
-          return null;
-        }
+        if (cmd === "setup_open_app") return null;
         if (cmd === "setup_check_update") {
           return {
-            currentVersion: "0.3.2",
-            latestVersion: "0.3.2",
+            currentVersion: "0.4.2",
+            latestVersion: "0.4.2",
             hasUpdate: false,
-            publishedAt: "2026-12-13T18:52:29Z",
+            publishedAt: "2026-12-14T08:00:00Z",
             fileSize: 4561058,
             installNote: null,
             source: "website",
           };
-        }
-        if (cmd === "setup_open_update_download") {
-          return null;
         }
         throw new Error(`Unexpected Tauri command: ${cmd}`);
       },
@@ -285,38 +264,25 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
 
   await page.goto("/");
 
-  // 1. 登录页纯净单焦点：无冗余导入条、无组件表、微信绿主色与首开高亮；布局底栏自动完成版本检查并始终可见
+  // 1. 纯净液态玻璃登录页 + 底栏版本检测
   await expect(page.getByRole("heading", { name: "登录账号" })).toBeVisible();
-  await expect(page.getByText(/一键导入/)).toHaveCount(0);
-  await expect(page.locator(".comp-list")).toHaveCount(0);
-  const footer = page.locator(".shell-footer");
-  await expect(footer).toBeVisible();
-  await expect(footer).toContainText("v0.3.2");
-  await expect(footer).toContainText("已是最新");
-  await expect(footer.getByRole("button", { name: "检查更新" })).toBeVisible();
+  await expect(page.locator(".shell-footer")).toContainText("v0.4.2");
+  await expect(page.locator(".shell-footer").getByRole("button", { name: "检查更新" })).toBeVisible();
 
   const emailInput = page.getByPlaceholder("邮箱");
   const passwordInput = page.getByPlaceholder("密码");
   const loginBtn = page.getByRole("button", { name: "登录", exact: true });
-  const websiteBtn = page.getByRole("button", { name: /前往官网/ });
+  await page.getByRole("button", { name: /官网/ }).click();
 
-  await expect(emailInput).toHaveClass(/guide-field/);
-  await expect(websiteBtn).toHaveClass(/guide-site/);
-  const primaryBg = await loginBtn.evaluate((el) => getComputedStyle(el).backgroundColor);
-  expect(primaryBg).toBe("rgb(7, 193, 96)");
-
-  await websiteBtn.click();
-
-  // 2. 未开通模型钱包时展示面向普通用户的提示与官网跳转按钮（无 API 字样）
+  // 2. 未开通模型钱包友好提示（无 API 字样）
   await emailInput.fill("nokey@example.com");
   await passwordInput.fill("Pass123456");
-  await expect(loginBtn).toHaveClass(/guide-cta/);
   await loginBtn.click();
   await expect(page.getByText(/尚未开通模型钱包/)).toBeVisible();
   await expect(page.getByText(/API/i)).toHaveCount(0);
   await page.locator(".msg-banner .msg-action").click();
 
-  // 3. 2FA 账号自动展开 6 位验证码框并登录进入安装页
+  // 3. 2FA 登录进入主舞台
   await emailInput.fill("2fa@example.com");
   await passwordInput.fill("Pass123456");
   await loginBtn.click();
@@ -325,97 +291,105 @@ test("极简两步闭环：邮箱密码登录 -> 零技术堆砌一键安装 -> 
   await totpInput.fill("123456");
   await loginBtn.click();
 
-  // 4. 安装主视口极致干净：默认隐藏全部技术组件名、版本号、模型 ID，且不存在任何跳过 Orca 的开关
-  await expect(page.getByRole("heading", { name: "准备就绪" })).toBeVisible();
-  await expect(page.getByText("2fa@example.com")).toBeVisible();
-  await expect(page.getByText("Codex CLI")).toHaveCount(0);
-  await expect(page.getByText("gpt-5.3-codex")).toHaveCount(0);
-  await expect(page.getByText("v0.177.3")).toHaveCount(0);
-  await expect(page.locator("input[type='checkbox']")).toHaveCount(0);
-
+  // 4. 首次进入主舞台：无重复中心品牌 Logo、无步骤条、5 枚官方大图标居中、默认详情收起、单一「一键安装」主按钮
+  await expect(page.locator(".logo-dock .logo-orb")).toHaveCount(5);
+  await expect(page.locator(".drawer-shell")).not.toHaveClass(/open/);
   const installBtn = page.getByRole("button", { name: "一键安装" });
-  await expect(installBtn).toHaveClass(/guide-cta/);
+  await expect(installBtn).toBeVisible();
 
-  // 5. 一键安装完成后：单一高亮「打开 Orca」主按钮 + 常驻「AI 修复」入口，不堆砌 CC Switch / 重新检查
-  await installBtn.click();
-  await expect(page.getByRole("heading", { name: "安装完成" })).toBeVisible();
+  // 5. 模拟安装中：展示液态进度条 + x/y 活泼播报行
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__SET_RUNNING__");
+    if (typeof fn === "function") fn();
+  });
+  await page.waitForTimeout(2100);
+  await expect(page.getByRole("progressbar")).toBeVisible();
+  await expect(page.locator(".status-line-btn")).toContainText("2 / 4");
+  await expect(page.locator(".status-line-btn")).toContainText(/Claude Code/);
+
+  // 回到失败态并重试一键安装 -> 完成后主按钮切为「打开 Orca」
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__SET_FAILURE__");
+    if (typeof fn === "function") fn();
+  });
+  await page.waitForTimeout(600);
+  await expect(page.getByRole("button", { name: /AI 修复/ }).first()).toBeVisible();
+  await page.getByRole("button", { name: "重试安装" }).click();
+
   const openOrcaBtn = page.getByRole("button", { name: "打开 Orca" });
   await expect(openOrcaBtn).toBeVisible();
-  await expect(openOrcaBtn).toHaveClass(/guide-cta/);
-  await expect(page.getByRole("button", { name: "AI 修复" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "打开 CC Switch" })).toHaveCount(0);
-  await expect(page.getByRole("button", { name: "重新检查" })).toHaveCount(0);
-
+  await expect(page.locator(".status-line-btn")).toContainText("4 / 4");
   await openOrcaBtn.click();
-  await expect(openOrcaBtn).not.toHaveClass(/guide-cta/);
 
-  // 5B. 点击常驻「AI 修复」按钮，打开弹窗并点选服务端预设问题执行修复
+  // 6. 底栏 AI 修复图标打开弹窗并完成修复闭环
   await page.getByRole("button", { name: "AI 修复" }).click();
   const repairDialog = page.getByRole("dialog");
   await expect(repairDialog).toBeVisible();
-  await expect(repairDialog.getByRole("button", { name: "模型列表不对 / 用不了 Opus" })).toBeVisible();
   await repairDialog.getByRole("button", { name: "模型列表不对 / 用不了 Opus" }).click();
   await repairDialog.getByRole("button", { name: "开始 AI 修复" }).click();
   await expect(repairDialog).toContainText("修复完成并通过验收");
-  await expect(repairDialog).toContainText("3/3 个主模型验收全部通过");
   await repairDialog.getByRole("button", { name: "关闭", exact: true }).click();
   await expect(repairDialog).toHaveCount(0);
 
-  // 6. 展开底部「更多选项」后，专业明细、主模型验收胶囊、Orca 必装条目、CC Switch、安装目录、恢复原配置、日志全部可用，且无 Orca 开关
-  await page.getByRole("button", { name: /更多选项/ }).click();
-  await expect(page.getByText("gpt-5.3-codex")).toBeVisible();
-  await expect(page.getByText("claude-sonnet-4-6")).toBeVisible();
-  await expect(page.getByText("claude-opus-5-5")).toBeVisible();
-  await expect(page.getByText("未开通")).toBeVisible();
-  await expect(page.locator(".comp-list .comp-item", { hasText: "Orca" })).toContainText("已完成");
-  await expect(page.locator("input[type='checkbox']")).toHaveCount(0);
-  await expect(page.getByText("C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin")).toBeVisible();
-  await expect(page.getByRole("button", { name: "打开 CC Switch" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "重新检查" })).toBeVisible();
+  // 7. 点击状态行丝滑展开高阶详情抽屉：可见探针、安装目录与恢复原配置
+  await page.locator(".status-line-btn").click();
+  await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
+  await expect(page.locator(".glass-sheet")).toContainText("gpt-6.3-astra");
+  await expect(page.locator(".glass-sheet")).toContainText("claude-opus-5-5");
+  await expect(page.locator(".glass-sheet")).toContainText("C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin");
 
   await page.getByRole("button", { name: "恢复原配置" }).click();
-  await page.getByRole("button", { name: "确认恢复原配置" }).click();
-  await page.getByRole("button", { name: /日志/ }).click();
-  await expect(page.getByText("已恢复客户端原始配置备份")).toBeVisible();
+  await page.getByRole("button", { name: "确认恢复" }).click();
 
-  // 7. 故障态自动上报无需用户强点反馈，主卡片仅留重试安装，手动补充反馈保留在更多选项内
+  // 8. 底栏日志弹窗与反馈弹窗
+  await page.getByRole("button", { name: "运行日志" }).click();
+  await expect(page.getByRole("dialog")).toContainText("已恢复客户端原始配置备份");
+  await page.getByRole("button", { name: "关闭日志" }).click();
+
   await page.evaluate(() => {
-    (window as unknown as { __SET_FAILURE__: () => void }).__SET_FAILURE__();
+    const fn = Reflect.get(window, "__SET_FAILURE__");
+    if (typeof fn === "function") fn();
   });
   await page.waitForTimeout(2100);
-  await expect(page.getByRole("heading", { name: "安装未完成" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "重试安装" })).toBeVisible();
-  await expect(page.getByRole("button", { name: "反馈问题" })).toHaveCount(0);
   await page.getByRole("button", { name: "问题反馈" }).click();
-  await expect(page.locator("select.feedback-select")).toHaveValue("codex");
-  await page.locator("textarea.feedback-textarea").fill("连接检查超时");
-  await page.getByRole("button", { name: "提交", exact: true }).click();
-  await expect(page.getByText("550e8400-e29b-41d4-a716-446655440000")).toBeVisible();
+  const fbDialog = page.getByRole("dialog");
+  await expect(fbDialog.locator("select.glass-select")).toHaveValue("codex");
+  await fbDialog.locator("textarea.glass-textarea").fill("连接检查超时");
+  await fbDialog.getByRole("button", { name: "提交反馈" }).click();
+  await expect(fbDialog).toContainText("550e8400-e29b-41d4-a716-446655440000");
 
   const audit = await page.evaluate(() => {
-    const calls = (
-      window as unknown as {
-        __MOCK_CALLS__: Array<{ cmd: string; args: Record<string, unknown> }>;
+    const rawCalls = Reflect.get(window, "__MOCK_CALLS__");
+    const calls = Array.isArray(rawCalls) ? rawCalls : [];
+    const websitePaths: unknown[] = [];
+    let categories: unknown[] = [];
+    for (const item of calls) {
+      if (!item || typeof item !== "object" || !("cmd" in item) || !("args" in item)) continue;
+      const args = item.args;
+      if (!args || typeof args !== "object") continue;
+      if (item.cmd === "setup_open_website" && "path" in args) {
+        websitePaths.push(args.path);
       }
-    ).__MOCK_CALLS__;
-    const websitePaths = calls
-      .filter((c) => c.cmd === "setup_open_website")
-      .map((c) => c.args.path);
-    const fb = calls.find((c) => c.cmd === "setup_submit_feedback");
-    const request = fb?.args.request as { categories?: string[] } | undefined;
-    return { websitePaths, categories: request?.categories ?? [] };
+      if (item.cmd === "setup_submit_feedback" && "request" in args) {
+        const req = args.request;
+        if (req && typeof req === "object" && "categories" in req && Array.isArray(req.categories)) {
+          categories = req.categories;
+        }
+      }
+    }
+    return { websitePaths, categories };
   });
   expect(audit.websitePaths).toEqual(["home", "/console/center"]);
   expect(audit.categories).toEqual(["客户端连接"]);
 });
 
-test("打开后检测到新版安装器：顶部温和推荐升级、支持一键下载、关闭后失败态仍提醒重装修复", async ({
+test("版本更新检测：顶部液态横幅推荐升级、支持一键下载、关闭后失败态仍提醒新版修复", async ({
   page,
 }) => {
   await page.addInitScript(() => {
     const updatePayload = {
-      currentVersion: "0.3.2",
-      latestVersion: "0.3.5",
+      currentVersion: "0.4.1",
+      latestVersion: "0.4.2",
       hasUpdate: true,
       publishedAt: "2026-12-14T08:00:00Z",
       fileSize: 4561058,
@@ -423,7 +397,7 @@ test("打开后检测到新版安装器：顶部温和推荐升级、支持一�
       source: "website",
     };
     const mockState = {
-      appVersion: "0.3.2",
+      appVersion: "0.4.1",
       updateInfo: null as typeof updatePayload | null,
       connected: true,
       accountEmail: "demo@example.com",
@@ -433,6 +407,7 @@ test("打开后检测到新版安装器：顶部温和推荐升级、支持一�
       target: "windows-x64",
       bundleMode: "thin",
       installOrca: true,
+      hasInstalled: false,
       installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
       stubBundle: false,
       running: false,
@@ -448,7 +423,7 @@ test("打开后检测到新版安装器：顶部温和推荐升级、支持一�
           status: "pending",
           installed: false,
           version: "0.177.3",
-          selectedModel: "gpt-5.3-codex",
+          selectedModel: "gpt-6.3-astra",
           installPath: null,
           detail: "",
         },
@@ -456,25 +431,17 @@ test("打开后检测到新版安装器：顶部温和推荐升级、支持一�
       events: [],
     };
     const calls: Array<{ cmd: string; args: Record<string, unknown> }> = [];
-    const mockWin = window as unknown as {
-      __MOCK_CALLS__?: typeof calls;
-      __TAURI_INTERNALS__?: unknown;
-    };
-    mockWin.__MOCK_CALLS__ = calls;
-    mockWin.__TAURI_INTERNALS__ = {
+    Reflect.set(window, "__MOCK_CALLS__", calls);
+    Reflect.set(window, "__TAURI_INTERNALS__", {
       transformCallback: () => 1,
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
         calls.push({ cmd, args });
-        if (cmd === "setup_snapshot") {
-          return structuredClone(mockState);
-        }
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
         if (cmd === "setup_check_update") {
           mockState.updateInfo = updatePayload;
           return structuredClone(updatePayload);
         }
-        if (cmd === "setup_open_update_download") {
-          return null;
-        }
+        if (cmd === "setup_open_update_download") return null;
         if (cmd === "setup_start_install") {
           mockState.hasFailure = true;
           mockState.rows[0].status = "failed";
@@ -483,42 +450,31 @@ test("打开后检测到新版安装器：顶部温和推荐升级、支持一�
         }
         throw new Error(`Unexpected Tauri command: ${cmd}`);
       },
-    };
+    });
   });
 
   await page.goto("/");
 
-  // 1. 打开后自动触发版本检查并展示升级横幅（推荐新版重新安装修复旧问题）
   const banner = page.locator(".update-banner");
   await expect(banner).toBeVisible();
-  await expect(banner).toContainText("发现新版本 v0.3.5");
-  await expect(banner).toContainText("当前 v0.3.2");
-  await expect(banner).toContainText("重新安装可自动修复旧版本问题");
+  await expect(banner).toContainText("发现新版本 v0.4.2");
 
-  // 2. 点击下载新版触发受白名单保护的下载命令并展示下载提示与系统安装说明
   await banner.getByRole("button", { name: "下载新版 ↗" }).click();
   await expect(banner).toContainText("已在浏览器开始下载");
   await expect(banner).toContainText("Windows 已保护你的电脑");
 
-  // 3. 暂不升级可关闭顶部横幅；但安装失败后失败摘要内仍提醒升级新版重新安装
   await page.getByRole("button", { name: "暂不升级" }).click();
   await expect(banner).toHaveCount(0);
 
   await page.getByRole("button", { name: "一键安装" }).click();
-  await expect(page.getByRole("heading", { name: "安装未完成" })).toBeVisible();
   const failTip = page.locator(".failed-upgrade-tip");
   await expect(failTip).toBeVisible();
-  await expect(failTip).toContainText("推荐下载 v0.3.5 重新安装以修复问题");
+  await expect(failTip).toContainText("推荐下载 v0.4.2 重新安装以修复问题");
   await failTip.getByRole("button", { name: "下载新版 ↗" }).click();
 
-  // 4. 顶层布局底栏无需展开「更多选项」即可看到安装器版本与新版下载入口，且「更多选项」不再藏版本行
   const footer = page.locator(".shell-footer");
-  await expect(footer).toBeVisible();
-  await expect(footer).toContainText("v0.3.2");
-  await expect(footer).toContainText("有新版 v0.3.5");
-  await expect(footer.getByRole("button", { name: "下载新版 ↗" })).toBeVisible();
-  await page.getByRole("button", { name: /更多选项/ }).click();
-  await expect(page.locator(".version-bar")).toHaveCount(0);
+  await expect(footer).toContainText("v0.4.1");
+  await expect(footer).toContainText("有新版 v0.4.2");
 
   const downloadCalls = await page.evaluate(() => {
     const raw = Reflect.get(window, "__MOCK_CALLS__");
@@ -531,29 +487,30 @@ test("打开后检测到新版安装器：顶部温和推荐升级、支持一�
   expect(downloadCalls).toBe(2);
 });
 
-test("已安装 CLI 展示与单独卸载：仅 CLI 提供卸载按钮、二次确认支持取消与执行、Orca 与 CC Switch 不提供卸载", async ({
+test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应商两段开关 & 3+ 供应商下拉）与单工具卸载", async ({
   page,
 }) => {
   await page.addInitScript(() => {
     const mockState = {
-      appVersion: "0.3.2",
+      appVersion: "0.4.2",
       updateInfo: {
-        currentVersion: "0.3.2",
-        latestVersion: "0.3.2",
+        currentVersion: "0.4.2",
+        latestVersion: "0.4.2",
         hasUpdate: false,
-        publishedAt: "2026-12-13T18:52:29Z",
+        publishedAt: "2026-12-14T08:00:00Z",
         fileSize: 4561058,
         installNote: null,
         source: "website",
       },
       connected: true,
-      accountEmail: "demo@example.com",
+      accountEmail: "demo@token-matrix.ai",
       maskedKey: "sk-t••••3456",
       planReady: true,
       authorizedAgentCount: 3,
       target: "windows-x64",
       bundleMode: "thin",
       installOrca: true,
+      hasInstalled: true,
       installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
       stubBundle: false,
       running: false,
@@ -568,8 +525,16 @@ test("已安装 CLI 展示与单独卸载：仅 CLI 提供卸载按钮、二次�
           kind: "cli",
           status: "pending",
           installed: true,
+          hasOriginalConfig: true,
+          configMode: "tokenMatrix" as "tokenMatrix" | "original" | "external",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [
+            { id: "token-matrix", name: "Token Matrix", isCurrent: true, isTokenMatrix: true, isOriginal: false },
+            { id: "pre-install-backup", name: "安装前原配置", isCurrent: false, isTokenMatrix: false, isOriginal: true },
+          ],
           version: "0.177.3",
-          selectedModel: "gpt-5.3-codex",
+          selectedModel: "gpt-6.3-astra",
           installPath: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin\\codex.exe",
           detail: "已安装",
         },
@@ -579,8 +544,17 @@ test("已安装 CLI 展示与单独卸载：仅 CLI 提供卸载按钮、二次�
           kind: "cli",
           status: "pending",
           installed: true,
+          hasOriginalConfig: true,
+          configMode: "external" as "tokenMatrix" | "original" | "external",
+          activeProviderId: "relay-ccmaxx",
+          activeProviderName: "ccmaxx",
+          providers: [
+            { id: "token-matrix", name: "Token Matrix", isCurrent: false, isTokenMatrix: true, isOriginal: false },
+            { id: "pre-install-backup", name: "安装前原配置", isCurrent: false, isTokenMatrix: false, isOriginal: true },
+            { id: "relay-ccmaxx", name: "ccmaxx", isCurrent: true, isTokenMatrix: false, isOriginal: false },
+          ],
           version: "2.1.334",
-          selectedModel: "claude-sonnet-4-6",
+          selectedModel: "claude-sonnet-5-5",
           installPath: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin\\claude.exe",
           detail: "已安装",
         },
@@ -589,33 +563,40 @@ test("已安装 CLI 展示与单独卸载：仅 CLI 提供卸载按钮、二次�
           title: "Antigravity CLI",
           kind: "cli",
           status: "pending",
-          installed: false,
+          installed: true,
+          hasOriginalConfig: false,
+          configMode: "tokenMatrix" as "tokenMatrix" | "original" | "external",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [
+            { id: "token-matrix", name: "Token Matrix", isCurrent: true, isTokenMatrix: true, isOriginal: false },
+          ],
           version: "1.5.30",
-          selectedModel: "gemini-3-flash-preview",
-          installPath: null,
-          detail: "",
+          selectedModel: "gemini-4-carbon",
+          installPath: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin\\agy.exe",
+          detail: "已安装",
         },
         {
           id: "ccswitch",
           title: "CC Switch",
           kind: "desktop",
-          status: "ready",
+          status: "pending",
           installed: true,
-          version: "4.0.51",
+          version: "4.0.54",
           selectedModel: null,
           installPath: "C:\\Program Files\\CC Switch",
-          detail: "本机已安装",
+          detail: "本机已安装 v4.0.54",
         },
         {
           id: "orca",
           title: "Orca",
           kind: "desktop",
-          status: "ready",
+          status: "pending",
           installed: true,
           version: "1.4.299",
           selectedModel: null,
           installPath: "C:\\Users\\demo\\AppData\\Local\\Orca",
-          detail: "本机已安装",
+          detail: "本机已安装 v1.4.299",
         },
       ],
       events: [],
@@ -626,11 +607,29 @@ test("已安装 CLI 展示与单独卸载：仅 CLI 提供卸载按钮、二次�
       transformCallback: () => 1,
       invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
         calls.push({ cmd, args });
-        if (cmd === "setup_snapshot") {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        if (cmd === "setup_open_app") return null;
+        if (cmd === "setup_switch_cli_config") {
+          const comp = String(args.component ?? "");
+          const pid = String(args.providerId ?? "");
+          const row = mockState.rows.find((r) => r.id === comp);
+          if (row && "providers" in row && Array.isArray(row.providers)) {
+            for (const p of row.providers) {
+              p.isCurrent = p.id === pid;
+            }
+            const chosen = row.providers.find((p) => p.id === pid);
+            if (chosen) {
+              row.activeProviderId = chosen.id;
+              row.activeProviderName = chosen.name;
+              row.configMode = chosen.isTokenMatrix
+                ? "tokenMatrix"
+                : chosen.isOriginal
+                  ? "original"
+                  : "external";
+            }
+          }
           return structuredClone(mockState);
-        }
-        if (cmd === "setup_check_update") {
-          return structuredClone(mockState.updateInfo);
         }
         if (cmd === "setup_uninstall_cli") {
           const comp = String(args.component ?? "");
@@ -649,66 +648,52 @@ test("已安装 CLI 展示与单独卸载：仅 CLI 提供卸载按钮、二次�
 
   await page.goto("/");
 
-  // 1. 打开后直接看到已安装的 CLI 列表与卸载按钮；Orca / CC Switch 与未安装的 Agy 不在卸载卡片中
-  const installedCard = page.locator(".installed-card");
-  await expect(installedCard).toBeVisible();
-  await expect(installedCard).toContainText("Codex CLI");
-  await expect(installedCard).toContainText("Claude Code");
-  await expect(installedCard).toContainText("已安装");
-  await expect(installedCard).not.toContainText("Orca");
-  await expect(installedCard).not.toContainText("CC Switch");
-  await expect(installedCard).not.toContainText("Antigravity CLI");
+  // 1. 再次打开：直接识别 5/5 全部已就绪，主按钮为「打开 Orca」，5 枚官方大图标均亮起（不再显示待安装）
+  await expect(page.getByRole("button", { name: "打开 Orca" })).toBeVisible();
+  await expect(page.locator(".status-line-btn")).toContainText("5 / 5");
+  await expect(page.locator(".status-line-btn")).toContainText("全部已就绪");
+  await expect(page.locator(".logo-dock .logo-orb.state-ready")).toHaveCount(5);
+  await expect(page.locator(".drawer-shell")).not.toHaveClass(/open/);
 
-  // 2. 点击卸载弹出二次确认弹窗；点击「取消」不执行卸载
-  const codexItem = installedCard.locator(".installed-item", { hasText: "Codex CLI" });
-  await codexItem.getByRole("button", { name: "卸载" }).click();
+  // 2. 点击状态行展开详情抽屉
+  await page.locator(".status-line-btn").click();
+  await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
+  const sheet = page.locator(".glass-sheet");
+
+  // 2A. Codex（2 供应商）：展示两段开关 [TM | 原配置]，支持一键切换
+  const codexRow = sheet.locator(".sheet-row", { hasText: "Codex CLI" });
+  await expect(codexRow.getByRole("button", { name: "TM" })).toHaveClass(/active/);
+  await codexRow.getByRole("button", { name: "原配置" }).click();
+  await expect(codexRow.getByRole("button", { name: "原配置" })).toHaveClass(/active/);
+  await expect(page.locator(".toast-float")).toContainText("安装前原配置");
+
+  // 2B. Claude（3 供应商，当前在 CC Switch 切到了 ccmaxx）：展示下拉选择器并可一键切回 Token Matrix
+  const claudeSelect = sheet.getByRole("combobox", { name: "Claude Code 配置切换" });
+  await expect(claudeSelect).toHaveValue("relay-ccmaxx");
+  await claudeSelect.selectOption("token-matrix");
+  await expect(claudeSelect).toHaveValue("token-matrix");
+  await expect(page.locator(".toast-float")).toContainText("Token Matrix");
+
+  // 2C. Antigravity（1 供应商）：无切换器，仅显示「已安装」与卸载图标
+  const agyRow = sheet.locator(".sheet-row", { hasText: "Antigravity CLI" });
+  await expect(agyRow).toContainText("已安装");
+  await expect(agyRow.locator(".glass-seg")).toHaveCount(0);
+
+  // 2D. CC Switch / Orca 桌面端不提供卸载按钮，仅提供打开图标
+  await expect(sheet.getByRole("button", { name: "卸载 Orca" })).toHaveCount(0);
+  await expect(sheet.getByRole("button", { name: "卸载 CC Switch" })).toHaveCount(0);
+  await expect(sheet.getByRole("button", { name: "打开 CC Switch" })).toBeVisible();
+
+  // 3. 单独卸载 Antigravity CLI -> 二次确认先取消再执行 -> 主界面丝滑变为「一键补全」与「4 / 5」
+  await sheet.getByRole("button", { name: "卸载 Antigravity CLI" }).click();
   const dialog = page.getByRole("alertdialog");
   await expect(dialog).toBeVisible();
-  await expect(dialog).toContainText("确认卸载 Codex CLI？");
   await dialog.getByRole("button", { name: "取消" }).click();
   await expect(dialog).toHaveCount(0);
-  await expect(codexItem).toBeVisible();
 
-  // 3. 再次点击卸载并点击「确认卸载」，仅移除 Codex CLI，Claude Code 保持已安装
-  await codexItem.getByRole("button", { name: "卸载" }).click();
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: "确认卸载" }).click();
-  await expect(dialog).toHaveCount(0);
-  await expect(page.getByText("已卸载 Codex CLI")).toBeVisible();
-  await expect(installedCard).not.toContainText("Codex CLI");
-  await expect(installedCard).toContainText("Claude Code");
-
-  // 4. 展开「更多选项」：仅剩余已安装的 Claude Code 有卸载按钮，CC Switch 与 Orca 绝无卸载按钮
-  await page.getByRole("button", { name: /更多选项/ }).click();
-  const compList = page.locator(".comp-list");
-  await expect(
-    compList.locator(".comp-item", { hasText: "CC Switch" }).getByRole("button", { name: "卸载" })
-  ).toHaveCount(0);
-  await expect(
-    compList.locator(".comp-item", { hasText: "Orca" }).getByRole("button", { name: "卸载" })
-  ).toHaveCount(0);
-  await expect(
-    compList.locator(".comp-item", { hasText: "Codex CLI" }).getByRole("button", { name: "卸载" })
-  ).toHaveCount(0);
-
-  const claudeCompRow = compList.locator(".comp-item", { hasText: "Claude Code" });
-  await expect(claudeCompRow).toContainText("已安装");
-  await claudeCompRow.getByRole("button", { name: "卸载" }).click();
-  await expect(dialog).toContainText("确认卸载 Claude Code？");
-  await dialog.getByRole("button", { name: "确认卸载" }).click();
-
-  // 5. 全部 CLI 卸载后，已安装工具卡片自动隐藏
-  await expect(installedCard).toHaveCount(0);
-
-  const uninstallComponents = await page.evaluate(() => {
-    const raw = Reflect.get(window, "__MOCK_CALLS__");
-    if (!Array.isArray(raw)) return [];
-    return raw
-      .filter(
-        (c): c is { cmd: string; args: { component?: string } } =>
-          Boolean(c && typeof c === "object" && "cmd" in c && c.cmd === "setup_uninstall_cli")
-      )
-      .map((c) => c.args?.component);
-  });
-  expect(uninstallComponents).toEqual(["codex", "claude"]);
+  await sheet.getByRole("button", { name: "卸载 Antigravity CLI" }).click();
+  await page.getByRole("alertdialog").getByRole("button", { name: "确认卸载" }).click();
+  await expect(page.getByRole("button", { name: "一键补全" })).toBeVisible();
+  await expect(page.locator(".status-line-btn")).toContainText("4 / 5");
+  await expect(page.locator(".status-line-btn")).toContainText("还差 Antigravity CLI");
 });

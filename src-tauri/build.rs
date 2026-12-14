@@ -17,6 +17,7 @@ fn main() {
             "setup_run_ai_repair",
             "setup_check_update",
             "setup_open_update_download",
+            "setup_switch_cli_config",
             "setup_uninstall_cli",
         ])),
 

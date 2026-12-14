@@ -214,9 +214,9 @@ pub fn default_repair_config() -> InstallerRepairConfig {
 - 清除遗留第三方供应商冲突键：顶层 `apiKeyHelper` / `apiBaseUrl` / `apiKey` / `primaryModel` / `smallFastModel` / `model` / `fallbackModel` / `modelOverrides` / `modelPicker` / `advisorModel` / `awsAuthRefresh` / `awsCredentialExport` / `gcpAuthRefresh`；`env` 下第三方 `ANTHROPIC_API_KEY`、`AWS_*`、`VERTEX_REGION_*`、`CLAUDE_CODE_USE_*`、`CLAUDE_CODE_OAUTH_*` 等。
 - 仅保留 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`（指向 `https://token-matrix.com`）以及对应档位的 `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_DEFAULT_FABLE_MODEL`（只写对应家族，绝不跨档位回填）。
 
-### Codex CLI (`~/.codex/config.toml`, `~/.codex/auth.json`, `~/.codex/token-matrix-model-catalog.json`)
-- 确保 `config.toml` 中 `model_provider = "token_matrix"`、`cli_auth_credentials_store = "file"`、`model_catalog_json = "token-matrix-model-catalog.json"`，且 `[model_providers.token_matrix]` 指向 `https://token-matrix.com/v1`、`wire_api = "responses"`。
-- 清理 `auth.json` 中残留的 ChatGPT OAuth `tokens` / `access_token` 字段，确保 `auth_mode = "apikey"`。
+### Codex CLI (`~/.codex/config.toml`, `~/.codex/token-matrix-model-catalog.json`)
+- 确保 `config.toml` 中 `model_provider = "OpenAI"`、`model_catalog_json = "token-matrix-model-catalog.json"`、`web_search = "live"`，且 `[model_providers.OpenAI]` 指向 `https://token-matrix.com/v1`、`model_catalog_url = "https://token-matrix.com/v1/models"`、`wire_api = "responses"`、`requires_openai_auth = false`、`experimental_bearer_token` 非空；移除桌面端遗留且 CLI 未识别的 `computer_use.windows.always_allowed_app_ids` 及顶层废弃键。
+- **切勿删除或覆写 `~/.codex/auth.json`**（保留用户原有的 ChatGPT OAuth 或官方凭据，便于随时切回原配置）。
 - 确认 `token-matrix-model-catalog.json` 存在且包含当前授权主模型。
 
 ### Antigravity CLI (`~/.gemini/config/config.json`)
@@ -273,7 +273,7 @@ pub fn default_repair_config() -> InstallerRepairConfig {
                         id: "codex-auth-401".into(),
                         label: "提示 401 / 要求登录 ChatGPT".into(),
                         description: "被旧 ChatGPT OAuth 凭据或 keyring 覆盖导致鉴权失败".into(),
-                        symptom_prompt: "Codex CLI 提示 401 或要求登录 ChatGPT。请清理 ~/.codex/auth.json 中的旧 OAuth tokens/access_token，确保 auth_mode = \"apikey\"，并确认 config.toml 中 cli_auth_credentials_store = \"file\"、model_provider = \"token_matrix\" 且无冲突 profile/base_url。".into(),
+                        symptom_prompt: "Codex CLI 提示 401 或要求登录 ChatGPT。请检查 ~/.codex/config.toml 中 model_provider = \"OpenAI\" 且 [model_providers.OpenAI] 正确配置了 base_url、requires_openai_auth = false 与 experimental_bearer_token，并清理冲突的 profile/base_url，勿破坏用户原 auth.json。".into(),
                     },
                     InstallerRepairOption {
                         id: "codex-start-fail".into(),

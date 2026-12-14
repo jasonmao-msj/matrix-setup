@@ -233,30 +233,14 @@ fn prepare_codex_sandbox(
     .map_err(|e| format!("写入自愈沙箱 Codex 模型目录失败: {e}"))?;
 
     let base_url = models::effective_gateway_openai_v1();
-    let config_toml = format!(
-        "model_provider = \"token_matrix\"\n\
-         model = \"{}\"\n\
-         model_catalog_json = \"token-matrix-model-catalog.json\"\n\
-         cli_auth_credentials_store = \"file\"\n\n\
-         [model_providers.token_matrix]\n\
-         name = \"Token Matrix\"\n\
-         base_url = \"{base_url}\"\n\
-         wire_api = \"responses\"\n\
-         requires_openai_auth = true\n",
-        engine.model
-    );
+    let config_toml = ccswitch::build_codex_config_toml_for_sandbox(
+        api_key,
+        &engine.model,
+        &engine.candidate_models,
+        &base_url,
+    )?;
     fs::write(codex_home.join("config.toml"), config_toml)
         .map_err(|e| format!("写入自愈沙箱 config.toml 失败: {e}"))?;
-
-    let auth_json = json!({
-        "auth_mode": "apikey",
-        "OPENAI_API_KEY": api_key,
-    });
-    fs::write(
-        codex_home.join("auth.json"),
-        serde_json::to_vec(&auth_json).unwrap_or_default(),
-    )
-    .map_err(|e| format!("写入自愈沙箱凭据失败: {e}"))?;
 
     Ok((doctor_bin, codex_home))
 }
