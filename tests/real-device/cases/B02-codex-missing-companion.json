@@ -7,6 +7,7 @@
   "status": "active",
   "platforms": ["windows", "macos"],
   "alwaysRunOnRelease": false,
+  "cloudAuto": true,
   "watchPaths": [
     "src-tauri/src/bundle/",
     "src-tauri/src/installer/cli.rs",

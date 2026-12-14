@@ -7,6 +7,7 @@
   "status": "active",
   "platforms": ["windows", "macos"],
   "alwaysRunOnRelease": true,
+  "cloudAuto": true,
   "watchPaths": [
     "src-tauri/src/installer/ccswitch.rs",
     "src-tauri/src/installer/mod.rs",
@@ -58,7 +59,7 @@
       "expectPreservedIds": ["legacy-agy"],
       "checkSettingsJsonPointer": true
     },
-    { "block": "file_exists", "path": "~/.claude/settings.json.orig" },
+    { "block": "file_exists", "path": "~/.cc-switch/matrix-setup-backups/claude-settings.json.orig" },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [

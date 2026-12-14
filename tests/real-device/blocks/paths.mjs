@@ -103,6 +103,8 @@ export function createBlockContext(options = {}) {
     mockDownloadOrigin: null,
     // Optional path to MATRIX_SETUP_AUTORUN_RESULT JSON
     autorunResultPath: options.autorunResultPath || null,
+    // Byte offset of setup.log captured before this case started (prevents cross-case log bleed)
+    logStartOffset: Number.isInteger(options.logStartOffset) ? options.logStartOffset : 0,
     // Optional test override for reg.exe query (unit testing Windows registry assertions on macOS)
     mockRegQueryOutput: options.mockRegQueryOutput ?? null,
     // Collected logs/notes from block runs

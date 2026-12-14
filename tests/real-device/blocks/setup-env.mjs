@@ -120,17 +120,6 @@ export const placeShadowCliOnPathBlock = {
       ctx.prependPathDirs.push(shadowDir);
     }
 
-    const delimiter = ctx.isWindows ? ";" : ":";
-    const currentPath =
-      ctx.childEnv.PATH ??
-      ctx.childEnv.Path ??
-      process.env.PATH ??
-      process.env.Path ??
-      "";
-    ctx.childEnv.PATH = currentPath
-      ? `${shadowDir}${delimiter}${currentPath}`
-      : shadowDir;
-
     return {
       ok: true,
       detail: `已在前置 PATH 目录放置遮蔽旧版 CLI: ${scriptPath} (${params.fakeVersion})`,

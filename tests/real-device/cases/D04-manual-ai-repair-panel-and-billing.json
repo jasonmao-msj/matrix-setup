@@ -7,6 +7,7 @@
   "status": "active",
   "platforms": ["windows", "macos"],
   "alwaysRunOnRelease": false,
+  "cloudAuto": true,
   "watchPaths": [
     "src-tauri/src/repair.rs",
     "src-tauri/src/doctor/",
@@ -30,6 +31,9 @@
   ],
   "action": {
     "mode": "manual",
+    "autorunAction": "repair:claude",
+    "repairIssueIds": ["claude-model-list"],
+    "repairDescription": "云端 0 元 Mock 验证常驻 AI 修复与计费隔离",
     "steps": [
       "注入本地 0 元 Mock 网关后打开安装助手，确认装完态常驻「AI 修复」按钮可见并点开修复面板",
       "点选一个常见症状，使用 fixtures/repair-sample-screenshot.png 依次测试上传超过 3 张与超过 2 MiB 图片的前端拦截提示",

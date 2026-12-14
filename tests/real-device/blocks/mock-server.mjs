@@ -1,5 +1,7 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import http from "node:http";
+import path from "node:path";
 import zlib from "node:zlib";
 
 const VALID_GATEWAY_BEHAVIORS = new Set([
@@ -9,11 +11,42 @@ const VALID_GATEWAY_BEHAVIORS = new Set([
   "probe_ok",
 ]);
 
+const VALID_ACCOUNT_PROFILES = new Set([
+  "full",
+  "partial",
+  "no-gpt",
+  "no-balance",
+  "fresh-subsidy",
+]);
+
 const VALID_DOWNLOAD_MODES = new Set([
   "cos_timeout_fallback_upstream",
   "corrupt_sha256",
   "range_resume",
 ]);
+
+function selectModelsForAccountProfile(accountProfile = "full") {
+  if (accountProfile === "partial") {
+    return MOCK_MODELS_CATALOG.filter((m) => m.family !== "gemini");
+  }
+  if (accountProfile === "no-gpt") {
+    return MOCK_MODELS_CATALOG.filter((m) => m.family !== "gpt");
+  }
+  return MOCK_MODELS_CATALOG;
+}
+
+function appendLoopbackNoProxy(existingValue) {
+  const entries = String(existingValue || "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  for (const host of ["127.0.0.1", "localhost", "::1"]) {
+    if (!entries.some((e) => e.toLowerCase() === host)) {
+      entries.push(host);
+    }
+  }
+  return entries.join(",");
+}
 
 const MOCK_MODELS_CATALOG = [
   {
@@ -202,21 +235,28 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
 
   if (pathname === "/v1/responses") {
     const model = requestedModel || "gpt-6.3-astra";
+    const item = {
+      id: "msg_mock_0001",
+      type: "message",
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: replyText, annotations: [] }],
+    };
     const respObj = {
       id: "resp_mock_0001",
       object: "response",
+      created_at: Math.floor(Date.now() / 1000),
       status: "completed",
       model,
-      output: [
-        {
-          id: "msg_mock_0001",
-          type: "message",
-          status: "completed",
-          role: "assistant",
-          content: [{ type: "output_text", text: replyText }],
-        },
-      ],
+      output: [item],
       output_text: replyText,
+      usage: {
+        input_tokens: 10,
+        input_tokens_details: { cached_tokens: 0 },
+        output_tokens: 5,
+        output_tokens_details: { reasoning_tokens: 0 },
+        total_tokens: 15,
+      },
     };
     if (isStream) {
       res.writeHead(200, {
@@ -225,16 +265,66 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
         connection: "close",
       });
       res.write(
-        `event: response.created\ndata: ${JSON.stringify({ type: "response.created", response: { id: respObj.id, status: "in_progress", model } })}\n\n`
+        `event: response.created\ndata: ${JSON.stringify({
+          type: "response.created",
+          response: { ...respObj, status: "in_progress", output: [] },
+        })}\n\n`
       );
       res.write(
-        `event: response.output_text.delta\ndata: ${JSON.stringify({ type: "response.output_text.delta", delta: replyText })}\n\n`
+        `event: response.output_item.added\ndata: ${JSON.stringify({
+          type: "response.output_item.added",
+          output_index: 0,
+          item: { ...item, status: "in_progress", content: [] },
+        })}\n\n`
       );
       res.write(
-        `event: response.output_text.done\ndata: ${JSON.stringify({ type: "response.output_text.done", text: replyText })}\n\n`
+        `event: response.content_part.added\ndata: ${JSON.stringify({
+          type: "response.content_part.added",
+          item_id: item.id,
+          output_index: 0,
+          content_index: 0,
+          part: { type: "output_text", text: "", annotations: [] },
+        })}\n\n`
       );
       res.write(
-        `event: response.completed\ndata: ${JSON.stringify({ type: "response.completed", response: respObj })}\n\n`
+        `event: response.output_text.delta\ndata: ${JSON.stringify({
+          type: "response.output_text.delta",
+          item_id: item.id,
+          output_index: 0,
+          content_index: 0,
+          delta: replyText,
+        })}\n\n`
+      );
+      res.write(
+        `event: response.output_text.done\ndata: ${JSON.stringify({
+          type: "response.output_text.done",
+          item_id: item.id,
+          output_index: 0,
+          content_index: 0,
+          text: replyText,
+        })}\n\n`
+      );
+      res.write(
+        `event: response.content_part.done\ndata: ${JSON.stringify({
+          type: "response.content_part.done",
+          item_id: item.id,
+          output_index: 0,
+          content_index: 0,
+          part: { type: "output_text", text: replyText, annotations: [] },
+        })}\n\n`
+      );
+      res.write(
+        `event: response.output_item.done\ndata: ${JSON.stringify({
+          type: "response.output_item.done",
+          output_index: 0,
+          item,
+        })}\n\n`
+      );
+      res.write(
+        `event: response.completed\ndata: ${JSON.stringify({
+          type: "response.completed",
+          response: respObj,
+        })}\n\n`
       );
       res.end();
       return;
@@ -307,7 +397,15 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
         connection: "close",
       });
       res.write(
-        `event: message_start\ndata: ${JSON.stringify({ type: "message_start", message: { ...msgObj, content: [], stop_reason: null } })}\n\n`
+        `event: message_start\ndata: ${JSON.stringify({
+          type: "message_start",
+          message: {
+            ...msgObj,
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 10, output_tokens: 1 },
+          },
+        })}\n\n`
       );
       res.write(
         `event: content_block_start\ndata: ${JSON.stringify({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } })}\n\n`
@@ -456,6 +554,15 @@ export const startMockGatewayBlock = {
     ) {
       errors.push("hangMs 必须为正数");
     }
+    if (
+      params.accountProfile !== undefined &&
+      (typeof params.accountProfile !== "string" ||
+        !VALID_ACCOUNT_PROFILES.has(params.accountProfile))
+    ) {
+      errors.push(
+        `accountProfile 必须为 ${Array.from(VALID_ACCOUNT_PROFILES).join(" | ")} 之一`
+      );
+    }
     return errors;
   },
   async run(ctx, params) {
@@ -467,10 +574,13 @@ export const startMockGatewayBlock = {
     const behavior = params.behavior;
     const mockSite = Boolean(params.mockSite);
     const hangMs = params.hangMs ?? 150_000;
+    const accountProfile = params.accountProfile || "full";
+    const activeModels = selectModelsForAccountProfile(accountProfile);
 
     const state = {
       behavior,
       mockSite,
+      accountProfile,
       requests: [],
       probeWindowOpened: false,
       probeWindowClosed: false,
@@ -531,9 +641,32 @@ export const startMockGatewayBlock = {
           at: new Date().toISOString(),
         });
 
-        // 1. Model catalog
+        // 1. Model catalogs (OpenAI /v1/models + Gemini/Antigravity /v1beta/models)
         if (method === "GET" && pathname === "/v1/models") {
-          sendJson(res, 200, { object: "list", data: MOCK_MODELS_CATALOG });
+          if (accountProfile === "no-balance") {
+            sendJson(res, 402, {
+              error: {
+                message: "当前 API Key 可用额度不足，请充值后重试",
+                type: "insufficient_quota",
+              },
+            });
+            return;
+          }
+          sendJson(res, 200, { object: "list", data: activeModels });
+          return;
+        }
+        if (method === "GET" && pathname === "/v1beta/models") {
+          const geminiModels = activeModels
+            .filter((m) => m.family === "gemini")
+            .map((m) => ({
+              name: `models/${m.id}`,
+              displayName: m.id,
+              supportedGenerationMethods: [
+                "generateContent",
+                "streamGenerateContent",
+              ],
+            }));
+          sendJson(res, 200, { models: geminiModels });
           return;
         }
 
@@ -544,14 +677,25 @@ export const startMockGatewayBlock = {
             return;
           }
           if (method === "POST" && pathname === "/api/installer/probe/start") {
-            state.probeWindowOpened = true;
             state.probeWindowStartCount += 1;
-            sendJson(res, 200, {
-              eligible: true,
-              sessionId: `mock-probe-session-${state.probeWindowStartCount}`,
-              nonce: "tmprobe-mock-0001",
-              expiresAt: new Date(Date.now() + 300_000).toISOString(),
-            });
+            const eligible =
+              accountProfile === "fresh-subsidy"
+                ? state.probeWindowStartCount === 1
+                : true;
+            if (eligible) {
+              state.probeWindowOpened = true;
+              sendJson(res, 200, {
+                eligible: true,
+                sessionId: `mock-probe-session-${state.probeWindowStartCount}`,
+                nonce: `tmprobe-mock-${String(state.probeWindowStartCount).padStart(4, "0")}`,
+                expiresAt: new Date(Date.now() + 300_000).toISOString(),
+              });
+            } else {
+              sendJson(res, 200, {
+                eligible: false,
+                reason: "already_subsidized",
+              });
+            }
             return;
           }
           if (method === "POST" && pathname === "/api/installer/probe/finish") {
@@ -658,29 +802,160 @@ export const startMockGatewayBlock = {
     if (mockSite) {
       ctx.childEnv.TOKEN_MATRIX_SITE_URL = url;
     }
+    const mergedNoProxy = appendLoopbackNoProxy(
+      ctx.childEnv.NO_PROXY || process.env.NO_PROXY || ""
+    );
+    ctx.childEnv.NO_PROXY = mergedNoProxy;
+    ctx.childEnv.no_proxy = mergedNoProxy;
 
     ctx.mockGateway = { url, port, state, close };
 
     return {
       ok: true,
-      detail: `已启动本地 Mock 网关 ${url} (behavior=${behavior}, mockSite=${mockSite})`,
+      detail: `已启动本地 Mock 网关 ${url} (behavior=${behavior}, mockSite=${mockSite}, profile=${accountProfile})`,
     };
   },
 };
+
+function loadRealThinComponentsCatalog(componentsDir) {
+  if (!componentsDir || !fs.existsSync(componentsDir)) return null;
+  const targets = new Map();
+
+  // Case A: componentsDir itself contains target-components.json
+  const directManifest = path.join(componentsDir, "target-components.json");
+  if (fs.existsSync(directManifest)) {
+    const parsed = JSON.parse(fs.readFileSync(directManifest, "utf8"));
+    if (parsed?.target && parsed?.components) {
+      targets.set(parsed.target, { dir: componentsDir, components: parsed.components });
+    }
+  }
+
+  // Case B: componentsDir/<target>/target-components.json (layout from prepare-bundle --export-components)
+  for (const entry of fs.readdirSync(componentsDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const subDir = path.join(componentsDir, entry.name);
+    const subManifest = path.join(subDir, "target-components.json");
+    if (!fs.existsSync(subManifest)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(subManifest, "utf8"));
+      const targetKey = parsed?.target || entry.name;
+      if (parsed?.components) {
+        targets.set(targetKey, { dir: subDir, components: parsed.components });
+      }
+    } catch {
+      // ignore malformed subdirectory
+    }
+  }
+
+  return targets.size > 0 ? targets : null;
+}
+
+function serveBufferOrFileWithRange(req, res, { method, buffer, filePath, contentType, corruptLastByte, state }) {
+  const totalSize = buffer ? buffer.length : fs.statSync(filePath).size;
+  const rangeHeader = req.headers.range;
+
+  const sendSlice = (start, end, statusCode) => {
+    const length = end - start + 1;
+    const headers = {
+      "content-type": contentType,
+      "accept-ranges": "bytes",
+      "content-length": length,
+      connection: "close",
+    };
+    if (statusCode === 206) {
+      headers["content-range"] = `bytes ${start}-${end}/${totalSize}`;
+    }
+    res.writeHead(statusCode, headers);
+    if (method === "HEAD") {
+      res.end();
+      return;
+    }
+    if (buffer) {
+      const slice = Buffer.from(buffer.subarray(start, end + 1));
+      if (corruptLastByte && end === totalSize - 1 && slice.length > 0) {
+        slice[slice.length - 1] ^= 0x01;
+      }
+      res.end(slice);
+      return;
+    }
+    const stream = fs.createReadStream(filePath, { start, end });
+    if (!corruptLastByte || end < totalSize - 1) {
+      stream.pipe(res);
+      return;
+    }
+    // Flip final byte on the fly without loading full multi-MB file into memory
+    let bytesSent = 0;
+    stream.on("data", (chunk) => {
+      const buf = Buffer.from(chunk);
+      if (bytesSent + buf.length >= length && buf.length > 0) {
+        buf[buf.length - 1] ^= 0x01;
+      }
+      bytesSent += buf.length;
+      res.write(buf);
+    });
+    stream.on("end", () => res.end());
+    stream.on("error", () => {
+      if (!res.writableEnded) res.destroy();
+    });
+  };
+
+  if (typeof rangeHeader === "string" && rangeHeader.trim()) {
+    const match = rangeHeader.trim().match(/^bytes=(\d+)-(\d*)$/i);
+    if (!match) {
+      res.writeHead(416, {
+        "content-range": `bytes */${totalSize}`,
+        "accept-ranges": "bytes",
+        connection: "close",
+      });
+      res.end();
+      return;
+    }
+    const start = Number.parseInt(match[1], 10);
+    const end = match[2]
+      ? Math.min(Number.parseInt(match[2], 10), totalSize - 1)
+      : totalSize - 1;
+    if (
+      !Number.isFinite(start) ||
+      !Number.isFinite(end) ||
+      start >= totalSize ||
+      start > end
+    ) {
+      res.writeHead(416, {
+        "content-range": `bytes */${totalSize}`,
+        "accept-ranges": "bytes",
+        connection: "close",
+      });
+      res.end();
+      return;
+    }
+    state.rangeRequestCount += 1;
+    sendSlice(start, end, 206);
+    return;
+  }
+
+  sendSlice(0, totalSize - 1, 200);
+}
 
 export const startMockDownloadOriginBlock = {
   name: "start_mock_download_origin",
   phases: ["setup"],
   validate(params = {}) {
+    const errors = [];
     if (
       typeof params.mode !== "string" ||
       !VALID_DOWNLOAD_MODES.has(params.mode)
     ) {
-      return [
-        `mode 必须为 ${Array.from(VALID_DOWNLOAD_MODES).join(" | ")} 之一`,
-      ];
+      errors.push(
+        `mode 必须为 ${Array.from(VALID_DOWNLOAD_MODES).join(" | ")} 之一`
+      );
     }
-    return [];
+    if (
+      params.componentsDir !== undefined &&
+      (typeof params.componentsDir !== "string" || !params.componentsDir.trim())
+    ) {
+      errors.push("componentsDir 必须为非空字符串");
+    }
+    return errors;
   },
   async run(ctx, params) {
     if (
@@ -692,14 +967,16 @@ export const startMockDownloadOriginBlock = {
     }
 
     const mode = params.mode;
-    // Build a deterministic 16 KiB raw payload so Range requests span multiple chunks
+    const realComponentsDir =
+      params.componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
+    const realTargets = loadRealThinComponentsCatalog(realComponentsDir);
+
+    // Deterministic 16 KiB synthetic fallback when no real exported thin components directory is configured
     const rawPayload = Buffer.alloc(16 * 1024);
     for (let i = 0; i < rawPayload.length; i += 1) {
       rawPayload[i] = (i * 31 + 17) & 0xff;
     }
     const gzPayload = zlib.gzipSync(rawPayload);
-    const corruptGzPayload = Buffer.from(gzPayload);
-    corruptGzPayload[corruptGzPayload.length - 1] ^= 0x01;
 
     const rawSha256 = crypto.createHash("sha256").update(rawPayload).digest("hex");
     const compressedSha256 = crypto
@@ -709,6 +986,7 @@ export const startMockDownloadOriginBlock = {
 
     const state = {
       mode,
+      realComponentsBacked: Boolean(realTargets),
       requests: [],
       rangeRequestCount: 0,
       fallbackHits: 0,
@@ -733,6 +1011,40 @@ export const startMockDownloadOriginBlock = {
       });
 
       if (method === "GET" && pathname.startsWith("/api/downloads/components/")) {
+        const targetName = decodeURIComponent(
+          pathname.slice("/api/downloads/components/".length)
+        );
+        const realTarget = realTargets?.get(targetName);
+        if (realTarget) {
+          const outComponents = {};
+          for (const [compKey, meta] of Object.entries(realTarget.components)) {
+            const encodedTarget = encodeURIComponent(targetName);
+            const encodedAsset = encodeURIComponent(meta.assetName);
+            const urls =
+              mode === "cos_timeout_fallback_upstream"
+                ? [
+                    `${baseUrl}/assets/cos-primary-fail/${encodedTarget}/${encodedAsset}`,
+                    `${baseUrl}/assets/upstream-fallback/${encodedTarget}/${encodedAsset}`,
+                  ]
+                : [`${baseUrl}/assets/real/${encodedTarget}/${encodedAsset}`];
+            outComponents[compKey] = {
+              version: meta.version,
+              filename: meta.filename,
+              sha256: meta.sha256,
+              size: meta.size,
+              compression: meta.compression || "none",
+              compressedSha256: meta.compressedSha256 || meta.sha256,
+              compressedSize: meta.compressedSize || meta.size,
+              urls,
+            };
+          }
+          sendJson(res, 200, {
+            target: targetName,
+            components: outComponents,
+          });
+          return;
+        }
+
         const urls =
           mode === "cos_timeout_fallback_upstream"
             ? [
@@ -753,7 +1065,7 @@ export const startMockDownloadOriginBlock = {
         });
 
         sendJson(res, 200, {
-          target: pathname.slice("/api/downloads/components/".length),
+          target: targetName,
           components: {
             codex: makeEntry("codex"),
             claude: makeEntry("claude"),
@@ -769,10 +1081,10 @@ export const startMockDownloadOriginBlock = {
         (method === "GET" || method === "HEAD") &&
         pathname.startsWith("/assets/")
       ) {
-        const assetName = pathname.slice("/assets/".length);
+        const assetRest = pathname.slice("/assets/".length);
         if (
           mode === "cos_timeout_fallback_upstream" &&
-          assetName.includes("cos-primary-fail")
+          assetRest.startsWith("cos-primary-fail")
         ) {
           sendJson(res, 504, {
             error: "Mock primary COS mirror timed out",
@@ -781,63 +1093,48 @@ export const startMockDownloadOriginBlock = {
         }
         if (
           mode === "cos_timeout_fallback_upstream" &&
-          assetName.includes("upstream-fallback")
+          assetRest.startsWith("upstream-fallback")
         ) {
           state.fallbackHits += 1;
         }
 
-        const bodyBuf = mode === "corrupt_sha256" ? corruptGzPayload : gzPayload;
-        const rangeHeader = req.headers.range;
-
-        if (typeof rangeHeader === "string" && rangeHeader.trim()) {
-          const match = rangeHeader.trim().match(/^bytes=(\d+)-(\d*)$/i);
-          if (!match) {
-            res.writeHead(416, {
-              "content-range": `bytes */${bodyBuf.length}`,
-              "accept-ranges": "bytes",
-              connection: "close",
-            });
-            res.end();
-            return;
-          }
-          const start = Number.parseInt(match[1], 10);
-          const end = match[2]
-            ? Math.min(Number.parseInt(match[2], 10), bodyBuf.length - 1)
-            : bodyBuf.length - 1;
+        // Real exported thin component route: /assets/<prefix>/<target>/<assetName>
+        const parts = assetRest.split("/");
+        if (realTargets && parts.length === 3) {
+          const targetName = decodeURIComponent(parts[1]);
+          const assetName = decodeURIComponent(parts[2]);
+          const realTarget = realTargets.get(targetName);
           if (
-            !Number.isFinite(start) ||
-            !Number.isFinite(end) ||
-            start >= bodyBuf.length ||
-            start > end
+            realTarget &&
+            !assetName.includes("..") &&
+            !assetName.includes("/") &&
+            !assetName.includes("\\")
           ) {
-            res.writeHead(416, {
-              "content-range": `bytes */${bodyBuf.length}`,
-              "accept-ranges": "bytes",
-              connection: "close",
-            });
-            res.end();
-            return;
+            const candidate = path.join(realTarget.dir, assetName);
+            if (fs.existsSync(candidate)) {
+              serveBufferOrFileWithRange(req, res, {
+                method,
+                filePath: candidate,
+                contentType: assetName.endsWith(".gz")
+                  ? "application/gzip"
+                  : "application/octet-stream",
+                corruptLastByte: mode === "corrupt_sha256",
+                state,
+              });
+              return;
+            }
           }
-          state.rangeRequestCount += 1;
-          const slice = bodyBuf.subarray(start, end + 1);
-          res.writeHead(206, {
-            "content-type": "application/gzip",
-            "accept-ranges": "bytes",
-            "content-range": `bytes ${start}-${end}/${bodyBuf.length}`,
-            "content-length": slice.length,
-            connection: "close",
-          });
-          res.end(method === "HEAD" ? undefined : slice);
+          sendJson(res, 404, { error: `Real thin component not found: ${assetRest}` });
           return;
         }
 
-        res.writeHead(200, {
-          "content-type": "application/gzip",
-          "accept-ranges": "bytes",
-          "content-length": bodyBuf.length,
-          connection: "close",
+        serveBufferOrFileWithRange(req, res, {
+          method,
+          buffer: gzPayload,
+          contentType: "application/gzip",
+          corruptLastByte: mode === "corrupt_sha256",
+          state,
         });
-        res.end(method === "HEAD" ? undefined : bodyBuf);
         return;
       }
 
@@ -859,11 +1156,16 @@ export const startMockDownloadOriginBlock = {
     baseUrl = `http://127.0.0.1:${port}`;
 
     ctx.childEnv.TOKEN_MATRIX_DOWNLOAD_BASE_URL = baseUrl;
+    const mergedNoProxy = appendLoopbackNoProxy(
+      ctx.childEnv.NO_PROXY || process.env.NO_PROXY || ""
+    );
+    ctx.childEnv.NO_PROXY = mergedNoProxy;
+    ctx.childEnv.no_proxy = mergedNoProxy;
     ctx.mockDownloadOrigin = { url: baseUrl, port, state, close };
 
     return {
       ok: true,
-      detail: `已启动本地 Mock 下载源 ${baseUrl} (mode=${mode}, rawSha256=${rawSha256.slice(0, 12)}...)`,
+      detail: `已启动本地 Mock 下载源 ${baseUrl} (mode=${mode}, realComponents=${Boolean(realTargets)})`,
     };
   },
 };

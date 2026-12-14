@@ -10,8 +10,9 @@
 npm run test:plan -- --since v0.4.0 --platform windows
 npm run test:plan -- --since v0.4.0 --platform macos
 
-# 按预设套餐挑用例：smoke | installer | upgrade | ai-repair | full
-npm run test:plan -- --preset upgrade --platform windows --out tests/real-device/reports/checklist.md
+# 按预设套餐挑用例：cloud | device-only | smoke | installer | upgrade | ai-repair | full
+npm run test:plan -- --preset cloud --platform windows
+npm run test:plan -- --preset device-only --platform windows --out tests/real-device/reports/device-only.md
 
 # 大版本需要跑精选 2 条真实 AI 救火用例时，显式追加 --include-ai-live（默认关闭防烧钱）
 npm run test:plan -- --preset full --platform windows --include-ai-live
@@ -31,6 +32,13 @@ npm run test:real-device -- --since v0.4.0 --executable "$env:LOCALAPPDATA\Token
 ```
 
 验收报告自动输出到 `tests/real-device/reports/`（已加入 `.gitignore`，不提交仓库）。
+
+## 2.5 GitHub 云端 VM 全自动跑 ~75% Case（公开仓免费 / 0 元 AI 费）
+
+在 GitHub Actions 打开 **「云端 VM 自动 E2E 验收（Windows + macOS）」**（`.github/workflows/cloud-e2e.yml`），点击 **Run workflow**：
+- 默认 `targets=both`、`preset=cloud`、`bundle_mode=thin`、`include_ai_live=false`；
+- 云端一次性 `windows-latest` + `macos-latest` VM 自动构建真安装包、拉起 0 元本地 Mock 网关与本地预压缩组件源、跑完 16~17 条核心/脏电脑/Mock AI 场景，并将验收单与剩余 5 分钟真机手工清单直接输出到 **Job Summary**（同时上传 14 天过期 Markdown 报告 Artifact）。
+- 云端跑绿后，本地只需按 `npm run test:plan -- --preset device-only` 过完剩余不可替代的真机体验项（国内网络/杀软弹窗/Deep Link/打开 Orca 发消息）即可发版。
 
 ## 3. 收到新用户反馈后，3 分钟沉淀为永久 Case
 

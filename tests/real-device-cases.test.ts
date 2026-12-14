@@ -146,5 +146,21 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
     upgPlan.selected.some((s) => s.caseData.id === "E03-upstream-ua-gateway-compat"),
     "upgrade 预设应命中 E03"
   );
+
+  // 5. cloud 与 device-only 预设应严格互斥且共同覆盖全部非 live 启用 Case
+  const cloudWin = selectCases(loaded, { platform: "windows", preset: "cloud" });
+  const deviceWin = selectCases(loaded, { platform: "windows", preset: "device-only" });
+  const cloudIds = new Set(cloudWin.selected.map((s) => s.caseData.id));
+  const deviceIds = new Set(deviceWin.selected.map((s) => s.caseData.id));
+  assert.ok(cloudIds.size >= 15, `Windows 云端自动套餐应覆盖至少 15 条，实际 ${cloudIds.size}`);
+  assert.ok(deviceIds.size >= 5, `Windows 真机不可替代套餐应保留至少 5 条，实际 ${deviceIds.size}`);
+  for (const id of cloudIds) {
+    assert.ok(!deviceIds.has(id), `cloud 与 device-only 不应重叠: ${id}`);
+  }
+  assert.ok(cloudIds.has("B01-claude-legacy-litellm"));
+  assert.ok(cloudIds.has("D01-ai-heal-zero-trust-mock"));
+  assert.ok(cloudIds.has("D04-manual-ai-repair-panel-and-billing"));
+  assert.ok(deviceIds.has("A02-os-security-gatekeeper-smartscreen"));
+  assert.ok(deviceIds.has("A03-deeplink-cold-and-warm"));
   assert.ok(root.length > 0);
 });
