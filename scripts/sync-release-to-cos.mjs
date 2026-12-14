@@ -11,10 +11,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
-const DEFAULT_PART_SIZE = 5 * 1024 * 1024; // 5 MiB（COS/S3 分片最小标准尺寸）
+const COS_PART_SIZE = 2 * 1024 * 1024; // 2 MiB（COS 支持 >=1 MiB 分片，跨洋小分片避免单流触发 UserNetworkTooSlow）
+const COS_MULTIPART_THRESHOLD = 2 * 1024 * 1024;
+const DEFAULT_PART_SIZE = 5 * 1024 * 1024; // 5 MiB（标准 AWS S3/R2 分片最小尺寸）
 const DEFAULT_MULTIPART_THRESHOLD = 8 * 1024 * 1024; // > 8 MiB 走分片并发上传
 const DEFAULT_PART_CONCURRENCY = 4;
-const MAX_RETRIES = 4;
+const MAX_RETRIES = 5;
+const PART_TIMEOUT_MS = 120_000;
 const PROXY_ENV_KEYS = [
   "HTTP_PROXY",
   "HTTPS_PROXY",
@@ -152,10 +155,35 @@ export function signRequest(method, cfg, key, payloadSha256, extraHeaders = {}, 
   return { url, headers };
 }
 
+export function isTencentCosEndpoint(endpoint) {
+  if (!endpoint) return false;
+  try {
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host === "myqcloud.com" || host.endsWith(".myqcloud.com");
+  } catch {
+    return false;
+  }
+}
+
+function isAccelerateNotEnabled(status, body) {
+  return status === 400 && /BucketAccelerateNotEnabled/i.test(body || "");
+}
+
 function isRetryableStatus(status, body) {
   if (status >= 500 || status === 408 || status === 429) return true;
-  if (status === 400 && /UserNetworkTooSlow|RequestTimeout/i.test(body || "")) return true;
+  if (status === 400 && /UserNetworkTooSlow|RequestTimeout|SlowDown|IncompleteBody|RequestTimeTooSkewed/i.test(body || "")) {
+    return true;
+  }
   return false;
+}
+
+function resolveUploadConfig(cfg) {
+  const up = (cfg.uploadEndpoint || "").trim().replace(/\/+$/, "");
+  const main = (cfg.endpoint || "").trim().replace(/\/+$/, "");
+  if (up && up !== main) {
+    return { uploadCfg: { ...cfg, endpoint: up }, usesSeparateUploadEndpoint: true };
+  }
+  return { uploadCfg: cfg, usesSeparateUploadEndpoint: false };
 }
 
 async function withRetry(label, fn, retries = MAX_RETRIES, baseDelayMs = 1500) {
@@ -167,31 +195,55 @@ async function withRetry(label, fn, retries = MAX_RETRIES, baseDelayMs = 1500) {
       lastErr = err;
       const retryable = err?.retryable !== false;
       if (!retryable || attempt === retries) break;
-      const waitMs = Math.min(baseDelayMs * 2 ** (attempt - 1), 20_000);
+      const jitter = baseDelayMs > 0 ? Math.floor(Math.random() * Math.min(500, baseDelayMs)) : 0;
+      const waitMs = Math.min(baseDelayMs * 2 ** (attempt - 1) + jitter, 20_000);
       console.warn(`[cos-sync] ${label} 第 ${attempt}/${retries} 次失败 (${err.message})，${waitMs}ms 后重试`);
-      const { promise, resolve } = Promise.withResolvers();
-      setTimeout(resolve, waitMs);
-      await promise;
+      if (waitMs > 0) {
+        const { promise, resolve } = Promise.withResolvers();
+        setTimeout(resolve, waitMs);
+        await promise;
+      }
     }
   }
   throw lastErr;
 }
 
-export async function headExists(cfg, key, expectedSize) {
+async function headExistsDirect(cfg, key, expectedSize, options = {}) {
+  const retries = options.maxRetries ?? MAX_RETRIES;
+  const baseDelayMs = options.retryBaseDelayMs ?? 1500;
   return withRetry(`HEAD ${key}`, async () => {
     const { url, headers } = signRequest("HEAD", cfg, key, EMPTY_SHA256);
     const res = await fetch(url, { method: "HEAD", headers, signal: AbortSignal.timeout(30_000) });
     if (res.status === 404) return false;
     if (!res.ok) {
-      const err = new Error(`HEAD ${key} 失败: HTTP ${res.status}`);
-      err.retryable = isRetryableStatus(res.status, "");
+      const detail = (await res.text().catch(() => "")).slice(0, 240);
+      const accOff = isAccelerateNotEnabled(res.status, detail);
+      const err = new Error(`HEAD ${key} 失败: HTTP ${res.status}${detail ? ` ${detail}` : ""}`);
+      err.retryable = !accOff && isRetryableStatus(res.status, detail);
+      if (accOff) err.accelerateNotEnabled = true;
       throw err;
     }
     return Number(res.headers.get("content-length") ?? -1) === expectedSize;
-  });
+  }, retries, baseDelayMs);
 }
 
-async function putSingleBuffer(cfg, key, buf, sha256, contentType) {
+export async function headExists(cfg, key, expectedSize, options = {}) {
+  const { uploadCfg, usesSeparateUploadEndpoint } = resolveUploadConfig(cfg);
+  try {
+    return await headExistsDirect(uploadCfg, key, expectedSize, options);
+  } catch (err) {
+    if (usesSeparateUploadEndpoint && err?.accelerateNotEnabled) {
+      console.warn(`[cos-sync] 上传加速端点 ${uploadCfg.endpoint} 尚未生效，HEAD ${key} 回退主端点 ${cfg.endpoint}`);
+      return await headExistsDirect(cfg, key, expectedSize, options);
+    }
+    throw err;
+  }
+}
+
+async function putSingleBuffer(cfg, key, buf, sha256, contentType, options = {}) {
+  const retries = options.maxRetries ?? MAX_RETRIES;
+  const baseDelayMs = options.retryBaseDelayMs ?? 1500;
+  const timeoutMs = options.partTimeoutMs ?? PART_TIMEOUT_MS;
   return withRetry(`PUT ${key}`, async () => {
     const { url, headers } = signRequest("PUT", cfg, key, sha256.toLowerCase(), {
       "content-length": String(buf.length),
@@ -201,18 +253,22 @@ async function putSingleBuffer(cfg, key, buf, sha256, contentType) {
       method: "PUT",
       headers,
       body: buf,
-      signal: AbortSignal.timeout(5 * 60_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 240);
+      const accOff = isAccelerateNotEnabled(res.status, detail);
       const err = new Error(`PUT ${key} 失败: HTTP ${res.status} ${detail}`);
-      err.retryable = isRetryableStatus(res.status, detail);
+      err.retryable = !accOff && isRetryableStatus(res.status, detail);
+      if (accOff) err.accelerateNotEnabled = true;
       throw err;
     }
-  });
+  }, retries, baseDelayMs);
 }
 
-async function initiateMultipart(cfg, key, contentType) {
+async function initiateMultipart(cfg, key, contentType, options = {}) {
+  const retries = options.maxRetries ?? MAX_RETRIES;
+  const baseDelayMs = options.retryBaseDelayMs ?? 1500;
   return withRetry(`INIT-MPU ${key}`, async () => {
     const { url, headers } = signRequest(
       "POST",
@@ -225,8 +281,10 @@ async function initiateMultipart(cfg, key, contentType) {
     const res = await fetch(url, { method: "POST", headers, signal: AbortSignal.timeout(30_000) });
     const text = await res.text().catch(() => "");
     if (!res.ok) {
+      const accOff = isAccelerateNotEnabled(res.status, text);
       const err = new Error(`InitiateMultipartUpload ${key} 失败: HTTP ${res.status} ${text.slice(0, 240)}`);
-      err.retryable = isRetryableStatus(res.status, text);
+      err.retryable = !accOff && isRetryableStatus(res.status, text);
+      if (accOff) err.accelerateNotEnabled = true;
       throw err;
     }
     const match = text.match(/<UploadId>([^<]+)<\/UploadId>/);
@@ -236,11 +294,14 @@ async function initiateMultipart(cfg, key, contentType) {
       throw err;
     }
     return match[1].trim();
-  });
+  }, retries, baseDelayMs);
 }
 
-async function uploadPart(cfg, key, uploadId, partNumber, buf) {
+async function uploadPart(cfg, key, uploadId, partNumber, buf, options = {}) {
   const partSha = sha256Hex(buf);
+  const retries = options.maxRetries ?? MAX_RETRIES;
+  const baseDelayMs = options.retryBaseDelayMs ?? 1500;
+  const timeoutMs = options.partTimeoutMs ?? PART_TIMEOUT_MS;
   return withRetry(`PART ${key}#${partNumber}`, async () => {
     const { url, headers } = signRequest(
       "PUT",
@@ -254,12 +315,14 @@ async function uploadPart(cfg, key, uploadId, partNumber, buf) {
       method: "PUT",
       headers,
       body: buf,
-      signal: AbortSignal.timeout(3 * 60_000),
+      signal: AbortSignal.timeout(timeoutMs),
     });
     if (!res.ok) {
       const detail = (await res.text().catch(() => "")).slice(0, 240);
+      const accOff = isAccelerateNotEnabled(res.status, detail);
       const err = new Error(`UploadPart ${key}#${partNumber} 失败: HTTP ${res.status} ${detail}`);
-      err.retryable = isRetryableStatus(res.status, detail);
+      err.retryable = !accOff && isRetryableStatus(res.status, detail);
+      if (accOff) err.accelerateNotEnabled = true;
       throw err;
     }
     const etag = res.headers.get("etag");
@@ -269,7 +332,7 @@ async function uploadPart(cfg, key, uploadId, partNumber, buf) {
       throw err;
     }
     return etag.trim();
-  });
+  }, retries, baseDelayMs);
 }
 
 async function completeMultipart(cfg, key, uploadId, parts) {
@@ -314,19 +377,20 @@ async function abortMultipart(cfg, key, uploadId) {
   }
 }
 
-export async function putFile(cfg, key, filePath, size, sha256, contentType, options = {}) {
-  const threshold = options.multipartThreshold ?? DEFAULT_MULTIPART_THRESHOLD;
-  const partSize = options.partSize ?? DEFAULT_PART_SIZE;
+async function putFileDirect(cfg, key, filePath, size, sha256, contentType, options = {}) {
+  const cos = isTencentCosEndpoint(cfg.endpoint);
+  const threshold = options.multipartThreshold ?? (cos ? COS_MULTIPART_THRESHOLD : DEFAULT_MULTIPART_THRESHOLD);
+  const partSize = options.partSize ?? (cos ? COS_PART_SIZE : DEFAULT_PART_SIZE);
   const concurrency = options.partConcurrency ?? DEFAULT_PART_CONCURRENCY;
 
   if (size <= threshold) {
     const buf = await fs.readFile(filePath);
     const actualSha = sha256 || sha256Hex(buf);
-    await putSingleBuffer(cfg, key, buf, actualSha, contentType);
+    await putSingleBuffer(cfg, key, buf, actualSha, contentType, options);
     return;
   }
 
-  const uploadId = await initiateMultipart(cfg, key, contentType);
+  const uploadId = await initiateMultipart(cfg, key, contentType, options);
   const totalParts = Math.ceil(size / partSize);
   const completedParts = [];
   const fh = await fs.open(filePath, "r");
@@ -349,7 +413,7 @@ export async function putFile(cfg, key, filePath, size, sha256, contentType, opt
           filled += bytesRead;
         }
         const slice = filled === length ? buf : buf.subarray(0, filled);
-        const etag = await uploadPart(cfg, key, uploadId, partNumber, slice);
+        const etag = await uploadPart(cfg, key, uploadId, partNumber, slice, options);
         completedParts.push({ partNumber, etag });
       }
     };
@@ -362,6 +426,20 @@ export async function putFile(cfg, key, filePath, size, sha256, contentType, opt
     throw err;
   } finally {
     await fh.close();
+  }
+}
+
+export async function putFile(cfg, key, filePath, size, sha256, contentType, options = {}) {
+  const { uploadCfg, usesSeparateUploadEndpoint } = resolveUploadConfig(cfg);
+  try {
+    await putFileDirect(uploadCfg, key, filePath, size, sha256, contentType, options);
+  } catch (err) {
+    if (usesSeparateUploadEndpoint && err?.accelerateNotEnabled) {
+      console.warn(`[cos-sync] 上传加速端点 ${uploadCfg.endpoint} 尚未生效，${key} 回退主端点 ${cfg.endpoint} 分片上传`);
+      await putFileDirect(cfg, key, filePath, size, sha256, contentType, options);
+      return;
+    }
+    throw err;
   }
 }
 
@@ -397,6 +475,7 @@ async function main() {
     bucket: (process.env.COS_BUCKET || "").trim(),
     region: (process.env.COS_REGION || "ap-shanghai").trim(),
     endpoint: (process.env.COS_ENDPOINT || "https://cos.ap-shanghai.myqcloud.com").trim(),
+    uploadEndpoint: (process.env.COS_UPLOAD_ENDPOINT || "").trim(),
     prefix: (process.env.COS_PREFIX || "installers/").replace(/^\/+|\/+$/g, ""),
     clientId: (process.env.COS_CLIENT_ID || "matrix-setup").trim(),
     secretId: (process.env.COS_SECRET_ID || "").trim(),
@@ -409,7 +488,7 @@ async function main() {
     return;
   }
 
-  const proxyPolicy = applyDirectCosProxyEnv(cfg.endpoint);
+  const proxyPolicy = applyDirectCosProxyEnv(cfg.uploadEndpoint || cfg.endpoint);
   if (proxyPolicy.bypassed && proxyPolicy.removedKeys.length > 0) {
     console.log(
       `[cos-sync] 检测到腾讯云 COS 端点，已忽略本地代理环境变量 (${proxyPolicy.removedKeys.join(", ")}) 改走直连`,
