@@ -7,46 +7,46 @@
       "minimumVersion": "4.0.50",
       "targets": {
         "windows-x64": {
-          "version": "4.0.51",
+          "version": "4.0.55",
           "format": "msi",
           "filename": "ccswitch.msi",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Windows.msi",
-          "sha256": "01e4872affe99a504bd04cc48205c36de296f7de6aee23cece5ce5cf14caad75"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.55/CC-Switch-v4.0.55-Windows.msi",
+          "sha256": "010bf7b11e94615e3ba6d77e22e438a7e77daa2c1b7756c3fd84a78563ea614f"
         },
         "windows-arm64": {
-          "version": "4.0.51",
+          "version": "4.0.55",
           "format": "msi",
           "filename": "ccswitch.msi",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Windows-arm64.msi",
-          "sha256": "be760a200642c2d00fbf1a6e578273ede3c8c7992b3f9a52159132937346b453"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.55/CC-Switch-v4.0.55-Windows-arm64.msi",
+          "sha256": "a37617863f3220334fed96ce55e19185f8c0f372386789e717a74e496d82518d"
         },
         "macos-arm64": {
-          "version": "4.0.51",
+          "version": "4.0.55",
           "format": "dmg",
           "filename": "ccswitch.dmg",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-macOS.dmg",
-          "sha256": "3cdab9f340c132f02fe54ebf9cbf2ba713d8ec2e0823e15b1c39ef5e52a61d86"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.55/CC-Switch-v4.0.55-macOS.dmg",
+          "sha256": "762d6587256237513b75fb40b4dfa849d86b52528200eaf1d14e58729c27939e"
         },
         "macos-x64": {
-          "version": "4.0.51",
+          "version": "4.0.55",
           "format": "dmg",
           "filename": "ccswitch.dmg",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-macOS.dmg",
-          "sha256": "3cdab9f340c132f02fe54ebf9cbf2ba713d8ec2e0823e15b1c39ef5e52a61d86"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.55/CC-Switch-v4.0.55-macOS.dmg",
+          "sha256": "762d6587256237513b75fb40b4dfa849d86b52528200eaf1d14e58729c27939e"
         },
         "linux-x64": {
-          "version": "4.0.51",
+          "version": "4.0.55",
           "format": "appimage",
           "filename": "CC-Switch.AppImage",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Linux-x86_64.AppImage",
-          "sha256": "3fe6aa461ae0f7a4be777eceaca737dc2531713d06b423aa27128d0c1c66126d"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.55/CC-Switch-v4.0.55-Linux-x86_64.AppImage",
+          "sha256": "883c313b3f658c124946732897336f1122f0d236e2755c9c976a747c5ebce7e1"
         },
         "linux-arm64": {
-          "version": "4.0.51",
+          "version": "4.0.55",
           "format": "appimage",
           "filename": "CC-Switch.AppImage",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Linux-arm64.AppImage",
-          "sha256": "3d26496e999c5e79a33c3b140b91eda0f9a14167b6f10c1f5c7cddc17ebf44b0"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.55/CC-Switch-v4.0.55-Linux-arm64.AppImage",
+          "sha256": "b3a17fa4befe49ab728fc5bd52f3686bae0e9c0c1de07fd173cc6a872c48a94a"
         }
       }
     },
@@ -56,46 +56,46 @@
       "minimumVersion": "1.4.298",
       "targets": {
         "windows-x64": {
-          "version": "1.4.299",
+          "version": "1.4.310",
           "format": "nsis",
           "filename": "orca-setup.exe",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-windows-setup.exe",
-          "sha256": "103b4cbf9929b3ecb3715a805fced8103af104a5000ce0ce5c62177815dcbdda"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.310/orca-windows-setup.exe",
+          "sha256": "fb2d15e75e3670ba01ad70788a11a6ced160fa9abe00b97507bfceed746a852d"
         },
         "windows-arm64": {
-          "version": "1.4.299",
+          "version": "1.4.310",
           "format": "nsis",
           "filename": "orca-setup.exe",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-windows-setup-arm64.exe",
-          "sha256": "ae5cae8c858f8c000f72affe7eca9e8fe0fc1f430c986b15b829663e05eb5c60"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.310/orca-windows-setup-arm64.exe",
+          "sha256": "140f4968e2e28af7fffce04d7e2aa80f0ebd15e1a8e0201d307a54ab5274a4d9"
         },
         "macos-arm64": {
-          "version": "1.4.299",
+          "version": "1.4.310",
           "format": "dmg",
           "filename": "orca.dmg",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-macos-arm64.dmg",
-          "sha256": "cb7d274e953344a2ffa96e130ef496b4b3099d8f36fb4b921bacf41fbdcfeead"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.310/orca-macos-arm64.dmg",
+          "sha256": "184f2f55fc23010a14b9d767eb56b8a5714a313adc0dc70bba48c2ec9984a250"
         },
         "macos-x64": {
-          "version": "1.4.299",
+          "version": "1.4.310",
           "format": "dmg",
           "filename": "orca.dmg",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-macos-x64.dmg",
-          "sha256": "b4844ab53d56ecc7478d13bf06a66371aa497e1899f60a640d32786e6d1854f4"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.310/orca-macos-x64.dmg",
+          "sha256": "fb6d58df30801b4238fa8aada169f0808ef2de572088c8423819f4f47d0937c7"
         },
         "linux-x64": {
-          "version": "1.4.299",
+          "version": "1.4.310",
           "format": "appimage",
           "filename": "Orca.AppImage",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-linux.AppImage",
-          "sha256": "b76cd27a8de4d1e7f6976ee6b1ff015e1288b917dcf0f5c87c64a24619441814"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.310/orca-linux.AppImage",
+          "sha256": "4bc84dc0a01143351d60af0409d3e4add540b364ff90f341c1ec213980ce986f"
         },
         "linux-arm64": {
-          "version": "1.4.299",
+          "version": "1.4.310",
           "format": "appimage",
           "filename": "Orca.AppImage",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-linux-arm64.AppImage",
-          "sha256": "d89ef677ad91f42f1ba8caba2cc4249d6dcd9d6621c41e09f177686b77a25bdf"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.310/orca-linux-arm64.AppImage",
+          "sha256": "be86f28e65c0df9122802cb0dcffa68fb5c35d0fb0e8cfebb83cbf65cfe2c344"
         }
       }
     },
@@ -105,7 +105,7 @@
       "minimumVersion": "0.177.0",
       "targets": {
         "windows-x64": {
-          "version": "0.177.3",
+          "version": "0.177.4",
           "format": "archive_binary",
           "archiveMember": "codex-x86_64-pc-windows-msvc.exe",
           "extraMembers": [
@@ -114,11 +114,11 @@
             "codex-windows-sandbox-setup.exe"
           ],
           "filename": "codex.exe",
-          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-pc-windows-msvc.exe.zip",
-          "sha256": "b1719f2d356f3202c5c75bc28a8d1a94862b1e7169e5705b8b4891f3a8cf5aca"
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-pc-windows-msvc.exe.zip",
+          "sha256": "f981b85130babc82ad8618d4c132639e082574ce2efbe4ce4b941f44e4628f3b"
         },
         "windows-arm64": {
-          "version": "0.177.3",
+          "version": "0.177.4",
           "format": "archive_binary",
           "archiveMember": "codex-aarch64-pc-windows-msvc.exe",
           "extraMembers": [
@@ -127,11 +127,11 @@
             "codex-windows-sandbox-setup.exe"
           ],
           "filename": "codex.exe",
-          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-pc-windows-msvc.exe.zip",
-          "sha256": "3ac1fb130d46220467238ce5daa597f815c999e84b5be6886c419880408175f8"
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-pc-windows-msvc.exe.zip",
+          "sha256": "28563750fdc2401c404f49a887afa6d35cef05d8521dd827ccc3bef3ee511670"
         },
         "macos-arm64": {
-          "version": "0.177.3",
+          "version": "0.177.4",
           "format": "archive_binary",
           "archiveMember": "codex-aarch64-apple-darwin",
           "extraArchives": [
@@ -139,16 +139,16 @@
               "id": "codex-code-mode-host",
               "archiveMember": "codex-code-mode-host-aarch64-apple-darwin",
               "filename": "codex-code-mode-host",
-              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-aarch64-apple-darwin.tar.gz",
-              "sha256": "088606fb46287cc3e1ee976e4ec15f31c6c9b6e260d7823cc72bd00a5f744cd6"
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-code-mode-host-aarch64-apple-darwin.tar.gz",
+              "sha256": "f9ee10240197b97e6a09ba7f6d02a0d4eb55aec8b56850837b20aeefbf019795"
             }
           ],
           "filename": "codex",
-          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-apple-darwin.tar.gz",
-          "sha256": "f6b0aa9a547a3e51c160103e7bc75d5070842e8986d9b134b52d25ee4b70ba34"
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-apple-darwin.tar.gz",
+          "sha256": "3e43ec65bf306ff632639c68dda3be8569abae488898e5ac32fd33ddaf0338f1"
         },
         "macos-x64": {
-          "version": "0.177.3",
+          "version": "0.177.4",
           "format": "archive_binary",
           "archiveMember": "codex-x86_64-apple-darwin",
           "extraArchives": [
@@ -156,16 +156,16 @@
               "id": "codex-code-mode-host",
               "archiveMember": "codex-code-mode-host-x86_64-apple-darwin",
               "filename": "codex-code-mode-host",
-              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-x86_64-apple-darwin.tar.gz",
-              "sha256": "9c51c3e2c5f7cde62d08e6da65347c42e726f36b904a9b43823685e6c510230c"
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-code-mode-host-x86_64-apple-darwin.tar.gz",
+              "sha256": "b89473fb2ca1f902704ceb283bc0641c476c13ad7d67ed6e6106c2680196b9ab"
             }
           ],
           "filename": "codex",
-          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-apple-darwin.tar.gz",
-          "sha256": "01a5ec94887b2ae908799de10a68f9f7e5555e725a970e7b255f3eb74adcbef4"
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-apple-darwin.tar.gz",
+          "sha256": "9e1e400b020b294c79b3b4ea9a29a7c55a87c7ad6a8d242cbda2ecb9a51a139d"
         },
         "linux-x64": {
-          "version": "0.177.3",
+          "version": "0.177.4",
           "format": "archive_binary",
           "archiveMember": "codex-x86_64-unknown-linux-musl",
           "extraArchives": [
@@ -173,16 +173,16 @@
               "id": "codex-code-mode-host",
               "archiveMember": "codex-code-mode-host-x86_64-unknown-linux-musl",
               "filename": "codex-code-mode-host",
-              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
-              "sha256": "f3a06d6cbb093796a7bb05e4fd5bf49830f4f4f7c1ad1370bf3d6a19132512ce"
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
+              "sha256": "cef25d7c09536ee5cf7584e8fb0ace45c8ea589079919c6fcdc1dcca9a8190ae"
             }
           ],
           "filename": "codex",
-          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-x86_64-unknown-linux-musl.tar.gz",
-          "sha256": "bd983f2a0525cef736287e86eccc741b51867252eea891ecc2967ad6c83e191a"
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-x86_64-unknown-linux-musl.tar.gz",
+          "sha256": "ce7f935d57c42f85e579062da33705e99bd1f88dd174d2abd866db077e63d22c"
         },
         "linux-arm64": {
-          "version": "0.177.3",
+          "version": "0.177.4",
           "format": "archive_binary",
           "archiveMember": "codex-aarch64-unknown-linux-musl",
           "extraArchives": [
@@ -190,13 +190,13 @@
               "id": "codex-code-mode-host",
               "archiveMember": "codex-code-mode-host-aarch64-unknown-linux-musl",
               "filename": "codex-code-mode-host",
-              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
-              "sha256": "2e90adae0a2d48c4527bb0d66a6cd7cf7d9597ec6c84141777370033cd014dbe"
+              "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
+              "sha256": "5137c24c435d6f1b1bc6961eb76774633e9672d4ae0ae4df915d021f2dac4dc4"
             }
           ],
           "filename": "codex",
-          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.3/codex-aarch64-unknown-linux-musl.tar.gz",
-          "sha256": "88db59695c8cf9637ae9ac9978e037d969d11c1d862f7e26847af44803746080"
+          "url": "https://github.com/openai/codex/releases/download/rust-v0.177.4/codex-aarch64-unknown-linux-musl.tar.gz",
+          "sha256": "191243322a421a9d6004051abae7258438566b726ac748d91a10c6aaf01bfeff"
         }
       }
     },
@@ -206,46 +206,46 @@
       "minimumVersion": "2.1.334",
       "targets": {
         "windows-x64": {
-          "version": "2.1.334",
+          "version": "2.1.346",
           "format": "binary",
           "filename": "claude.exe",
-          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/win32-x64/claude.exe",
-          "sha256": "2d475c75332dfeb351a5b3596afdef2d9c9a221364b8c975c52bf350a3f62886"
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346/win32-x64/claude.exe",
+          "sha256": "04bb534359956e47bd24441143fa86687b55054b6fc4ed7951ae7428589a655a"
         },
         "windows-arm64": {
-          "version": "2.1.334",
+          "version": "2.1.346",
           "format": "binary",
           "filename": "claude.exe",
-          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/win32-arm64/claude.exe",
-          "sha256": "311d82699465cbc7f3e3ac1e6696290526164079bcf039a376a4f3c19fd67c63"
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346/win32-arm64/claude.exe",
+          "sha256": "7bd754eda3b3f11d2a35920055bfdfeea2b5b9d8a7dd9d3cbbc0e3313b0fe7fe"
         },
         "macos-arm64": {
-          "version": "2.1.334",
+          "version": "2.1.346",
           "format": "binary",
           "filename": "claude",
-          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/darwin-arm64/claude",
-          "sha256": "99400f510692e6ff7ce1a5b816c2e88ad5ac8f67e4aac6dfca57d3ac6f6a127d"
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346/darwin-arm64/claude",
+          "sha256": "65f4f3b6c732e4207d2aec33a56242f7d56174de531c76ac7ac5af402dc62136"
         },
         "macos-x64": {
-          "version": "2.1.334",
+          "version": "2.1.346",
           "format": "binary",
           "filename": "claude",
-          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/darwin-x64/claude",
-          "sha256": "43556d67d6755a222191954ea4f76c8059a0f39b18b62b80f556da469c4809a1"
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346/darwin-x64/claude",
+          "sha256": "f82a20200d901a49b42fcfba618eabcce33c6f51858f96220ab3c6634bc63fba"
         },
         "linux-x64": {
-          "version": "2.1.334",
+          "version": "2.1.346",
           "format": "binary",
           "filename": "claude",
-          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/linux-x64/claude",
-          "sha256": "38f89b5acce0c658cd0145adb53b27bcd26fa046f068d858f2df98c9f0467b05"
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346/linux-x64/claude",
+          "sha256": "b76dfbed1b73751a5485bb8d44ea15325854909ac82010a77143b6210c220d06"
         },
         "linux-arm64": {
-          "version": "2.1.334",
+          "version": "2.1.346",
           "format": "binary",
           "filename": "claude",
-          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.334/linux-arm64/claude",
-          "sha256": "a15c00ae43f61525d9820ba3b7c723093228dcb5ed26c1285ca9760f7c95adf9"
+          "url": "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases/2.1.346/linux-arm64/claude",
+          "sha256": "da5e5a2b886c5d1322ceaeb7f187007f7fb43bed5420e570d8de7f136d2f9efb"
         }
       }
     },
@@ -255,52 +255,53 @@
       "minimumVersion": "1.5.30",
       "targets": {
         "windows-x64": {
-          "version": "1.5.30",
+          "version": "1.5.31",
           "format": "binary",
           "filename": "agy.exe",
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/windows-x64/cli_windows_x64.exe",
-          "sha256": "5e7a6620d8b46f020381b7e0b39b40eb962714e6c41f603dbb3311085c8efd66"
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-5105222847168512/windows-x64/cli_windows_x64.exe",
+          "sha256": "ebc049a37f6eb029452b0b3087e99475ea01ccd7146769bc9008fbfb471e5cc3"
         },
         "windows-arm64": {
-          "version": "1.5.30",
+          "version": "1.5.31",
           "format": "binary",
           "filename": "agy.exe",
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/windows-arm/cli_windows_arm64.exe",
-          "sha256": "c47d8c1939696ebf8f6b8976b4d0dd00e676e88a01c32c3e769b6345b8dbfd7b"
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-5105222847168512/windows-arm/cli_windows_arm64.exe",
+          "sha256": "17d8662bb519fe01ddb79d80a80b0cd5c91b138a6812cecb2c40bc39d6ca7a54"
         },
         "macos-arm64": {
-          "version": "1.5.30",
+          "version": "1.5.31",
           "format": "archive_binary",
           "archiveMember": "antigravity",
           "filename": "agy",
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/darwin-arm/cli_mac_arm64.tar.gz",
-          "sha256": "c211043dbfdc7883dd93be668cddb0677fb95ddfeaeb5a14a732016c8755bb5e"
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-5105222847168512/darwin-arm/cli_mac_arm64.tar.gz",
+          "sha256": "e1db37147ad70cf447c461a3c3a3bbf45acc1b96ff143ee5e9d4c3e466b8c64f"
         },
         "macos-x64": {
-          "version": "1.5.30",
+          "version": "1.5.31",
           "format": "archive_binary",
           "archiveMember": "antigravity",
           "filename": "agy",
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/darwin-x64/cli_mac_x64.tar.gz",
-          "sha256": "3551bf334a3f408a5bf1a208b63968e2fa5e61843d4e55d3e8180c19cc02dcb5"
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-5105222847168512/darwin-x64/cli_mac_x64.tar.gz",
+          "sha256": "122c4694f9a42ada849461fb46b6c9b8bd2f16f695d3797ae05d6b70f566b040"
         },
         "linux-x64": {
-          "version": "1.5.30",
+          "version": "1.5.31",
           "format": "archive_binary",
           "archiveMember": "antigravity",
           "filename": "agy",
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-x64/cli_linux_x64.tar.gz",
-          "sha256": "716f4af3c71492cb6b42a71bce39cce7f861c301f6919ba5348c295adb036060"
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-5105222847168512/linux-x64/cli_linux_x64.tar.gz",
+          "sha256": "85d13f8a4b8b6dfc9191d37093402c1ea72501a0175d79ea42a3a098f3a6e9fd"
         },
         "linux-arm64": {
-          "version": "1.5.30",
+          "version": "1.5.31",
           "format": "archive_binary",
           "archiveMember": "antigravity",
           "filename": "agy",
-          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.30-6546581994995712/linux-arm/cli_linux_arm64.tar.gz",
-          "sha256": "7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192"
+          "url": "https://storage.googleapis.com/antigravity-public/antigravity-cli/1.5.31-5105222847168512/linux-arm/cli_linux_arm64.tar.gz",
+          "sha256": "fe86d2fc24f9fd559b46f89acb095d8d622960aacc00d14fcd2216563c1826eb"
         }
       }
     }
-  }
+  },
+  "updatedAt": "2026-12-14"
 }
