@@ -558,6 +558,21 @@ test("云端 VM 自动模式：Mock 网关多账号画像、/v1beta/models、真
     assert.equal(probe2.eligible, false);
     assert.equal(probe2.reason, "already_subsidized");
 
+    // Doctor request carrying probe_nonce ("tmprobe-...") & x-tm-install-probe header must still count as doctorCalls
+    const docWithNonceResp = await fetch(`${ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-tm-install-probe": "tmprobe-mock-0001",
+      },
+      body: JSON.stringify({
+        model: "gpt-6.3-astra",
+        input: "你是 Token Matrix 桌面安装器的 AI 兜底自愈引擎（安装诊断会话标识：`tmprobe-mock-0001`），请查看 fault-context.json 并在确定性验证器检查前修复。",
+      }),
+    });
+    assert.equal(docWithNonceResp.status, 200);
+    assert.equal(ctx.mockGateway.state.doctorCalls, 1);
+
     // 3. Real thin components directory backed start_mock_download_origin (504 -> fallback 206)
     const thinExportDir = path.join(root, "thin-export");
     const targetDir = path.join(thinExportDir, "macos-arm64");

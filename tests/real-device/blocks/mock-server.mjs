@@ -613,18 +613,19 @@ export const startMockGatewayBlock = {
 
         const engineHint = classifyEngineByPath(pathname);
         const hasProbeHeader = Boolean(req.headers["x-tm-install-probe"]);
-        const isProbe =
-          engineHint !== null &&
-          (hasProbeHeader ||
-            rawBody.includes("tmprobe-") ||
-            rawBody.includes("tm-probe-") ||
-            rawBody.includes("Reply with only OK-") ||
-            rawBody.includes("TM_OK_"));
-
         const hasDoctorMarker =
-          /FaultContext|REPAIR_SKILL|managed_bin_dir|doctor|AI 修复|修复规范|故障上下文/i.test(
+          /FaultContext|fault-context\.json|REPAIR_SKILL|managed_bin_dir|AI 兜底自愈引擎|AI 修复|修复规范|故障上下文|确定性验证器/i.test(
             rawBody
           );
+        const hasProbePrompt =
+          rawBody.includes("Reply with only OK-") || rawBody.includes("TM_OK_");
+        const isProbe =
+          engineHint !== null &&
+          !hasDoctorMarker &&
+          (hasProbePrompt ||
+            hasProbeHeader ||
+            rawBody.includes("tmprobe-") ||
+            rawBody.includes("tm-probe-"));
         const isDoctor =
           engineHint !== null &&
           !isProbe &&
