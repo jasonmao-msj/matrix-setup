@@ -114,6 +114,7 @@ struct InnerState {
     started_at: u64,
     finished_at: u64,
     active_plan: Option<ModelPlan>,
+    active_probe_nonce: Option<String>,
     site_config: Option<InstallerSiteConfig>,
     ai_repair: AiRepairState,
     update_cache: Option<UpdateCheckResult>,
@@ -146,6 +147,7 @@ impl SetupCoordinator {
                 started_at: 0,
                 finished_at: 0,
                 active_plan: None,
+                active_probe_nonce: None,
                 site_config: None,
                 ai_repair: AiRepairState::default(),
                 update_cache: None,
@@ -1955,6 +1957,44 @@ impl SetupCoordinator {
             return Ok(());
         }
 
+        // 在正式安装与可能触发的 AI 自动排障开始前即开启一次性免扣探针窗口（汇总三端精选主模型 + 自愈候选模型），
+        // 并在流水线结束（无论成功或中途报错退出）时无条件关闭结算，确保新用户安装全程不扣模型钱包余额、无消费记录。
+        let all_probe_models = Self::collect_install_window_models(&plan, &doctor_candidates);
+        let site_root = auth::effective_website_root();
+        let probe_session =
+            site_config::start_probe_window(&site_root, api_key, &all_probe_models, &self.log)
+                .await;
+        self.set_active_probe_nonce(probe_session.as_ref().map(|s| s.nonce.clone()));
+
+        let res = self
+            .execute_real_pipeline(api_key, &bin_dir, &home, &plan, &doctor_candidates, has_doctor)
+            .await;
+
+        self.set_active_probe_nonce(None);
+        if let Some(session) = probe_session {
+            let _ = site_config::finish_probe_window(
+                &site_root,
+                api_key,
+                &session.session_id,
+                &self.log,
+            )
+            .await;
+        }
+        res
+    }
+
+    async fn execute_real_pipeline(
+        &self,
+        api_key: &str,
+        bin_dir: &std::path::Path,
+        home: &std::path::Path,
+        plan: &ModelPlan,
+        doctor_candidates: &[doctor::DoctorCandidate],
+        has_doctor: bool,
+    ) -> Result<(), String> {
+        let bin_dir = bin_dir.to_path_buf();
+        let home = home.to_path_buf();
+
         // 阶段 0A（最高优先级基石）：优先确保受管目录与 Codex CLI 本身就绪；若 Codex 异常，后续自动按 Codex -> Claude Code -> Antigravity CLI 顺位兜底自愈
         if let Err(err) = preflight::prepare_managed_bin_dir(&bin_dir) {
             if has_doctor {
@@ -2553,31 +2593,9 @@ impl SetupCoordinator {
                 }
             }
 
-            // 3B. 开启一次性安装验收窗口（汇总三端精选主模型 ID；不可达/不满足资格时优雅降级继续验收）
-            let mut all_probe_models: Vec<String> = Vec::new();
-            for (present, specs) in [
-                (codex_bin.is_some(), &codex_specs),
-                (claude_bin.is_some(), &claude_specs),
-                (agy_bin.is_some(), &agy_specs),
-            ] {
-                if !present {
-                    continue;
-                }
-                for spec in specs {
-                    if !all_probe_models
-                        .iter()
-                        .any(|m| m.eq_ignore_ascii_case(&spec.id))
-                    {
-                        all_probe_models.push(spec.id.clone());
-                    }
-                }
-            }
-
-            let site_root = auth::effective_website_root();
-            let probe_session =
-                site_config::start_probe_window(&site_root, api_key, &all_probe_models, &self.log)
-                    .await;
-            let probe_nonce = probe_session.as_ref().map(|s| s.nonce.as_str());
+            // 3B. 复用流水线启动时已开启的一次性安装免扣窗口（不可达/不满足资格时为 None，优雅降级继续验收）
+            let probe_nonce_owned = self.active_probe_nonce();
+            let probe_nonce = probe_nonce_owned.as_deref();
 
             for (id, bin_opt) in [
                 (ComponentId::Codex, &codex_bin),
@@ -2854,16 +2872,6 @@ impl SetupCoordinator {
                 }
             }
 
-            // 3E. 无论验收通过与否，始终关闭一次性探针窗口以完成结算
-            if let Some(session) = probe_session {
-                let _ = site_config::finish_probe_window(
-                    &site_root,
-                    api_key,
-                    &session.session_id,
-                    &self.log,
-                )
-                .await;
-            }
         }
 
         // 阶段 4（最后）：安装必装 Orca 桌面工作台（直接复用阶段 0 并行下载的安装包，异常不影响前面已就绪的 CLI 与 CC Switch）
@@ -2944,7 +2952,55 @@ impl SetupCoordinator {
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            probe_nonce: self.active_probe_nonce(),
         }
+    }
+
+    fn active_probe_nonce(&self) -> Option<String> {
+        self.state.lock().unwrap().active_probe_nonce.clone()
+    }
+
+    fn set_active_probe_nonce(&self, nonce: Option<String>) {
+        self.state.lock().unwrap().active_probe_nonce = nonce;
+    }
+
+    fn collect_install_window_models(
+        plan: &ModelPlan,
+        doctor_candidates: &[doctor::DoctorCandidate],
+    ) -> Vec<String> {
+        const MAX_WINDOW_MODELS: usize = 20;
+        let mut out: Vec<String> = Vec::new();
+        let mut push_unique = |id: &str| {
+            let trimmed = id.trim();
+            if !trimmed.is_empty()
+                && out.len() < MAX_WINDOW_MODELS
+                && !out.iter().any(|m| m.eq_ignore_ascii_case(trimmed))
+            {
+                out.push(trimmed.to_owned());
+            }
+        };
+
+        for (authorized, agent_plan) in [
+            (plan.codex.authorized, &plan.codex),
+            (plan.claude.authorized, &plan.claude),
+            (plan.agy.authorized, &plan.agy),
+        ] {
+            if !authorized {
+                continue;
+            }
+            for spec in Self::effective_probe_specs(agent_plan) {
+                push_unique(&spec.id);
+            }
+        }
+
+        for cand in doctor_candidates {
+            push_unique(&cand.model);
+            for fallback in cand.candidate_models.iter().take(2) {
+                push_unique(fallback);
+            }
+        }
+
+        out
     }
 
     fn effective_probe_specs(plan: &AgentModelPlan) -> Vec<ProbeModelSpec> {
