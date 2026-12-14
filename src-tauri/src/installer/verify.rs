@@ -415,7 +415,6 @@ pub fn verify_orca_cli_readiness(
             }
             ComponentId::Codex => {
                 let cfg_path = cfg_dirs.codex_dir.join("config.toml");
-                let auth_path = cfg_dirs.codex_dir.join("auth.json");
                 let catalog_path = cfg_dirs.codex_dir.join("token-matrix-model-catalog.json");
 
                 match fs::read_to_string(&cfg_path)
@@ -427,41 +426,43 @@ pub fn verify_orca_cli_readiness(
                         cfg_path.display()
                     )),
                     Some(doc) => {
-                        if doc.get("model_provider").and_then(|i| i.as_str()) != Some("token_matrix") {
-                            errors.push("Codex config.toml model_provider 未设置为 token_matrix".into());
+                        if doc.get("model_provider").and_then(|i| i.as_str()) != Some("OpenAI") {
+                            errors.push("Codex config.toml model_provider 未设置为 OpenAI".into());
                         }
-                        let base_url = doc
+                        let provider_tbl = doc
                             .get("model_providers")
-                            .and_then(|mp| mp.get("token_matrix"))
+                            .and_then(|mp| mp.get("OpenAI"));
+                        let base_url = provider_tbl
                             .and_then(|tm| tm.get("base_url"))
                             .and_then(|b| b.as_str())
                             .unwrap_or("");
                         if !base_url.to_ascii_lowercase().starts_with(&gw_v1_lower) {
-                            errors.push("Codex config.toml token_matrix base_url 未指向 Token Matrix 网关".into());
+                            errors.push("Codex config.toml [model_providers.OpenAI].base_url 未指向 Token Matrix 网关".into());
+                        }
+                        if provider_tbl
+                            .and_then(|tm| tm.get("requires_openai_auth"))
+                            .and_then(|v| v.as_bool())
+                            != Some(false)
+                        {
+                            errors.push("Codex config.toml [model_providers.OpenAI].requires_openai_auth 未设置为 false".into());
+                        }
+                        let bearer = provider_tbl
+                            .and_then(|tm| tm.get("experimental_bearer_token"))
+                            .and_then(|b| b.as_str())
+                            .unwrap_or("");
+                        if bearer.trim().is_empty()
+                            || bearer.to_ascii_uppercase().contains(ccswitch::PROXY_PLACEHOLDER)
+                        {
+                            errors.push("Codex config.toml experimental_bearer_token 缺失或残留代理占位符".into());
                         }
                         if doc.get("model_catalog_json").and_then(|i| i.as_str()).is_none() {
                             errors.push("Codex config.toml 缺少 model_catalog_json 配置".into());
                         }
-                    }
-                }
-
-                match fs::read_to_string(&auth_path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                {
-                    None => errors.push(format!(
-                        "Codex CLI auth.json 缺失或 JSON 无效: {}",
-                        auth_path.display()
-                    )),
-                    Some(auth) => {
-                        let key = auth
-                            .get("OPENAI_API_KEY")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        if key.trim().is_empty()
-                            || key.to_ascii_uppercase().contains(ccswitch::PROXY_PLACEHOLDER)
-                        {
-                            errors.push("Codex auth.json OPENAI_API_KEY 缺失或残留代理占位符".into());
+                        if ccswitch::has_unrecognized_codex_computer_use_keys(&doc) {
+                            errors.push(
+                                "Codex config.toml 残留未识别的桌面端 computer_use 配置项（如 always_allowed_app_ids）"
+                                    .into(),
+                            );
                         }
                     }
                 }

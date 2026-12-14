@@ -1,0 +1,12 @@
+# Legacy Codex Windows Desktop config containing desktop-only Computer Use app approvals
+approval_policy = "on-request"
+
+[computer_use]
+default_app_access = "deny"
+
+[computer_use.windows.aumids]
+"Microsoft.Paint_8wekyb3d8bbwe!App" = "deny"
+
+[computer_use.windows.always_allowed_app_ids]
+"msedge.exe" = true
+"explorer.exe" = true

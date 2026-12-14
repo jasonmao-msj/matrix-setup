@@ -11,7 +11,7 @@ static SESSION_KEY: LazyLock<Mutex<Option<Zeroizing<String>>>> =
 static SESSION_EMAIL: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 fn ephemeral_only() -> bool {
-    std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some()
+    cfg!(test) || std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some()
 }
 
 pub fn validate_api_key(raw: &str) -> Result<Zeroizing<String>, String> {

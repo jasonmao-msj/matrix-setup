@@ -42,7 +42,7 @@
       "path": "~/.codex/config.toml",
       "presentKeys": ["model_provider"],
       "equals": {
-        "model_provider": "token_matrix"
+        "model_provider": "OpenAI"
       }
     },
     { "block": "log_no_secret_leak" }

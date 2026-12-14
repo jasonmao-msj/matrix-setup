@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-switch-cli-config"
+description = "Enables the setup_switch_cli_config command without any pre-configured scope."
+commands.allow = ["setup_switch_cli_config"]
+
+[[permission]]
+identifier = "deny-setup-switch-cli-config"
+description = "Denies the setup_switch_cli_config command without any pre-configured scope."
+commands.deny = ["setup_switch_cli_config"]

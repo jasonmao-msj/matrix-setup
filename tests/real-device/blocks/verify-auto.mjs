@@ -667,6 +667,14 @@ export const tomlAssertBlock = {
         errors.push("absentTopKeys 必须为字符串数组");
       }
     }
+    if (params.absentKeys !== undefined) {
+      if (
+        !Array.isArray(params.absentKeys) ||
+        params.absentKeys.some((k) => typeof k !== "string" || !k.trim())
+      ) {
+        errors.push("absentKeys 必须为字符串数组");
+      }
+    }
     if (params.presentKeys !== undefined) {
       if (
         !Array.isArray(params.presentKeys) ||
@@ -680,10 +688,11 @@ export const tomlAssertBlock = {
     }
     const hasAny =
       (Array.isArray(params.absentTopKeys) && params.absentTopKeys.length > 0) ||
+      (Array.isArray(params.absentKeys) && params.absentKeys.length > 0) ||
       (Array.isArray(params.presentKeys) && params.presentKeys.length > 0) ||
       (isPlainObject(params.equals) && Object.keys(params.equals).length > 0);
     if (!hasAny) {
-      errors.push("absentTopKeys / presentKeys / equals 至少需提供一项");
+      errors.push("absentTopKeys / absentKeys / presentKeys / equals 至少需提供一项");
     }
     return errors;
   },
@@ -705,6 +714,17 @@ export const tomlAssertBlock = {
     for (const key of params.absentTopKeys || []) {
       if (topKeys.has(key)) {
         failures.push(`顶层仍存在禁止键 ${key}`);
+      }
+    }
+
+    for (const key of params.absentKeys || []) {
+      const prefix = `${key}.`;
+      const hit =
+        allKeys.has(key) ||
+        Array.from(allKeys.keys()).some((existing) => existing.startsWith(prefix)) ||
+        raw.includes(`[${key}]`);
+      if (hit) {
+        failures.push(`仍存在禁止的嵌套键或表段 ${key}`);
       }
     }
 

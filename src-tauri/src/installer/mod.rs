@@ -74,6 +74,12 @@ pub struct ComponentRow {
     pub kind: &'static str,
     pub status: StepStatus,
     pub installed: bool,
+    pub has_original_config: bool,
+    pub config_mode: Option<ccswitch::CliConfigMode>,
+    pub active_provider_id: Option<String>,
+    pub active_provider_name: Option<String>,
+    #[serde(default)]
+    pub providers: Vec<ccswitch::CliProviderOption>,
     pub version: Option<String>,
     pub selected_model: Option<String>,
     pub progress_percent: Option<u8>,
@@ -136,7 +142,7 @@ impl SetupCoordinator {
     }
 
     pub fn with_diagnostics(bundle: OfflineBundle, log: Diagnostics) -> Self {
-        let rows = Self::initial_rows(&bundle);
+        let (rows, installed_paths) = Self::initial_rows_and_paths(&bundle);
         Self {
             bundle,
             log,
@@ -152,35 +158,89 @@ impl SetupCoordinator {
                 ai_repair: AiRepairState::default(),
                 update_cache: None,
                 rows,
-                installed_paths: BTreeMap::new(),
+                installed_paths,
             })),
         }
     }
 
-    fn initial_rows(bundle: &OfflineBundle) -> BTreeMap<ComponentId, ComponentRow> {
+    fn initial_rows_and_paths(
+        bundle: &OfflineBundle,
+    ) -> (BTreeMap<ComponentId, ComponentRow>, BTreeMap<ComponentId, PathBuf>) {
         let mut rows = BTreeMap::new();
+        let mut installed_paths = BTreeMap::new();
         let bin_dir = if bundle.manifest.stub {
             None
         } else {
             preflight::managed_bin_dir().ok()
         };
+        let home_dir = if bundle.manifest.stub {
+            None
+        } else {
+            dirs::home_dir()
+        };
         for id in ComponentId::ALL {
-            let version = bundle
-                .manifest
-                .components
-                .get(&id)
-                .map(|c| c.version.clone());
-            let detected_cli = if id.is_cli() {
-                bin_dir
+            let bundled_meta = bundle.manifest.components.get(&id);
+            let mut version = bundled_meta.map(|c| c.version.clone());
+            let mut installed = false;
+            let mut install_path = None;
+            let mut has_original_config = false;
+            let mut config_mode = None;
+            let mut active_provider_id = None;
+            let mut active_provider_name = None;
+            let mut providers = Vec::new();
+            let detail: String;
+
+            if id.is_cli() {
+                if let Some(found) = bin_dir
                     .as_deref()
                     .and_then(|dir| cli::detect_managed_cli(id, dir))
+                {
+                    installed = true;
+                    install_path = Some(display_install_location(id, &found));
+                }
+                if let Some(home) = home_dir.as_deref() {
+                    let cfg_state = ccswitch::inspect_cli_config_state(home, id);
+                    has_original_config = cfg_state.has_original_config;
+                    config_mode = Some(cfg_state.mode);
+                    active_provider_id = cfg_state.active_provider_id;
+                    active_provider_name = cfg_state.active_provider_name;
+                    providers = cfg_state.providers;
+                }
+                detail = if installed {
+                    "已安装".into()
+                } else {
+                    "连接密钥后自动配置".into()
+                };
+            } else if !bundle.manifest.stub {
+                if let Some(meta) = bundled_meta {
+                    let floor = if id == ComponentId::Orca {
+                        meta.version.as_str()
+                    } else {
+                        meta.minimum_version.as_str()
+                    };
+                    match desktop::inspect_installed_desktop(id, floor) {
+                        DesktopInspection::Satisfied(app) => {
+                            let ver = app.raw_version.unwrap_or_else(|| meta.version.clone());
+                            installed = true;
+                            version = Some(ver.clone());
+                            install_path = Some(display_install_location(id, &app.executable));
+                            installed_paths.insert(id, app.executable);
+                            detail = format!("本机已安装 v{ver}");
+                        }
+                        DesktopInspection::NeedsUpgrade { .. } => {
+                            detail = format!("将更新至 v{}", meta.version);
+                        }
+                        DesktopInspection::Missing => {
+                            detail = "待安装".into();
+                        }
+                    }
+                } else {
+                    detail = "准备就绪".into();
+                }
             } else {
-                None
-            };
-            let installed = detected_cli.is_some();
-            let install_path = detected_cli
-                .as_deref()
-                .map(|p| display_install_location(id, p));
+                detail = "准备就绪".into();
+            }
+
             rows.insert(
                 id,
                 ComponentRow {
@@ -189,24 +249,21 @@ impl SetupCoordinator {
                     kind: if id.is_cli() { "cli" } else { "desktop" },
                     status: StepStatus::Pending,
                     installed,
+                    has_original_config,
+                    config_mode,
+                    active_provider_id,
+                    active_provider_name,
+                    providers,
                     version,
                     selected_model: None,
                     progress_percent: None,
                     install_path,
-                    detail: if id.is_cli() {
-                        if installed {
-                            "已安装".into()
-                        } else {
-                            "连接密钥后自动配置".into()
-                        }
-                    } else {
-                        "准备就绪".into()
-                    },
+                    detail,
                     model_probes: Vec::new(),
                 },
             );
         }
-        rows
+        (rows, installed_paths)
     }
 
     pub fn snapshot(&self) -> SetupSnapshot {
@@ -231,6 +288,11 @@ impl SetupCoordinator {
             None => (false, 0),
         };
         let bin_dir = preflight::managed_bin_dir().ok();
+        let home_dir = if self.bundle.manifest.stub {
+            None
+        } else {
+            dirs::home_dir()
+        };
         let rows_vec: Vec<ComponentRow> = PIPELINE_ORDER
             .iter()
             .filter_map(|id| {
@@ -239,18 +301,29 @@ impl SetupCoordinator {
                     if self.bundle.manifest.stub {
                         row.installed = guard.installed_paths.contains_key(id)
                             || row.status == StepStatus::Ready;
-                    } else if let Some(dir) = bin_dir.as_deref() {
-                        if let Some(found) = cli::detect_managed_cli(*id, dir) {
-                            row.installed = true;
-                            if row.install_path.is_none() {
-                                row.install_path = Some(display_install_location(*id, &found));
+                    } else {
+                        if let Some(dir) = bin_dir.as_deref() {
+                            if let Some(found) = cli::detect_managed_cli(*id, dir) {
+                                row.installed = true;
+                                if row.install_path.is_none() {
+                                    row.install_path = Some(display_install_location(*id, &found));
+                                }
+                            } else {
+                                row.installed = false;
                             }
-                        } else {
-                            row.installed = false;
+                        }
+                        if let Some(home) = home_dir.as_deref() {
+                            let cfg_state = ccswitch::inspect_cli_config_state(home, *id);
+                            row.has_original_config = cfg_state.has_original_config;
+                            row.config_mode = Some(cfg_state.mode);
+                            row.active_provider_id = cfg_state.active_provider_id;
+                            row.active_provider_name = cfg_state.active_provider_name;
+                            row.providers = cfg_state.providers;
                         }
                     }
                 } else {
-                    row.installed = guard.installed_paths.contains_key(id)
+                    row.installed = row.installed
+                        || guard.installed_paths.contains_key(id)
                         || row.status == StepStatus::Ready;
                 }
                 Some(row)
@@ -478,13 +551,20 @@ impl SetupCoordinator {
             .try_lock()
             .map_err(|_| "安装流程正在执行中，请待完成后再退出账号".to_string())?;
         credential::delete_api_key()?;
+        if !self.bundle.manifest.stub {
+            if let Some(home) = dirs::home_dir() {
+                ccswitch::clear_cached_tm_snapshots(&home);
+            }
+        }
         self.log.clear_models_and_tasks();
+        let (rows, installed_paths) = Self::initial_rows_and_paths(&self.bundle);
         {
             let mut guard = self.state.lock().unwrap();
             guard.active_plan = None;
             guard.started_at = 0;
             guard.finished_at = 0;
-            guard.rows = Self::initial_rows(&self.bundle);
+            guard.rows = rows;
+            guard.installed_paths = installed_paths;
         }
         self.log.record("已从系统凭据存储移除当前密钥并重置激活计划", None);
         Ok(self.snapshot())
@@ -524,8 +604,10 @@ impl SetupCoordinator {
     }
 
     pub fn apply_model_plan_with_secret(&self, plan: ModelPlan, active_secret: Option<&str>) {
-        let mut desktop_hints: BTreeMap<ComponentId, (Option<String>, String, Option<String>)> =
-            BTreeMap::new();
+        let mut desktop_hints: BTreeMap<
+            ComponentId,
+            (bool, Option<String>, String, Option<String>, Option<PathBuf>),
+        > = BTreeMap::new();
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
             if let Some(meta) = self.bundle.manifest.components.get(&id) {
                 // CC Switch 采用稳定版下限策略；Orca 追踪最新稳定版，确保用户获得最新 Orca 体验
@@ -539,19 +621,25 @@ impl SetupCoordinator {
                         let ver = app.raw_version.unwrap_or_else(|| meta.version.clone());
                         let dir = display_install_location(id, &app.executable);
                         (
+                            true,
                             Some(ver.clone()),
                             format!("本机已安装 v{ver}，将直接使用"),
                             Some(dir),
+                            Some(app.executable),
                         )
                     }
                     DesktopInspection::NeedsUpgrade { .. } => (
+                        false,
                         Some(meta.version.clone()),
                         format!("将更新至 v{}", meta.version),
                         None,
+                        None,
                     ),
                     DesktopInspection::Missing => (
+                        false,
                         Some(meta.version.clone()),
                         "待安装".into(),
+                        None,
                         None,
                     ),
                 };
@@ -561,12 +649,20 @@ impl SetupCoordinator {
 
         let mut guard = self.state.lock().unwrap();
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
-            if let Some(row) = guard.rows.get_mut(&id) {
-                row.selected_model = None;
-                row.progress_percent = None;
-                row.model_probes.clear();
-                row.status = StepStatus::Pending;
-                if let Some((ver, detail, path)) = desktop_hints.remove(&id) {
+            if let Some((satisfied, ver, detail, path, exe)) = desktop_hints.remove(&id) {
+                if let Some(exe_path) = exe {
+                    guard.installed_paths.insert(id, exe_path);
+                } else if !self.bundle.manifest.stub {
+                    guard.installed_paths.remove(&id);
+                }
+                if let Some(row) = guard.rows.get_mut(&id) {
+                    row.selected_model = None;
+                    row.progress_percent = None;
+                    row.model_probes.clear();
+                    row.status = StepStatus::Pending;
+                    if !self.bundle.manifest.stub {
+                        row.installed = satisfied;
+                    }
                     row.version = ver;
                     row.detail = detail;
                     if path.is_some() {
@@ -782,6 +878,95 @@ impl SetupCoordinator {
             format!("已恢复客户端原始配置备份并切回原有 CC Switch 供应商（共还原 {count} 项）"),
             None,
         );
+        Ok(self.snapshot())
+    }
+
+    /// 按目标供应商 ID（或自动在 Token Matrix 与原配置间）切换指定 CLI 的生效配置，并同步 CC Switch 数据库。
+    pub async fn switch_cli_config(
+        &self,
+        id: ComponentId,
+        provider_id: Option<String>,
+    ) -> Result<SetupSnapshot, String> {
+        if !id.is_cli() {
+            return Err("仅支持切换命令行工具的配置".into());
+        }
+        let _guard = self
+            .gate
+            .try_lock()
+            .map_err(|_| "当前有其他安装或操作正在执行，请待完成后再切换配置".to_string())?;
+        {
+            let s = self.state.lock().unwrap();
+            if s.running {
+                return Err("安装正在进行中，请待完成后再切换配置".into());
+            }
+        }
+
+        if self.bundle.manifest.stub {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(row) = guard.rows.get_mut(&id) {
+                if let Some(pid) = provider_id.as_deref().filter(|s| !s.trim().is_empty()) {
+                    if let Some(found) = row.providers.iter().find(|p| p.id == pid).cloned() {
+                        for p in &mut row.providers {
+                            p.is_current = p.id == pid;
+                        }
+                        row.active_provider_id = Some(found.id);
+                        row.active_provider_name = Some(found.name);
+                        row.config_mode = Some(if found.is_token_matrix {
+                            ccswitch::CliConfigMode::TokenMatrix
+                        } else if found.is_original {
+                            ccswitch::CliConfigMode::Original
+                        } else {
+                            ccswitch::CliConfigMode::External
+                        });
+                    }
+                } else {
+                    if !row.has_original_config {
+                        return Err(format!("未检测到 {} 安装前的原有配置备份", id.title()));
+                    }
+                    let next = match row.config_mode {
+                        Some(ccswitch::CliConfigMode::Original) => {
+                            ccswitch::CliConfigMode::TokenMatrix
+                        }
+                        _ => ccswitch::CliConfigMode::Original,
+                    };
+                    row.config_mode = Some(next);
+                }
+            }
+            drop(guard);
+            return Ok(self.snapshot());
+        }
+
+        let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+        let key_opt = credential::load_api_key().ok().flatten();
+        let selection_opt = {
+            let guard = self.state.lock().unwrap();
+            guard
+                .active_plan
+                .as_ref()
+                .map(|p| p.to_agent_selection())
+        };
+        let fallback_sel = selection_opt.unwrap_or_default();
+        let key_str = key_opt.as_deref().map(String::as_str);
+        let seed_ref = key_str.map(|k| (k, &fallback_sel));
+
+        // 若 CC Switch 正在非代理模式运行，温和关闭以确保 SQLite 事务不锁库且重开后即时反映新配置
+        let mut ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
+        if ccswitch_running && !ccswitch::inspect_proxy_managed_state(&home).is_active_or_residual()
+        {
+            if desktop::stop_desktop_process_gracefully(ComponentId::Ccswitch).await {
+                ccswitch_running = false;
+            }
+        }
+
+        let outcome = ccswitch::switch_cli_provider_with_state(
+            &home,
+            id,
+            provider_id.as_deref(),
+            seed_ref,
+            ccswitch_running,
+        )?;
+        let msg = format!("已将 {} 切换为「{}」", id.title(), outcome.provider_name);
+        self.log.record(msg, key_str);
         Ok(self.snapshot())
     }
 

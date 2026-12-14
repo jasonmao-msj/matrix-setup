@@ -321,7 +321,7 @@ pub fn build_manual_repair_fault(
         ],
         "codex" => vec![
             format!(
-                "Codex 配置文件 {}、auth.json 与 token-matrix-model-catalog.json 有效且无 OAuth 残留，model_provider=\"token_matrix\"",
+                "Codex 配置文件 {} 与 token-matrix-model-catalog.json 有效，model_provider=\"OpenAI\" 且 [model_providers.OpenAI] 指向 Token Matrix 网关（requires_openai_auth=false + experimental_bearer_token，不破坏原 auth.json），且无未识别桌面端 computer_use 键",
                 cfg_dirs.codex_dir.join("config.toml").display()
             ),
             "Orca 启动 PATH 优先解析到受管 codex 二进制".into(),

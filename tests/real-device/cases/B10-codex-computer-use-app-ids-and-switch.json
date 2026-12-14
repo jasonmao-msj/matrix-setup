@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "id": "B10-codex-computer-use-app-ids-and-switch",
+  "title": "老用户 Codex 含桌面端 computer_use.windows.always_allowed_app_ids 装完零警告且可切换原配置",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src/App.vue"
+  ],
+  "tags": ["codex", "legacy-config", "restore"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-14",
+    "os": "windows",
+    "appVersion": "0.3.2",
+    "symptom": "先前使用过 Codex Windows 桌面端的用户安装后在 Orca 中对话弹出 `computer_use.windows.always_allowed_app_ids` is ignored 配置告警，且再次打开安装助手仍显示待安装、缺少一键切回原配置入口",
+    "rootCause": "Codex Windows 桌面端写入的 `[computer_use.windows.always_allowed_app_ids]` 不在 `codex-cli 0.177.3` 的 `deny_unknown_fields` Schema 内；同时启动快照未探测已安装桌面组件与单 CLI 原配置备份状态",
+    "fixedIn": "v0.4.2"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.codex", "~/.cc-switch"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/config.toml",
+      "fixture": "codex-windows-computer-use.toml"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/auth.json",
+      "content": "{\"OPENAI_API_KEY\":\"mock-test-key-user-prior\"}\n"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在 ~/.codex/config.toml 预置含 Windows 桌面端 [computer_use.windows.always_allowed_app_ids] 及合法 aumids 的旧配置并执行自动安装",
+      "确认安装器将完整原配置备份至 codex-config.toml.orig，同时在 Live config.toml 中精准剥离 always_allowed_app_ids 并保留合法 aumids"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "absentKeys": ["computer_use.windows.always_allowed_app_ids"],
+      "presentKeys": [
+        "model_provider",
+        "model_catalog_json",
+        "model_providers.OpenAI.experimental_bearer_token",
+        "computer_use.default_app_access"
+      ],
+      "equals": {
+        "model_provider": "OpenAI",
+        "model_catalog_json": "token-matrix-model-catalog.json",
+        "approval_policy": "on-request"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.codex/auth.json",
+      "keys": ["OPENAI_API_KEY"],
+      "equals": {
+        "OPENAI_API_KEY": "mock-test-key-user-prior"
+      }
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.cc-switch/matrix-setup-backups/codex-config.toml.orig"
+    },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在 Orca 中发起一次 Codex 对话，确认不再出现 `computer_use.windows.always_allowed_app_ids is ignored` 告警条",
+    "再次打开安装助手，确认 5 枚官方大图标均显示已就绪水珠且主按钮为「打开 Orca」，展开详情后 Codex CLI 可在 TM 与原配置间一键切换且原 auth.json 零破坏"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}
