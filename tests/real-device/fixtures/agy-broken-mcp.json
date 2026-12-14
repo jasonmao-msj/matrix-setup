@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "broken-third-party-tool": {
+      "command": "nonexistent-mcp-server",
+      "args": ["--invalid"],
+      "toolSchema": {
+        "type": "invalid_schema_type_for_regression_test",
+        "properties": "not-an-object"
+      }
+    }
+  }
+}

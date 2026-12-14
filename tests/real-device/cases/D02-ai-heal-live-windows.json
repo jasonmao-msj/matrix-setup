@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "id": "D02-ai-heal-live-windows",
+  "title": "真实 AI 救火（精选 1 · Win）：只读脏配置阻塞触发自动修复并通过独立验收",
+  "scene": "D-AI救火与维护",
+  "tier": "ai-repair",
+  "status": "active",
+  "platforms": ["windows"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/doctor/",
+    "src-tauri/src/repair.rs",
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["ai-repair", "live-ai", "windows-only"],
+  "aiMode": "live",
+  "liveSelected": true,
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.claude/settings.json",
+      "fixture": "claude-litellm-dirty.json"
+    },
+    {
+      "block": "set_readonly",
+      "path": "~/.claude/settings.json",
+      "readonly": true
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "在大版本发版验收中显式启用 --include-ai-live，于 Windows 真机启动安装助手并执行「一键安装」",
+      "观察 ~/.claude/settings.json 只读阻塞后自动拉起真实 AI 救火（注入服务端 REPAIR_SKILL.md）",
+      "等待 AI 修复完成并通过安装器独立复验，确认无残留临时文件"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_BASE_URL"]
+    },
+    { "block": "log_contains", "patterns": ["doctor.trigger", "outcome=healed"] },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认真实 AI 在 3 轮内解除只读阻塞并完成独立复验，且未污染用户真实 ~/.codex 目录"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 600
+}

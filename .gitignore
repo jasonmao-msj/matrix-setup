@@ -15,6 +15,7 @@ src-tauri/resources/bundle/payload
 src-tauri/resources/bundle/bundle-manifest.json
 playwright-report/
 test-results/
+tests/real-device/reports/
 __pycache__/
 *.local
 

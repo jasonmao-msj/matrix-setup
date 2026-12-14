@@ -1,0 +1,43 @@
+{
+  "schemaVersion": 1,
+  "id": "B05-desktop-upgrade-and-no-downgrade",
+  "title": "已有旧版桌面软件自动升级，已有更新版本直接复用绝不降级",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/desktop.rs",
+    "src-tauri/src/installer/preflight.rs",
+    "src-tauri/src/installer/mod.rs",
+    "scripts/bundle-catalog.json"
+  ],
+  "tags": ["desktop", "upgrade", "orca", "ccswitch"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.cc-switch"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "先在测试机保留一个低于目录基线的旧版 Orca，以及一个高于或等于目录版本的 CC Switch",
+      "运行 Token Matrix 安装助手并执行「一键安装」",
+      "检查安装完成后 Orca 与 CC Switch 的实际版本号及用户既有工作区数据"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认旧版 Orca 已平滑升级至本次内置/目标版本，原有历史会话与配置未丢失",
+    "确认已装的更新版 CC Switch 被直接复用，版本号未发生降级"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

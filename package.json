@@ -17,7 +17,10 @@
     "tauri": "tauri",
     "check": "vue-tsc --noEmit",
     "test": "node --experimental-strip-types --test tests/*.test.ts",
-    "test:ui": "playwright test"
+    "test:ui": "playwright test",
+    "test:plan": "node tests/real-device/run-plan.mjs plan",
+    "test:real-device": "node tests/real-device/run-plan.mjs run",
+    "test:draft-case": "node scripts/draft-case-from-report.mjs"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.13.0",

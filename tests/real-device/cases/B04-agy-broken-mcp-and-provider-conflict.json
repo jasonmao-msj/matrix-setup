@@ -1,0 +1,84 @@
+{
+  "schemaVersion": 1,
+  "id": "B04-agy-broken-mcp-and-provider-conflict",
+  "title": "Antigravity 遇第三方损坏 mcp_config.json 与冲突 modelProvider 仍可正常就绪",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/models.rs"
+  ],
+  "tags": ["smoke", "agy", "legacy-config"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-11",
+    "reportId": "6ef2a289",
+    "os": "windows/macos",
+    "appVersion": "0.3.2",
+    "symptom": "本机原有损坏的第三方 mcp_config.json 或 antigravity-cli/settings.json 残留 modelProvider，导致 Antigravity 探针失败",
+    "rootCause": "连通性校验未隔离本机损坏 MCP 配置且未清理冲突的 modelProvider 键",
+    "fixedIn": "v0.4.0"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.gemini", "~/.cc-switch"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.gemini/config/mcp_config.json",
+      "fixture": "agy-broken-mcp.json"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.gemini/antigravity-cli/settings.json",
+      "fixture": "agy-conflict-settings.json"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "注入损坏的第三方 mcp_config.json 与含冲突 modelProvider 的 antigravity-cli/settings.json",
+      "自动执行完整安装流，确认冲突键被移除、用户原有偏好键保留且隔离环境探针成功"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "json_keys_absent",
+      "path": "~/.gemini/antigravity-cli/settings.json",
+      "keys": ["modelProvider"]
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.gemini/antigravity-cli/settings.json",
+      "keys": ["uiLanguage", "telemetry"]
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.gemini/config/config.json",
+      "keys": ["gateway.enabled", "gateway.url", "gateway.apiKey"],
+      "equals": {
+        "gateway.enabled": true
+      }
+    },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "agy": "ready"
+      }
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在 Orca 中使用 Antigravity CLI 发送一条 Gemini 对话消息确认正常回复"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

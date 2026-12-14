@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "id": "A01-clean-install",
+  "title": "干净电脑瘦包下载、登录到一键安装全流程（强制 Orca 与全 6 档模型探针）",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/desktop.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/models.rs",
+    "src/App.vue"
+  ],
+  "tags": ["smoke", "thin", "orca", "models"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"],
+      "includeUserPath": true
+    },
+    {
+      "block": "isolate_component_cache"
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "在干净环境启动 Token Matrix 瘦包安装助手并登录全权限测试账号",
+      "确认 Orca 为必装组件（不可取消勾选），点击「一键安装」并记录总耗时",
+      "等待 5 大工具安装、配置写入与全 6 档多模型探针全部通过且未触发 AI 救火"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "cli_version_ok", "binary": "claude" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "cli_version_ok", "binary": "agy" },
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/codex-code-mode-host$EXE" },
+    { "block": "file_exists", "path": "~/.codex/token-matrix-model-catalog.json" },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": [
+        "env.ANTHROPIC_AUTH_TOKEN",
+        "env.ANTHROPIC_BASE_URL",
+        "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "env.ANTHROPIC_DEFAULT_HAIKU_MODEL"
+      ]
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": ["model_provider", "model_catalog_json"],
+      "equals": {
+        "model_provider": "token_matrix",
+        "model_catalog_json": "token-matrix-model-catalog.json"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.gemini/config/config.json",
+      "keys": ["gateway.enabled", "gateway.url", "gateway.apiKey"],
+      "equals": {
+        "gateway.enabled": true
+      }
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "核对界面展示的 GPT 2 档、Claude 4 档（Fable 不串写入 Opus）与 Gemini 3 档模型胶囊与 /api/installer/config 一致，且全程耗时低于 5 分钟",
+    "点击「打开 Orca」并在 Claude Code / Codex / Antigravity 中各发送一条短消息确认均可正常回复"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

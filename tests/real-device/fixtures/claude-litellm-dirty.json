@@ -1,0 +1,18 @@
+{
+  "theme": "dark",
+  "hooks": {
+    "PreToolUse": []
+  },
+  "model": "litellm/claude-sonnet-legacy",
+  "modelOverrides": {
+    "opus": "litellm/claude-sonnet-legacy"
+  },
+  "apiKeyHelper": "/usr/local/bin/legacy-litellm-helper",
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://litellm.example.invalid",
+    "ANTHROPIC_API_KEY": "legacy-placeholder-token-not-real",
+    "ANTHROPIC_MODEL": "claude-sonnet-4-5",
+    "ANTHROPIC_SMALL_FAST_MODEL": "claude-sonnet-4-5",
+    "DISABLE_TELEMETRY": "1"
+  }
+}

@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "B08-shadow-cli-conflict-env-and-win-hot-swap",
+  "title": "旧版全局 CLI 置顶覆盖、冲突环境变量识别与 Windows 占用 exe 热替换",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/env.rs",
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/verify.rs"
+  ],
+  "tags": ["path", "cli", "orca", "windows-hot-swap"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex"],
+      "includeUserPath": true
+    },
+    {
+      "block": "place_shadow_cli_on_path",
+      "binaryName": "claude",
+      "fakeVersion": "0.0.1-shadow-legacy"
+    },
+    {
+      "block": "set_conflict_env",
+      "vars": {
+        "ANTHROPIC_MODEL": "legacy-conflict-model",
+        "ANTHROPIC_BASE_URL": "https://conflict.example.invalid",
+        "OPENAI_BASE_URL": "https://conflict-openai.example.invalid/v1"
+      }
+    },
+    {
+      "block": "lock_running_exe",
+      "platforms": ["windows"],
+      "path": "$MANAGED_BIN_DIR/codex$EXE"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在 PATH 注入假旧版 claude、注入冲突环境变量（并在 Windows 锁定受管 codex.exe 进程）",
+      "自动运行安装流，验证受管目录置顶覆盖旧版、冲突环境变量不误导探针且 Windows 占用二进制热替换成功"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "path_precedence_ok", "binaryName": "claude" },
+    { "block": "cli_version_ok", "binary": "claude" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready"
+      }
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "新开终端与 Orca 验证 claude --version 命中受管目录而非 0.0.1-shadow-legacy；Windows 端确认占用中的 codex.exe 通过 .old.<ts>.exe 完成热替换无报错"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

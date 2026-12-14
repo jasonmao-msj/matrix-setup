@@ -1,0 +1,64 @@
+{
+  "schemaVersion": 1,
+  "id": "B02-codex-missing-companion",
+  "title": "老版本 Codex 缺失伴随运行库 codex-code-mode-host，重装自动补齐",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/bundle/",
+    "src-tauri/src/installer/cli.rs",
+    "scripts/bundle-catalog.json",
+    "src-tauri/src/installer/verify.rs"
+  ],
+  "tags": ["codex", "bundle", "upgrade"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-10",
+    "reportId": "43cdbeb0",
+    "os": "windows",
+    "appVersion": "0.3.1",
+    "symptom": "升级或重装 Codex 后运行报错找不到 codex-code-mode-host，无法正常启动",
+    "rootCause": "旧安装仅判断主二进制版本号存在即跳过，未检查同目录伴随运行文件完整性",
+    "fixedIn": "v0.3.2"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.codex"]
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/codex-code-mode-host$EXE"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在受管目录缺省 codex-code-mode-host 伴随文件的前提下自动运行完整安装流",
+      "确认安装器检测到伴随运行文件缺失并自动从安装包或缓存补齐，随后 Codex 探针通过"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/codex$EXE" },
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/codex-code-mode-host$EXE" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready"
+      }
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在终端或 Orca 中启动 Codex 发送一条消息，确认无伴随运行库缺失报错"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

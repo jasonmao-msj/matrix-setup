@@ -1,0 +1,483 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+import { resolvePathTemplate } from "./paths.mjs";
+
+const UNIX_SHELL_PROFILE_PATHS = [
+  "~/.zshrc",
+  "~/.bashrc",
+  "~/.zprofile",
+  "~/.profile",
+];
+
+function sanitizeTag(raw) {
+  return String(raw || "adhoc").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 48);
+}
+
+function normalizePathKey(targetPath, isWindows) {
+  const resolved = path.resolve(targetPath);
+  return isWindows ? resolved.toLowerCase() : resolved;
+}
+
+export function registerTempDir(ctx, dirPath) {
+  if (!dirPath) return;
+  if (!Array.isArray(ctx._tempDirs)) {
+    ctx._tempDirs = [];
+  }
+  if (!ctx._tempDirs.includes(dirPath)) {
+    ctx._tempDirs.push(dirPath);
+  }
+  if (ctx.snapshot && Array.isArray(ctx.snapshot.tempDirs)) {
+    if (!ctx.snapshot.tempDirs.includes(dirPath)) {
+      ctx.snapshot.tempDirs.push(dirPath);
+    }
+  }
+}
+
+function clearReadonlyRecursive(targetPath, isWindows) {
+  let stat;
+  try {
+    stat = fs.lstatSync(targetPath);
+  } catch {
+    return;
+  }
+
+  if (stat.isSymbolicLink()) {
+    return;
+  }
+
+  if (stat.isDirectory()) {
+    if (isWindows) {
+      spawnSync("attrib", ["-R", targetPath], { stdio: "ignore" });
+    }
+    try {
+      fs.chmodSync(targetPath, 0o700);
+    } catch {
+      // Best-effort permission relaxation before cleanup
+    }
+    let children = [];
+    try {
+      children = fs.readdirSync(targetPath);
+    } catch {
+      children = [];
+    }
+    for (const child of children) {
+      clearReadonlyRecursive(path.join(targetPath, child), isWindows);
+    }
+    return;
+  }
+
+  if (isWindows) {
+    spawnSync("attrib", ["-R", targetPath], { stdio: "ignore" });
+  }
+  try {
+    fs.chmodSync(targetPath, 0o600);
+  } catch {
+    // Best-effort permission relaxation before cleanup
+  }
+}
+
+function queryWindowsUserPath(ctx) {
+  let stdout = "";
+  let ok = false;
+
+  if (typeof ctx.mockRegQueryOutput === "string") {
+    stdout = ctx.mockRegQueryOutput;
+    ok = true;
+  } else {
+    const res = spawnSync(
+      "reg.exe",
+      ["query", "HKCU\\Environment", "/v", "Path"],
+      { encoding: "utf8", windowsHide: true }
+    );
+    ok = res.status === 0 && !res.error;
+    stdout = res.stdout || "";
+  }
+
+  if (!ok) {
+    return { state: "absent" };
+  }
+
+  const match = stdout.match(/^\s*Path\s+(REG_[A-Z0-9_]+)\s+(.*)$/im);
+  if (!match) {
+    return { state: "absent" };
+  }
+
+  return {
+    state: "present",
+    type: match[1].toUpperCase(),
+    value: match[2].replace(/\r?\n$/, ""),
+  };
+}
+
+function restoreWindowsUserPath(saved) {
+  if (!saved) return { ok: true, detail: "" };
+
+  if (saved.state === "absent") {
+    const res = spawnSync(
+      "reg.exe",
+      ["delete", "HKCU\\Environment", "/v", "Path", "/f"],
+      { encoding: "utf8", windowsHide: true }
+    );
+    if (res.error) {
+      return { ok: false, detail: `删除 Windows Path 注册表项失败: ${res.error.message}` };
+    }
+    return { ok: true, detail: "已删除新增的 Windows 用户 Path 注册表项" };
+  }
+
+  const res = spawnSync(
+    "reg.exe",
+    [
+      "add",
+      "HKCU\\Environment",
+      "/v",
+      "Path",
+      "/t",
+      saved.type || "REG_EXPAND_SZ",
+      "/d",
+      saved.value ?? "",
+      "/f",
+    ],
+    { encoding: "utf8", windowsHide: true }
+  );
+  if (res.error || res.status !== 0) {
+    const msg = res.error?.message || res.stderr || res.stdout || `exit=${res.status}`;
+    return { ok: false, detail: `还原 Windows Path 注册表项失败: ${msg.trim()}` };
+  }
+  return { ok: true, detail: `已按原类型 ${saved.type} 还原 Windows 用户 Path` };
+}
+
+function ensureSnapshotState(ctx) {
+  if (ctx.snapshot) {
+    if (!(ctx.snapshot.pathSet instanceof Set)) {
+      ctx.snapshot.pathSet = new Set(
+        (ctx.snapshot.entries || []).map((e) =>
+          normalizePathKey(e.targetPath, ctx.isWindows)
+        )
+      );
+    }
+    if (!Array.isArray(ctx.snapshot.tempDirs)) {
+      ctx.snapshot.tempDirs = [];
+    }
+    return ctx.snapshot;
+  }
+
+  const rand = crypto.randomBytes(4).toString("hex");
+  const backupDir = path.join(
+    ctx.tmpDir,
+    `tm-rd-snap-${sanitizeTag(ctx.caseId)}-${rand}`
+  );
+  fs.mkdirSync(backupDir, { recursive: true });
+
+  const initialTempDirs = Array.isArray(ctx._tempDirs) ? [...ctx._tempDirs] : [];
+  ctx.snapshot = {
+    backupDir,
+    entries: [],
+    pathSet: new Set(),
+    tempDirs: initialTempDirs,
+    windowsUserPath: null,
+  };
+  return ctx.snapshot;
+}
+
+export const snapshotHomePathsBlock = {
+  name: "snapshot_home_paths",
+  phases: ["setup"],
+  validate(params = {}) {
+    const errors = [];
+    if (!Array.isArray(params.paths) || params.paths.length === 0) {
+      errors.push("paths 必须为非空字符串数组");
+    } else {
+      for (const [idx, item] of params.paths.entries()) {
+        if (typeof item !== "string" || !item.trim()) {
+          errors.push(`paths[${idx}] 必须为非空字符串`);
+        }
+      }
+    }
+    if (
+      params.includeUserPath !== undefined &&
+      typeof params.includeUserPath !== "boolean"
+    ) {
+      errors.push("includeUserPath 必须为布尔值");
+    }
+    return errors;
+  },
+  async run(ctx, params) {
+    const snap = ensureSnapshotState(ctx);
+    const rawTargets = [...params.paths];
+    let windowsPathNote = "";
+
+    if (params.includeUserPath) {
+      if (ctx.isWindows) {
+        if (snap.windowsUserPath === null) {
+          snap.windowsUserPath = queryWindowsUserPath(ctx);
+          windowsPathNote =
+            snap.windowsUserPath.state === "absent"
+              ? "；Windows 用户 Path 原状态=absent"
+              : `；已快照 Windows 用户 Path (${snap.windowsUserPath.type})`;
+        }
+      } else {
+        rawTargets.push(...UNIX_SHELL_PROFILE_PATHS);
+      }
+    }
+
+    let addedCount = 0;
+    let skippedDupCount = 0;
+
+    for (const rawPath of rawTargets) {
+      const targetPath = resolvePathTemplate(rawPath, ctx);
+      const key = normalizePathKey(targetPath, ctx.isWindows);
+      if (snap.pathSet.has(key)) {
+        skippedDupCount += 1;
+        continue;
+      }
+      snap.pathSet.add(key);
+
+      let stat = null;
+      try {
+        stat = fs.lstatSync(targetPath);
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          stat = null;
+        } else {
+          throw err;
+        }
+      }
+
+      if (!stat) {
+        snap.entries.push({
+          targetPath,
+          existed: false,
+          kind: null,
+          mode: null,
+          symlinkTarget: null,
+          backupPath: null,
+        });
+        addedCount += 1;
+        continue;
+      }
+
+      if (stat.isSymbolicLink()) {
+        const symlinkTarget = fs.readlinkSync(targetPath);
+        snap.entries.push({
+          targetPath,
+          existed: true,
+          kind: "symlink",
+          mode: stat.mode,
+          symlinkTarget,
+          backupPath: null,
+        });
+        addedCount += 1;
+        continue;
+      }
+
+      const backupPath = path.join(snap.backupDir, `entry-${snap.entries.length}`);
+      if (stat.isDirectory()) {
+        fs.cpSync(targetPath, backupPath, {
+          recursive: true,
+          verbatimSymlinks: true,
+          force: true,
+        });
+        snap.entries.push({
+          targetPath,
+          existed: true,
+          kind: "dir",
+          mode: stat.mode,
+          symlinkTarget: null,
+          backupPath,
+        });
+        addedCount += 1;
+        continue;
+      }
+
+      fs.copyFileSync(targetPath, backupPath);
+      snap.entries.push({
+        targetPath,
+        existed: true,
+        kind: "file",
+        mode: stat.mode,
+        symlinkTarget: null,
+        backupPath,
+      });
+      addedCount += 1;
+    }
+
+    return {
+      ok: true,
+      detail: `已新增快照 ${addedCount} 项（去重跳过 ${skippedDupCount} 项，累计 ${snap.entries.length} 项）${windowsPathNote}`,
+    };
+  },
+};
+
+export const restoreHomeSnapshotBlock = {
+  name: "restore_home_snapshot",
+  phases: ["cleanup"],
+  validate(params = {}) {
+    if (params !== undefined && (typeof params !== "object" || params === null || Array.isArray(params))) {
+      return ["params 必须为对象"];
+    }
+    return [];
+  },
+  async run(ctx) {
+    const errors = [];
+    const notes = [];
+
+    // 1. Terminate spawned helper processes first so Windows file handles are released
+    if (Array.isArray(ctx.spawnedChildren) && ctx.spawnedChildren.length > 0) {
+      const children = ctx.spawnedChildren.splice(0, ctx.spawnedChildren.length);
+      for (const child of children) {
+        if (!child) continue;
+        try {
+          if (ctx.isWindows && child.pid) {
+            spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], {
+              stdio: "ignore",
+              windowsHide: true,
+            });
+          }
+          if (!child.killed) {
+            child.kill("SIGKILL");
+          }
+        } catch (err) {
+          errors.push(`终止辅助进程失败: ${err?.message || String(err)}`);
+        }
+      }
+      notes.push(`已终止 ${children.length} 个辅助进程`);
+    }
+
+    // 2. Close mock HTTP servers
+    if (ctx.mockGateway && typeof ctx.mockGateway.close === "function") {
+      try {
+        await ctx.mockGateway.close();
+        notes.push("已关闭 Mock 网关");
+      } catch (err) {
+        errors.push(`关闭 Mock 网关失败: ${err?.message || String(err)}`);
+      } finally {
+        ctx.mockGateway = null;
+      }
+    }
+
+    if (ctx.mockDownloadOrigin && typeof ctx.mockDownloadOrigin.close === "function") {
+      try {
+        await ctx.mockDownloadOrigin.close();
+        notes.push("已关闭 Mock 下载源");
+      } catch (err) {
+        errors.push(`关闭 Mock 下载源失败: ${err?.message || String(err)}`);
+      } finally {
+        ctx.mockDownloadOrigin = null;
+      }
+    }
+
+    // 3. Restore snapshotted filesystem entries in reverse order
+    const snap = ctx.snapshot;
+    const tempDirsToClean = new Set(Array.isArray(ctx._tempDirs) ? ctx._tempDirs : []);
+    if (snap && Array.isArray(snap.tempDirs)) {
+      for (const d of snap.tempDirs) tempDirsToClean.add(d);
+    }
+
+    if (snap) {
+      const entries = Array.isArray(snap.entries) ? snap.entries : [];
+      for (let i = entries.length - 1; i >= 0; i -= 1) {
+        const entry = entries[i];
+        try {
+          clearReadonlyRecursive(entry.targetPath, ctx.isWindows);
+          fs.rmSync(entry.targetPath, { recursive: true, force: true });
+
+          if (!entry.existed) {
+            continue;
+          }
+
+          fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
+
+          if (entry.kind === "symlink") {
+            fs.symlinkSync(
+              entry.symlinkTarget,
+              entry.targetPath,
+              ctx.isWindows ? "file" : undefined
+            );
+          } else if (entry.kind === "dir") {
+            fs.cpSync(entry.backupPath, entry.targetPath, {
+              recursive: true,
+              verbatimSymlinks: true,
+              force: true,
+            });
+            if (typeof entry.mode === "number") {
+              try {
+                fs.chmodSync(entry.targetPath, entry.mode & 0o777);
+              } catch {
+                // Best-effort mode restoration
+              }
+            }
+          } else {
+            fs.copyFileSync(entry.backupPath, entry.targetPath);
+            if (typeof entry.mode === "number") {
+              try {
+                fs.chmodSync(entry.targetPath, entry.mode & 0o777);
+              } catch {
+                // Best-effort mode restoration
+              }
+            }
+            if (ctx.isWindows && typeof entry.mode === "number" && (entry.mode & 0o200) === 0) {
+              spawnSync("attrib", ["+R", entry.targetPath], {
+                stdio: "ignore",
+                windowsHide: true,
+              });
+            }
+          }
+        } catch (err) {
+          errors.push(`还原 ${entry.targetPath} 失败: ${err?.message || String(err)}`);
+        }
+      }
+      notes.push(`已还原 ${entries.length} 条路径快照`);
+
+      // 4. Restore Windows User Path registry value if snapshotted
+      if (snap.windowsUserPath && ctx.isWindows) {
+        const regRes = restoreWindowsUserPath(snap.windowsUserPath);
+        if (!regRes.ok) {
+          errors.push(regRes.detail);
+        } else if (regRes.detail) {
+          notes.push(regRes.detail);
+        }
+      }
+
+      // 5. Clean backup directory
+      if (snap.backupDir) {
+        try {
+          clearReadonlyRecursive(snap.backupDir, ctx.isWindows);
+          fs.rmSync(snap.backupDir, { recursive: true, force: true });
+        } catch (err) {
+          errors.push(`清理快照临时目录失败: ${err?.message || String(err)}`);
+        }
+      }
+
+      ctx.snapshot = null;
+    }
+
+    // 6. Clean temp dirs created by setup-env blocks
+    for (const dirPath of tempDirsToClean) {
+      try {
+        clearReadonlyRecursive(dirPath, ctx.isWindows);
+        fs.rmSync(dirPath, { recursive: true, force: true });
+      } catch (err) {
+        errors.push(`清理临时目录 ${dirPath} 失败: ${err?.message || String(err)}`);
+      }
+    }
+    if (Array.isArray(ctx._tempDirs)) {
+      ctx._tempDirs.length = 0;
+    }
+
+    if (errors.length > 0) {
+      return {
+        ok: false,
+        detail: `${notes.join("；")}${notes.length ? "；" : ""}错误: ${errors.join(" | ")}`,
+      };
+    }
+
+    return {
+      ok: true,
+      detail: notes.length > 0 ? notes.join("；") : "无待还原快照与临时资源",
+    };
+  },
+};
+
+export const snapshotBlocks = [snapshotHomePathsBlock, restoreHomeSnapshotBlock];

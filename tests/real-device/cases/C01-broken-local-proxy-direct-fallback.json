@@ -1,0 +1,54 @@
+{
+  "schemaVersion": 1,
+  "id": "C01-broken-local-proxy-direct-fallback",
+  "title": "本机挂失效本地代理（坏梯子），登录/查更新/瘦包 COS 下载自动切直连",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/auth.rs",
+    "src-tauri/src/bundle/downloader.rs",
+    "src-tauri/src/update.rs",
+    "src-tauri/src/site_config.rs"
+  ],
+  "tags": ["smoke", "network", "proxy", "thin"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    },
+    {
+      "block": "isolate_component_cache"
+    },
+    {
+      "block": "set_proxy_env",
+      "url": "http://127.0.0.1:19999"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "注入不可达本地代理 http://127.0.0.1:19999 并隔离组件下载缓存目录",
+      "自动执行完整瘦包安装流，验证登录鉴权、站点配置/更新检查与 COS 预压缩组件下载均自动回退直连成功"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready"
+    },
+    { "block": "cli_version_ok", "binary": "claude" },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认全程未因失效本地代理卡死或报连接拒绝，瘦包下载与模型探针顺利完成"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

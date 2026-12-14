@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "C03-windows-microsoft-orca-and-msi-1618",
+  "title": "Windows 装有微软 SDK 同名 Orca.exe 不误判，且并发 MSI 1618 锁自动等待重试",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/desktop.rs",
+    "src-tauri/src/installer/preflight.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["windows-only", "desktop", "msi"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "在已安装 Microsoft Windows SDK Orca MSI Editor 的 Windows 测试机上启动安装助手",
+      "在系统存在短暂后台 MSI 安装事务（触发 1618 锁）的情况下点击「一键安装」",
+      "观察安装器是否准确排除微软同名 Orca.exe 并等待 MSI 锁释放后完成真正的 Orca 桌面端安装"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认安装器未将微软 SDK Orca.exe 误判为已安装的 Token Matrix Orca，并成功安装与拉起真正的 Orca 应用",
+    "确认遇到 MSI 1618 并发锁时自动等待重试而非立即失败退出"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "E01-ui-acl-full-walkthrough-and-feedback",
+  "title": "全界面按钮点击遍历零 Tauri ACL 权限拦截，手动提交诊断反馈返回 36 位单号",
+  "scene": "E-发版与服务",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/capabilities/default.json",
+    "src-tauri/src/feedback.rs",
+    "src/App.vue",
+    "src/setup.ts",
+    "src/style.css"
+  ],
+  "tags": ["smoke", "ui", "acl", "feedback"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-06",
+    "os": "windows/macos",
+    "appVersion": "0.2.1",
+    "symptom": "点击部分界面外部链接或按钮触发 Tauri ACL 权限拒绝，提交用户诊断反馈接口返回 HTTP 400",
+    "rootCause": "capabilities/default.json 缺少对应插件权限声明且反馈上报字段与服务端校验不一致",
+    "fixedIn": "v0.2.2"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "testFeedback": true,
+    "steps": [
+      "打开 Token Matrix 安装助手并登录测试账号，依次点击界面上所有可见按钮、外链、复制操作、打开日志目录、打开 Orca 与打开 CC Switch",
+      "打开问题反馈入口，填写测试描述并勾选附带脱敏诊断日志后点击提交"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认全界面所有按钮点击均正常响应，零 Tauri ACL permission denied 报错弹窗或控制台异常",
+    "确认手动反馈提交返回成功并展示 36 位 UUID 格式反馈回执单号"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

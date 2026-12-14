@@ -1,0 +1,55 @@
+{
+  "schemaVersion": 1,
+  "id": "C05-thin-cos-fallback-and-cache-integrity",
+  "title": "瘦包 COS 超时自动回退上游、损坏缓存 SHA-256 拦截与二次重装零流量复用",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/bundle/downloader.rs",
+    "src-tauri/src/bundle/mod.rs",
+    "scripts/sync-release-to-cos.mjs",
+    "scripts/generate-release-manifest.mjs"
+  ],
+  "tags": ["thin", "downloader", "upgrade"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR"]
+    },
+    {
+      "block": "isolate_component_cache",
+      "preloadCorrupt": true
+    },
+    {
+      "block": "start_mock_download_origin",
+      "mode": "cos_timeout_fallback_upstream"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在隔离缓存目录预埋损坏组件包，并启动本地模拟下载源模拟 COS 超时回退上游与 Range 分片",
+      "自动运行首次安装，确认损坏缓存被 SHA-256 拦截重下且自动回退至备用源成功",
+      "再次执行安装确认命中已校验本地缓存，零重复下载流量"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready"
+    },
+    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "核对日志与下载源请求记录：预埋损坏缓存触发 SHA-256 校验重下、COS 超时平滑回退上游，且第二次重跑直接复用本地缓存"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "B01-claude-legacy-litellm",
+  "title": "老用户电脑原有 LiteLLM 配置，装完 Claude Code 必须能切 Opus",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/models.rs"
+  ],
+  "tags": ["smoke", "claude", "ccswitch", "orca", "legacy-config"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-14",
+    "os": "macos",
+    "appVersion": "0.3.2",
+    "symptom": "安装后在 Orca 打开 Claude Code，/model 菜单里 Opus/Sonnet/Haiku 全锁死成同一个模型，用不了 Opus",
+    "rootCause": "旧 LiteLLM 供应商键未清理 + 安装器硬写单值 ANTHROPIC_MODEL 导致 /model 被覆盖",
+    "fixedIn": "PR #18 (v0.4.0)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.cc-switch"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.claude/settings.json",
+      "fixture": "claude-litellm-dirty.json"
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "litellm",
+        "appType": "claude",
+        "name": "LiteLLM",
+        "isCurrent": 1
+      }
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "打开 Token Matrix 安装助手并登录全权限测试账号",
+      "点击「一键安装」，等待全部完成且不触发 AI 救火"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "json_keys_absent",
+      "path": "~/.claude/settings.json",
+      "keys": [
+        "model",
+        "modelOverrides",
+        "apiKeyHelper",
+        "env.ANTHROPIC_MODEL",
+        "env.ANTHROPIC_SMALL_FAST_MODEL",
+        "env.ANTHROPIC_API_KEY"
+      ]
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": [
+        "theme",
+        "env.ANTHROPIC_AUTH_TOKEN",
+        "env.ANTHROPIC_BASE_URL",
+        "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "env.ANTHROPIC_DEFAULT_HAIKU_MODEL"
+      ]
+    },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "claude",
+      "expectCurrentId": "token-matrix",
+      "expectPreservedIds": ["litellm"],
+      "checkSettingsJsonPointer": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "点「打开 Orca」进入 Claude Code，执行 /model 确认 Fable / Opus / Sonnet / Haiku 各自独立显示（Fable 不串写入 Opus），切到 Opus 发一句话能正常回复",
+    "点「打开 CC Switch」确认 Claude 栏已自动选中 Token Matrix，且原 LiteLLM 卡片仍在"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

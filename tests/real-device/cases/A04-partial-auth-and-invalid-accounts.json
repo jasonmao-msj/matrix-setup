@@ -1,0 +1,57 @@
+{
+  "schemaVersion": 1,
+  "id": "A04-partial-auth-and-invalid-accounts",
+  "title": "部分授权账号不跨档回填、未授权跳过不阻塞 Orca，异常账号提示清晰",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": true,
+  "watchPaths": [
+    "src-tauri/src/auth.rs",
+    "src-tauri/src/models.rs",
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src/App.vue"
+  ],
+  "tags": ["smoke", "auth", "models"],
+  "accountProfile": "partial",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "先依次输入错误密码和余额不足测试账号尝试登录，确认界面给出明确中文错误提示且不崩溃",
+      "切换为仅开通部分引擎/档位的测试账号（如仅开通 Claude + Codex，未开通 Antigravity），执行「一键安装」",
+      "等待已授权组件安装并探针通过后，点击「打开 Orca」"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_BASE_URL"]
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": ["model_provider"],
+      "equals": {
+        "model_provider": "token_matrix"
+      }
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认未授权档位未跨档回填写入对应 ANTHROPIC_DEFAULT_* 环境变量，未授权引擎清晰标注跳过且不阻塞「打开 Orca」",
+    "确认密码错误与余额不足场景均呈现友好可操作指引，无原始堆栈或英文报错透出"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

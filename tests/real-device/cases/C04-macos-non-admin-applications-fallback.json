@@ -1,0 +1,42 @@
+{
+  "schemaVersion": 1,
+  "id": "C04-macos-non-admin-applications-fallback",
+  "title": "macOS 非管理员账户 /Applications 无写权限时自动降级安装到 ~/Applications",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/desktop.rs",
+    "src-tauri/src/installer/preflight.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["macos-only", "desktop", "permissions"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/Applications", "$MANAGED_BIN_DIR"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "切换到 macOS 普通标准（非管理员）账户，确认对系统 /Applications 目录无写入权限",
+      "打开 Token Matrix 安装助手并执行「一键安装」",
+      "安装完成后点击界面上的「打开 Orca」与「打开 CC Switch」验证均可正常启动"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "cli_version_ok", "binary": "claude" },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认全程未索要管理员密码，Orca 与 CC Switch 已自动降级安装到 ~/Applications 且可直接从界面启动"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}
