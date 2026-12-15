@@ -324,17 +324,108 @@ fn prepare_isolated_agy_probe_home(home_dir: &Path, probe_root: &Path) -> Result
     Ok(isolated_home)
 }
 
-fn friendly_probe_error_hint(raw_err: &str) -> Option<String> {
+/// 为 Codex 探针构造干净隔离的 `CODEX_HOME`：
+/// 仅复制真实落盘的 `config.toml` 与 `token-matrix-model-catalog.json`，剔除用户重型 `[mcp_servers]` / `[plugins]` /
+/// `[projects]` 等与网关连通性无关的配置且不带入 `auth.json`（杜绝拉起损坏的本地 MCP 脚本或经本地代理刷新 ChatGPT OAuth 导致 65s+ 超时）。
+/// 同时保留全部 `model_provider` / `model_providers` / `base_url` / `experimental_bearer_token` / `http_headers`，
+/// 并在存在 `probe_nonce` 时写入 `X-TM-Install-Probe` 请求头。
+fn prepare_isolated_codex_probe_home(
+    src_codex_dir: &Path,
+    sandbox_root: &Path,
+    probe_nonce: Option<&str>,
+) -> Result<PathBuf, String> {
+    let isolated_dir = sandbox_root.join("codex-home");
+    fs::create_dir_all(&isolated_dir)
+        .map_err(|e| format!("创建 Codex 验证隔离目录失败: {e}"))?;
+
+    let src_cfg = src_codex_dir.join("config.toml");
+    let raw_cfg = fs::read_to_string(&src_cfg)
+        .map_err(|e| format!("读取 Codex 配置文件 {} 失败: {e}", src_cfg.display()))?;
+    let mut doc: toml_edit::DocumentMut = raw_cfg
+        .parse::<toml_edit::DocumentMut>()
+        .map_err(|e| format!("解析 Codex 配置文件失败: {e}"))?;
+
+    // 隔离与网关模型连通性无关的用户侧插件/MCP/历史项，避免拖慢探针启动或误触发外部代理
+    for noisy_key in [
+        "mcp_servers",
+        "plugins",
+        "projects",
+        "notify",
+        "tui",
+        "history",
+        "analytics",
+        "apps",
+    ] {
+        doc.remove(noisy_key);
+    }
+
+    let sanitized = match probe_nonce.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(nonce) => ccswitch::inject_codex_probe_header_toml(&doc.to_string(), nonce)?,
+        None => doc.to_string(),
+    };
+    fs::write(isolated_dir.join("config.toml"), sanitized)
+        .map_err(|e| format!("写入 Codex 隔离验证配置失败: {e}"))?;
+
+    let src_catalog = src_codex_dir.join("token-matrix-model-catalog.json");
+    if src_catalog.is_file() {
+        fs::copy(
+            &src_catalog,
+            isolated_dir.join("token-matrix-model-catalog.json"),
+        )
+        .map_err(|e| format!("复制 Codex 模型目录用于验证失败: {e}"))?;
+    }
+    Ok(isolated_dir)
+}
+
+fn friendly_probe_error_hint(id: ComponentId, raw_err: &str) -> Option<String> {
     let lower = raw_err.to_ascii_lowercase();
-    if lower.contains("advertises an invalid parameter schema")
-        || (lower.contains("building toolbox:") && lower.contains("mcp_"))
-    {
+    let is_toolbox_schema_err = lower.contains("agent executor error")
+        || lower.contains("advertises an invalid parameter schema")
+        || (lower.contains("building toolbox:") && lower.contains("mcp_"));
+    if is_toolbox_schema_err {
+        if id == ComponentId::Agy {
+            // Antigravity 探针已在零 mcp_config.json 的隔离目录运行，此时出现该报错可确定来自云端通道/上游而非本机配置
+            return Some(
+                "云端模型通道返回工具定义异常（非本机配置问题，请稍后重试或联系客服）".into(),
+            );
+        }
         return Some(
             "检测到本机第三方 MCP 工具定义异常（参数 Schema 非法），非 Token Matrix 服务故障；请检查或移除异常 MCP 配置"
                 .into(),
         );
     }
     None
+}
+
+/// 判断探针失败是否为超时类的瞬时抖动（适合先执行一次确定性重试再决定是否触发 AI 自愈）。
+pub fn is_transient_probe_timeout(failure: &ProbeFailure) -> bool {
+    let detail_lower = failure.diagnostic_detail.to_ascii_lowercase();
+    detail_lower.contains("timeout=")
+        || failure.user_message.contains("验证超时")
+        || detail_lower.contains("timed out")
+}
+
+/// 判断报错文本是否明确指向云端网关/上游渠道或账号额度异常（非本机配置/环境故障，禁止无意义触发本机 AI 自愈）。
+pub fn is_upstream_non_local_error_text(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    const UPSTREAM_MARKERS: &[&str] = &[
+        "云端模型通道返回",
+        "agent executor error",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+        "bad_gateway",
+        "service_unavailable",
+        "gateway_timeout",
+        "too many requests",
+        "rate_limit",
+        "rate limit",
+        "insufficient_quota",
+        "余额不足",
+        "额度不足",
+        "额度已用尽",
+    ];
+    UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
 }
 
 fn parse_agy_probe_json(stdout: &[u8]) -> Result<AgyProbeParsed, String> {
@@ -407,18 +498,20 @@ fn parse_agy_probe_json(stdout: &[u8]) -> Result<AgyProbeParsed, String> {
 }
 
 /// 校验 Orca 桌面工作台启动后的三端 CLI 可发现性、持久化配置清洁度及宿主环境变量干扰。
+/// `resolved_bins` 允许传入安装期已核验复用的合法外部原生二进制（如 macOS Homebrew），避免与零流量复用策略冲突；
 /// 返回 `Ok(warnings)` 表示硬性条件全部就绪（附带非致命宿主环境变量警告）；返回 `Err` 表示存在需要修复的配置或 PATH 冲突。
 pub fn verify_orca_cli_readiness(
     bin_dir: &Path,
     home_dir: &Path,
     authorized_clis: &[ComponentId],
+    resolved_bins: &[(ComponentId, PathBuf)],
     expected_codex_models: &[String],
     expected_claude_tiers: &ccswitch::ClaudeTierModels,
 ) -> Result<Vec<String>, String> {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // 1. 校验 Orca 启动 PATH 能否将每个已授权 CLI 首位解析到其官方标准目录（含 Windows Codex 独立官方目录）
+    // 1. 校验 Orca 启动 PATH 能否将每个已授权 CLI 首位解析到其官方标准目录或已核验复用的原生二进制
     let local_app = dirs::data_local_dir();
     let mut official_dirs = preflight::official_cli_path_dirs(home_dir, local_app.as_deref());
     if !official_dirs.iter().any(|d| d == bin_dir) {
@@ -441,7 +534,14 @@ pub fn verify_orca_cli_readiness(
         }
         let expected_name = cli::binary_filename(id);
         let official_bin = cli::official_cli_binary_path(id, home_dir, local_app.as_deref());
-        let expected_bin = if official_bin.is_file() {
+        let explicit_bin = resolved_bins
+            .iter()
+            .find(|(cid, _)| *cid == id)
+            .map(|(_, p)| p.as_path())
+            .filter(|p| p.is_file());
+        let expected_bin = if let Some(bin) = explicit_bin {
+            bin.to_path_buf()
+        } else if official_bin.is_file() {
             official_bin
         } else {
             bin_dir.join(expected_name)
@@ -780,7 +880,7 @@ pub async fn probe_agent_connection(
     let mut cmd = Command::new(binary);
     let outer_timeout = match id {
         ComponentId::Codex => {
-            // 剥离宿主环境可能残留的旧 OpenAI 变量，确保探针严格使用落盘的 auth.json 与 config.toml
+            // 剥离宿主环境可能残留的旧 OpenAI 变量，并通过隔离 CODEX_HOME 避免用户既有 MCP/插件/OAuth 拖慢探针
             for var in [
                 "OPENAI_API_KEY",
                 "OPENAI_BASE_URL",
@@ -790,9 +890,10 @@ pub async fn probe_agent_connection(
             ] {
                 cmd.env_remove(var);
             }
-            if cfg_dirs.codex_dir != home_dir.join(".codex") {
-                cmd.env("CODEX_HOME", &cfg_dirs.codex_dir);
-            }
+            let isolated_codex_home =
+                prepare_isolated_codex_probe_home(&cfg_dirs.codex_dir, dir.path(), clean_nonce)
+                    .map_err(|e| make_fail(e.clone(), None, format!("codex_isolate_err={e}")))?;
+            cmd.env("CODEX_HOME", &isolated_codex_home);
             cmd.args([
                 "exec",
                 "--skip-git-repo-check",
@@ -807,7 +908,7 @@ pub async fn probe_agent_connection(
                 cmd.args(["--model", model]);
             }
             cmd.arg(&prompt);
-            Duration::from_secs(65)
+            Duration::from_secs(90)
         }
         ComponentId::Claude => {
             // 彻底剥离宿主环境所有 ANTHROPIC_*（含 ANTHROPIC_DEFAULT_FABLE_MODEL / ANTHROPIC_CUSTOM_HEADERS / *_NAME / *_DESCRIPTION）
@@ -924,7 +1025,7 @@ pub async fn probe_agent_connection(
         } else {
             stdout_str.trim()
         };
-        let user_msg = friendly_probe_error_hint(raw_err).unwrap_or_else(|| {
+        let user_msg = friendly_probe_error_hint(id, raw_err).unwrap_or_else(|| {
             let brief = Diagnostics::excerpt(raw_err, api_key, 220);
             format!(
                 "{} 连接验证进程返回非零状态 ({:?}): {}",
@@ -968,8 +1069,10 @@ pub async fn probe_agent_connection(
         })
     } else {
         let reply_excerpt = Diagnostics::excerpt(reply.trim(), api_key, 400);
+        let user_msg = friendly_probe_error_hint(id, reply.trim())
+            .unwrap_or_else(|| format!("{} 模型口令回执不匹配", id.title()));
         Err(make_fail(
-            format!("{} 模型口令回执不匹配", id.title()),
+            user_msg,
             exit_code,
             format!("expected={challenge} actual={reply_excerpt} {meta_note} | {io_diag}"),
         ))
@@ -1116,10 +1219,72 @@ mod tests {
         assert!(isolated.join(".gemini/config/config.json").is_file());
         assert!(!isolated.join(".gemini/config/mcp_config.json").exists());
 
-        let hint = friendly_probe_error_hint(
+        let agy_hint = friendly_probe_error_hint(
+            ComponentId::Agy,
+            "⚠ agent executor error: building toolbox: tool \"mcp_ctx_run_command\" advertises an invalid parameter schema",
+        );
+        assert!(
+            agy_hint.as_deref().is_some_and(|s| s.contains("云端模型通道")),
+            "got: {agy_hint:?}"
+        );
+        assert!(is_upstream_non_local_error_text(agy_hint.as_deref().unwrap()));
+
+        let local_hint = friendly_probe_error_hint(
+            ComponentId::Codex,
             "building toolbox: tool \"mcp_ctx_run_command\" advertises an invalid parameter schema",
         );
-        assert!(hint.as_deref().is_some_and(|s| s.contains("第三方 MCP")));
+        assert!(local_hint.as_deref().is_some_and(|s| s.contains("第三方 MCP")));
+    }
+
+    #[test]
+    fn isolated_codex_probe_home_strips_mcp_plugins_and_injects_probe_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src_codex = tmp.path().join("src-codex");
+        let sandbox = tmp.path().join("sandbox");
+        fs::create_dir_all(&src_codex).unwrap();
+        fs::create_dir_all(&sandbox).unwrap();
+
+        let raw = r#"
+model_provider = "OpenAI"
+model = "gpt-6.2-sol"
+model_catalog_json = "token-matrix-model-catalog.json"
+notify = ["bash", "-c", "echo hi"]
+
+[model_providers.OpenAI]
+name = "OpenAI"
+base_url = "https://token-matrix.com/v1"
+wire_api = "responses"
+requires_openai_auth = false
+experimental_bearer_token = "sk-tm-test"
+http_headers = { "x-codex-turn-metadata" = "1" }
+
+[mcp_servers.broken]
+command = "node"
+args = ["missing.mjs"]
+
+[plugins."heavy@marketplace"]
+enabled = true
+"#;
+        fs::write(src_codex.join("config.toml"), raw).unwrap();
+        fs::write(src_codex.join("auth.json"), r#"{"access_token":"old"}"#).unwrap();
+        fs::write(
+            src_codex.join("token-matrix-model-catalog.json"),
+            r#"{"models":[]}"#,
+        )
+        .unwrap();
+
+        let isolated =
+            prepare_isolated_codex_probe_home(&src_codex, &sandbox, Some("tmprobe-abc12345"))
+                .unwrap();
+        let out_toml = fs::read_to_string(isolated.join("config.toml")).unwrap();
+        assert!(!out_toml.contains("mcp_servers"), "must strip mcp_servers: {out_toml}");
+        assert!(!out_toml.contains("plugins"), "must strip plugins: {out_toml}");
+        assert!(!out_toml.contains("notify"), "must strip notify: {out_toml}");
+        assert!(out_toml.contains("X-TM-Install-Probe"), "must inject probe header: {out_toml}");
+        assert!(out_toml.contains("tmprobe-abc12345"), "must carry nonce: {out_toml}");
+        assert!(out_toml.contains("sk-tm-test"), "must preserve bearer token: {out_toml}");
+        assert!(!isolated.join("auth.json").exists(), "must not copy user auth.json");
+        assert!(isolated.join("token-matrix-model-catalog.json").is_file());
     }
 
     #[test]
@@ -1154,6 +1319,7 @@ mod tests {
             &bin_dir,
             &home,
             &[ComponentId::Codex, ComponentId::Claude, ComponentId::Agy],
+            &[],
             &["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
             &tiers,
         );
@@ -1170,6 +1336,7 @@ mod tests {
             &bin_dir,
             &home,
             &[ComponentId::Claude],
+            &[],
             &[],
             &tiers,
         )

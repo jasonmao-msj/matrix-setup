@@ -1938,6 +1938,7 @@ async function copyText(text: string, label: string) {
             <div class="composer-head">
               <span class="composer-title">AI修复</span>
               <span class="composer-target-tag">{{ repairComponentLabel }}</span>
+              <span class="composer-billing-note">按实际模型用量计费</span>
             </div>
 
             <textarea

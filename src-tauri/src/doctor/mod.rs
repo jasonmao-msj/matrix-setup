@@ -60,6 +60,16 @@ impl Default for WatchdogConfig {
     }
 }
 
+impl WatchdogConfig {
+    /// 自动安装期无人值守自愈专用：更紧凑的停滞与墙钟上限，防止单次异常卡死或长时间消耗额度。
+    pub fn unattended() -> Self {
+        Self {
+            idle_stall_timeout: Duration::from_secs(120),
+            hard_safety_cap: Duration::from_secs(300),
+        }
+    }
+}
+
 /// 通过 `tokio::sync::watch` 传递的会话控制信号：
 /// - `cancel = true` 立刻优雅终止子进程并结束会话；
 /// - `reorient_gen` 单调递增，每次递增触发优雅中断当前轮次并不扣失败配额续跑。
@@ -359,6 +369,7 @@ fn prepare_codex_sandbox(
     engine: &ResolvedDoctorEngine,
     sandbox_root: &Path,
     api_key: &str,
+    probe_nonce: Option<&str>,
 ) -> Result<(PathBuf, PathBuf), String> {
     let codex_home = sandbox_root.join("codex-home");
     fs::create_dir_all(&codex_home).map_err(|e| format!("初始化 Codex 配置目录失败: {e}"))?;
@@ -408,6 +419,7 @@ fn prepare_codex_sandbox(
         &engine.model,
         &engine.candidate_models,
         &base_url,
+        probe_nonce,
     )?;
     fs::write(codex_home.join("config.toml"), config_toml)
         .map_err(|e| format!("写入自愈沙箱 config.toml 失败: {e}"))?;
@@ -504,7 +516,12 @@ fn build_engine_command(
     let all_images = collect_all_fault_images(fault);
     let mut cmd = match engine.engine {
         ComponentId::Codex => {
-            let (doctor_bin, codex_home) = prepare_codex_sandbox(engine, sandbox_root, api_key)?;
+            let (doctor_bin, codex_home) = prepare_codex_sandbox(
+                engine,
+                sandbox_root,
+                api_key,
+                fault.probe_nonce.as_deref(),
+            )?;
             let mut c = Command::new(&doctor_bin);
             for var in [
                 "OPENAI_API_KEY",
@@ -1925,7 +1942,9 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
          1. 直接在本机实际排查并动手修复根因（例如清理残留进程锁、修复目录/文件权限、修复损坏配置冲突、排除异常代理/环境变量/第三方 MCP 干扰、或使用本地制品完成部署）；\n\
          2. 严禁修改、读取或输出任何 API Key / Token / 密码明文；\n\
          3. 严禁通过写假文件、空脚本或跳过检查来伪造成功，你的改动退出后会立即由独立的确定性验证器真实验收；\n\
-         4. 修改用户既有配置前优先保留 `.orig` 或不破坏原备份，完成后写好 `{}` 并立即退出。{}",
+         4. 禁止在排查脚本中用 curl / python / urllib 等方式私自直连 Token Matrix 网关测模型（若确需命令验证且存在安装诊断会话标识，必须携带请求头 `X-TM-Install-Probe: <nonce>`）；\n\
+         5. 若确认报错来自云端网关或上游通道本身（如 `agent executor error` / 502 / 503 / 504 / 429 / 账号余额不足）而非本机配置问题，严禁盲目重装或替换本机二进制，立即写出 `status=\"unfixable\"` 并退出；\n\
+         6. 修改用户既有配置前优先保留 `.orig` 或不破坏原备份，完成后写好 `{}` 并立即退出。{}",
         engine.title(),
         fault.round,
         fault.max_rounds,
@@ -2054,7 +2073,7 @@ where
         fault,
         api_key,
         log,
-        WatchdogConfig::default(),
+        WatchdogConfig::unattended(),
         &mut rx,
         progress_provider,
         move |ev| {
@@ -3734,5 +3753,28 @@ exit 0
             _ => panic!("expected Failed"),
         }
         assert_eq!(diag.last_task().unwrap().outcome, "unfixable");
+    }
+
+    #[test]
+    fn unattended_watchdog_and_codex_sandbox_probe_header_constraints_hold() {
+        let wd = WatchdogConfig::unattended();
+        assert_eq!(wd.idle_stall_timeout, Duration::from_secs(120));
+        assert_eq!(wd.hard_safety_cap, Duration::from_secs(300));
+
+        let toml = ccswitch::build_codex_config_toml_for_sandbox(
+            "sk-tm-doc",
+            "gpt-6.2-sol",
+            &["gpt-6.2-sol".into()],
+            "https://token-matrix.com/v1",
+            Some("tmprobe-sandbox-123"),
+        )
+        .unwrap();
+        assert!(toml.contains("X-TM-Install-Probe"));
+        assert!(toml.contains("tmprobe-sandbox-123"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        let prompt = build_round_prompt(&make_base_fault(tmp.path(), false), ComponentId::Codex);
+        assert!(prompt.contains("X-TM-Install-Probe"));
+        assert!(prompt.contains("agent executor error"));
     }
 }

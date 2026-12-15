@@ -296,6 +296,23 @@ pub fn evaluate_cli_reuse(
         }
     }
 
+    // 拒绝复用 npm / PowerShell 脚本包装入口（.cmd/.bat/.ps1），避免参数转义、PATH 冲突及与受管原生可执行文件不一致
+    if let Some(ext) = candidate_binary.extension().and_then(|e| e.to_str()) {
+        if ext.eq_ignore_ascii_case("cmd")
+            || ext.eq_ignore_ascii_case("bat")
+            || ext.eq_ignore_ascii_case("ps1")
+        {
+            return CliReuseDecision::NeedsInstall {
+                existing_version: Some(parsed_str),
+                reason: format!(
+                    "本机 {} 为脚本包装入口（.{}），升级为官方原生可执行文件以确保稳定性",
+                    id.title(),
+                    ext
+                ),
+            };
+        }
+    }
+
     if id == ComponentId::Codex {
         if let Err(pkg_err) = verify_codex_binary_package_integrity(candidate_binary) {
             return CliReuseDecision::NeedsInstall {
@@ -971,5 +988,23 @@ mod tests {
         let claude_inst = install_claude_official_native(&claude_src, "2.1.334", &home).unwrap();
         assert_eq!(claude_inst.install_method, "official_native");
         assert!(claude_inst.binary_path.is_file());
+
+        // 拒绝复用 npm/PowerShell 脚本包装入口（.cmd/.bat/.ps1），强制升级为原生可执行文件
+        for wrapper in ["claude.cmd", "claude.bat", "claude.ps1"] {
+            let wrapper_path = tmp.path().join(wrapper);
+            fs::write(&wrapper_path, b"@echo off\n").unwrap();
+            let decision = evaluate_cli_reuse(
+                ComponentId::Claude,
+                &wrapper_path,
+                "2.1.337 (Claude Code)",
+                Some("2.1.334"),
+                None,
+                "external_npm",
+            );
+            assert!(
+                matches!(decision, CliReuseDecision::NeedsInstall { ref reason, .. } if reason.contains("脚本包装入口")),
+                "wrapper {wrapper} must not be reused: {decision:?}"
+            );
+        }
     }
 }

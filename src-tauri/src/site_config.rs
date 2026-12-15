@@ -187,6 +187,16 @@ pub struct ProbeWindowSession {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+pub struct ProbeWindowExtendResponse {
+    pub extended: bool,
+    #[serde(default)]
+    pub expires_at: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
 pub struct ModelProbeResult {
     pub model: String,
     pub tier: String,
@@ -661,6 +671,75 @@ pub async fn start_probe_window(
         nonce,
         expires_at: parsed.expires_at,
     })
+}
+
+/// 为进行中的安装验收窗口续期（长耗时自愈或重试期间防止窗口提前过期；旧服务端返回 404 或网络异常时静默跳过）。
+pub async fn extend_probe_window(
+    site_root: &str,
+    api_key: &str,
+    session_id: &str,
+    log: &Diagnostics,
+) -> Option<Option<String>> {
+    let clean_session = session_id.trim();
+    if clean_session.is_empty() {
+        return None;
+    }
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/installer/probe/extend");
+    let payload = json!({ "sessionId": clean_session });
+
+    let resp = match send_with_direct_fallback(&url, |c| {
+        c.post(&url).bearer_auth(api_key).json(&payload)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log.write_stage(
+                "INFO",
+                "probe.window",
+                format!("续期安装验收会话未连通（继续使用当前会话）: {err}"),
+                Some(api_key),
+            );
+            return None;
+        }
+    };
+
+    if !resp.status().is_success() {
+        log.write_stage(
+            "INFO",
+            "probe.window",
+            format!("安装验收会话续期跳过 (HTTP {})", resp.status().as_u16()),
+            Some(api_key),
+        );
+        return None;
+    }
+
+    let body = read_bounded(resp).await.ok()?;
+    let parsed: ProbeWindowExtendResponse = serde_json::from_slice(&body).ok()?;
+    if parsed.extended {
+        log.write_stage(
+            "INFO",
+            "probe.window",
+            format!(
+                "已续期安装验收会话 (expiresAt={})",
+                parsed.expires_at.as_deref().unwrap_or("unknown")
+            ),
+            Some(api_key),
+        );
+        Some(parsed.expires_at)
+    } else {
+        log.write_stage(
+            "INFO",
+            "probe.window",
+            format!(
+                "安装验收会话未续期 (reason={})",
+                parsed.reason.as_deref().unwrap_or("skipped")
+            ),
+            Some(api_key),
+        );
+        None
+    }
 }
 
 /// 关闭安装验收窗口（无论验收通过还是失败都应尽力调用）。
