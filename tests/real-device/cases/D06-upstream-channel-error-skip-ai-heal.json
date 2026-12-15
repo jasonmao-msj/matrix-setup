@@ -61,7 +61,7 @@
     },
     {
       "block": "log_contains",
-      "patterns": ["跳过 AI 自愈", "云端模型通道异常"]
+      "patterns": ["跳过 AI 自愈", "云端模型通道返回工具定义异常"]
     },
     { "block": "log_no_secret_leak" }
   ],
