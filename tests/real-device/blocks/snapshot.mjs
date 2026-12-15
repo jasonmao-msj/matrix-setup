@@ -381,7 +381,12 @@ export const restoreHomeSnapshotBlock = {
         const entry = entries[i];
         try {
           clearReadonlyRecursive(entry.targetPath, ctx.isWindows);
-          fs.rmSync(entry.targetPath, { recursive: true, force: true });
+          fs.rmSync(entry.targetPath, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 250,
+          });
 
           if (!entry.existed) {
             continue;
@@ -444,7 +449,12 @@ export const restoreHomeSnapshotBlock = {
       if (snap.backupDir) {
         try {
           clearReadonlyRecursive(snap.backupDir, ctx.isWindows);
-          fs.rmSync(snap.backupDir, { recursive: true, force: true });
+          fs.rmSync(snap.backupDir, {
+            recursive: true,
+            force: true,
+            maxRetries: 10,
+            retryDelay: 250,
+          });
         } catch (err) {
           errors.push(`清理快照临时目录失败: ${err?.message || String(err)}`);
         }
@@ -457,7 +467,12 @@ export const restoreHomeSnapshotBlock = {
     for (const dirPath of tempDirsToClean) {
       try {
         clearReadonlyRecursive(dirPath, ctx.isWindows);
-        fs.rmSync(dirPath, { recursive: true, force: true });
+        fs.rmSync(dirPath, {
+          recursive: true,
+          force: true,
+          maxRetries: 10,
+          retryDelay: 250,
+        });
       } catch (err) {
         errors.push(`清理临时目录 ${dirPath} 失败: ${err?.message || String(err)}`);
       }

@@ -66,7 +66,7 @@
       "block": "toml_assert",
       "path": "~/.codex/config.toml",
       "presentKeys": [
-        "model_providers.openai.base_url",
+        "model_providers.OpenAI.base_url",
         "mcp_servers.broken_local_mcp.command",
         "plugins.third_party_helper.enabled"
       ]
