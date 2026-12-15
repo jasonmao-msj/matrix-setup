@@ -9,7 +9,32 @@ const VALID_GATEWAY_BEHAVIORS = new Set([
   "codex_401_fallback_claude",
   "hang_timeout",
   "probe_ok",
+  "agy_upstream_tool_schema_error",
 ]);
+
+const DOCTOR_FORCE_BEHAVIORS = new Set([
+  "doctor_noop_lie_success",
+  "codex_401_fallback_claude",
+  "hang_timeout",
+]);
+
+const MOCK_AGY_UPSTREAM_SCHEMA_ERR_TEXT =
+  '[WARN] agent executor error: building toolbox: tool "mcp_ctx_run_command" advertises an invalid parameter schema: "schema://tool-parameters.json#" is not valid against metaschema: jsonschema validation failed - at \'/required\': items at 1 and 3 are equal';
+
+function isPlainObject(val) {
+  return typeof val === "object" && val !== null && !Array.isArray(val);
+}
+
+function extractRequestedModel(pathname, parsedBody) {
+  if (typeof parsedBody?.model === "string" && parsedBody.model.trim()) {
+    return parsedBody.model.trim();
+  }
+  const m = pathname.match(/^\/v1beta\/models\/([^:/?]+)/);
+  if (m && m[1]) {
+    return decodeURIComponent(m[1]).trim();
+  }
+  return "";
+}
 
 const VALID_ACCOUNT_PROFILES = new Set([
   "full",
@@ -563,6 +588,27 @@ export const startMockGatewayBlock = {
         `accountProfile 必须为 ${Array.from(VALID_ACCOUNT_PROFILES).join(" | ")} 之一`
       );
     }
+    if (params.probeEligible !== undefined && typeof params.probeEligible !== "boolean") {
+      errors.push("probeEligible 必须为布尔值");
+    }
+    if (params.clientConstraints !== undefined) {
+      if (!isPlainObject(params.clientConstraints)) {
+        errors.push("clientConstraints 必须为组件版本约束映射对象");
+      } else {
+        for (const [comp, rule] of Object.entries(params.clientConstraints)) {
+          if (!isPlainObject(rule)) {
+            errors.push(`clientConstraints.${comp} 必须为对象`);
+            continue;
+          }
+          if (rule.minVersion !== undefined && typeof rule.minVersion !== "string") {
+            errors.push(`clientConstraints.${comp}.minVersion 必须为字符串`);
+          }
+          if (rule.maxVersion !== undefined && typeof rule.maxVersion !== "string") {
+            errors.push(`clientConstraints.${comp}.maxVersion 必须为字符串`);
+          }
+        }
+      }
+    }
     return errors;
   },
   async run(ctx, params) {
@@ -575,17 +621,26 @@ export const startMockGatewayBlock = {
     const mockSite = Boolean(params.mockSite);
     const hangMs = params.hangMs ?? 150_000;
     const accountProfile = params.accountProfile || "full";
+    const probeEligible = params.probeEligible;
+    const clientConstraints = isPlainObject(params.clientConstraints)
+      ? params.clientConstraints
+      : null;
     const activeModels = selectModelsForAccountProfile(accountProfile);
 
     const state = {
       behavior,
       mockSite,
       accountProfile,
+      probeEligible,
+      clientConstraints,
       requests: [],
+      probeRequests: [],
       probeWindowOpened: false,
       probeWindowClosed: false,
       probeWindowStartCount: 0,
+      probeWindowExtendCount: 0,
       probeWindowFinishCount: 0,
+      lastProbeNonce: null,
       doctorCalls: 0,
       engineSequence: [],
       reports: [],
@@ -629,7 +684,7 @@ export const startMockGatewayBlock = {
         const isDoctor =
           engineHint !== null &&
           !isProbe &&
-          (hasDoctorMarker || behavior !== "probe_ok");
+          (hasDoctorMarker || DOCTOR_FORCE_BEHAVIORS.has(behavior));
 
         state.requests.push({
           method,
@@ -674,27 +729,49 @@ export const startMockGatewayBlock = {
         // 2. Optional mock site routes
         if (mockSite) {
           if (method === "GET" && pathname === "/api/installer/config") {
-            sendJson(res, 200, MOCK_SITE_CONFIG);
+            const payload = clientConstraints
+              ? { ...MOCK_SITE_CONFIG, clientConstraints }
+              : MOCK_SITE_CONFIG;
+            sendJson(res, 200, payload);
             return;
           }
           if (method === "POST" && pathname === "/api/installer/probe/start") {
             state.probeWindowStartCount += 1;
             const eligible =
-              accountProfile === "fresh-subsidy"
-                ? state.probeWindowStartCount === 1
-                : true;
+              probeEligible !== undefined
+                ? probeEligible
+                : accountProfile === "fresh-subsidy"
+                  ? state.probeWindowStartCount === 1
+                  : true;
             if (eligible) {
+              const nonce = `tmprobe-mock-${String(state.probeWindowStartCount).padStart(4, "0")}`;
               state.probeWindowOpened = true;
+              state.lastProbeNonce = nonce;
               sendJson(res, 200, {
                 eligible: true,
                 sessionId: `mock-probe-session-${state.probeWindowStartCount}`,
-                nonce: `tmprobe-mock-${String(state.probeWindowStartCount).padStart(4, "0")}`,
-                expiresAt: new Date(Date.now() + 300_000).toISOString(),
+                nonce,
+                expiresAt: new Date(Date.now() + 1_800_000).toISOString(),
               });
             } else {
               sendJson(res, 200, {
                 eligible: false,
                 reason: "already_subsidized",
+              });
+            }
+            return;
+          }
+          if (method === "POST" && pathname === "/api/installer/probe/extend") {
+            state.probeWindowExtendCount += 1;
+            if (state.probeWindowOpened && !state.probeWindowClosed) {
+              sendJson(res, 200, {
+                extended: true,
+                expiresAt: new Date(Date.now() + 1_800_000).toISOString(),
+              });
+            } else {
+              sendJson(res, 200, {
+                extended: false,
+                reason: "not_active",
               });
             }
             return;
@@ -720,6 +797,27 @@ export const startMockGatewayBlock = {
         // 3. Model inference routes (Codex / Claude / Agy)
         if (method === "POST" && engineHint !== null) {
           if (isProbe) {
+            const rawHeader = req.headers["x-tm-install-probe"];
+            const probeHeaderValue = Array.isArray(rawHeader)
+              ? String(rawHeader[0] || "").trim()
+              : String(rawHeader || "").trim();
+            state.probeRequests.push({
+              engineHint,
+              model: extractRequestedModel(pathname, parsedBody),
+              hasProbeHeader: Boolean(probeHeaderValue),
+              probeHeaderValue,
+              at: new Date().toISOString(),
+            });
+            if (behavior === "agy_upstream_tool_schema_error" && engineHint === "agy") {
+              sendProtocolReply(
+                res,
+                pathname,
+                parsedBody,
+                MOCK_AGY_UPSTREAM_SCHEMA_ERR_TEXT,
+                urlObj
+              );
+              return;
+            }
             const challenge = extractProbeChallenge(rawBody);
             sendProtocolReply(res, pathname, parsedBody, challenge, urlObj);
             return;
@@ -1182,6 +1280,12 @@ export const mockGatewayAssertBlock = {
     ) {
       errors.push("minDoctorCalls 必须为非负整数");
     }
+    if (
+      params.maxDoctorCalls !== undefined &&
+      (!Number.isInteger(params.maxDoctorCalls) || params.maxDoctorCalls < 0)
+    ) {
+      errors.push("maxDoctorCalls 必须为非负整数");
+    }
     if (params.expectEngines !== undefined) {
       if (
         !Array.isArray(params.expectEngines) ||
@@ -1201,6 +1305,35 @@ export const mockGatewayAssertBlock = {
       typeof params.forbidProbeWindow !== "boolean"
     ) {
       errors.push("forbidProbeWindow 必须为布尔值");
+    }
+    if (
+      params.expectProbeStartRequested !== undefined &&
+      typeof params.expectProbeStartRequested !== "boolean"
+    ) {
+      errors.push("expectProbeStartRequested 必须为布尔值");
+    }
+    if (params.expectProbeHeaderEngines !== undefined) {
+      if (
+        !Array.isArray(params.expectProbeHeaderEngines) ||
+        params.expectProbeHeaderEngines.some((e) => typeof e !== "string" || !e.trim())
+      ) {
+        errors.push("expectProbeHeaderEngines 必须为非空字符串数组");
+      }
+    }
+    if (
+      params.maxDistinctProbeModelsPerEngine !== undefined &&
+      (!Number.isInteger(params.maxDistinctProbeModelsPerEngine) ||
+        params.maxDistinctProbeModelsPerEngine <= 0)
+    ) {
+      errors.push("maxDistinctProbeModelsPerEngine 必须为正整数");
+    }
+    if (params.forbidProbeModels !== undefined) {
+      if (
+        !Array.isArray(params.forbidProbeModels) ||
+        params.forbidProbeModels.some((m) => typeof m !== "string" || !m.trim())
+      ) {
+        errors.push("forbidProbeModels 必须为非空字符串数组");
+      }
     }
     if (params.expectProbeWindow === true && params.forbidProbeWindow === true) {
       errors.push("expectProbeWindow 与 forbidProbeWindow 不能同时为 true");
@@ -1233,6 +1366,15 @@ export const mockGatewayAssertBlock = {
       );
     }
 
+    if (
+      params.maxDoctorCalls !== undefined &&
+      state.doctorCalls > params.maxDoctorCalls
+    ) {
+      failures.push(
+        `doctorCalls=${state.doctorCalls}，超出预期上限 ${params.maxDoctorCalls}`
+      );
+    }
+
     if (Array.isArray(params.expectEngines) && params.expectEngines.length > 0) {
       let cursor = 0;
       for (const expected of params.expectEngines) {
@@ -1245,6 +1387,10 @@ export const mockGatewayAssertBlock = {
         }
         cursor = idx + 1;
       }
+    }
+
+    if (params.expectProbeStartRequested === true && state.probeWindowStartCount < 1) {
+      failures.push("预期至少调用一次 /api/installer/probe/start，但实际次数为 0");
     }
 
     if (params.expectProbeWindow === true) {
@@ -1260,6 +1406,63 @@ export const mockGatewayAssertBlock = {
         failures.push(
           `禁止调用探针窗口，但实际 opened=${state.probeWindowOpened}, closed=${state.probeWindowClosed}`
         );
+      }
+    }
+
+    const probeReqs = Array.isArray(state.probeRequests) ? state.probeRequests : [];
+
+    if (Array.isArray(params.expectProbeHeaderEngines) && params.expectProbeHeaderEngines.length > 0) {
+      for (const engine of params.expectProbeHeaderEngines) {
+        const hits = probeReqs.filter((r) => r.engineHint === engine);
+        if (hits.length === 0) {
+          failures.push(`未观测到 ${engine} 探针请求，无法核验 X-TM-Install-Probe 请求头`);
+          continue;
+        }
+        const missing = hits.filter(
+          (r) =>
+            !r.hasProbeHeader ||
+            (state.lastProbeNonce && r.probeHeaderValue !== state.lastProbeNonce)
+        );
+        if (missing.length > 0) {
+          failures.push(
+            `${engine} 存在 ${missing.length}/${hits.length} 次探针请求未携带匹配的 X-TM-Install-Probe 头（预期 ${state.lastProbeNonce || "非空"}）`
+          );
+        }
+      }
+    }
+
+    if (params.maxDistinctProbeModelsPerEngine !== undefined) {
+      if (probeReqs.length === 0) {
+        failures.push("未观测到任何模型探针请求，无法校验单端探针模型数上限");
+      } else {
+        const modelsByEngine = new Map();
+        for (const r of probeReqs) {
+          if (!modelsByEngine.has(r.engineHint)) {
+            modelsByEngine.set(r.engineHint, new Set());
+          }
+          modelsByEngine.get(r.engineHint).add(r.model || "<unknown>");
+        }
+        for (const [engine, modelSet] of modelsByEngine.entries()) {
+          if (modelSet.size > params.maxDistinctProbeModelsPerEngine) {
+            failures.push(
+              `${engine} 探测了 ${modelSet.size} 个不同模型 [${Array.from(modelSet).join(", ")}]，超出上限 ${params.maxDistinctProbeModelsPerEngine}`
+            );
+          }
+        }
+      }
+    }
+
+    if (Array.isArray(params.forbidProbeModels) && params.forbidProbeModels.length > 0) {
+      const forbiddenSet = new Set(params.forbidProbeModels.map((m) => m.toLowerCase()));
+      const hitForbidden = Array.from(
+        new Set(
+          probeReqs
+            .map((r) => r.model)
+            .filter((m) => m && forbiddenSet.has(m.toLowerCase()))
+        )
+      );
+      if (hitForbidden.length > 0) {
+        failures.push(`探测了禁止调用的高成本/旗舰模型: [${hitForbidden.join(", ")}]`);
       }
     }
 

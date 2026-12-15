@@ -1,0 +1,7 @@
+{
+  "auth_mode": "chatgpt",
+  "tokens": {
+    "id_token": "mock-test-key-stale-oauth-id-token-placeholder",
+    "access_token": "mock-test-key-stale-oauth-access-token-placeholder"
+  }
+}

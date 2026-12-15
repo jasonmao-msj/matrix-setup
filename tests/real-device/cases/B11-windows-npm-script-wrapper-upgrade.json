@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 1,
+  "id": "B11-windows-npm-script-wrapper-upgrade",
+  "title": "Windows 拒绝复用版本达标的 npm claude.cmd 脚本包装入口，强制升级官方原生 claude.exe",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/env.rs"
+  ],
+  "tags": ["claude", "path", "upgrade", "legacy-config"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-15",
+    "os": "windows",
+    "appVersion": "0.5.3",
+    "symptom": "本机已通过 npm 安装较新版本 claude.cmd 时，安装器误判复用跳过原生安装，随后关 3 就绪校验硬查 ~/.local/bin/claude.exe 缺失并触发多轮无效自愈",
+    "rootCause": "evaluate_cli_reuse 未拒绝 .cmd/.bat/.ps1 脚本包装入口，且关 3 就绪校验未与已核验 CLI 路径对齐",
+    "fixedIn": "PR #34 (v0.5.4)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"],
+      "includeUserPath": true
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    },
+    {
+      "block": "place_shadow_cli_on_path",
+      "binaryName": "claude",
+      "fakeVersion": "2.1.337 (Claude Code)",
+      "persistInUserShell": true
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在用户 PATH 中注入版本号高于下限的 claude.cmd 脚本入口并确保受管目录无 claude.exe",
+      "自动执行完整安装流，确认安装器拒绝复用 .cmd 脚本、装入官方原生 claude.exe、置顶 PATH 并全部通过 4 关校验"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/claude$EXE" },
+    { "block": "path_precedence_ok", "binaryName": "claude" },
+    { "block": "cli_version_ok", "binary": "claude" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["脚本包装入口"]
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在 Windows 新开终端执行 where claude 与 claude --version，确认第一顺位命中 ~/.local/bin/claude.exe 原生二进制而非 npm claude.cmd"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

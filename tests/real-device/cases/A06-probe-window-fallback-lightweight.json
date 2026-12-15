@@ -1,0 +1,83 @@
+{
+  "schemaVersion": 1,
+  "id": "A06-probe-window-fallback-lightweight",
+  "title": "无免扣探针窗口时自动降级为每端单轻量模型验收（防重装/老号高额扣费）",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/verify.rs"
+  ],
+  "tags": ["subsidy", "billing", "site-config", "zero-cost"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-15",
+    "os": "windows/macos",
+    "appVersion": "0.5.3",
+    "symptom": "老用户升级或重装时未拿到免扣探针窗口，静默降级为普通计费后仍全量探测全部旗舰与主力模型，单次重装产生过高用量扣费",
+    "rootCause": "阶段 3 验收未区分是否成功开启免扣探针窗口，无窗口时仍按全量 9 模型列表逐一实测",
+    "fixedIn": "PR #34 (v0.5.4)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "probeEligible": false
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "启动本地 0 元 Mock 站点，令 /api/installer/probe/start 返回 eligible=false (already_subsidized)",
+      "执行自动安装，确认不阻断流程且阶段 3 自动降级为每端仅测 1 个轻量主模型，绝不触发高价旗舰模型"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready",
+        "claude": "ready",
+        "agy": "ready"
+      },
+      "expectMinProbes": 3,
+      "expectMaxProbes": 3
+    },
+    {
+      "block": "mock_gateway_assert",
+      "expectProbeStartRequested": true,
+      "forbidProbeWindow": true,
+      "maxDistinctProbeModelsPerEngine": 1,
+      "forbidProbeModels": [
+        "gpt-6.3-astra",
+        "claude-fable-5-2",
+        "claude-opus-5-5",
+        "gemini-4-carbon"
+      ],
+      "zeroUpstreamLeak": true
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["每端仅验收 1 个轻量主模型"]
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认已用完免扣额度或未达充值门槛的账号重装时每端仅测 1 个轻量模型，流程顺畅完成且不报错"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

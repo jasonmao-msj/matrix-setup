@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "id": "D06-upstream-channel-error-skip-ai-heal",
+  "title": "上游模型通道返回 HTTP 200 工具定义错误时精准诊断为云端异常并跳过无效本机 AI 自愈（0 元）",
+  "scene": "D-AI救火与维护",
+  "tier": "ai-repair",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/doctor/"
+  ],
+  "tags": ["ai-repair", "agy", "zero-cost", "gateway"],
+  "aiMode": "mock",
+  "liveSelected": false,
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-15",
+    "os": "windows/macos",
+    "appVersion": "0.5.3",
+    "symptom": "上游通道对 Antigravity 工具参数 Schema 校验失败但伪装返回 HTTP 200 报错文本，安装器误判为口令不匹配并触发十几轮无效本机 AI 排障",
+    "rootCause": "exit=0 回执不匹配分支未调用错误特征识别，且阶段 3D 未区分上游云端通道异常与本机环境故障",
+    "fixedIn": "PR #34 (v0.5.4)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "agy_upstream_tool_schema_error",
+      "mockSite": true
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "启动本地 0 元 Mock 网关（behavior=agy_upstream_tool_schema_error），仅对 Antigravity 探针返回 HTTP 200 的 agent executor error 工具定义异常",
+      "自动执行完整安装流，确认 Codex 与 Claude 正常就绪，Antigravity 明确诊断为云端模型通道异常且完全跳过本机 AI 自愈（doctorCalls=0）"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "failed",
+      "expectComponents": {
+        "codex": "ready",
+        "claude": "ready",
+        "agy": "failed"
+      }
+    },
+    {
+      "block": "mock_gateway_assert",
+      "maxDoctorCalls": 0,
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["跳过 AI 自愈", "云端模型通道异常"]
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认界面清晰提示云端模型通道异常而非篡改用户本机配置，且不会空转消耗 AI 自愈轮次"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

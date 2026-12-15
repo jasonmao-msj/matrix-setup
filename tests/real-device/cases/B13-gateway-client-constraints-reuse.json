@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "id": "B13-gateway-client-constraints-reuse",
+  "title": "网关动态 clientConstraints 版本下限生效：低于约束的本机 CLI 必须触发升级并切换至受管标准版",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["upgrade", "cli", "site-config", "gateway"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-15",
+    "os": "windows/macos",
+    "appVersion": "0.5.1",
+    "symptom": "网关服务端收紧客户端最低版本约束后，安装器仍按写死下限复用旧版 CLI，导致装完后被网关拦截",
+    "rootCause": "安装器未消费 /api/installer/config 下发的 clientConstraints 动态版本区间",
+    "fixedIn": "PR #32 (v0.5.2)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"],
+      "includeUserPath": true
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    },
+    {
+      "block": "place_shadow_cli_on_path",
+      "binaryName": "claude",
+      "fakeVersion": "2.1.100 (Claude Code)",
+      "persistInUserShell": true
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "clientConstraints": {
+        "claude": { "minVersion": "2.1.300", "maxVersion": "2.9.999" },
+        "codex": { "minVersion": "0.177.0", "maxVersion": "0.999.0" },
+        "agy": { "minVersion": "1.5.0", "maxVersion": "1.9.99" }
+      }
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在用户 Shell PATH 放置高于默认底线 1.0.0 但低于动态约束 2.1.300 的 claude v2.1.100，并令 Mock 站点下发 clientConstraints",
+      "自动执行完整安装流，确认安装器识别动态下限并强制升级至受管官方版，三端全部就绪"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/claude$EXE" },
+    { "block": "path_precedence_ok", "binaryName": "claude" },
+    { "block": "cli_version_ok", "binary": "claude" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["低于最低要求 v2.1.300"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认客户端动态版本下限生效：低于服务端 clientConstraints.minVersion 的本机 CLI 自动升级为受管标准版"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}
