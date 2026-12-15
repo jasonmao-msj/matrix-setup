@@ -10,6 +10,7 @@
 - 优先使用 Tauri 官方 API 和插件；系统权限按实际功能最小化配置。
 - 前端修改运行 `npm run build`；Rust 修改运行 `cargo check --manifest-path src-tauri/Cargo.toml`。
 - 按改动的影响范围选择测试，具体遵循 [测试规则](./TESTING.md)。
+- 发版上线、多会话协调一起发、回退止损遵循 [发版协议](./.claude/skills/release/SKILL.md)（先拿 `.claude/skills/release/lease.sh` 租约，同一时间只允许一个会话发版）。
 - 更新依赖时维护 `package-lock.json` 和 `src-tauri/Cargo.lock`，禁止提交 `node_modules`、`dist`、`target`、离线大体积 `payload`、`tests/real-device/reports/` 或密钥。
 
 ## 真机测试集与用户反馈防回归（必守规范）
