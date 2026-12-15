@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "B02-codex-missing-companion",
-  "title": "老版本 Codex 缺失伴随运行库 codex-code-mode-host，重装自动补齐",
+  "title": "老版本残缺单文件 Codex（缺 codex-package.json）自动迁移升级为官方 Standalone 完整包",
   "scene": "B-老用户脏电脑",
   "tier": "device-core",
   "status": "active",
@@ -21,30 +21,30 @@
     "reportId": "43cdbeb0",
     "os": "windows",
     "appVersion": "0.3.1",
-    "symptom": "升级或重装 Codex 后运行报错找不到 codex-code-mode-host，无法正常启动",
-    "rootCause": "旧安装仅判断主二进制版本号存在即跳过，未检查同目录伴随运行文件完整性",
-    "fixedIn": "v0.3.2"
+    "symptom": "Codex 启动报 Error: this CLI has no complete local package 或缺少伴随运行库导致 Daemon 无法启动",
+    "rootCause": "旧版仅提取单文件二进制到私有目录，缺少官方完整包 codex-package.json 与 codex-resources",
+    "fixedIn": "v0.5.0"
   },
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["$MANAGED_BIN_DIR", "~/.codex"]
+      "paths": ["$MANAGED_BIN_DIR", "$CODEX_BIN_DIR", "~/.codex"]
     },
     {
       "block": "delete_file",
-      "path": "$MANAGED_BIN_DIR/codex-code-mode-host$EXE"
+      "path": "~/.codex/packages/standalone/current/codex-package.json"
     }
   ],
   "action": {
     "mode": "autorun",
     "steps": [
-      "在受管目录缺省 codex-code-mode-host 伴随文件的前提下自动运行完整安装流",
-      "确认安装器检测到伴随运行文件缺失并自动从安装包或缓存补齐，随后 Codex 探针通过"
+      "在缺失 codex-package.json 完整包元数据的前提下自动运行完整安装流",
+      "确认安装器拒绝复用残缺单文件并自动部署官方 Standalone 完整包，随后 Codex 四关与模型探针全部通过"
     ]
   },
   "verifyAuto": [
-    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/codex$EXE" },
-    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/codex-code-mode-host$EXE" },
+    { "block": "file_exists", "path": "$CODEX_BIN_DIR/codex$EXE" },
+    { "block": "file_exists", "path": "~/.codex/packages/standalone/current/codex-package.json" },
     { "block": "cli_version_ok", "binary": "codex" },
     {
       "block": "autorun_result_assert",

@@ -82,6 +82,7 @@ struct FileDownloadSpec {
     compressed_size: u64,
     upstream_url: String,
     make_executable: bool,
+    allow_archive_upstream: bool,
 }
 
 impl FileDownloadSpec {
@@ -345,10 +346,10 @@ fn resolve_sources_for_spec(
         }
     }
 
-    // 若清单本身提供了直接的原始上游 URL（仅适用于非 tar/zip 直接二进制或安装包）
+    // 若清单本身提供了直接的原始上游 URL（直接二进制、桌面安装包，或整包透传的 codex_package .tar.gz）
     if !spec.upstream_url.is_empty()
-        && !spec.upstream_url.ends_with(".tar.gz")
-        && !spec.upstream_url.ends_with(".zip")
+        && (spec.allow_archive_upstream
+            || (!spec.upstream_url.ends_with(".tar.gz") && !spec.upstream_url.ends_with(".zip")))
         && !sources.iter().any(|s| s.url == spec.upstream_url)
     {
         sources.push(ResolvedSource {
@@ -849,7 +850,9 @@ pub async fn ensure_component(
     let filename = artifact.effective_filename();
     let entry_dir = cache_root.join(artifact.sha256.to_ascii_lowercase());
     let main_cached_path = entry_dir.join(&filename);
-    let make_executable = id.is_cli() || artifact.format.eq_ignore_ascii_case("appimage");
+    let is_codex_package = artifact.format.eq_ignore_ascii_case("codex_package");
+    let make_executable =
+        (id.is_cli() && !is_codex_package) || artifact.format.eq_ignore_ascii_case("appimage");
 
     let mut specs = Vec::with_capacity(1 + artifact.companions.len());
     specs.push(FileDownloadSpec {
@@ -862,6 +865,7 @@ pub async fn ensure_component(
         compressed_size: artifact.compressed_size,
         upstream_url: artifact.upstream_url.clone(),
         make_executable,
+        allow_archive_upstream: is_codex_package,
     });
     for comp in &artifact.companions {
         specs.push(FileDownloadSpec {
@@ -874,6 +878,7 @@ pub async fn ensure_component(
             compressed_size: comp.compressed_size,
             upstream_url: String::new(),
             make_executable: true,
+            allow_archive_upstream: false,
         });
     }
 

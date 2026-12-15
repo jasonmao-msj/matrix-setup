@@ -316,8 +316,6 @@ export const api = {
       component,
       providerId: providerId ?? null,
     }),
-  uninstallCli: (component: CliComponentId) =>
-    invoke<SetupSnapshot>("setup_uninstall_cli", { component }),
 };
 
 

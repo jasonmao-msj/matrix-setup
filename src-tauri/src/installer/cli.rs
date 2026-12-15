@@ -1,161 +1,32 @@
 use crate::bundle::ComponentId;
+use crate::installer::desktop::parse_normalized_semver;
+use crate::installer::preflight;
+use flate2::read::GzDecoder;
 use std::fs;
 use std::io;
-use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tar::Archive;
 
 #[derive(Debug, Clone)]
 pub struct InstalledCli {
     pub id: ComponentId,
     pub binary_path: PathBuf,
     pub version: String,
+    pub install_method: &'static str,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct UninstallCliOutcome {
-    pub removed_files: usize,
-    pub remaining_managed_clis: bool,
-}
-
-pub fn companion_filenames(id: ComponentId) -> &'static [&'static str] {
-    #[cfg(windows)]
-    {
-        match id {
-            ComponentId::Codex => &[
-                "codex-code-mode-host.exe",
-                "codex-command-runner.exe",
-                "codex-windows-sandbox-setup.exe",
-            ],
-            _ => &[],
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        match id {
-            ComponentId::Codex => &["codex-code-mode-host"],
-            _ => &[],
-        }
-    }
-}
-
-pub fn detect_managed_cli(id: ComponentId, bin_dir: &Path) -> Option<PathBuf> {
-    if !id.is_cli() {
-        return None;
-    }
-    let path = bin_dir.join(binary_filename(id));
-    if path.is_file() {
-        Some(path)
-    } else {
-        None
-    }
-}
-
-pub fn is_cli_installed(id: ComponentId, bin_dir: &Path) -> bool {
-    detect_managed_cli(id, bin_dir).is_some()
-}
-
-pub fn has_any_managed_cli(bin_dir: &Path) -> bool {
-    [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy]
-        .into_iter()
-        .any(|id| is_cli_installed(id, bin_dir))
-}
-
-/// 从受管目录卸载指定 CLI 的主二进制、伴随运行库及历史 `.old.` 残留文件；
-/// 若在 Windows 下已卸载全部受管 CLI 且目录为空，则一并清理空的 `TokenMatrix\bin` 目录。
-pub fn uninstall_cli_binary(
-    id: ComponentId,
-    bin_dir: &Path,
-) -> Result<UninstallCliOutcome, String> {
-    if !id.is_cli() {
-        return Err("仅支持卸载命令行工具（Codex CLI / Claude Code / Antigravity CLI）".into());
-    }
-
-    if let Ok(dir_meta) = fs::symlink_metadata(bin_dir) {
-        if !bin_dir.is_dir() {
-            let kind = if dir_meta.file_type().is_symlink() {
-                "失效符号链接"
-            } else {
-                "普通文件而非目录"
-            };
-            return Err(format!(
-                "受管安装目录 {} 状态异常（当前为{kind}，可能被手动移动、替换或软链失效）",
-                bin_dir.display()
-            ));
-        }
-    }
-
-    let mut target_names: Vec<&str> = vec![binary_filename(id)];
-    target_names.extend_from_slice(companion_filenames(id));
-
-    let mut prefixes: Vec<String> = vec![id.as_str().to_owned()];
-    for helper in companion_filenames(id) {
-        prefixes.push(helper.trim_end_matches(".exe").to_owned());
-    }
-
-    let mut removed_files = 0usize;
-    for fname in target_names {
-        let path = bin_dir.join(fname);
-        if let Ok(meta) = fs::symlink_metadata(&path) {
-            if meta.file_type().is_dir() {
-                return Err(format!(
-                    "卸载 {} 失败：目标路径 {} 为异常目录而非可执行文件（可能被手动调整目录结构）",
-                    id.title(),
-                    path.display()
-                ));
-            }
-            fs::remove_file(&path).map_err(|e| {
-                if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied {
-                    format!(
-                        "无法删除正在运行的 {}（{}），请先关闭使用该工具的终端或 Orca 后重试卸载",
-                        id.title(),
-                        fname
-                    )
-                } else {
-                    format!("删除 {} 文件 {} 失败: {e}", id.title(), path.display())
-                }
-            })?;
-            removed_files += 1;
-        }
-    }
-
-    if let Ok(entries) = fs::read_dir(bin_dir) {
-        for entry in entries.flatten() {
-            let fname = entry.file_name();
-            let s = fname.to_string_lossy();
-            let is_retired_for_id = prefixes
-                .iter()
-                .any(|p| s.starts_with(&format!("{p}.old.")));
-            if is_retired_for_id {
-                let p = entry.path();
-                if let Ok(meta) = fs::symlink_metadata(&p) {
-                    if !meta.file_type().is_dir() && fs::remove_file(&p).is_ok() {
-                        removed_files += 1;
-                    }
-                }
-            }
-        }
-    }
-
-    let remaining_managed_clis = has_any_managed_cli(bin_dir);
-
-    #[cfg(windows)]
-    if !remaining_managed_clis {
-        let _ = fs::remove_dir(bin_dir);
-        if let Some(parent) = bin_dir.parent() {
-            if parent
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.eq_ignore_ascii_case("TokenMatrix"))
-            {
-                let _ = fs::remove_dir(parent);
-            }
-        }
-    }
-
-    Ok(UninstallCliOutcome {
-        removed_files,
-        remaining_managed_clis,
-    })
+#[derive(Debug, Clone)]
+pub enum CliReuseDecision {
+    Reuse {
+        binary_path: PathBuf,
+        version: String,
+        install_method: &'static str,
+    },
+    NeedsInstall {
+        existing_version: Option<String>,
+        reason: String,
+    },
 }
 
 pub fn binary_filename(id: ComponentId) -> &'static str {
@@ -179,6 +50,558 @@ pub fn binary_filename(id: ComponentId) -> &'static str {
     }
 }
 
+pub fn rust_target_triple(bundle_target: &str) -> &'static str {
+    match bundle_target {
+        "windows-x64" => "x86_64-pc-windows-msvc",
+        "windows-arm64" => "aarch64-pc-windows-msvc",
+        "macos-arm64" => "aarch64-apple-darwin",
+        "macos-x64" => "x86_64-apple-darwin",
+        "linux-x64" => "x86_64-unknown-linux-musl",
+        "linux-arm64" => "aarch64-unknown-linux-musl",
+        _ => {
+            #[cfg(all(windows, target_arch = "aarch64"))]
+            {
+                "aarch64-pc-windows-msvc"
+            }
+            #[cfg(all(windows, not(target_arch = "aarch64")))]
+            {
+                "x86_64-pc-windows-msvc"
+            }
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            {
+                "aarch64-apple-darwin"
+            }
+            #[cfg(all(target_os = "macos", not(target_arch = "aarch64")))]
+            {
+                "x86_64-apple-darwin"
+            }
+            #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+            {
+                "aarch64-unknown-linux-musl"
+            }
+            #[cfg(all(target_os = "linux", not(target_arch = "aarch64")))]
+            {
+                "x86_64-unknown-linux-musl"
+            }
+        }
+    }
+}
+
+/// 返回指定 CLI 的官方标准入口绝对路径。
+pub fn official_cli_binary_path(
+    id: ComponentId,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> PathBuf {
+    match id {
+        ComponentId::Codex => {
+            preflight::codex_visible_bin_dir(home, local_app_data).join(binary_filename(id))
+        }
+        ComponentId::Claude | ComponentId::Agy => {
+            preflight::user_local_bin_dir(home).join(binary_filename(id))
+        }
+        _ => unreachable!("only CLI components have official binary paths"),
+    }
+}
+
+/// 探测指定 CLI 在官方标准路径（或调用方提供的目录）下是否存在可执行文件。
+pub fn detect_official_cli(
+    id: ComponentId,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> Option<PathBuf> {
+    if !id.is_cli() {
+        return None;
+    }
+    let primary = official_cli_binary_path(id, home, local_app_data);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    None
+}
+
+/// 探测指定 CLI：优先检查传入 `bin_dir`（保障隔离目录与测试不串读宿主机），
+/// 在 Windows 上当 `bin_dir` 为当前用户默认 `~/.local/bin` 时同步探测官方 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`。
+pub fn detect_managed_cli(id: ComponentId, bin_dir: &Path) -> Option<PathBuf> {
+    if !id.is_cli() {
+        return None;
+    }
+    let direct = bin_dir.join(binary_filename(id));
+    if direct.is_file() {
+        return Some(direct);
+    }
+    #[cfg(windows)]
+    if id == ComponentId::Codex {
+        if let Some(home) = dirs::home_dir() {
+            if bin_dir == preflight::user_local_bin_dir(&home) {
+                let local_app = dirs::data_local_dir();
+                if let Some(official) = detect_official_cli(id, &home, local_app.as_deref()) {
+                    return Some(official);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 按 OpenAI 官方 `install.sh` / `install.ps1` 的完整契约核验 Codex 包目录结构（`codex-package.json` 及全部伴生运行库）。
+pub fn validate_codex_package_dir(package_dir: &Path) -> Result<(), String> {
+    if !package_dir.is_dir() {
+        return Err(format!("Codex 包目录不存在: {}", package_dir.display()));
+    }
+    let meta_path = package_dir.join("codex-package.json");
+    let metadata_raw = fs::read_to_string(&meta_path).map_err(|_| {
+        format!(
+            "Codex 安装包不完整，缺少 codex-package.json（{}）",
+            package_dir.display()
+        )
+    })?;
+    let meta_json: serde_json::Value = serde_json::from_str(&metadata_raw)
+        .map_err(|e| format!("codex-package.json 解析失败: {e}"))?;
+    let has_exec_server = meta_json.get("execServer").is_some()
+        || metadata_raw.contains("\"execServer\"");
+
+    #[cfg(windows)]
+    let mut expected: Vec<&str> = vec![
+        "bin/codex.exe",
+        "bin/codex-code-mode-host.exe",
+        "codex-path/rg.exe",
+        "codex-resources/codex-command-runner.exe",
+        "codex-resources/codex-windows-sandbox-setup.exe",
+    ];
+    #[cfg(windows)]
+    if has_exec_server {
+        expected.push("bin/codex-exec-server.exe");
+    }
+
+    #[cfg(not(windows))]
+    let mut expected: Vec<&str> = vec![
+        "bin/codex",
+        "bin/codex-code-mode-host",
+        "codex-path/rg",
+    ];
+    #[cfg(not(windows))]
+    if has_exec_server {
+        expected.push("bin/codex-exec-server");
+    }
+    #[cfg(target_os = "linux")]
+    expected.push("codex-resources/bwrap");
+
+    for rel in expected {
+        let p = rel
+            .split('/')
+            .fold(package_dir.to_path_buf(), |acc, seg| acc.join(seg));
+        if !p.is_file() {
+            return Err(format!(
+                "Codex 官方完整包缺少必需文件 `{rel}`（位于 {}）",
+                package_dir.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// 校验给定的 `codex` 可执行文件是否背后对应完整的官方本地包（彻底杜绝 `this CLI has no complete local package`）。
+pub fn verify_codex_binary_package_integrity(binary_path: &Path) -> Result<PathBuf, String> {
+    if !binary_path.is_file() {
+        return Err(format!("未找到 Codex 可执行文件: {}", binary_path.display()));
+    }
+    let resolved = fs::canonicalize(binary_path).unwrap_or_else(|_| binary_path.to_path_buf());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(parent) = resolved.parent() {
+        candidates.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            candidates.push(grand.to_path_buf());
+        }
+    }
+    for cand in &candidates {
+        if cand.join("codex-package.json").is_file() {
+            validate_codex_package_dir(cand)?;
+            return Ok(cand.clone());
+        }
+    }
+    // 兼容部分外部包管理器（如 Homebrew/npm platform package）尚未采用 codex-package.json 时的结构识别
+    // 若缺少 codex-package.json 且不是标准完整包，则返回明确报错以便触发升级为官方 Standalone 完整包
+    Err(format!(
+        "Codex ({}) 缺少完整本地包元数据 codex-package.json（可能导致后台 Daemon 报错 this CLI has no complete local package）",
+        resolved.display()
+    ))
+}
+
+/// 从 CLI `--version` 输出中提取首个合法语义版本号（例如 `codex-cli 0.177.4` -> `0.177.4`）。
+pub fn extract_semver_from_version_output(output: &str) -> Option<String> {
+    for token in output.split_whitespace() {
+        let cleaned = token.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '-');
+        let trimmed = cleaned.trim_start_matches(['v', 'V']);
+        if trimmed.chars().next().is_some_and(|c| c.is_ascii_digit())
+            && trimmed.contains('.')
+            && parse_normalized_semver(trimmed).is_some()
+        {
+            return Some(trimmed.to_owned());
+        }
+    }
+    None
+}
+
+/// 判断本机已安装的 CLI 是否满足复用条件：版本 >= `minimum_version` 且健康完整（Codex 必须拥有完整本地包）。
+pub fn evaluate_cli_reuse(
+    id: ComponentId,
+    candidate_binary: &Path,
+    version_output: &str,
+    minimum_version: &str,
+    install_method: &'static str,
+) -> CliReuseDecision {
+    let Some(parsed_str) = extract_semver_from_version_output(version_output) else {
+        return CliReuseDecision::NeedsInstall {
+            existing_version: None,
+            reason: format!("无法解析本机 {} 版本输出", id.title()),
+        };
+    };
+    let (Some(actual_ver), Some(min_ver)) = (
+        parse_normalized_semver(&parsed_str),
+        parse_normalized_semver(minimum_version),
+    ) else {
+        return CliReuseDecision::NeedsInstall {
+            existing_version: Some(parsed_str),
+            reason: "版本格式无法比较，执行标准安装".into(),
+        };
+    };
+
+    if actual_ver.cmp_precedence(&min_ver).is_lt() {
+        return CliReuseDecision::NeedsInstall {
+            existing_version: Some(parsed_str.clone()),
+            reason: format!("本机版本 v{parsed_str} 低于最低要求 v{minimum_version}"),
+        };
+    }
+
+    if id == ComponentId::Codex {
+        if let Err(pkg_err) = verify_codex_binary_package_integrity(candidate_binary) {
+            return CliReuseDecision::NeedsInstall {
+                existing_version: Some(parsed_str),
+                reason: pkg_err,
+            };
+        }
+    }
+
+    CliReuseDecision::Reuse {
+        binary_path: candidate_binary.to_path_buf(),
+        version: parsed_str,
+        install_method,
+    }
+}
+
+/// 获取排他性 `install.lock` 文件锁（对齐 OpenAI 官方安装器并发保护，避免与后台 auto-updater 抢锁）。
+fn acquire_install_lock(lock_path: &Path) -> Result<fs::File, String> {
+    if let Some(parent) = lock_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建 Codex 锁目录 {} 失败: {e}", parent.display()))?;
+    }
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(lock_path)
+        {
+            Ok(file) => return Ok(file),
+            Err(e) if Instant::now() < deadline => {
+                let _ = e;
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Err(e) => {
+                return Err(format!(
+                    "无法获取 Codex 安装锁 {}（可能有另一安装或更新进程正在运行）: {e}",
+                    lock_path.display()
+                ));
+            }
+        }
+    }
+}
+
+/// 纯 Rust 安全解压 `.tar.gz` 归档到目标暂存目录（严防路径穿越，兼容 CJK/空格路径，零外部 tar 依赖）。
+pub fn extract_tar_gz_safely(archive_path: &Path, dest_dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| format!("创建解压目录 {} 失败: {e}", dest_dir.display()))?;
+    let file = fs::File::open(archive_path)
+        .map_err(|e| format!("打开压缩包 {} 失败: {e}", archive_path.display()))?;
+    let gz = GzDecoder::new(file);
+    let mut archive = Archive::new(gz);
+    archive.set_preserve_permissions(true);
+
+    let entries = archive
+        .entries()
+        .map_err(|e| format!("读取压缩包目录失败: {e}"))?;
+    for entry_res in entries {
+        let mut entry = entry_res.map_err(|e| format!("解析压缩包条目失败: {e}"))?;
+        let rel = entry
+            .path()
+            .map_err(|e| format!("读取压缩包条目路径失败: {e}"))?
+            .into_owned();
+        if rel.is_absolute()
+            || rel
+                .components()
+                .any(|c| matches!(c, Component::ParentDir | Component::RootDir | Component::Prefix(_)))
+        {
+            return Err(format!("压缩包包含非法越界路径: {}", rel.display()));
+        }
+        let target_path = dest_dir.join(&rel);
+        if let Some(parent) = target_path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("创建父目录 {} 失败: {e}", parent.display()))?;
+        }
+        entry
+            .unpack(&target_path)
+            .map_err(|e| format!("解压 {} 失败: {e}", rel.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn atomic_replace_symlink(link_path: &Path, target: &Path) -> Result<(), String> {
+    if let Some(parent) = link_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建链接目录 {} 失败: {e}", parent.display()))?;
+    }
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        link_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("link"),
+        std::process::id(),
+        ts
+    );
+    let tmp_link = link_path
+        .parent()
+        .unwrap_or_else(|| Path::new("."))
+        .join(tmp_name);
+    let _ = fs::remove_file(&tmp_link);
+    std::os::unix::fs::symlink(target, &tmp_link)
+        .map_err(|e| format!("创建临时符号链接 {} 失败: {e}", tmp_link.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(link_path) {
+        if meta.file_type().is_dir() {
+            let _ = fs::remove_dir_all(link_path);
+        }
+    }
+    fs::rename(&tmp_link, link_path).map_err(|e| {
+        let _ = fs::remove_file(&tmp_link);
+        format!("原子更新符号链接 {} 失败: {e}", link_path.display())
+    })
+}
+
+#[cfg(windows)]
+fn replace_windows_junction(link_path: &Path, target_dir: &Path) -> Result<(), String> {
+    if let Some(parent) = link_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+    }
+    let mut backup_dir: Option<PathBuf> = None;
+    if fs::symlink_metadata(link_path).is_ok() {
+        if junction::exists(link_path).unwrap_or(false) {
+            junction::delete(link_path)
+                .map_err(|e| format!("移除旧目录联接 {} 失败: {e}", link_path.display()))?;
+        } else {
+            // 若旧路径是普通目录或文件，先重命名备份再建 Junction，失败时可回滚
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let bak = link_path.with_file_name(format!(
+                "{}.bak.{ts}",
+                link_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("bin")
+            ));
+            fs::rename(link_path, &bak)
+                .map_err(|e| format!("备份原有路径 {} 失败: {e}", link_path.display()))?;
+            backup_dir = Some(bak);
+        }
+    }
+    if let Err(err) = junction::create(target_dir, link_path) {
+        if let Some(bak) = backup_dir {
+            let _ = fs::rename(&bak, link_path);
+        }
+        return Err(format!(
+            "创建 Windows 目录联接 {} -> {} 失败: {err}",
+            link_path.display(),
+            target_dir.display()
+        ));
+    }
+    if let Some(bak) = backup_dir {
+        let _ = fs::remove_dir_all(&bak);
+        let _ = fs::remove_file(&bak);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_unix_exec_permissions_in_codex_package(release_dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for sub in ["bin", "codex-path", "codex-resources"] {
+        let dir = release_dir.join(sub);
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() {
+                    let _ = fs::set_permissions(&p, fs::Permissions::from_mode(0o755));
+                    #[cfg(target_os = "macos")]
+                    {
+                        let _ = std::process::Command::new("/usr/bin/xattr")
+                            .args(["-d", "com.apple.quarantine"])
+                            .arg(&p)
+                            .output();
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// 将官方完整包 `codex-package-<target>.tar.gz` 100% 按 OpenAI 官方 Standalone 规范原子部署：
+/// - `~/.codex/packages/standalone/releases/<version>-<rust_target>/`
+/// - `~/.codex/packages/standalone/current` -> `releases/<version>-<rust_target>` (Win Junction / Unix Symlink)
+/// - Windows: `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` -> `current\bin` (NTFS Junction)
+/// - macOS / Linux: `~/.local/bin/codex` -> `current/bin/codex` (Symlink，macOS 同步链接 `codex-code-mode-host`)
+pub fn install_codex_standalone_package(
+    archive_path: &Path,
+    version: &str,
+    bundle_target: &str,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> Result<InstalledCli, String> {
+    let standalone_root = preflight::codex_standalone_root(home);
+    let releases_dir = standalone_root.join("releases");
+    let current_link = standalone_root.join("current");
+    let lock_path = standalone_root.join("install.lock");
+
+    let _lock = acquire_install_lock(&lock_path)?;
+
+    fs::create_dir_all(&releases_dir)
+        .map_err(|e| format!("创建 Codex 版本目录 {} 失败: {e}", releases_dir.display()))?;
+
+    // 清理异常中断遗留的 `.staging.*` 目录
+    if let Ok(entries) = fs::read_dir(&releases_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".staging.")
+            {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+
+    let rust_triple = rust_target_triple(bundle_target);
+    let release_name = format!("{version}-{rust_triple}");
+    let release_dir = releases_dir.join(&release_name);
+
+    // 若目标版本目录尚未完整落盘，则暂存解压 -> 校验完整包 -> 原子重命名到位
+    if validate_codex_package_dir(&release_dir).is_err() {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let staging_dir = releases_dir.join(format!(
+            ".staging.{release_name}.{}.{ts}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&staging_dir);
+        extract_tar_gz_safely(archive_path, &staging_dir)?;
+
+        #[cfg(unix)]
+        {
+            set_unix_exec_permissions_in_codex_package(&staging_dir);
+            let top_codex = staging_dir.join("codex");
+            if fs::symlink_metadata(&top_codex).is_err() {
+                let _ = std::os::unix::fs::symlink("bin/codex", &top_codex);
+            }
+        }
+
+        if let Err(err) = validate_codex_package_dir(&staging_dir) {
+            let _ = fs::remove_dir_all(&staging_dir);
+            return Err(err);
+        }
+
+        if release_dir.exists() {
+            let retired = releases_dir.join(format!(".retired.{release_name}.{ts}"));
+            let _ = fs::rename(&release_dir, &retired);
+            let _ = fs::remove_dir_all(&retired);
+        }
+
+        fs::rename(&staging_dir, &release_dir).map_err(|e| {
+            let _ = fs::remove_dir_all(&staging_dir);
+            format!(
+                "原子提交 Codex 版本目录 {} 失败: {e}",
+                release_dir.display()
+            )
+        })?;
+    }
+
+    // 原子更新 current 指向与系统可见入口
+    #[cfg(windows)]
+    {
+        replace_windows_junction(&current_link, &release_dir)?;
+        let visible_bin_dir = preflight::codex_visible_bin_dir(home, local_app_data);
+        let current_bin = current_link.join("bin");
+        replace_windows_junction(&visible_bin_dir, &current_bin)?;
+        let binary_path = visible_bin_dir.join("codex.exe");
+        if !binary_path.is_file() {
+            return Err(format!(
+                "Codex 官方入口落盘后未找到可执行文件: {}",
+                binary_path.display()
+            ));
+        }
+        Ok(InstalledCli {
+            id: ComponentId::Codex,
+            binary_path,
+            version: version.to_owned(),
+            install_method: "official_standalone",
+        })
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = local_app_data;
+        atomic_replace_symlink(&current_link, &release_dir)?;
+        let local_bin = preflight::user_local_bin_dir(home);
+        fs::create_dir_all(&local_bin)
+            .map_err(|e| format!("创建目录 {} 失败: {e}", local_bin.display()))?;
+        let visible_codex = local_bin.join("codex");
+        atomic_replace_symlink(&visible_codex, &current_link.join("bin").join("codex"))?;
+
+        #[cfg(target_os = "macos")]
+        {
+            let host_src = current_link.join("bin").join("codex-code-mode-host");
+            if host_src.is_file() {
+                let _ = atomic_replace_symlink(
+                    &local_bin.join("codex-code-mode-host"),
+                    &host_src,
+                );
+            }
+        }
+
+        if !visible_codex.is_file() {
+            return Err(format!(
+                "Codex 官方符号链接落盘后未找到可执行文件: {}",
+                visible_codex.display()
+            ));
+        }
+        Ok(InstalledCli {
+            id: ComponentId::Codex,
+            binary_path: visible_codex,
+            version: version.to_owned(),
+            install_method: "official_standalone",
+        })
+    }
+}
+
 fn install_single_binary(
     verified_source: &Path,
     bin_dir: &Path,
@@ -186,6 +609,8 @@ fn install_single_binary(
     retired_prefix: &str,
     label: &str,
 ) -> Result<PathBuf, String> {
+    fs::create_dir_all(bin_dir)
+        .map_err(|e| format!("创建目录 {} 失败: {e}", bin_dir.display()))?;
     let target_path = bin_dir.join(target_filename);
 
     let mut stage = tempfile::NamedTempFile::new_in(bin_dir)
@@ -217,7 +642,7 @@ fn install_single_binary(
     match stage.persist(&target_path) {
         Ok(_) => {}
         Err(persist_err) => {
-            // Windows 上运行中的 .exe 无法直接覆盖，但 NTFS 允许同卷重命名活动文件。
+            // Windows 上运行中的 .exe 无法直接覆盖，同卷重命名活动文件后原子落盘
             let ts = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
@@ -242,204 +667,259 @@ fn install_single_binary(
     Ok(target_path)
 }
 
-/// 将已校验的单文件二进制（及其伴随运行库）原子安装到受管目录。
-/// Windows 专项保护：若目标 `.exe` 正在运行导致覆写被拒绝，先将其重命名为 `.old.<ts>.exe` 再原子落盘。
-pub fn install_cli_binary(
-    id: ComponentId,
+/// 按 Anthropic 官方原生布局安装 Claude Code：
+/// - 版本二进制落盘至 `~/.local/share/claude/versions/<version>`（Windows 带 `.exe`）
+/// - Unix：`~/.local/bin/claude` 原子符号链接至版本文件；Windows：`%USERPROFILE%\.local\bin\claude.exe` 原子落盘
+pub fn install_claude_official_native(
     verified_source: &Path,
-    bin_dir: &Path,
     version: &str,
+    home: &Path,
 ) -> Result<InstalledCli, String> {
-    install_cli_binary_with_companions(id, verified_source, &[], bin_dir, version)
-}
-
-/// 安装主 CLI 二进制及显式声明的伴随运行库；若清单声明的伴随文件在源目录缺失则明确报错。
-pub fn install_cli_binary_with_companions(
-    id: ComponentId,
-    verified_source: &Path,
-    companion_filenames: &[String],
-    bin_dir: &Path,
-    version: &str,
-) -> Result<InstalledCli, String> {
-    fs::create_dir_all(bin_dir)
-        .map_err(|e| format!("创建目录 {} 失败: {e}", bin_dir.display()))?;
-    let target_path = install_single_binary(
+    let versions_dir = preflight::claude_versions_dir(home);
+    let version_filename = if cfg!(windows) {
+        format!("{version}.exe")
+    } else {
+        version.to_owned()
+    };
+    let versioned_path = install_single_binary(
         verified_source,
-        bin_dir,
-        binary_filename(id),
-        id.as_str(),
-        id.title(),
+        &versions_dir,
+        &version_filename,
+        "claude",
+        "Claude Code",
     )?;
 
-    if let Some(src_dir) = verified_source.parent() {
-        let mut installed_helpers: Vec<String> = Vec::new();
-        for helper in companion_filenames {
-            let helper_src = src_dir.join(helper);
-            if !helper_src.is_file() {
-                return Err(format!(
-                    "缺少 {} 伴随运行库 {}",
-                    id.title(),
-                    helper
-                ));
-            }
-            let prefix = helper.trim_end_matches(".exe");
-            install_single_binary(&helper_src, bin_dir, helper, prefix, helper)?;
-            installed_helpers.push(helper.clone());
-        }
-
-        // 兼容旧清单未声明 companions 时的 Codex 伴随运行库兜底拷贝
-        if id == ComponentId::Codex {
-            for helper in [
-                "codex-code-mode-host.exe",
-                "codex-code-mode-host",
-                "codex-command-runner.exe",
-                "codex-windows-sandbox-setup.exe",
-            ] {
-                if installed_helpers.iter().any(|h| h == helper) {
-                    continue;
-                }
-                let helper_src = src_dir.join(helper);
-                if helper_src.is_file() {
-                    let prefix = helper.trim_end_matches(".exe");
-                    install_single_binary(&helper_src, bin_dir, helper, prefix, helper)?;
-                }
-            }
-        }
+    let local_bin = preflight::user_local_bin_dir(home);
+    #[cfg(unix)]
+    {
+        let visible_bin = local_bin.join("claude");
+        atomic_replace_symlink(&visible_bin, &versioned_path)?;
+        Ok(InstalledCli {
+            id: ComponentId::Claude,
+            binary_path: visible_bin,
+            version: version.to_owned(),
+            install_method: "official_native",
+        })
     }
+    #[cfg(windows)]
+    {
+        let visible_bin = install_single_binary(
+            &versioned_path,
+            &local_bin,
+            "claude.exe",
+            "claude",
+            "Claude Code",
+        )?;
+        Ok(InstalledCli {
+            id: ComponentId::Claude,
+            binary_path: visible_bin,
+            version: version.to_owned(),
+            install_method: "official_native",
+        })
+    }
+}
 
+/// 按官方标准布局安装 Antigravity CLI 到 `~/.local/bin/agy`（Windows 为 `%USERPROFILE%\.local\bin\agy.exe`）。
+pub fn install_agy_official_native(
+    verified_source: &Path,
+    version: &str,
+    home: &Path,
+) -> Result<InstalledCli, String> {
+    let local_bin = preflight::user_local_bin_dir(home);
+    let target_path = install_single_binary(
+        verified_source,
+        &local_bin,
+        binary_filename(ComponentId::Agy),
+        "agy",
+        "Antigravity CLI",
+    )?;
     Ok(InstalledCli {
-        id,
+        id: ComponentId::Agy,
         binary_path: target_path,
         version: version.to_owned(),
+        install_method: "official_native",
     })
+}
+
+/// 统一官方标准 CLI 安装入口。
+pub fn install_cli_official(
+    id: ComponentId,
+    verified_source: &Path,
+    format: &str,
+    version: &str,
+    bundle_target: &str,
+    home: &Path,
+    local_app_data: Option<&Path>,
+) -> Result<InstalledCli, String> {
+    match id {
+        ComponentId::Codex if format.eq_ignore_ascii_case("codex_package") => {
+            install_codex_standalone_package(
+                verified_source,
+                version,
+                bundle_target,
+                home,
+                local_app_data,
+            )
+        }
+        ComponentId::Claude => install_claude_official_native(verified_source, version, home),
+        ComponentId::Agy => install_agy_official_native(verified_source, version, home),
+        ComponentId::Codex => Err(
+            "Codex CLI 必须使用官方完整包（codex_package），拒绝安装不完整的单文件二进制".into(),
+        ),
+        _ => Err(format!("组件 {} 不是 CLI 工具", id.title())),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
 
-    #[test]
-    fn atomic_cli_install_and_idempotent_overwrite() {
-        let tmp = tempfile::tempdir().unwrap();
-        let src = tmp.path().join("codex-payload");
-        let bin = tmp.path().join("bin");
-        fs::write(&src, b"binary-v1").unwrap();
+    fn build_mock_codex_package_tar_gz(dest: &Path, include_exec_server: bool) {
+        let tar_gz = fs::File::create(dest).unwrap();
+        let enc = GzEncoder::new(tar_gz, Compression::default());
+        let mut builder = tar::Builder::new(enc);
 
-        let first = install_cli_binary(ComponentId::Codex, &src, &bin, "0.177.3").unwrap();
-        assert_eq!(fs::read(&first.binary_path).unwrap(), b"binary-v1");
+        let mut add_file = |rel: &str, body: &[u8]| {
+            let mut header = tar::Header::new_gnu();
+            header.set_size(body.len() as u64);
+            header.set_mode(0o755);
+            header.set_cksum();
+            builder.append_data(&mut header, rel, body).unwrap();
+        };
 
-        fs::write(&src, b"binary-v2").unwrap();
-        let second = install_cli_binary(ComponentId::Codex, &src, &bin, "0.178.0").unwrap();
-        assert_eq!(fs::read(&second.binary_path).unwrap(), b"binary-v2");
+        let meta = if include_exec_server {
+            r#"{"schemaVersion":1,"execServer":{"path":"bin/codex-exec-server"}}"#
+        } else {
+            r#"{"schemaVersion":1}"#
+        };
+        add_file("codex-package.json", meta.as_bytes());
+        #[cfg(windows)]
+        {
+            add_file("bin/codex.exe", b"codex-bin");
+            add_file("bin/codex-code-mode-host.exe", b"host-bin");
+            add_file("codex-path/rg.exe", b"rg-bin");
+            add_file("codex-resources/codex-command-runner.exe", b"runner-bin");
+            add_file(
+                "codex-resources/codex-windows-sandbox-setup.exe",
+                b"sandbox-bin",
+            );
+            if include_exec_server {
+                add_file("bin/codex-exec-server.exe", b"exec-server-bin");
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            add_file("bin/codex", b"#!/bin/sh\necho codex-cli 0.177.4\n");
+            add_file("bin/codex-code-mode-host", b"host-bin");
+            add_file("codex-path/rg", b"rg-bin");
+            if include_exec_server {
+                add_file("bin/codex-exec-server", b"exec-server-bin");
+            }
+            #[cfg(target_os = "linux")]
+            add_file("codex-resources/bwrap", b"bwrap-bin");
+        }
+
+        let enc = builder.into_inner().unwrap();
+        enc.finish().unwrap();
     }
 
     #[test]
-    fn installs_codex_companions_atomically_and_errors_when_declared_companion_missing() {
+    fn installs_official_codex_package_and_validates_integrity_and_atomic_upgrade() {
         let tmp = tempfile::tempdir().unwrap();
-        let src_dir = tmp.path().join("cache");
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&src_dir).unwrap();
-        let main_src = src_dir.join("codex.exe");
-        fs::write(&main_src, b"codex-bin").unwrap();
-        fs::write(src_dir.join("codex-code-mode-host.exe"), b"host-bin").unwrap();
+        let home = tmp.path().join("home");
+        let local_app = tmp.path().join("local");
+        fs::create_dir_all(&home).unwrap();
+        let archive_v1 = tmp.path().join("codex-v1.tar.gz");
+        build_mock_codex_package_tar_gz(&archive_v1, true);
 
-        let companions = vec!["codex-code-mode-host.exe".to_owned()];
-        install_cli_binary_with_companions(
-            ComponentId::Codex,
-            &main_src,
-            &companions,
-            &bin_dir,
-            "0.177.3",
+        let target = crate::bundle::host_target();
+        let installed1 = install_codex_standalone_package(
+            &archive_v1,
+            "0.177.4",
+            &target,
+            &home,
+            Some(&local_app),
         )
         .unwrap();
-        assert_eq!(
-            fs::read(bin_dir.join("codex-code-mode-host.exe")).unwrap(),
-            b"host-bin"
-        );
+        assert_eq!(installed1.install_method, "official_standalone");
+        assert!(installed1.binary_path.is_file());
+        verify_codex_binary_package_integrity(&installed1.binary_path).unwrap();
 
-        let missing = vec!["codex-missing-helper.exe".to_owned()];
-        let err = install_cli_binary_with_companions(
-            ComponentId::Codex,
-            &main_src,
-            &missing,
-            &bin_dir,
-            "0.177.3",
+        // 升级到 0.178.0：原 0.177.4 目录与新 0.178.0 并存，current 原子切到 0.178.0
+        let archive_v2 = tmp.path().join("codex-v2.tar.gz");
+        build_mock_codex_package_tar_gz(&archive_v2, true);
+        let installed2 = install_codex_standalone_package(
+            &archive_v2,
+            "0.178.0",
+            &target,
+            &home,
+            Some(&local_app),
         )
-        .unwrap_err();
-        assert!(err.contains("codex-missing-helper.exe"));
+        .unwrap();
+        assert_eq!(installed2.version, "0.178.0");
+        let pkg_dir = verify_codex_binary_package_integrity(&installed2.binary_path).unwrap();
+        assert!(pkg_dir.to_string_lossy().contains("0.178.0"));
     }
 
     #[test]
-    fn uninstalls_only_target_cli_and_companions_leaving_other_clis_intact() {
+    fn rejects_incomplete_bare_codex_binary_during_reuse_evaluation() {
         let tmp = tempfile::tempdir().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
+        let bare = tmp.path().join(binary_filename(ComponentId::Codex));
+        fs::write(&bare, b"bare-codex-without-package-json").unwrap();
 
-        let codex_bin = bin_dir.join(binary_filename(ComponentId::Codex));
-        let claude_bin = bin_dir.join(binary_filename(ComponentId::Claude));
-        fs::write(&codex_bin, b"codex").unwrap();
-        fs::write(&claude_bin, b"claude").unwrap();
-        for helper in companion_filenames(ComponentId::Codex) {
-            fs::write(bin_dir.join(helper), b"helper").unwrap();
-        }
-        fs::write(bin_dir.join("codex.old.12345.exe"), b"old").unwrap();
-
-        assert!(is_cli_installed(ComponentId::Codex, &bin_dir));
-        assert!(is_cli_installed(ComponentId::Claude, &bin_dir));
-
-        let out1 = uninstall_cli_binary(ComponentId::Codex, &bin_dir).unwrap();
-        assert!(out1.removed_files >= 2);
-        assert!(out1.remaining_managed_clis);
-        assert!(!codex_bin.exists());
-        for helper in companion_filenames(ComponentId::Codex) {
-            assert!(!bin_dir.join(helper).exists());
-        }
-        assert!(!bin_dir.join("codex.old.12345.exe").exists());
-        assert!(claude_bin.is_file());
-
-        let out2 = uninstall_cli_binary(ComponentId::Claude, &bin_dir).unwrap();
-        assert_eq!(out2.removed_files, 1);
-        assert!(!out2.remaining_managed_clis);
-        assert!(!claude_bin.exists());
-
-        assert!(uninstall_cli_binary(ComponentId::Orca, &bin_dir).is_err());
-        assert!(uninstall_cli_binary(ComponentId::Ccswitch, &bin_dir).is_err());
+        let decision = evaluate_cli_reuse(
+            ComponentId::Codex,
+            &bare,
+            "codex-cli 0.177.4",
+            "0.177.0",
+            "external_other",
+        );
+        assert!(matches!(decision, CliReuseDecision::NeedsInstall { .. }));
     }
 
     #[test]
-    fn uninstall_cli_binary_flags_directory_anomalies_for_ai_fallback() {
+    fn reuses_complete_codex_and_claude_when_meeting_minimum_version() {
         let tmp = tempfile::tempdir().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
+        let home = tmp.path().join("home");
+        let local_app = tmp.path().join("local");
+        fs::create_dir_all(&home).unwrap();
+        let archive = tmp.path().join("codex.tar.gz");
+        build_mock_codex_package_tar_gz(&archive, false);
 
-        // 用户将 codex 路径替换成子目录时，必须明确报错以触发 AI 兜底，不能静默假成功
-        let anomalous_dir = bin_dir.join(binary_filename(ComponentId::Codex));
-        fs::create_dir_all(&anomalous_dir).unwrap();
-        let err = uninstall_cli_binary(ComponentId::Codex, &bin_dir).unwrap_err();
-        assert!(err.contains("异常目录"), "unexpected err: {err}");
+        let target = crate::bundle::host_target();
+        let installed = install_codex_standalone_package(
+            &archive,
+            "0.177.4",
+            &target,
+            &home,
+            Some(&local_app),
+        )
+        .unwrap();
 
-        // 受管目录本身被替换成普通文件时，必须明确报错以触发 AI 兜底
-        let fake_bin_dir = tmp.path().join("bin-as-file");
-        fs::write(&fake_bin_dir, b"not-a-dir").unwrap();
-        let err2 = uninstall_cli_binary(ComponentId::Codex, &fake_bin_dir).unwrap_err();
-        assert!(err2.contains("状态异常"), "unexpected err: {err2}");
-    }
+        let reuse = evaluate_cli_reuse(
+            ComponentId::Codex,
+            &installed.binary_path,
+            "codex-cli 0.177.4",
+            "0.177.0",
+            "official_standalone",
+        );
+        assert!(matches!(reuse, CliReuseDecision::Reuse { .. }));
 
-    #[cfg(unix)]
-    #[test]
-    fn uninstall_cli_binary_cleans_dangling_symlink() {
-        use std::os::unix::fs::symlink;
-        let tmp = tempfile::tempdir().unwrap();
-        let bin_dir = tmp.path().join("bin");
-        fs::create_dir_all(&bin_dir).unwrap();
+        let upgrade = evaluate_cli_reuse(
+            ComponentId::Codex,
+            &installed.binary_path,
+            "codex-cli 0.176.9",
+            "0.177.0",
+            "official_standalone",
+        );
+        assert!(matches!(upgrade, CliReuseDecision::NeedsInstall { .. }));
 
-        let dangling = bin_dir.join(binary_filename(ComponentId::Codex));
-        symlink(tmp.path().join("nonexistent-target"), &dangling).unwrap();
-        assert!(fs::symlink_metadata(&dangling).is_ok());
-
-        let out = uninstall_cli_binary(ComponentId::Codex, &bin_dir).unwrap();
-        assert_eq!(out.removed_files, 1);
-        assert!(fs::symlink_metadata(&dangling).is_err());
+        let claude_src = tmp.path().join("claude-bin");
+        fs::write(&claude_src, b"claude-v2").unwrap();
+        let claude_inst = install_claude_official_native(&claude_src, "2.1.334", &home).unwrap();
+        assert_eq!(claude_inst.install_method, "official_native");
+        assert!(claude_inst.binary_path.is_file());
     }
 }
-

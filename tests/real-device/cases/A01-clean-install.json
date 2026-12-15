@@ -40,7 +40,7 @@
     { "block": "cli_version_ok", "binary": "claude" },
     { "block": "cli_version_ok", "binary": "codex" },
     { "block": "cli_version_ok", "binary": "agy" },
-    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/codex-code-mode-host$EXE" },
+    { "block": "file_exists", "path": "~/.codex/packages/standalone/current/codex-package.json" },
     { "block": "file_exists", "path": "~/.codex/token-matrix-model-catalog.json" },
     {
       "block": "json_keys_present",

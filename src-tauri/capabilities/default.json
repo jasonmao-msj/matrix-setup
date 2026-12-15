@@ -21,7 +21,6 @@
     "allow-setup-run-ai-repair",
     "allow-setup-check-update",
     "allow-setup-open-update-download",
-    "allow-setup-switch-cli-config",
-    "allow-setup-uninstall-cli"
+    "allow-setup-switch-cli-config"
   ]
 }

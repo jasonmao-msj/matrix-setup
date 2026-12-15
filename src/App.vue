@@ -56,8 +56,6 @@ const feedbackError = ref("");
 const copiedHint = ref("");
 const confirmingRestore = ref(false);
 const switchingCli = ref<CliComponentId | null>(null);
-const uninstallTarget = ref<ComponentRow | null>(null);
-const uninstalling = ref(false);
 
 // 水球弹跳状态与安装轮播心跳
 const bouncingMap = reactive<Record<string, boolean>>({});
@@ -176,12 +174,6 @@ const installedCliRows = computed(() =>
 const hasAnyOriginalConfig = computed(() =>
   orderedRows.value.some((r) => r.kind === "cli" && Boolean(r.hasOriginalConfig))
 );
-
-const uninstallLiveRow = computed(() => {
-  const target = uninstallTarget.value;
-  if (!target) return null;
-  return state.value?.rows.find((r) => r.id === target.id) ?? target;
-});
 
 const failedRows = computed(() =>
   activeRows.value.filter((r) => r.status === "failed")
@@ -423,9 +415,6 @@ function rowStatusText(row: ComponentRow): string {
   return statusLabels[row.status];
 }
 
-function isUninstallableCli(row: ComponentRow): boolean {
-  return row.kind === "cli" && Boolean(row.installed);
-}
 
 function effectiveProviders(row: ComponentRow): CliProviderOption[] {
   if (row.kind !== "cli" || !row.installed) return [];
@@ -480,7 +469,6 @@ async function selectCliProvider(row: ComponentRow, providerId: string) {
     !row.installed ||
     !providerId ||
     busy.value ||
-    uninstalling.value ||
     switchingCli.value !== null ||
     state.value?.running
   ) {
@@ -515,44 +503,10 @@ function onProviderSelectChange(row: ComponentRow, ev: Event) {
   void selectCliProvider(row, target.value);
 }
 
-function requestUninstall(row: ComponentRow) {
-  if (!isUninstallableCli(row) || busy.value || uninstalling.value || state.value?.running) {
-    return;
-  }
-  errorText.value = "";
-  uninstallTarget.value = row;
-}
-
-function cancelUninstall() {
-  if (uninstalling.value) return;
-  uninstallTarget.value = null;
-}
-
-async function confirmUninstall() {
-  const target = uninstallTarget.value;
-  if (!target || target.kind !== "cli" || uninstalling.value || state.value?.running) {
-    return;
-  }
-  uninstalling.value = true;
-  errorText.value = "";
-  try {
-    state.value = await api.uninstallCli(target.id as CliComponentId);
-    uninstallTarget.value = null;
-    showToast(`已卸载 ${target.title}`);
-  } catch (err) {
-    errorText.value = formatError(err);
-    uninstallTarget.value = null;
-  } finally {
-    uninstalling.value = false;
-  }
-}
-
 function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === "Escape") {
     showAccountMenu.value = false;
-    if (uninstallTarget.value && !uninstalling.value) {
-      uninstallTarget.value = null;
-    } else if (showAiRepair.value && !aiRepairRunning.value) {
+    if (showAiRepair.value && !aiRepairRunning.value) {
       showAiRepair.value = false;
     } else if (showLogs.value) {
       showLogs.value = false;
@@ -625,7 +579,7 @@ async function refresh() {
   }
   pollTimer = setTimeout(
     refresh,
-    state.value?.running || uninstalling.value || aiRepairRunning.value ? 500 : 2000
+    state.value?.running || aiRepairRunning.value ? 500 : 2000
   );
 }
 
@@ -1331,7 +1285,7 @@ async function copyText(text: string, label: string) {
                 <button
                   type="button"
                   class="liquid-cta"
-                  :disabled="busy || uninstalling || switchingCli !== null"
+                  :disabled="busy || switchingCli !== null"
                   @click="openAiRepairModal"
                 >
                   <span aria-hidden="true">✦</span>
@@ -1450,7 +1404,7 @@ async function copyText(text: string, label: string) {
                       class="glass-select"
                       :value="activeProviderSelectValue(row)"
                       :aria-label="`${row.title} 配置切换`"
-                      :disabled="busy || uninstalling || switchingCli !== null"
+                      :disabled="busy || switchingCli !== null"
                       @change="onProviderSelectChange(row, $event)"
                     >
                       <option v-if="!activeProviderSelectValue(row)" value="" disabled>
@@ -1483,7 +1437,7 @@ async function copyText(text: string, label: string) {
                           'is-orig': !opt.isTokenMatrix,
                         }"
                         :title="opt.name"
-                        :disabled="busy || uninstalling || switchingCli !== null"
+                        :disabled="busy || switchingCli !== null"
                         @click="selectCliProvider(row, opt.id)"
                       >
                         {{ shortProviderLabel(opt) }}
@@ -1492,22 +1446,6 @@ async function copyText(text: string, label: string) {
 
                     <!-- 无多配置：简洁已安装绿勾 -->
                     <span v-else class="sheet-status is-ok">已安装</span>
-
-                    <button
-                      v-if="isUninstallableCli(row)"
-                      type="button"
-                      class="flat-ico-btn danger"
-                      :title="`卸载 ${row.title}`"
-                      :aria-label="`卸载 ${row.title}`"
-                      :disabled="busy || uninstalling || switchingCli !== null"
-                      @click="requestUninstall(row)"
-                    >
-                      <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                        <polyline points="3 6 5 6 21 6" />
-                        <path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6" />
-                        <path d="M10 11v6M14 11v6" />
-                      </svg>
-                    </button>
                   </template>
 
                   <!-- 已安装的桌面应用（CC Switch / Orca）：快捷打开图标 -->
@@ -1616,7 +1554,7 @@ async function copyText(text: string, label: string) {
             class="foot-ico-btn is-repair"
             title="AI 修复"
             aria-label="AI 修复"
-            :disabled="busy || uninstalling || switchingCli !== null || state.running"
+            :disabled="busy || switchingCli !== null || state.running"
             @click="openAiRepairModal"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
@@ -1900,37 +1838,5 @@ async function copyText(text: string, label: string) {
       </div>
     </div>
 
-    <!-- 二次确认卸载弹窗 -->
-    <div v-if="uninstallTarget" class="modal-backdrop" @click.self="cancelUninstall">
-      <div class="glass-modal confirm-dialog" role="alertdialog" aria-modal="true" aria-labelledby="uninstall-dialog-title">
-        <h2 id="uninstall-dialog-title" class="modal-title">确认卸载 {{ uninstallTarget.title }}？</h2>
-        <p class="confirm-desc">
-          将移除 {{ uninstallTarget.title }} 受管程序，并清理 Token Matrix 配置（若安装前有原配置将自动恢复，原账号登录态不受影响）。
-        </p>
-        <p class="confirm-note">不影响 Orca 与 CC Switch，后续可随时一键补全。</p>
-        <div
-          v-if="uninstalling && uninstallLiveRow?.status === 'healing' && uninstallLiveRow.detail"
-          class="msg-banner is-warn"
-          role="status"
-        >
-          <span>{{ uninstallLiveRow.detail }}</span>
-        </div>
-        <div class="modal-actions">
-          <button type="button" class="btn-modal-ghost" :disabled="uninstalling" @click="cancelUninstall">
-            取消
-          </button>
-          <button type="button" class="btn-modal-danger" :disabled="uninstalling" @click="confirmUninstall">
-            <span v-if="uninstalling" class="spinner" aria-hidden="true" />
-            <span>{{
-              uninstalling
-                ? uninstallLiveRow?.status === "healing"
-                  ? "AI 修复卸载中..."
-                  : "卸载中..."
-                : "确认卸载"
-            }}</span>
-          </button>
-        </div>
-      </div>
-    </div>
   </main>
 </template>

@@ -241,6 +241,7 @@ pub async fn resolve_manual_repair_engines(
                             model: cand.model.clone(),
                             candidate_models: cand.candidate_models.clone(),
                             from_installed: true,
+                            is_codex_package_archive: false,
                         });
                     }
                 }

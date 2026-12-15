@@ -42,7 +42,7 @@
     {
       "block": "windows_registry_path_type_ok",
       "platforms": ["windows"],
-      "expectContains": "TokenMatrix\\bin"
+      "expectContains": "OpenAI\\Codex\\bin"
     },
     { "block": "path_precedence_ok", "binaryName": "claude" },
     { "block": "cli_version_ok", "binary": "claude" },

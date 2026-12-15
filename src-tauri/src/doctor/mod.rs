@@ -37,6 +37,18 @@ pub struct ResolvedDoctorEngine {
     pub model: String,
     pub candidate_models: Vec<String>,
     pub from_installed: bool,
+    /// `true` 表示 `binary` 指向的是官方 `codex-package.tar.gz` 压缩包（运行前需在沙箱临时目录整包解开）。
+    pub is_codex_package_archive: bool,
+}
+
+impl ResolvedDoctorEngine {
+    pub fn engine_source_tag(&self) -> &'static str {
+        if self.from_installed {
+            "installed_standard"
+        } else {
+            "cached_sandbox"
+        }
+    }
 }
 
 /// 当前安装进度快照中的单组件状态，供 AI 完整感知整体进度。
@@ -125,7 +137,7 @@ pub async fn resolve_doctor_engines(
     let ordered = ordered_candidates(candidates);
     let mut resolved = Vec::new();
 
-    // 第一梯队：从已安装在受管目录中的 CLI 按 Codex -> Claude -> Antigravity 顺序探测并实测可启动
+    // 第一梯队（installed_standard）：从本机已安装的标准 CLI 按 Codex -> Claude -> Antigravity 顺序探测并实测可启动
     for cand in &ordered {
         if avoid_broken_component == Some(cand.engine) {
             continue;
@@ -133,6 +145,17 @@ pub async fn resolve_doctor_engines(
         let Some(installed_bin) = cli::detect_managed_cli(cand.engine, managed_bin_dir) else {
             continue;
         };
+        let require_codex_package = cand.engine == ComponentId::Codex
+            && bundle
+                .manifest
+                .components
+                .get(&ComponentId::Codex)
+                .is_some_and(|m| m.format.eq_ignore_ascii_case("codex_package"));
+        if require_codex_package
+            && cli::verify_codex_binary_package_integrity(&installed_bin).is_err()
+        {
+            continue;
+        }
         if verify::verify_cli_version(cand.engine, &installed_bin)
             .await
             .is_ok()
@@ -143,6 +166,7 @@ pub async fn resolve_doctor_engines(
                 model: cand.model.clone(),
                 candidate_models: cand.candidate_models.clone(),
                 from_installed: true,
+                is_codex_package_archive: false,
             });
         }
     }
@@ -151,21 +175,41 @@ pub async fn resolve_doctor_engines(
         return resolved;
     }
 
-    // 第二梯队：尚无已安装 CLI 时（如首次安装早期阶段），按同一优先级尝试复用本地离线/缓存制品
+    // 第二梯队（cached_sandbox）：本机尚无健康标准 CLI 时，按同一优先级复用本地离线/缓存制品（含 Codex 官方整包）原地沙箱运行
     for cand in &ordered {
         if avoid_broken_component == Some(cand.engine) {
             continue;
         }
+        let is_codex_pkg = cand.engine == ComponentId::Codex
+            && bundle
+                .manifest
+                .components
+                .get(&ComponentId::Codex)
+                .is_some_and(|m| m.format.eq_ignore_ascii_case("codex_package"));
         if let Ok(path) = bundle.ensure_artifact(cand.engine, |_| {}).await {
-            if path.is_file() && verify::verify_cli_version(cand.engine, &path).await.is_ok() {
+            if !path.is_file() {
+                continue;
+            }
+            if is_codex_pkg {
                 resolved.push(ResolvedDoctorEngine {
                     engine: cand.engine,
                     binary: path,
                     model: cand.model.clone(),
                     candidate_models: cand.candidate_models.clone(),
                     from_installed: false,
+                    is_codex_package_archive: true,
                 });
-                // 早期无已安装 CLI 时找到最高优先级可用引擎即可立即开始自愈，避免无谓下载其余大体积制品
+                break;
+            }
+            if verify::verify_cli_version(cand.engine, &path).await.is_ok() {
+                resolved.push(ResolvedDoctorEngine {
+                    engine: cand.engine,
+                    binary: path,
+                    model: cand.model.clone(),
+                    candidate_models: cand.candidate_models.clone(),
+                    from_installed: false,
+                    is_codex_package_archive: false,
+                });
                 break;
             }
         }
@@ -179,50 +223,39 @@ fn prepare_codex_sandbox(
     sandbox_root: &Path,
     api_key: &str,
 ) -> Result<(PathBuf, PathBuf), String> {
-    let codex_bin_dir = sandbox_root.join("codex-bin");
     let codex_home = sandbox_root.join("codex-home");
-    fs::create_dir_all(&codex_bin_dir).map_err(|e| format!("初始化 Codex 排障目录失败: {e}"))?;
     fs::create_dir_all(&codex_home).map_err(|e| format!("初始化 Codex 配置目录失败: {e}"))?;
 
-    let doctor_bin = codex_bin_dir.join(codex_bin_filename());
-    fs::copy(&engine.binary, &doctor_bin)
-        .map_err(|e| format!("准备 Codex 自愈引擎副本失败: {e}"))?;
-
-    if let Some(src_dir) = engine.binary.parent() {
-        for helper in [
-            "codex-code-mode-host.exe",
-            "codex-code-mode-host",
-            "codex-command-runner.exe",
-            "codex-windows-sandbox-setup.exe",
-        ] {
-            let helper_src = src_dir.join(helper);
-            if helper_src.is_file() {
-                let helper_dst = codex_bin_dir.join(helper);
-                if fs::copy(&helper_src, &helper_dst).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = fs::set_permissions(&helper_dst, fs::Permissions::from_mode(0o755));
+    // 严禁单文件拷贝破坏 codex-package.json 完整性：
+    // - 若来自官方 codex-package.tar.gz 缓存，则在沙箱内整包解压运行（退场自动销毁，不污染用户环境）；
+    // - 若来自本机已安装的完整官方包，直接原地执行原路径并仅通过 CODEX_HOME 隔离配置。
+    let doctor_bin = if engine.is_codex_package_archive {
+        let pkg_dir = sandbox_root.join("codex-pkg");
+        let bin_candidate = pkg_dir.join("bin").join(codex_bin_filename());
+        if !bin_candidate.is_file() {
+            cli::extract_tar_gz_safely(&engine.binary, &pkg_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                for sub in ["bin", "codex-path", "codex-resources"] {
+                    if let Ok(entries) = fs::read_dir(pkg_dir.join(sub)) {
+                        for entry in entries.flatten() {
+                            if entry.path().is_file() {
+                                let _ = fs::set_permissions(
+                                    entry.path(),
+                                    fs::Permissions::from_mode(0o755),
+                                );
+                            }
+                        }
                     }
                 }
             }
+            cli::validate_codex_package_dir(&pkg_dir)?;
         }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&doctor_bin, fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("赋予 Codex 自愈引擎执行权限失败: {e}"))?;
-    }
-
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("/usr/bin/xattr")
-            .args(["-d", "com.apple.quarantine"])
-            .arg(&doctor_bin)
-            .output();
-    }
+        bin_candidate
+    } else {
+        engine.binary.clone()
+    };
 
     let catalog_doc =
         ccswitch::build_codex_model_catalog_json(&engine.model, &engine.candidate_models);
@@ -911,6 +944,9 @@ where
                         deterministic_error: current_error.clone(),
                         doctor_triggered: true,
                         doctor_engine: Some(active.engine.as_str().to_owned()),
+                        engine_source: Some(active.engine_source_tag().to_owned()),
+                        trigger_code: None,
+                        post_verify_passed: Some(false),
                         doctor_model: Some(active.model.clone()),
                         outcome: "spawn_error".into(),
                         rounds: round,
@@ -940,6 +976,9 @@ where
                         deterministic_error: fault.deterministic_error.clone(),
                         doctor_triggered: true,
                         doctor_engine: Some(active.engine.as_str().to_owned()),
+                        engine_source: Some(active.engine_source_tag().to_owned()),
+                        trigger_code: None,
+                        post_verify_passed: Some(true),
                         doctor_model: Some(active.model.clone()),
                         outcome: "healed".into(),
                         rounds: round,
@@ -1022,6 +1061,9 @@ where
                             deterministic_error: safe_verify_err,
                             doctor_triggered: true,
                             doctor_engine: Some(active.engine.as_str().to_owned()),
+                            engine_source: Some(active.engine_source_tag().to_owned()),
+                            trigger_code: None,
+                            post_verify_passed: Some(false),
                             doctor_model: Some(active.model.clone()),
                             outcome: "doctor_auth_failed".into(),
                             rounds: round,
@@ -1066,6 +1108,9 @@ where
             deterministic_error: current_error,
             doctor_triggered: true,
             doctor_engine: last_engine_id,
+            engine_source: last_engine.map(|e| e.engine_source_tag().to_owned()),
+            trigger_code: None,
+            post_verify_passed: Some(false),
             doctor_model: last_model,
             outcome: "exhausted".into(),
             rounds: history.len() as u32,
@@ -1220,6 +1265,7 @@ exit 0
                 model: "gpt-5.3-codex".into(),
                 candidate_models: vec!["gpt-5.3-codex".into()],
                 from_installed: true,
+                is_codex_package_archive: false,
             },
             ResolvedDoctorEngine {
                 engine: ComponentId::Claude,
@@ -1227,6 +1273,7 @@ exit 0
                 model: "claude-sonnet-4-6".into(),
                 candidate_models: vec!["claude-sonnet-4-6".into()],
                 from_installed: true,
+                is_codex_package_archive: false,
             },
             ResolvedDoctorEngine {
                 engine: ComponentId::Agy,
@@ -1234,6 +1281,7 @@ exit 0
                 model: "gemini-2.5-pro".into(),
                 candidate_models: vec!["gemini-2.5-pro".into()],
                 from_installed: true,
+                is_codex_package_archive: false,
             },
         ];
 
@@ -1370,6 +1418,7 @@ exit 0
             model: "gpt-5.3-codex".into(),
             candidate_models: vec!["gpt-5.3-codex".into()],
             from_installed: true,
+            is_codex_package_archive: false,
         }];
 
         let result = repair_with_ai_loop_using_engines(
@@ -1452,6 +1501,7 @@ exit 0
             model: "gpt-5.3-codex".into(),
             candidate_models: vec!["gpt-5.3-codex".into()],
             from_installed: true,
+            is_codex_package_archive: false,
         }];
 
         let err = repair_with_ai_loop_using_engines(

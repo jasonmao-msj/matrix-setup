@@ -1,7 +1,8 @@
 use crate::bundle::ComponentId;
 use crate::diagnostics::Diagnostics;
-use crate::installer::{ccswitch, cli, env as setup_env};
+use crate::installer::{ccswitch, cli, env as setup_env, preflight};
 use crate::models::{effective_gateway_openai_v1, effective_gateway_root};
+use crate::site_config::InstallGateReport;
 use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -62,6 +63,149 @@ pub async fn verify_cli_version(id: ComponentId, binary: &Path) -> Result<String
     } else {
         text
     })
+}
+
+/// 关 1（入口一致）：模拟 Orca 新开终端的真实 Shell / 注册表 PATH 解析，确认用户直接敲下命令时
+/// 第一顺位命中的就是本次验收的目标可执行文件（捕获 HKLM npm / Homebrew / oh-my-zsh / 旧私有目录遮蔽）。
+pub fn verify_gate1_shell_entry(
+    id: ComponentId,
+    expected_binary: &Path,
+    home_dir: &Path,
+) -> (InstallGateReport, Option<PathBuf>) {
+    let resolved = setup_env::resolve_first_in_user_shell(id.as_str(), home_dir);
+    let canon_expected =
+        fs::canonicalize(expected_binary).unwrap_or_else(|_| expected_binary.to_path_buf());
+    match resolved {
+        Some(first_hit) => {
+            let canon_hit =
+                fs::canonicalize(&first_hit).unwrap_or_else(|_| first_hit.clone());
+            let same = if cfg!(windows) {
+                canon_hit
+                    .to_string_lossy()
+                    .eq_ignore_ascii_case(&canon_expected.to_string_lossy())
+            } else {
+                canon_hit == canon_expected
+            };
+            if same {
+                (
+                    InstallGateReport {
+                        gate: "entry".into(),
+                        ok: true,
+                        healed_by_ai: None,
+                        code: None,
+                        message: Some("第一顺位命中一致".into()),
+                    },
+                    Some(first_hit),
+                )
+            } else {
+                (
+                    InstallGateReport {
+                        gate: "entry".into(),
+                        ok: false,
+                        healed_by_ai: None,
+                        code: Some("gate1_path_shadowed".into()),
+                        message: Some(format!(
+                            "新终端第一顺位命中了外部 {}，而非目标 {}",
+                            first_hit.display(),
+                            expected_binary.display()
+                        )),
+                    },
+                    Some(first_hit),
+                )
+            }
+        }
+        None => (
+            InstallGateReport {
+                gate: "entry".into(),
+                ok: false,
+                healed_by_ai: None,
+                code: Some("gate1_entry_missing".into()),
+                message: Some(format!(
+                    "新终端 PATH 未解析到 `{}` 命令（目标位于 {}）",
+                    id.as_str(),
+                    expected_binary.display()
+                )),
+            },
+            None,
+        ),
+    }
+}
+
+/// 关 2（安装形态与 Daemon 预检）：
+/// - 对 Codex：必须具备完整官方本地包（`codex-package.json` 及伴生运行库），且 `--version` 与 `app-server --help` 均不报 `no complete local package`；
+/// - 对 Claude / Antigravity：二进制可执行且 `--version` 退出码为 0。
+pub async fn verify_gate2_integrity_and_daemon(
+    id: ComponentId,
+    binary: &Path,
+) -> InstallGateReport {
+    if id == ComponentId::Codex {
+        if let Err(pkg_err) = cli::verify_codex_binary_package_integrity(binary) {
+            return InstallGateReport {
+                gate: "integrity".into(),
+                ok: false,
+                healed_by_ai: None,
+                code: Some("gate2_codex_package_incomplete".into()),
+                message: Some(pkg_err),
+            };
+        }
+    }
+
+    match verify_cli_version(id, binary).await {
+        Ok(ver) => {
+            if id == ComponentId::Codex {
+                let mut cmd = Command::new(binary);
+                cmd.args(["app-server", "--help"])
+                    .stdin(std::process::Stdio::null());
+                #[cfg(windows)]
+                cmd.creation_flags(0x08000000);
+                if let Ok(Ok(out)) = tokio::time::timeout(Duration::from_secs(10), cmd.output()).await
+                {
+                    let combined = format!(
+                        "{} {}",
+                        String::from_utf8_lossy(&out.stdout),
+                        String::from_utf8_lossy(&out.stderr)
+                    );
+                    if combined
+                        .to_ascii_lowercase()
+                        .contains("no complete local package")
+                    {
+                        return InstallGateReport {
+                            gate: "integrity".into(),
+                            ok: false,
+                            healed_by_ai: None,
+                            code: Some("gate2_daemon_preflight".into()),
+                            message: Some(
+                                "Codex 后台服务预检报错：this CLI has no complete local package"
+                                    .into(),
+                            ),
+                        };
+                    }
+                }
+            }
+            InstallGateReport {
+                gate: "integrity".into(),
+                ok: true,
+                healed_by_ai: None,
+                code: None,
+                message: Some(if id == ComponentId::Codex {
+                    format!("官方完整包就绪 ({ver})")
+                } else {
+                    format!("原生可执行就绪 ({ver})")
+                }),
+            }
+        }
+        Err(err) => InstallGateReport {
+            gate: "integrity".into(),
+            ok: false,
+            healed_by_ai: None,
+            code: Some(if id == ComponentId::Codex {
+                "gate2_daemon_preflight".into()
+            } else {
+                "gate2_binary_corrupt".into()
+            }),
+            message: Some(err),
+        },
+    }
 }
 
 fn expected_config_path(id: ComponentId, home_dir: &Path) -> Option<PathBuf> {
@@ -274,8 +418,13 @@ pub fn verify_orca_cli_readiness(
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // 1. 校验 Orca 启动 PATH 能否将每个已授权 CLI 首位解析到受管目录
-    let launch_path = setup_env::build_desktop_launch_path(bin_dir, &[])?;
+    // 1. 校验 Orca 启动 PATH 能否将每个已授权 CLI 首位解析到其官方标准目录（含 Windows Codex 独立官方目录）
+    let local_app = dirs::data_local_dir();
+    let mut official_dirs = preflight::official_cli_path_dirs(home_dir, local_app.as_deref());
+    if !official_dirs.iter().any(|d| d == bin_dir) {
+        official_dirs.push(bin_dir.to_path_buf());
+    }
+    let launch_path = setup_env::build_desktop_launch_path(&official_dirs[0], &official_dirs[1..])?;
     let search_dirs: Vec<PathBuf> = std::env::split_paths(&launch_path).collect();
     let norm_path = |p: &Path| -> String {
         let s = p.to_string_lossy().trim().to_owned();
@@ -285,22 +434,30 @@ pub fn verify_orca_cli_readiness(
             s.trim_end_matches('/').to_owned()
         }
     };
-    let managed_key = norm_path(bin_dir);
 
     for &id in authorized_clis {
         if !id.is_cli() {
             continue;
         }
         let expected_name = cli::binary_filename(id);
-        let managed_bin = bin_dir.join(expected_name);
-        if !managed_bin.is_file() {
+        let official_bin = cli::official_cli_binary_path(id, home_dir, local_app.as_deref());
+        let expected_bin = if official_bin.is_file() {
+            official_bin
+        } else {
+            bin_dir.join(expected_name)
+        };
+        if !expected_bin.is_file() {
             errors.push(format!(
-                "{} 受管程序缺失: {}",
+                "{} 标准程序缺失: {}",
                 id.title(),
-                managed_bin.display()
+                expected_bin.display()
             ));
             continue;
         }
+        let expected_dir_key = expected_bin
+            .parent()
+            .map(norm_path)
+            .unwrap_or_else(|| norm_path(bin_dir));
         let first_resolved = search_dirs.iter().find_map(|dir| {
             let cand = dir.join(expected_name);
             if cand.is_file() {
@@ -310,13 +467,13 @@ pub fn verify_orca_cli_readiness(
             }
         });
         match first_resolved {
-            Some((dir_key, _)) if dir_key == managed_key => {}
+            Some((dir_key, _)) if dir_key == expected_dir_key => {}
             Some((_, other)) => {
                 errors.push(format!(
-                    "Orca 启动 PATH 优先解析到了外部 {} ({})，而非受管目录 {}",
+                    "Orca 启动 PATH 优先解析到了外部 {} ({})，而非标准路径 {}",
                     id.title(),
                     other.display(),
-                    bin_dir.display()
+                    expected_bin.display()
                 ));
             }
             None => {

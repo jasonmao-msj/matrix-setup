@@ -4,26 +4,109 @@ use std::path::{Path, PathBuf};
 const BLOCK_START: &str = "# >>> token-matrix setup >>>";
 const BLOCK_END: &str = "# <<< token-matrix setup <<<";
 
-/// 将受管 CLI 目录置顶注入用户持久 PATH，并同步更新当前进程及桌面会话环境。
-pub fn ensure_user_path(bin_dir: &Path) -> Result<(), String> {
-    prepend_current_process_path(bin_dir)?;
-
-    #[cfg(windows)]
-    {
-        ensure_windows_user_path(bin_dir)?;
+/// 将一个或多个官方标准 CLI 目录按顺序置顶注入用户持久 PATH，并同步更新当前进程及桌面会话环境。
+pub fn ensure_user_paths(bin_dirs: &[PathBuf]) -> Result<(), String> {
+    if bin_dirs.is_empty() {
+        return Ok(());
     }
-
-    #[cfg(not(windows))]
-    {
-        ensure_unix_shell_profiles(bin_dir)?;
+    // 反向置顶使 bin_dirs[0] 最终位于 PATH 最前面
+    for dir in bin_dirs.iter().rev() {
+        prepend_current_process_path(dir)?;
+        #[cfg(windows)]
+        {
+            ensure_windows_user_path(dir)?;
+        }
+        #[cfg(not(windows))]
+        {
+            ensure_unix_shell_profiles(dir)?;
+        }
     }
 
     #[cfg(target_os = "macos")]
-    if let Ok(fresh) = build_desktop_launch_path(bin_dir, &[]) {
+    if let Ok(fresh) = build_desktop_launch_path(&bin_dirs[0], &bin_dirs[1..]) {
         sync_macos_launchctl_path(&fresh);
     }
 
     Ok(())
+}
+
+/// 将单个标准 CLI 目录置顶注入用户持久 PATH。
+pub fn ensure_user_path(bin_dir: &Path) -> Result<(), String> {
+    ensure_user_paths(&[bin_dir.to_path_buf()])
+}
+
+/// 从 Windows HKCU 用户 PATH 中安全移除单个历史旧目录（例如旧版 `%LOCALAPPDATA%\TokenMatrix\bin`）。
+pub fn remove_user_path_entry(target_dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        remove_windows_user_path(target_dir)?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_dir;
+    }
+    Ok(())
+}
+
+/// 模拟 Orca 新开登录终端的真实 PATH 顺序，解析用户敲下 `<binary_name>` 时第一顺位真正命中的绝对路径：
+/// - Windows：按系统真实解析顺序（HKLM 系统 Path 优先于 HKCU 用户 Path）展开 `%VAR%` 并按 `.exe / .cmd / .bat` 查找；
+/// - macOS / Linux：使用用户登录交互式 Shell（`zsh -lic` / `bash -lic`）以干净环境执行 `command -v`，捕获 `.zprofile` / `.zshrc` / `oh-my-zsh` / `nvm` 真实 PATH 顺序。
+pub fn resolve_first_in_user_shell(binary_name: &str, home_dir: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        let _ = home_dir;
+        let dirs = read_windows_registry_paths_system_first();
+        let search_dirs = if dirs.is_empty() {
+            std::env::var_os("PATH")
+                .map(|raw| std::env::split_paths(&raw).collect::<Vec<_>>())
+                .unwrap_or_default()
+        } else {
+            dirs
+        };
+        for dir in search_dirs {
+            for ext in [".exe", ".cmd", ".bat", ""] {
+                let cand = dir.join(format!("{binary_name}{ext}"));
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+
+    #[cfg(not(windows))]
+    {
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.trim().is_empty() && Path::new(s).is_file())
+            .unwrap_or_else(|| {
+                if cfg!(target_os = "macos") && Path::new("/bin/zsh").is_file() {
+                    "/bin/zsh".to_owned()
+                } else {
+                    "/bin/sh".to_owned()
+                }
+            });
+        // 以最小化基础 PATH 启动登录交互式 Shell，忠实还原用户新开 Orca 终端时的真实解析结果
+        let script = format!("command -v -- {binary_name} 2>/dev/null");
+        let output = std::process::Command::new(&shell)
+            .args(["-lic", &script])
+            .env("HOME", home_dir)
+            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines().rev() {
+            let trimmed = line.trim();
+            if trimmed.starts_with('/') && Path::new(trimmed).is_file() {
+                return Some(PathBuf::from(trimmed));
+            }
+        }
+        None
+    }
 }
 
 /// 构造启动桌面工作台（尤其是 Orca 与 CC Switch）时的最新完整 `PATH`：
@@ -568,9 +651,12 @@ fn remove_unix_shell_profiles() -> Result<(), String> {
 #[cfg(not(windows))]
 fn ensure_unix_shell_profiles(bin_dir: &Path) -> Result<(), String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
-    for rel in [".zshrc", ".bashrc", ".profile"] {
+    // macOS 登录 Shell（含 Orca 终端）先读 .zprofile 再读 .zshrc；同时更新确保与官方安装器行为一致
+    for rel in [".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"] {
         let path = home.join(rel);
-        if path.exists() || rel == ".profile" || (cfg!(target_os = "macos") && rel == ".zshrc") {
+        let should_create = rel == ".profile"
+            || (cfg!(target_os = "macos") && (rel == ".zprofile" || rel == ".zshrc"));
+        if path.exists() || should_create {
             let current = std::fs::read_to_string(&path).unwrap_or_default();
             let next = upsert_posix_profile_block(&current, bin_dir);
             if next != current {

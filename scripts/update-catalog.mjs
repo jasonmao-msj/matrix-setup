@@ -155,55 +155,23 @@ async function resolveCodex(checkOnly) {
   assert.ok(version, "无法解析 codex 最新版本号");
   if (checkOnly) return { version };
 
+  // 始终整包消费 OpenAI 官方发布的 codex-package-<target>.tar.gz（含 codex-package.json、codex-resources、rg、exec-server 等全量内容）
   const names = {
-    "windows-x64": "codex-x86_64-pc-windows-msvc.exe.zip",
-    "windows-arm64": "codex-aarch64-pc-windows-msvc.exe.zip",
-    "macos-arm64": "codex-aarch64-apple-darwin.tar.gz",
-    "macos-x64": "codex-x86_64-apple-darwin.tar.gz",
-    "linux-x64": "codex-x86_64-unknown-linux-musl.tar.gz",
-    "linux-arm64": "codex-aarch64-unknown-linux-musl.tar.gz",
-  };
-  const codeModeHostArchives = {
-    "macos-arm64": [
-      "codex-code-mode-host-aarch64-apple-darwin.tar.gz",
-      "codex-code-mode-host-aarch64-apple-darwin",
-    ],
-    "macos-x64": [
-      "codex-code-mode-host-x86_64-apple-darwin.tar.gz",
-      "codex-code-mode-host-x86_64-apple-darwin",
-    ],
-    "linux-x64": [
-      "codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz",
-      "codex-code-mode-host-x86_64-unknown-linux-musl",
-    ],
-    "linux-arm64": [
-      "codex-code-mode-host-aarch64-unknown-linux-musl.tar.gz",
-      "codex-code-mode-host-aarch64-unknown-linux-musl",
-    ],
+    "windows-x64": "codex-package-x86_64-pc-windows-msvc.tar.gz",
+    "windows-arm64": "codex-package-aarch64-pc-windows-msvc.tar.gz",
+    "macos-arm64": "codex-package-aarch64-apple-darwin.tar.gz",
+    "macos-x64": "codex-package-x86_64-apple-darwin.tar.gz",
+    "linux-x64": "codex-package-x86_64-unknown-linux-musl.tar.gz",
+    "linux-arm64": "codex-package-aarch64-unknown-linux-musl.tar.gz",
   };
   const targets = {};
   for (const [target, assetName] of Object.entries(names)) {
     const asset = pickGithubAsset(rel, assetName);
-    const entry = {
+    targets[target] = {
       version,
       url: asset.browser_download_url,
       sha256: await assetSha256(asset),
     };
-    const hostPair = codeModeHostArchives[target];
-    if (hostPair) {
-      const [hostAssetName, hostMember] = hostPair;
-      const hostAsset = pickGithubAsset(rel, hostAssetName);
-      entry.extraArchives = [
-        {
-          id: "codex-code-mode-host",
-          archiveMember: hostMember,
-          filename: "codex-code-mode-host",
-          url: hostAsset.browser_download_url,
-          sha256: await assetSha256(hostAsset),
-        },
-      ];
-    }
-    targets[target] = entry;
   }
   return { version, targets };
 }

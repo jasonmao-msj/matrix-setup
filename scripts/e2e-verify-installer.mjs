@@ -102,17 +102,36 @@ async function verifyEmbeddedOfflineBundle(executablePath) {
     );
 
     if (comp.kind === "cli") {
-      const verRun = spawnSync(artifactPath, ["--version"], {
-        encoding: "utf8",
-        timeout: 20_000,
-        stdio: ["ignore", "pipe", "pipe"],
-      });
-      assert.equal(
-        verRun.status,
-        0,
-        `内嵌原生 CLI ${id} 无法在当前运行机启动 (--version exit=${verRun.status}): ${verRun.stderr}`
-      );
-      console.log(`[e2e] 内嵌 CLI 原生可执行性核验通过: ${id} -> ${(verRun.stdout || "").trim()}`);
+      if (comp.format === "codex_package") {
+        const tarList = spawnSync("tar", ["-tzf", artifactPath], {
+          encoding: "utf8",
+          timeout: 20_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        assert.equal(
+          tarList.status,
+          0,
+          `内嵌 Codex 官方完整包解压列举失败 (exit=${tarList.status}): ${tarList.stderr}`
+        );
+        const members = (tarList.stdout || "").split(/\r?\n/);
+        assert.ok(
+          members.some((m) => m === "codex-package.json" || m.endsWith("/codex-package.json")),
+          "内嵌 Codex 官方完整包缺少 codex-package.json"
+        );
+        console.log(`[e2e] 内嵌 Codex 官方完整包结构核验通过 (${members.length} 个条目)`);
+      } else {
+        const verRun = spawnSync(artifactPath, ["--version"], {
+          encoding: "utf8",
+          timeout: 20_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+        assert.equal(
+          verRun.status,
+          0,
+          `内嵌原生 CLI ${id} 无法在当前运行机启动 (--version exit=${verRun.status}): ${verRun.stderr}`
+        );
+        console.log(`[e2e] 内嵌 CLI 原生可执行性核验通过: ${id} -> ${(verRun.stdout || "").trim()}`);
+      }
     }
   }
 }
@@ -145,12 +164,14 @@ async function queryExpectedAuthorizedAgents(apiKey) {
   return [...expected].sort();
 }
 
-function managedBinDir() {
-  if (process.platform === "win32") {
-    const base = process.env.LOCALAPPDATA || join(homedir(), "AppData", "Local");
-    return join(base, "TokenMatrix", "bin");
+function officialCliBinPath(agent) {
+  const home = homedir();
+  const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  if (process.platform === "win32" && agent === "codex") {
+    const localAppData = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
+    return join(localAppData, "Programs", "OpenAI", "Codex", "bin", `codex${exeSuffix}`);
   }
-  return join(homedir(), ".local", "bin");
+  return join(home, ".local", "bin", `${agent}${exeSuffix}`);
 }
 
 function verifyDesktopInstalledOnDisk() {
@@ -180,9 +201,14 @@ function verifyDesktopInstalledOnDisk() {
       encoding: "utf8",
     });
     assert.equal(regOut.status, 0, "读取 HKCU\\Environment\\Path 注册表项失败");
+    const regPathLower = regOut.stdout.toLowerCase();
     assert.ok(
-      regOut.stdout.toLowerCase().includes("tokenmatrix\\bin"),
-      "用户持久注册表 PATH 未包含受管 TokenMatrix\\bin 目录"
+      regPathLower.includes("programs\\openai\\codex\\bin") || regPathLower.includes(".local\\bin"),
+      "用户持久注册表 PATH 未包含官方标准 CLI 目录（Programs\\OpenAI\\Codex\\bin 或 .local\\bin）"
+    );
+    assert.ok(
+      !regPathLower.includes("tokenmatrix\\bin"),
+      "用户持久注册表 PATH 仍残留旧版私有 TokenMatrix\\bin 目录"
     );
   } else if (process.platform === "darwin") {
     const home = homedir();
@@ -291,18 +317,20 @@ async function runLiveAcceptance(opts) {
       "实际激活的 Agent 集合与网关授权列表不一致"
     );
 
-    // 独立核验受管目录中的 CLI、桌面工作台与静默落盘的客户端 Live 配置
-    const binDir = managedBinDir();
-    const exeSuffix = process.platform === "win32" ? ".exe" : "";
+    // 独立核验官方标准目录中的 CLI、桌面工作台与静默落盘的客户端 Live 配置
     const home = homedir();
     for (const agent of expectedAgents) {
-      const cliBin = join(binDir, `${agent}${exeSuffix}`);
-      assert.ok(existsSync(cliBin), `受管目录未找到已安装的 ${cliBin}`);
+      const cliBin = officialCliBinPath(agent);
+      assert.ok(existsSync(cliBin), `官方标准目录未找到已安装的 ${cliBin}`);
       const ver = spawnSync(cliBin, ["--version"], { encoding: "utf8", timeout: 15_000 });
       assert.equal(ver.status, 0, `已安装的 ${agent} 执行 --version 失败`);
 
       if (agent === "codex") {
         assert.ok(existsSync(join(home, ".codex", "config.toml")), "缺少静默落盘的 ~/.codex/config.toml");
+        assert.ok(
+          existsSync(join(home, ".codex", "packages", "standalone", "current", "codex-package.json")),
+          "缺少官方 Codex Standalone 完整包元数据 ~/.codex/packages/standalone/current/codex-package.json"
+        );
       } else if (agent === "claude") {
         assert.ok(existsSync(join(home, ".claude", "settings.json")), "缺少静默落盘的 ~/.claude/settings.json");
       } else if (agent === "agy") {
