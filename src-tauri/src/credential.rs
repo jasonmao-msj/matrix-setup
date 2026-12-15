@@ -5,10 +5,12 @@ use zeroize::Zeroizing;
 const SERVICE: &str = "com.tokenmatrix.setup";
 const ACCOUNT: &str = "api-key";
 const EMAIL_ACCOUNT: &str = "account-email";
+const NICKNAME_ACCOUNT: &str = "account-nickname";
 
 static SESSION_KEY: LazyLock<Mutex<Option<Zeroizing<String>>>> =
     LazyLock::new(|| Mutex::new(None));
 static SESSION_EMAIL: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+static SESSION_NICKNAME: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
 
 fn ephemeral_only() -> bool {
     cfg!(test) || std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some()
@@ -74,6 +76,7 @@ pub fn delete_api_key() -> Result<(), String> {
         *guard = None;
     }
     delete_account_email();
+    delete_account_nickname();
     if ephemeral_only() {
         return Ok(());
     }
@@ -135,6 +138,60 @@ pub fn delete_account_email() {
         return;
     }
     if let Ok(entry) = keyring::Entry::new(SERVICE, EMAIL_ACCOUNT) {
+        let _ = entry.delete_credential();
+    }
+}
+
+/// 仅持久化展示用的账号昵称/用户名（绝不存储用户密码）。
+pub fn save_account_nickname(nickname: &str) {
+    let cleaned = nickname.trim();
+    if cleaned.is_empty() || cleaned.chars().count() > 128 {
+        return;
+    }
+    let owned = cleaned.to_owned();
+    {
+        let mut guard = SESSION_NICKNAME.lock().unwrap();
+        *guard = Some(owned.clone());
+    }
+    if ephemeral_only() {
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(SERVICE, NICKNAME_ACCOUNT) {
+        let _ = entry.set_password(&owned);
+    }
+}
+
+pub fn load_account_nickname() -> Option<String> {
+    {
+        let guard = SESSION_NICKNAME.lock().unwrap();
+        if let Some(existing) = guard.as_ref() {
+            return Some(existing.clone());
+        }
+    }
+    if ephemeral_only() {
+        return None;
+    }
+    let entry = keyring::Entry::new(SERVICE, NICKNAME_ACCOUNT).ok()?;
+    match entry.get_password() {
+        Ok(val) if !val.trim().is_empty() => {
+            let cleaned = val.trim().to_owned();
+            let mut guard = SESSION_NICKNAME.lock().unwrap();
+            *guard = Some(cleaned.clone());
+            Some(cleaned)
+        }
+        _ => None,
+    }
+}
+
+pub fn delete_account_nickname() {
+    {
+        let mut guard = SESSION_NICKNAME.lock().unwrap();
+        *guard = None;
+    }
+    if ephemeral_only() {
+        return;
+    }
+    if let Ok(entry) = keyring::Entry::new(SERVICE, NICKNAME_ACCOUNT) {
         let _ = entry.delete_credential();
     }
 }

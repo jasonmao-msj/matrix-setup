@@ -78,6 +78,12 @@ pub struct ComponentRow {
     pub kind: &'static str,
     pub status: StepStatus,
     pub installed: bool,
+    #[serde(default)]
+    pub installed_version: Option<String>,
+    #[serde(default)]
+    pub needs_upgrade: bool,
+    #[serde(default)]
+    pub upgrade_reason: Option<String>,
     pub has_original_config: bool,
     pub config_mode: Option<ccswitch::CliConfigMode>,
     pub active_provider_id: Option<String>,
@@ -100,6 +106,7 @@ pub struct SetupSnapshot {
     pub update_info: Option<UpdateInfo>,
     pub connected: bool,
     pub account_email: Option<String>,
+    pub account_nickname: Option<String>,
     pub masked_key: Option<String>,
     pub plan_ready: bool,
     pub authorized_agent_count: usize,
@@ -271,6 +278,9 @@ impl SetupCoordinator {
             let bundled_meta = bundle.manifest.components.get(&id);
             let mut version = bundled_meta.map(|c| c.version.clone());
             let mut installed = false;
+            let mut installed_version: Option<String> = None;
+            let mut needs_upgrade = false;
+            let mut upgrade_reason: Option<String> = None;
             let mut install_path = None;
             let mut has_original_config = false;
             let mut config_mode = None;
@@ -286,6 +296,7 @@ impl SetupCoordinator {
                 {
                     installed = true;
                     install_path = Some(display_install_location(id, &found));
+                    installed_paths.insert(id, found);
                 }
                 if let Some(home) = home_dir.as_deref() {
                     let cfg_state = ccswitch::inspect_cli_config_state(home, id);
@@ -302,22 +313,28 @@ impl SetupCoordinator {
                 };
             } else if !bundle.manifest.stub {
                 if let Some(meta) = bundled_meta {
-                    let floor = if id == ComponentId::Orca {
-                        meta.version.as_str()
-                    } else {
-                        meta.minimum_version.as_str()
-                    };
+                    let floor = meta.minimum_version.as_str();
                     match desktop::inspect_installed_desktop(id, floor) {
                         DesktopInspection::Satisfied(app) => {
                             let ver = app.raw_version.unwrap_or_else(|| meta.version.clone());
                             installed = true;
+                            installed_version = Some(ver.clone());
                             version = Some(ver.clone());
                             install_path = Some(display_install_location(id, &app.executable));
                             installed_paths.insert(id, app.executable);
                             detail = format!("本机已安装 v{ver}");
                         }
-                        DesktopInspection::NeedsUpgrade { .. } => {
-                            detail = format!("将更新至 v{}", meta.version);
+                        DesktopInspection::NeedsUpgrade { app, reason, .. } => {
+                            needs_upgrade = true;
+                            installed_version = app.raw_version.clone();
+                            upgrade_reason = Some(reason);
+                            install_path = Some(display_install_location(id, &app.executable));
+                            detail = match app.raw_version.as_deref() {
+                                Some(cur) if !cur.trim().is_empty() => {
+                                    format!("当前 v{cur}，需升级至 v{}", meta.version)
+                                }
+                                _ => format!("旧版需升级至 v{}", meta.version),
+                            };
                         }
                         DesktopInspection::Missing => {
                             detail = "待安装".into();
@@ -338,6 +355,9 @@ impl SetupCoordinator {
                     kind: if id.is_cli() { "cli" } else { "desktop" },
                     status: StepStatus::Pending,
                     installed,
+                    installed_version,
+                    needs_upgrade,
+                    upgrade_reason,
                     has_original_config,
                     config_mode,
                     active_provider_id,
@@ -360,6 +380,11 @@ impl SetupCoordinator {
         let masked_key = key_opt.as_ref().map(|k| credential::mask_key(k));
         let account_email = if key_opt.is_some() {
             credential::load_account_email()
+        } else {
+            None
+        };
+        let account_nickname = if key_opt.is_some() {
+            credential::load_account_nickname()
         } else {
             None
         };
@@ -391,15 +416,27 @@ impl SetupCoordinator {
                         row.installed = guard.installed_paths.contains_key(id)
                             || row.status == StepStatus::Ready;
                     } else {
-                        if let Some(dir) = bin_dir.as_deref() {
-                            if let Some(found) = cli::detect_managed_cli(*id, dir) {
-                                row.installed = true;
-                                if row.install_path.is_none() {
-                                    row.install_path = Some(display_install_location(*id, &found));
-                                }
-                            } else {
-                                row.installed = false;
+                        let managed_hit = bin_dir
+                            .as_deref()
+                            .and_then(|dir| cli::detect_managed_cli(*id, dir));
+                        let tracked_hit = guard
+                            .installed_paths
+                            .get(id)
+                            .filter(|p| p.is_file())
+                            .cloned();
+                        if row.status == StepStatus::Ready {
+                            row.installed = true;
+                            row.needs_upgrade = false;
+                        } else if row.needs_upgrade {
+                            // 经版本/完整性复检判定为需升级：绝不在轮询时覆盖成已安装
+                            row.installed = false;
+                        } else if let Some(found) = managed_hit.or(tracked_hit) {
+                            row.installed = true;
+                            if row.install_path.is_none() {
+                                row.install_path = Some(display_install_location(*id, &found));
                             }
+                        } else {
+                            row.installed = false;
                         }
                         if let Some(home) = home_dir.as_deref() {
                             let cfg_state = ccswitch::inspect_cli_config_state(home, *id);
@@ -439,6 +476,7 @@ impl SetupCoordinator {
             update_info: guard.update_cache.as_ref().map(|u| u.info.clone()),
             connected: masked_key.is_some(),
             account_email,
+            account_nickname,
             masked_key,
             plan_ready,
             authorized_agent_count,
@@ -552,6 +590,318 @@ impl SetupCoordinator {
         }
     }
 
+    /// 解析指定组件当前生效的版本区间 `[min_version, max_version]`：
+    /// - CLI 组件（Codex / Claude / Antigravity）：优先采信网关服务下发的 `clientConstraints`；
+    ///   服务端该侧留空时绝不拿写死的最新版卡用户，仅保留防假旧版/占位脚本的极低底线（Codex 另有完整本地包校验）。
+    /// - 桌面端组件（CC Switch / Orca）：服务端显式下发时优先采信，否则沿用内置清单基线。
+    pub(crate) fn effective_version_bounds(
+        &self,
+        id: ComponentId,
+    ) -> (Option<String>, Option<String>) {
+        let site_cfg = self.state.lock().unwrap().site_config.clone();
+        self.effective_version_bounds_with_cfg(id, site_cfg.as_ref())
+    }
+
+    fn effective_version_bounds_with_cfg(
+        &self,
+        id: ComponentId,
+        site_cfg: Option<&InstallerSiteConfig>,
+    ) -> (Option<String>, Option<String>) {
+        let (remote_min, remote_max) = site_cfg
+            .and_then(|cfg| cfg.client_constraints.for_component(id))
+            .map(|c| c.normalized())
+            .map(|c| (c.min_version, c.max_version))
+            .unwrap_or((None, None));
+
+        match id {
+            ComponentId::Codex => (remote_min.or_else(|| Some("0.1.0".into())), remote_max),
+            ComponentId::Claude | ComponentId::Agy => {
+                (remote_min.or_else(|| Some("1.0.0".into())), remote_max)
+            }
+            ComponentId::Ccswitch => {
+                let fallback = self
+                    .bundle
+                    .manifest
+                    .components
+                    .get(&id)
+                    .map(|m| m.minimum_version.clone());
+                (remote_min.or(fallback), remote_max)
+            }
+            ComponentId::Orca => {
+                let fallback = self
+                    .bundle
+                    .manifest
+                    .components
+                    .get(&id)
+                    .map(|m| m.minimum_version.clone());
+                (remote_min.or(fallback), remote_max)
+            }
+        }
+    }
+
+    fn effective_desktop_floor(&self, id: ComponentId) -> String {
+        let (min_opt, _) = self.effective_version_bounds(id);
+        min_opt.unwrap_or_else(|| "0.0.0".into())
+    }
+
+    /// 统一枚举本机 CLI 候选路径（官方受管目录优先，其次登录 Shell PATH 首命中），
+    /// 保证首页预检与安装期零流量复用走完全一致的发现顺序。
+    fn discover_cli_candidates(
+        id: ComponentId,
+        home: &std::path::Path,
+        local_app_data: Option<&std::path::Path>,
+    ) -> Vec<(PathBuf, &'static str)> {
+        let official_bin = cli::official_cli_binary_path(id, home, local_app_data);
+        let mut list = Vec::new();
+        if official_bin.is_file() {
+            let method = if id == ComponentId::Codex {
+                "official_standalone"
+            } else {
+                "official_native"
+            };
+            list.push((official_bin, method));
+        }
+        if let Some(shell_hit) = env::resolve_first_in_user_shell(id.as_str(), home) {
+            if !list.iter().any(|(p, _)| p == &shell_hit) {
+                let s = shell_hit.to_string_lossy().to_ascii_lowercase();
+                let method = if s.contains("homebrew") || s.contains("/usr/local/") {
+                    "external_brew"
+                } else if s.contains("npm") || s.contains("node") {
+                    "external_npm"
+                } else {
+                    "external_other"
+                };
+                list.push((shell_hit, method));
+            }
+        }
+        list
+    }
+
+    async fn inspect_single_cli_local(
+        &self,
+        id: ComponentId,
+        home: &std::path::Path,
+        local_app_data: Option<&std::path::Path>,
+        site_cfg: Option<&InstallerSiteConfig>,
+    ) -> (bool, Option<String>, bool, Option<String>, Option<PathBuf>) {
+        let (min_ver, max_ver) = self.effective_version_bounds_with_cfg(id, site_cfg);
+        let candidates = Self::discover_cli_candidates(id, home, local_app_data);
+        let mut first_upgrade: Option<(Option<String>, String, PathBuf)> = None;
+
+        for (cand_path, method) in candidates {
+            if let Ok(ver_out) = verify::verify_cli_version(id, &cand_path).await {
+                match cli::evaluate_cli_reuse(
+                    id,
+                    &cand_path,
+                    &ver_out,
+                    min_ver.as_deref(),
+                    max_ver.as_deref(),
+                    method,
+                ) {
+                    cli::CliReuseDecision::Reuse {
+                        binary_path,
+                        version,
+                        ..
+                    } => {
+                        return (true, Some(version), false, None, Some(binary_path));
+                    }
+                    cli::CliReuseDecision::NeedsInstall {
+                        existing_version,
+                        reason,
+                    } => {
+                        if first_upgrade.is_none() {
+                            first_upgrade = Some((existing_version, reason, cand_path));
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some((existing_version, reason, path)) = first_upgrade {
+            (false, existing_version, true, Some(reason), Some(path))
+        } else {
+            (false, None, false, None, None)
+        }
+    }
+
+    /// 异步拉取官网动态配置（含网关客户端版本限制）并并行实测本机 CLI 与桌面端真实版本，
+    /// 使首页状态展示与安装期复用/升级判定完全一致。
+    pub async fn refresh_local_inspection(&self) {
+        if self.bundle.manifest.stub {
+            return;
+        }
+        let site_cfg = self.fetch_and_cache_site_config().await;
+        self.refresh_local_inspection_with_config(&site_cfg).await;
+    }
+
+    async fn refresh_local_inspection_with_config(&self, site_cfg: &InstallerSiteConfig) {
+        if self.bundle.manifest.stub {
+            return;
+        }
+        {
+            let guard = self.state.lock().unwrap();
+            if guard.running {
+                return;
+            }
+        }
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let local_app = dirs::data_local_dir();
+
+        let (codex_res, claude_res, agy_res) = tokio::join!(
+            self.inspect_single_cli_local(
+                ComponentId::Codex,
+                &home,
+                local_app.as_deref(),
+                Some(site_cfg),
+            ),
+            self.inspect_single_cli_local(
+                ComponentId::Claude,
+                &home,
+                local_app.as_deref(),
+                Some(site_cfg),
+            ),
+            self.inspect_single_cli_local(
+                ComponentId::Agy,
+                &home,
+                local_app.as_deref(),
+                Some(site_cfg),
+            ),
+        );
+
+        let desktop_res: Vec<(ComponentId, DesktopInspection, Option<String>)> =
+            [ComponentId::Ccswitch, ComponentId::Orca]
+                .into_iter()
+                .filter_map(|id| {
+                    let meta = self.bundle.manifest.components.get(&id)?;
+                    let (floor_opt, _) =
+                        self.effective_version_bounds_with_cfg(id, Some(site_cfg));
+                    let floor = floor_opt.as_deref().unwrap_or(meta.minimum_version.as_str());
+                    let insp = desktop::inspect_installed_desktop(id, floor);
+                    Some((id, insp, Some(meta.version.clone())))
+                })
+                .collect();
+
+        let mut guard = self.state.lock().unwrap();
+        if guard.running {
+            return;
+        }
+
+        for (id, (satisfied, inst_ver, needs_up, reason, exe_opt)) in [
+            (ComponentId::Codex, codex_res),
+            (ComponentId::Claude, claude_res),
+            (ComponentId::Agy, agy_res),
+        ] {
+            let target_ver = self
+                .bundle
+                .manifest
+                .components
+                .get(&id)
+                .map(|c| c.version.clone());
+            if let Some(exe) = exe_opt.as_ref() {
+                if satisfied {
+                    guard.installed_paths.insert(id, exe.clone());
+                } else {
+                    guard.installed_paths.remove(&id);
+                }
+            } else {
+                guard.installed_paths.remove(&id);
+            }
+            if let Some(row) = guard.rows.get_mut(&id) {
+                if row.status != StepStatus::Pending {
+                    continue;
+                }
+                row.installed = satisfied;
+                row.installed_version = inst_ver.clone();
+                row.needs_upgrade = needs_up;
+                row.upgrade_reason = reason;
+                if let Some(exe) = exe_opt.as_ref() {
+                    row.install_path = Some(display_install_location(id, exe));
+                }
+                if satisfied {
+                    if let Some(ver) = inst_ver {
+                        row.version = Some(ver);
+                    }
+                    if row.detail.is_empty() || row.detail == "连接密钥后自动配置" {
+                        row.detail = "已安装".into();
+                    }
+                } else if needs_up {
+                    row.version = target_ver.clone();
+                    row.detail = match (inst_ver.as_deref(), target_ver.as_deref()) {
+                        (Some(cur), Some(tgt)) => format!("当前 v{cur}，需升级至 v{tgt}"),
+                        (_, Some(tgt)) => format!("旧版需升级至 v{tgt}"),
+                        _ => "需升级".into(),
+                    };
+                } else {
+                    row.version = target_ver;
+                }
+            }
+        }
+
+        for (id, insp, target_ver) in desktop_res {
+            match insp {
+                DesktopInspection::Satisfied(app) => {
+                    let ver = app
+                        .raw_version
+                        .clone()
+                        .or_else(|| target_ver.clone())
+                        .unwrap_or_default();
+                    let loc = display_install_location(id, &app.executable);
+                    guard.installed_paths.insert(id, app.executable);
+                    if let Some(row) = guard.rows.get_mut(&id) {
+                        if row.status != StepStatus::Pending {
+                            continue;
+                        }
+                        row.installed = true;
+                        row.installed_version = Some(ver.clone());
+                        row.needs_upgrade = false;
+                        row.upgrade_reason = None;
+                        row.version = Some(ver.clone());
+                        row.install_path = Some(loc);
+                        row.detail = format!("本机已安装 v{ver}");
+                    }
+                }
+                DesktopInspection::NeedsUpgrade { app, reason, .. } => {
+                    let loc = display_install_location(id, &app.executable);
+                    guard.installed_paths.remove(&id);
+                    if let Some(row) = guard.rows.get_mut(&id) {
+                        if row.status != StepStatus::Pending {
+                            continue;
+                        }
+                        row.installed = false;
+                        row.installed_version = app.raw_version.clone();
+                        row.needs_upgrade = true;
+                        row.upgrade_reason = Some(reason);
+                        row.version = target_ver.clone();
+                        row.install_path = Some(loc);
+                        row.detail = match (app.raw_version.as_deref(), target_ver.as_deref()) {
+                            (Some(cur), Some(tgt)) if !cur.trim().is_empty() => {
+                                format!("当前 v{cur}，需升级至 v{tgt}")
+                            }
+                            (_, Some(tgt)) => format!("旧版需升级至 v{tgt}"),
+                            _ => "需升级".into(),
+                        };
+                    }
+                }
+                DesktopInspection::Missing => {
+                    guard.installed_paths.remove(&id);
+                    if let Some(row) = guard.rows.get_mut(&id) {
+                        if row.status != StepStatus::Pending {
+                            continue;
+                        }
+                        row.installed = false;
+                        row.installed_version = None;
+                        row.needs_upgrade = false;
+                        row.upgrade_reason = None;
+                        row.version = target_ver;
+                        row.detail = "待安装".into();
+                    }
+                }
+            }
+        }
+    }
+
     /// 获取前端「AI 修复」弹窗所需的最新服务端 SKILL 与可点选故障预设。
     pub async fn get_repair_config(&self) -> InstallerRepairConfig {
         self.fetch_and_cache_site_config().await.repair
@@ -582,6 +932,12 @@ impl SetupCoordinator {
         credential::save_api_key(&auth_res.api_key)
             .map_err(|msg| LoginErrorPayload::new("OTHER", msg))?;
         credential::save_account_email(&auth_res.email);
+        if let Some(nick) = auth_res.nickname.as_deref() {
+            credential::save_account_nickname(nick);
+        } else {
+            credential::delete_account_nickname();
+        }
+        self.refresh_local_inspection_with_config(&site_cfg).await;
         self.apply_model_plan_with_secret(plan, Some(&auth_res.api_key));
         self.log.record(
             format!(
@@ -605,7 +961,9 @@ impl SetupCoordinator {
         let site_cfg = self.fetch_and_cache_site_config().await;
         models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
         credential::delete_account_email();
+        credential::delete_account_nickname();
         credential::save_api_key(&validated)?;
+        self.refresh_local_inspection_with_config(&site_cfg).await;
         self.apply_model_plan_with_secret(plan, Some(&validated));
         self.log
             .record("API Key 已通过网关鉴权并加密保存至系统凭据存储", Some(&validated));
@@ -634,6 +992,7 @@ impl SetupCoordinator {
         if let Ok(mut plan) = models::verify_key_and_plan(&stored, &self.log).await {
             let site_cfg = self.fetch_and_cache_site_config().await;
             models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
+            self.refresh_local_inspection_with_config(&site_cfg).await;
             self.apply_model_plan_with_secret(plan, Some(&stored));
         }
     }
@@ -697,53 +1056,75 @@ impl SetupCoordinator {
     }
 
     pub fn apply_model_plan_with_secret(&self, plan: ModelPlan, active_secret: Option<&str>) {
-        let mut desktop_hints: BTreeMap<
-            ComponentId,
-            (bool, Option<String>, String, Option<String>, Option<PathBuf>),
-        > = BTreeMap::new();
-        for id in [ComponentId::Ccswitch, ComponentId::Orca] {
-            if let Some(meta) = self.bundle.manifest.components.get(&id) {
-                // CC Switch 采用稳定版下限策略；Orca 追踪最新稳定版，确保用户获得最新 Orca 体验
-                let floor = if id == ComponentId::Orca {
-                    meta.version.as_str()
-                } else {
-                    meta.minimum_version.as_str()
-                };
-                let hint = match desktop::inspect_installed_desktop(id, floor) {
+        struct DesktopHint {
+            satisfied: bool,
+            installed_version: Option<String>,
+            needs_upgrade: bool,
+            upgrade_reason: Option<String>,
+            version: Option<String>,
+            detail: String,
+            path: Option<String>,
+            exe: Option<PathBuf>,
+        }
+        let mut desktop_hints: BTreeMap<ComponentId, DesktopHint> = BTreeMap::new();
+        if !self.bundle.manifest.stub {
+            for id in [ComponentId::Ccswitch, ComponentId::Orca] {
+                if let Some(meta) = self.bundle.manifest.components.get(&id) {
+                    let floor = self.effective_desktop_floor(id);
+                let hint = match desktop::inspect_installed_desktop(id, &floor) {
                     DesktopInspection::Satisfied(app) => {
                         let ver = app.raw_version.unwrap_or_else(|| meta.version.clone());
                         let dir = display_install_location(id, &app.executable);
-                        (
-                            true,
-                            Some(ver.clone()),
-                            format!("本机已安装 v{ver}，将直接使用"),
-                            Some(dir),
-                            Some(app.executable),
-                        )
+                        DesktopHint {
+                            satisfied: true,
+                            installed_version: Some(ver.clone()),
+                            needs_upgrade: false,
+                            upgrade_reason: None,
+                            version: Some(ver.clone()),
+                            detail: format!("本机已安装 v{ver}，将直接使用"),
+                            path: Some(dir),
+                            exe: Some(app.executable),
+                        }
                     }
-                    DesktopInspection::NeedsUpgrade { .. } => (
-                        false,
-                        Some(meta.version.clone()),
-                        format!("将更新至 v{}", meta.version),
-                        None,
-                        None,
-                    ),
-                    DesktopInspection::Missing => (
-                        false,
-                        Some(meta.version.clone()),
-                        "待安装".into(),
-                        None,
-                        None,
-                    ),
+                    DesktopInspection::NeedsUpgrade { app, reason, .. } => {
+                        let detail = match app.raw_version.as_deref() {
+                            Some(cur) if !cur.trim().is_empty() => {
+                                format!("当前 v{cur}，需升级至 v{}", meta.version)
+                            }
+                            _ => format!("旧版需升级至 v{}", meta.version),
+                        };
+                        let dir = display_install_location(id, &app.executable);
+                        DesktopHint {
+                            satisfied: false,
+                            installed_version: app.raw_version,
+                            needs_upgrade: true,
+                            upgrade_reason: Some(reason),
+                            version: Some(meta.version.clone()),
+                            detail,
+                            path: Some(dir),
+                            exe: None,
+                        }
+                    }
+                    DesktopInspection::Missing => DesktopHint {
+                        satisfied: false,
+                        installed_version: None,
+                        needs_upgrade: false,
+                        upgrade_reason: None,
+                        version: Some(meta.version.clone()),
+                        detail: "待安装".into(),
+                        path: None,
+                        exe: None,
+                    },
                 };
-                desktop_hints.insert(id, hint);
+                    desktop_hints.insert(id, hint);
+                }
             }
         }
 
         let mut guard = self.state.lock().unwrap();
         for id in [ComponentId::Ccswitch, ComponentId::Orca] {
-            if let Some((satisfied, ver, detail, path, exe)) = desktop_hints.remove(&id) {
-                if let Some(exe_path) = exe {
+            if let Some(hint) = desktop_hints.remove(&id) {
+                if let Some(exe_path) = hint.exe {
                     guard.installed_paths.insert(id, exe_path);
                 } else if !self.bundle.manifest.stub {
                     guard.installed_paths.remove(&id);
@@ -754,12 +1135,15 @@ impl SetupCoordinator {
                     row.model_probes.clear();
                     row.status = StepStatus::Pending;
                     if !self.bundle.manifest.stub {
-                        row.installed = satisfied;
+                        row.installed = hint.satisfied;
+                        row.installed_version = hint.installed_version;
+                        row.needs_upgrade = hint.needs_upgrade;
+                        row.upgrade_reason = hint.upgrade_reason;
                     }
-                    row.version = ver;
-                    row.detail = detail;
-                    if path.is_some() {
-                        row.install_path = path;
+                    row.version = hint.version;
+                    row.detail = hint.detail;
+                    if hint.path.is_some() {
+                        row.install_path = hint.path;
                     }
                 }
             }
@@ -773,15 +1157,22 @@ impl SetupCoordinator {
                 .get(&id)
                 .map(|c| c.version.clone());
             if let (Some(row), Some(agent_plan)) = (guard.rows.get_mut(&id), plan.plan_for(id)) {
-                row.version = bundled_ver;
+                // 已实测出本机真实可用版本时保留真实版本号，不再被目标清单版本号覆盖
+                if !row.installed || row.version.is_none() {
+                    row.version = bundled_ver;
+                }
                 if agent_plan.authorized {
                     let model = agent_plan.preferred_model.clone().unwrap_or_default();
                     row.status = StepStatus::Pending;
                     row.selected_model = Some(model);
-                    row.detail = format!("已开通（{} 个可用模型）", agent_plan.candidate_count);
+                    if !row.needs_upgrade {
+                        row.detail = format!("已开通（{} 个可用模型）", agent_plan.candidate_count);
+                    }
                 } else {
                     row.status = StepStatus::Skipped;
                     row.selected_model = None;
+                    row.needs_upgrade = false;
+                    row.upgrade_reason = None;
                     row.detail = "当前密钥未包含，已跳过".into();
                 }
             }
@@ -830,6 +1221,14 @@ impl SetupCoordinator {
             row.status = status;
             if status != StepStatus::Downloading {
                 row.progress_percent = None;
+            }
+            if status == StepStatus::Ready {
+                row.installed = true;
+                row.needs_upgrade = false;
+                row.upgrade_reason = None;
+                if row.installed_version.is_none() {
+                    row.installed_version = row.version.clone();
+                }
             }
             row.detail = detail.into();
         }
@@ -883,8 +1282,16 @@ impl SetupCoordinator {
         if let Some(row) = guard.rows.get_mut(&id) {
             row.status = status;
             row.progress_percent = None;
-            if version.is_some() {
-                row.version = version;
+            if let Some(ver) = version {
+                row.version = Some(ver.clone());
+                if status == StepStatus::Ready || status == StepStatus::Installing {
+                    row.installed_version = Some(ver);
+                }
+            }
+            if status == StepStatus::Ready {
+                row.installed = true;
+                row.needs_upgrade = false;
+                row.upgrade_reason = None;
             }
             row.detail = detail.into();
         }
@@ -2407,13 +2814,9 @@ impl SetupCoordinator {
             "orca" | "ccswitch" => {
                 let id = repair::repair_component_to_id(component_key)
                     .ok_or_else(|| "未知桌面组件".to_string())?;
-                if let Some(meta) = self.bundle.manifest.components.get(&id) {
-                    let floor = if id == ComponentId::Orca {
-                        meta.version.as_str()
-                    } else {
-                        meta.minimum_version.as_str()
-                    };
-                    match desktop::inspect_installed_desktop(id, floor) {
+                if self.bundle.manifest.components.contains_key(&id) {
+                    let floor = self.effective_desktop_floor(id);
+                    match desktop::inspect_installed_desktop(id, &floor) {
                         DesktopInspection::Satisfied(app) => {
                             self.record_path(id, app.executable);
                         }
@@ -2731,16 +3134,21 @@ impl SetupCoordinator {
 
         // 前置联动预检：检查 CC Switch 运行态、旧版升级冲突与 PROXY_MANAGED 本地代理占位符
         let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
-        if let Some(cc_meta) = self.bundle.manifest.components.get(&ComponentId::Ccswitch) {
+        if self
+            .bundle
+            .manifest
+            .components
+            .contains_key(&ComponentId::Ccswitch)
+        {
+            let cc_floor = self.effective_desktop_floor(ComponentId::Ccswitch);
             if ccswitch_running
                 && matches!(
-                    desktop::inspect_installed_desktop(ComponentId::Ccswitch, &cc_meta.minimum_version),
+                    desktop::inspect_installed_desktop(ComponentId::Ccswitch, &cc_floor),
                     DesktopInspection::NeedsUpgrade { .. }
                 )
             {
                 let err_msg = format!(
-                    "检测到本机已安装的旧版 CC Switch 正在后台运行，低于最低要求 v{}，需退出后才能覆盖升级",
-                    cc_meta.minimum_version
+                    "检测到本机已安装的旧版 CC Switch 正在后台运行，低于最低要求 v{cc_floor}，需退出后才能覆盖升级"
                 );
                 if has_doctor {
                     let fault = self.build_fault_context(
@@ -4016,36 +4424,14 @@ impl SetupCoordinator {
             return PreloadedCli::Failed;
         };
 
-        // 零流量复用（对齐官方标准版 + minimumVersion 基线）：
-        // 若用户官方标准目录（或现行用户 Shell PATH）已安装满足最低版本且健康完整（Codex 须具备完整本地包）的版本，
-        // 直接 0 字节复用，绝不覆盖用户已有健康安装。
+        // 零流量复用（对齐网关服务端 clientConstraints + 官方完整包完整性）：
+        // 若用户官方标准目录（或现行用户 Shell PATH）已安装满足网关版本限制且健康完整（Codex 须具备完整本地包）的版本，
+        // 直接 0 字节复用，绝不无故覆盖用户已有健康安装。
         let local_app_data = dirs::data_local_dir();
         let official_bin = cli::official_cli_binary_path(id, home, local_app_data.as_deref());
-        let existing_candidates: Vec<(PathBuf, &'static str)> = {
-            let mut list = Vec::new();
-            if official_bin.is_file() {
-                let method = if id == ComponentId::Codex {
-                    "official_standalone"
-                } else {
-                    "official_native"
-                };
-                list.push((official_bin.clone(), method));
-            }
-            if let Some(shell_hit) = env::resolve_first_in_user_shell(id.as_str(), home) {
-                if !list.iter().any(|(p, _)| p == &shell_hit) {
-                    let s = shell_hit.to_string_lossy().to_ascii_lowercase();
-                    let method = if s.contains("homebrew") || s.contains("/usr/local/") {
-                        "external_brew"
-                    } else if s.contains("npm") || s.contains("node") {
-                        "external_npm"
-                    } else {
-                        "external_other"
-                    };
-                    list.push((shell_hit, method));
-                }
-            }
-            list
-        };
+        let existing_candidates =
+            Self::discover_cli_candidates(id, home, local_app_data.as_deref());
+        let (min_ver, max_ver) = self.effective_version_bounds(id);
 
         let mut had_outdated_existing = false;
         for (cand_path, method) in &existing_candidates {
@@ -4054,7 +4440,8 @@ impl SetupCoordinator {
                     id,
                     cand_path,
                     &ver_out,
-                    &meta.minimum_version,
+                    min_ver.as_deref(),
+                    max_ver.as_deref(),
                     method,
                 ) {
                     cli::CliReuseDecision::Reuse {
@@ -4091,6 +4478,15 @@ impl SetupCoordinator {
                         reason,
                     } => {
                         had_outdated_existing = existing_version.is_some();
+                        if had_outdated_existing {
+                            let mut guard = self.state.lock().unwrap();
+                            if let Some(row) = guard.rows.get_mut(&id) {
+                                row.installed = false;
+                                row.needs_upgrade = true;
+                                row.installed_version = existing_version.clone();
+                                row.upgrade_reason = Some(reason.clone());
+                            }
+                        }
                         self.log.record(
                             format!(
                                 "[版本升级] {} ({}) 需升级为官方标准版 v{}: {reason}",
@@ -4368,7 +4764,8 @@ impl SetupCoordinator {
         };
 
         // 版本策略：
-        // - CC Switch 使用经验证的稳定版基线（minimum_version）；
+        // - 优先采信网关服务下发的 clientConstraints（若已配置）；
+        // - CC Switch 默认使用稳定版基线（minimum_version）；
         // - Orca 主动向国内官网组件清单查询是否存在已验签的更新版本，存在则自动跟进最新版，并升级低于最新版的本机旧 Orca。
         let mut effective_meta = bundled_meta.clone();
         if id == ComponentId::Orca {
@@ -4389,6 +4786,8 @@ impl SetupCoordinator {
                 effective_meta = newer;
             }
             effective_meta.minimum_version = effective_meta.version.clone();
+        } else if let (Some(custom_min), _) = self.effective_version_bounds(id) {
+            effective_meta.minimum_version = custom_min;
         }
         let version_floor = effective_meta.minimum_version.as_str();
 
@@ -5327,6 +5726,127 @@ mod tests {
         let _ = coord.cancel_ai_repair().unwrap();
         assert!(control_rx.borrow().cancel);
         assert!(reply_rx2.await.is_err());
+    }
+
+    #[test]
+    fn effective_version_bounds_prefers_gateway_constraints_and_allows_unbounded_cli_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": "macos-arm64",
+            "mode": "thin",
+            "stub": true,
+            "components": {
+                "ccswitch": { "id": "ccswitch", "title": "CC Switch", "kind": "desktop", "version": "4.0.51", "minimumVersion": "4.0.50", "format": "dmg", "relativePath": "payload/ccswitch/stub", "sha256": "0".repeat(64) },
+                "orca": { "id": "orca", "title": "Orca", "kind": "desktop", "version": "1.4.299", "minimumVersion": "1.4.298", "format": "dmg", "relativePath": "payload/orca/stub", "sha256": "0".repeat(64) },
+                "codex": { "id": "codex", "title": "Codex CLI", "kind": "cli", "version": "0.177.4", "minimumVersion": "0.177.0", "format": "codex_package", "relativePath": "payload/codex/stub", "sha256": "0".repeat(64) },
+                "claude": { "id": "claude", "title": "Claude Code", "kind": "cli", "version": "2.1.334", "minimumVersion": "2.1.334", "format": "binary", "relativePath": "payload/claude/stub", "sha256": "0".repeat(64) },
+                "agy": { "id": "agy", "title": "Antigravity CLI", "kind": "cli", "version": "1.5.30", "minimumVersion": "1.5.30", "format": "binary", "relativePath": "payload/agy/stub", "sha256": "0".repeat(64) }
+            }
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::with_diagnostics(bundle, Diagnostics::in_memory());
+
+        // 默认无网关限制时：CLI 不被写死的最新版（0.177.0 / 2.1.334）卡死，桌面端仍保留兼容下限
+        assert_eq!(
+            coord.effective_version_bounds(ComponentId::Codex),
+            (Some("0.1.0".into()), None)
+        );
+        assert_eq!(
+            coord.effective_version_bounds(ComponentId::Claude),
+            (Some("1.0.0".into()), None)
+        );
+        assert_eq!(
+            coord.effective_version_bounds(ComponentId::Ccswitch),
+            (Some("4.0.50".into()), None)
+        );
+        assert_eq!(
+            coord.effective_version_bounds(ComponentId::Orca),
+            (Some("1.4.298".into()), None)
+        );
+
+        // 网关下发 clientConstraints 后，按服务端区间生效
+        {
+            let mut st = coord.state.lock().unwrap();
+            st.site_config = Some(InstallerSiteConfig {
+                client_constraints: crate::site_config::ClientConstraintsConfig {
+                    codex: Some(crate::site_config::ClientVersionConstraint {
+                        min_version: Some("0.142.0".into()),
+                        max_version: Some("0.200.0".into()),
+                    }),
+                    claude: Some(crate::site_config::ClientVersionConstraint {
+                        min_version: Some("2.1.300".into()),
+                        max_version: None,
+                    }),
+                    ..Default::default()
+                },
+                ..Default::default()
+            });
+        }
+        assert_eq!(
+            coord.effective_version_bounds(ComponentId::Codex),
+            (Some("0.142.0".into()), Some("0.200.0".into()))
+        );
+        assert_eq!(
+            coord.effective_version_bounds(ComponentId::Claude),
+            (Some("2.1.300".into()), None)
+        );
+    }
+
+    #[test]
+    fn snapshot_exposes_account_nickname_and_upgrade_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": "macos-arm64",
+            "mode": "thin",
+            "stub": true,
+            "components": {
+                "ccswitch": { "id": "ccswitch", "title": "CC Switch", "kind": "desktop", "version": "4.0.51", "minimumVersion": "4.0.50", "format": "dmg", "relativePath": "payload/ccswitch/stub", "sha256": "0".repeat(64) },
+                "orca": { "id": "orca", "title": "Orca", "kind": "desktop", "version": "1.4.299", "minimumVersion": "1.4.298", "format": "dmg", "relativePath": "payload/orca/stub", "sha256": "0".repeat(64) },
+                "codex": { "id": "codex", "title": "Codex CLI", "kind": "cli", "version": "0.177.4", "minimumVersion": "0.177.0", "format": "codex_package", "relativePath": "payload/codex/stub", "sha256": "0".repeat(64) },
+                "claude": { "id": "claude", "title": "Claude Code", "kind": "cli", "version": "2.1.334", "minimumVersion": "2.1.334", "format": "binary", "relativePath": "payload/claude/stub", "sha256": "0".repeat(64) },
+                "agy": { "id": "agy", "title": "Antigravity CLI", "kind": "cli", "version": "1.5.30", "minimumVersion": "1.5.30", "format": "binary", "relativePath": "payload/agy/stub", "sha256": "0".repeat(64) }
+            }
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::with_diagnostics(bundle, Diagnostics::in_memory());
+
+        credential::save_api_key("sk-test-1234567890").unwrap();
+        credential::save_account_email("jason@example.com");
+        credential::save_account_nickname("Jason");
+        {
+            let mut st = coord.state.lock().unwrap();
+            let cc = st.rows.get_mut(&ComponentId::Ccswitch).unwrap();
+            cc.installed = false;
+            cc.installed_version = Some("3.20.0".into());
+            cc.needs_upgrade = true;
+            cc.upgrade_reason = Some("已装版本 v3.20.0 低于最低要求 v4.0.50".into());
+        }
+
+        let snap = coord.snapshot();
+        assert_eq!(snap.account_email.as_deref(), Some("jason@example.com"));
+        assert_eq!(snap.account_nickname.as_deref(), Some("Jason"));
+        let cc = snap
+            .rows
+            .iter()
+            .find(|r| r.id == ComponentId::Ccswitch)
+            .unwrap();
+        assert!(!cc.installed);
+        assert!(cc.needs_upgrade);
+        assert_eq!(cc.installed_version.as_deref(), Some("3.20.0"));
+
+        let _ = credential::delete_api_key();
     }
 }
 

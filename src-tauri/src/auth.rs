@@ -468,12 +468,16 @@ pub async fn login_and_fetch_api_key_with_base(
         .filter(|s| !s.is_empty())
         .unwrap_or(&email)
         .to_owned();
-    let nickname = home_doc
-        .pointer("/user/nickname")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+    let nickname = ["/user/nickname", "/user/username", "/user/name"]
+        .into_iter()
+        .find_map(|ptr| {
+            home_doc
+                .pointer(ptr)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
 
     if home_doc.get("key").is_none_or(Value::is_null) {
         best_effort_logout(&client, base, &origin).await;

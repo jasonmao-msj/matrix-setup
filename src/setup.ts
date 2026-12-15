@@ -37,6 +37,9 @@ export interface ComponentRow {
   kind: "desktop" | "cli";
   status: StepStatus;
   installed?: boolean;
+  installedVersion?: string | null;
+  needsUpgrade?: boolean;
+  upgradeReason?: string | null;
   hasOriginalConfig?: boolean;
   configMode?: CliConfigMode | null;
   activeProviderId?: string | null;
@@ -173,6 +176,7 @@ export interface SetupSnapshot {
   updateInfo?: UpdateInfo | null;
   connected: boolean;
   accountEmail: string | null;
+  accountNickname?: string | null;
   maskedKey: string | null;
   planReady: boolean;
   authorizedAgentCount: number;

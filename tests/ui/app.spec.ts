@@ -493,17 +493,21 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
   await page.getByRole("button", { name: "恢复原配置" }).click();
   await page.getByRole("button", { name: "确认恢复" }).click();
 
-  // 8. 底栏日志弹窗与反馈弹窗
-  await page.getByRole("button", { name: "运行日志" }).click();
-  await expect(page.getByRole("dialog")).toContainText("已恢复客户端原始配置备份");
+  // 8. 底栏原位大日志抽屉（非遮罩弹窗，与详情抽屉互斥）与反馈弹窗
+  await page.getByRole("button", { name: "日志", exact: true }).click();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator(".log-drawer-shell")).toHaveClass(/open/);
+  await expect(page.locator(".drawer-shell")).not.toHaveClass(/open/);
+  await expect(page.locator(".log-stream-box")).toContainText("已恢复客户端原始配置备份");
   await page.getByRole("button", { name: "关闭日志" }).click();
+  await expect(page.locator(".log-drawer-shell")).not.toHaveClass(/open/);
 
   await page.evaluate(() => {
     const fn = Reflect.get(window, "__SET_FAILURE__");
     if (typeof fn === "function") fn();
   });
   await page.waitForTimeout(2100);
-  await page.getByRole("button", { name: "问题反馈" }).click();
+  await page.getByRole("button", { name: "反馈", exact: true }).click();
   const fbDialog = page.getByRole("dialog");
   await expect(fbDialog.locator("select.glass-select")).toHaveValue("codex");
   await fbDialog.locator("textarea.glass-textarea").fill("连接检查超时");
@@ -824,4 +828,174 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
   // 2D. 统一官方标准 CLI 后，所有工具均不提供危险的二进制卸载按钮，桌面端提供快捷打开图标
   await expect(sheet.getByRole("button", { name: /^卸载 / })).toHaveCount(0);
   await expect(sheet.getByRole("button", { name: "打开 CC Switch" })).toBeVisible();
+});
+
+test("真机体验打磨：顶栏用户名(邮箱)无冗余图标、旧版明确标示需升级、原位大日志抽屉与带中文标签底栏工具", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.5.1",
+      updateInfo: {
+        currentVersion: "0.5.1",
+        latestVersion: "0.5.1",
+        hasUpdate: false,
+        publishedAt: null,
+        fileSize: null,
+        installNote: null,
+        source: "website",
+      },
+      connected: true,
+      accountEmail: "jasonmao16@gmail.com",
+      accountNickname: "Jason",
+      maskedKey: "sk-t••••9999",
+      planReady: true,
+      authorizedAgentCount: 3,
+      target: "macos-arm64",
+      bundleMode: "thin",
+      installOrca: true,
+      hasInstalled: true,
+      installDir: "/Users/jason/.local/bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        {
+          id: "codex",
+          title: "Codex CLI",
+          kind: "cli",
+          status: "pending",
+          installed: true,
+          installedVersion: "0.159.3",
+          needsUpgrade: false,
+          upgradeReason: null,
+          hasOriginalConfig: false,
+          configMode: "tokenMatrix",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [],
+          version: "0.159.3",
+          selectedModel: "gpt-6.3-astra",
+          installPath: "~/.local/bin",
+          detail: "已安装",
+        },
+        {
+          id: "claude",
+          title: "Claude Code",
+          kind: "cli",
+          status: "pending",
+          installed: true,
+          installedVersion: "2.1.310",
+          needsUpgrade: false,
+          upgradeReason: null,
+          hasOriginalConfig: false,
+          configMode: "tokenMatrix",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [],
+          version: "2.1.310",
+          selectedModel: "claude-sonnet-5-5",
+          installPath: "~/.local/bin",
+          detail: "已安装",
+        },
+        {
+          id: "agy",
+          title: "Antigravity CLI",
+          kind: "cli",
+          status: "pending",
+          installed: true,
+          installedVersion: "1.5.30",
+          needsUpgrade: false,
+          upgradeReason: null,
+          hasOriginalConfig: false,
+          configMode: "tokenMatrix",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [],
+          version: "1.5.30",
+          selectedModel: "gemini-4-carbon",
+          installPath: "~/.local/bin",
+          detail: "已安装",
+        },
+        {
+          id: "ccswitch",
+          title: "CC Switch",
+          kind: "desktop",
+          status: "pending",
+          installed: false,
+          installedVersion: "3.20.0",
+          needsUpgrade: true,
+          upgradeReason: "已装版本 v3.20.0 低于最低要求 v4.0.50",
+          version: "4.0.51",
+          selectedModel: null,
+          installPath: "/Applications/CC Switch.app",
+          detail: "当前 v3.20.0，需升级至 v4.0.51",
+        },
+        {
+          id: "orca",
+          title: "Orca",
+          kind: "desktop",
+          status: "pending",
+          installed: true,
+          installedVersion: "1.4.308",
+          needsUpgrade: false,
+          upgradeReason: null,
+          version: "1.4.308",
+          selectedModel: null,
+          installPath: "/Applications/Orca.app",
+          detail: "本机已安装 v1.4.308",
+        },
+      ],
+      events: [
+        "[1797318478] Token Matrix Setup v0.5.1 启动 (macos-aarch64)",
+        "[1797318479] [模型规划] 鉴权通过",
+      ],
+    };
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        throw new Error(`Unexpected Tauri command: ${cmd}`);
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 1. 顶栏账号展示「用户名（邮箱）」且已移除冗余外链按钮
+  await expect(page.locator(".acct-pill")).toContainText("Jason（jasonmao16@gmail.com）");
+  await expect(page.locator(".acct-hover-tip")).toContainText("Jason（jasonmao16@gmail.com）");
+  await expect(page.locator(".top-ico-btn")).toHaveCount(0);
+
+  // 2. 旧版 CC Switch 明确显示为「一键升级 / CC Switch 需升级」，绝不误标「待安装 / 还差」
+  await expect(page.getByRole("button", { name: "一键升级" })).toBeVisible();
+  await expect(page.locator(".status-line-btn")).toContainText("4 / 5");
+  await expect(page.locator(".status-line-btn")).toContainText("CC Switch 需升级");
+  await expect(page.locator(".logo-dock .logo-orb.state-upgrade")).toHaveCount(1);
+
+  // 展开详情：显示真实版本 v0.159.3 / v2.1.310 与 CC Switch 的 v3.20.0 → v4.0.51 + 需升级
+  await page.locator(".status-line-btn").click();
+  await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
+  const ccRow = page.locator(".sheet-row", { hasText: "CC Switch" });
+  await expect(ccRow).toContainText("v3.20.0 → v4.0.51");
+  await expect(ccRow).toContainText("需升级");
+  await expect(page.locator(".sheet-row", { hasText: "Codex CLI" })).toContainText("v0.159.3");
+
+  // 3. 底栏 3 个工具按钮全部带中文说明（AI 修复 / 日志 / 反馈）
+  await expect(page.locator(".footer-tools .foot-tool-btn.is-repair")).toContainText("AI 修复");
+  await expect(page.locator(".footer-tools")).toContainText("日志");
+  await expect(page.locator(".footer-tools")).toContainText("反馈");
+
+  // 4. 点击「日志」收起详情抽屉并在主舞台下方原位展开大日志区，时间戳转为 HH:MM:SS
+  await page.getByRole("button", { name: "日志", exact: true }).click();
+  await expect(page.locator(".workspace-stage")).toHaveClass(/is-drawer-open/);
+  await expect(page.locator(".drawer-shell")).not.toHaveClass(/open/);
+  await expect(page.locator(".log-drawer-shell")).toHaveClass(/open/);
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.locator(".log-ts").first()).toHaveText(/^\d{2}:\d{2}:\d{2}$/);
+  await expect(page.locator(".log-stream-box")).toContainText("Token Matrix Setup v0.5.1 启动");
 });

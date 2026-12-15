@@ -121,6 +121,7 @@ const repairFileInputRef = ref<HTMLInputElement | null>(null);
 const liveFileInputRef = ref<HTMLInputElement | null>(null);
 const composerTextareaRef = ref<HTMLTextAreaElement | null>(null);
 const stepStreamRef = ref<HTMLDivElement | null>(null);
+const logStreamRef = ref<HTMLDivElement | null>(null);
 
 const emailInputRef = ref<HTMLInputElement | null>(null);
 const totpInputRef = ref<HTMLInputElement | null>(null);
@@ -160,21 +161,18 @@ const showUpdateBanner = computed(
 
 const accountLabel = computed(() => {
   if (!state.value?.connected) return "";
-  return state.value.accountEmail || "已登录";
-});
-
-const accountShortLabel = computed(() => {
-  const raw = accountLabel.value;
-  if (!raw) return "";
-  const at = raw.indexOf("@");
-  if (at > 0 && raw.length > 18) {
-    return `${raw.slice(0, Math.min(at, 10))}@…`;
+  const nick = (state.value.accountNickname || "").trim();
+  const email = (state.value.accountEmail || "").trim();
+  if (nick && email && nick.toLowerCase() !== email.toLowerCase()) {
+    return `${nick}（${email}）`;
   }
-  return raw;
+  return nick || email || "已登录";
 });
 
 const accountInitial = computed(() => {
-  const raw = accountLabel.value.trim();
+  const nick = (state.value?.accountNickname || "").trim();
+  const email = (state.value?.accountEmail || "").trim();
+  const raw = nick || email || accountLabel.value.trim();
   return raw ? raw.charAt(0).toUpperCase() : "T";
 });
 
@@ -225,6 +223,24 @@ const readyOrInstalledCount = computed(
 const missingRows = computed(() =>
   activeRows.value.filter((r) => r.status !== "ready" && !r.installed)
 );
+
+const upgradeRows = computed(() =>
+  missingRows.value.filter((r) => Boolean(r.needsUpgrade))
+);
+
+const uninstalledRows = computed(() =>
+  missingRows.value.filter((r) => !r.needsUpgrade)
+);
+
+const partialCtaText = computed(() => {
+  if (upgradeRows.value.length > 0 && uninstalledRows.value.length === 0) {
+    return "一键升级";
+  }
+  if (upgradeRows.value.length > 0 && uninstalledRows.value.length > 0) {
+    return "一键安装并升级";
+  }
+  return "一键补全";
+});
 
 const allReady = computed(() => {
   const rows = activeRows.value;
@@ -307,10 +323,19 @@ const runningTickerMessages = computed<string[]>(() => {
   for (const r of rows) {
     if (r.status === "downloading") {
       const pct = r.progressPercent != null ? ` ${r.progressPercent}%` : "";
-      list.push(`正在拉取 ${r.title}${pct}…`);
-      list.push(`努力下载 ${r.title} 中…`);
+      if (r.needsUpgrade) {
+        list.push(`正在拉取 ${r.title} 新版${pct}…`);
+        list.push(`正在下载 ${r.title} 升级包…`);
+      } else {
+        list.push(`正在拉取 ${r.title}${pct}…`);
+        list.push(`努力下载 ${r.title} 中…`);
+      }
     } else if (r.status === "installing") {
-      list.push(`正在安装 ${r.title}…`);
+      if (r.needsUpgrade) {
+        list.push(`正在升级 ${r.title}…`);
+      } else {
+        list.push(`正在安装 ${r.title}…`);
+      }
       list.push(`努力配置 ${r.title}…`);
     } else if (r.status === "healing") {
       list.push(`自动修复 ${r.title} 异常…`);
@@ -353,9 +378,16 @@ const statusLineText = computed(() => {
   }
   if (visualStage.value === "ready") return "全部已就绪";
   if (visualStage.value === "partial") {
-    const miss = missingRows.value;
-    if (miss.length === 1) return `还差 ${miss[0].title}`;
-    return `还差 ${miss.length} 个组件`;
+    const up = upgradeRows.value;
+    const un = uninstalledRows.value;
+    if (up.length > 0 && un.length === 0) {
+      return up.length === 1 ? `${up[0].title} 需升级` : `${up.length} 个组件需升级`;
+    }
+    if (up.length > 0 && un.length > 0) {
+      return `还差 ${un.length} 项 · ${up.length} 项需升级`;
+    }
+    if (un.length === 1) return `还差 ${un[0].title}`;
+    return `还差 ${un.length} 个组件`;
   }
   return `${activeRows.value.length || 5} 个组件待就绪`;
 });
@@ -564,16 +596,20 @@ function dockOrbStateClass(row: ComponentRow): string {
   if (row.status === "failed") return "state-failed";
   if (isRowActive(row)) return "state-working";
   if (isRowReady(row)) return "state-ready";
+  if (row.needsUpgrade) return "state-upgrade";
   if (state.value?.running) return "state-queued";
   return "state-idle";
 }
 
-function dockBadgeKind(row: ComponentRow): "ok" | "alt" | "fail" | "ai" | "ask" | null {
+function dockBadgeKind(row: ComponentRow): "ok" | "alt" | "upgrade" | "fail" | "ai" | "ask" | null {
   const mode = repairDisplayMode.value;
   if ((mode === "healing" || mode === "asking") && row.id === activeRepairTarget.value) {
     return mode === "asking" ? "ask" : "ai";
   }
   if (row.status === "failed") return "fail";
+  if (row.needsUpgrade && !isRowReady(row) && !isRowActive(row)) {
+    return "upgrade";
+  }
   if (!isRowReady(row)) return null;
   if (
     row.kind === "cli" &&
@@ -603,8 +639,94 @@ function dockOrbTooltip(row: ComponentRow): string {
     }
     return `${row.title}：已安装（点击展开详情）`;
   }
+  if (row.needsUpgrade) {
+    const cur = row.installedVersion ? `当前 v${row.installedVersion}，` : "";
+    const tgt = row.version ? `至 v${row.version}` : "";
+    return `${row.title}：${cur}需升级${tgt}（点击展开详情）`;
+  }
   return `${row.title}：待安装（点击展开详情）`;
 }
+
+function toggleDetails() {
+  const next = !showDetails.value;
+  showDetails.value = next;
+  if (next) {
+    showLogs.value = false;
+  }
+}
+
+function toggleLogs() {
+  const next = !showLogs.value;
+  if (next) {
+    showDetails.value = false;
+    if (repairView.value === "pick") {
+      repairView.value = "none";
+    } else if (repairView.value === "live" && !repairMinimized.value) {
+      if (repairIsActive.value) {
+        repairMinimized.value = true;
+      } else {
+        repairView.value = "none";
+      }
+    }
+  }
+  showLogs.value = next;
+  if (next) {
+    void nextTick(() => {
+      const el = logStreamRef.value;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }
+}
+
+interface FormattedLogEntry {
+  time: string | null;
+  text: string;
+}
+
+function formatUnixClock(sec: number): string {
+  const d = new Date(sec * 1000);
+  if (Number.isNaN(d.getTime())) return String(sec);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const ss = String(d.getSeconds()).padStart(2, "0");
+  return `${hh}:${mm}:${ss}`;
+}
+
+function formatLogEntry(raw: string): FormattedLogEntry {
+  const match = raw.match(/^\[(\d{10,13}|\d{2}:\d{2}:\d{2})\]\s*(.*)$/);
+  if (!match) {
+    return { time: null, text: raw };
+  }
+  const token = match[1];
+  const rest = match[2];
+  if (token.includes(":")) {
+    return { time: token, text: rest };
+  }
+  const num = Number(token);
+  const sec = token.length >= 13 ? Math.floor(num / 1000) : num;
+  return { time: formatUnixClock(sec), text: rest };
+}
+
+const formattedLogEntries = computed<FormattedLogEntry[]>(() =>
+  (state.value?.events ?? []).map(formatLogEntry)
+);
+
+const copyableLogText = computed(() =>
+  formattedLogEntries.value
+    .map((e) => (e.time ? `[${e.time}] ${e.text}` : e.text))
+    .join("\n")
+);
+
+watch(
+  () => [showLogs.value, state.value?.events.length ?? 0] as const,
+  ([open]) => {
+    if (!open) return;
+    void nextTick(() => {
+      const el = logStreamRef.value;
+      if (el) el.scrollTop = el.scrollHeight;
+    });
+  }
+);
 
 function onDockOrbClick(row: ComponentRow) {
   if (repairDisplayMode.value === "pick") {
@@ -618,15 +740,21 @@ function onDockOrbClick(row: ComponentRow) {
     }
     return;
   }
-  showDetails.value = !showDetails.value;
+  toggleDetails();
 }
 
 function rowStatusText(row: ComponentRow): string {
   if (row.status === "downloading" && row.progressPercent != null) {
     return `${row.progressPercent}%`;
   }
+  if (row.status === "installing" && row.needsUpgrade) {
+    return "升级中";
+  }
   if (row.installed && row.status === "pending") {
     return "已安装";
+  }
+  if (row.needsUpgrade && row.status === "pending") {
+    return "需升级";
   }
   if (row.status === "skipped" && row.kind === "cli") {
     return "未开通";
@@ -1052,6 +1180,7 @@ async function enterRepairPick() {
   repairImages.value = [];
   repairInputError.value = "";
   showDetails.value = false;
+  showLogs.value = false;
   repairAuditOpen.value = false;
   repairMinimized.value = false;
   repairView.value = "pick";
@@ -1508,7 +1637,11 @@ async function copyText(text: string, label: string) {
             </button>
           </template>
           <template v-else>
-            <div class="account-menu-wrap" @click.stop>
+            <div
+              class="account-menu-wrap"
+              :class="{ 'menu-open': showAccountMenu }"
+              @click.stop
+            >
               <button
                 type="button"
                 class="glass-pill acct-pill"
@@ -1518,10 +1651,11 @@ async function copyText(text: string, label: string) {
                 @click="showAccountMenu = !showAccountMenu"
               >
                 <span class="avatar-dot" aria-hidden="true">{{ accountInitial }}</span>
-                <span class="acct-text">{{ accountShortLabel }}</span>
+                <span class="acct-text">{{ accountLabel }}</span>
               </button>
+              <div class="acct-hover-tip" role="tooltip">{{ accountLabel }}</div>
               <div v-if="showAccountMenu" class="glass-popover account-popover" role="menu">
-                <div class="popover-email">{{ accountLabel }}</div>
+                <div class="popover-email" :title="accountLabel">{{ accountLabel }}</div>
                 <button
                   type="button"
                   class="popover-item"
@@ -1543,20 +1677,6 @@ async function copyText(text: string, label: string) {
                 </button>
               </div>
             </div>
-
-            <button
-              type="button"
-              class="glass-pill top-ico-btn"
-              title="打开官网控制台"
-              aria-label="打开官网"
-              @click="openWebsite('/console/center')"
-            >
-              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6" />
-                <polyline points="15 3 21 3 21 9" />
-                <line x1="10" y1="14" x2="21" y2="3" />
-              </svg>
-            </button>
           </template>
         </div>
       </header>
@@ -1694,7 +1814,12 @@ async function copyText(text: string, label: string) {
       </section>
 
       <!-- 阶段 2：扁平无框液态玻璃主舞台（5 枚官方大 Logo 作主角，原位变形支持 AI 交互修复） -->
-      <section v-else-if="state" key="workspace" class="stage workspace-stage view-enter">
+      <section
+        v-else-if="state"
+        key="workspace"
+        class="stage workspace-stage view-enter"
+        :class="{ 'is-drawer-open': repairDisplayMode === 'home' && (showDetails || showLogs) }"
+      >
         <div v-if="errorText" class="msg-banner is-error stage-error" role="alert">
           <span>{{ errorText }}</span>
         </div>
@@ -1758,6 +1883,9 @@ async function copyText(text: string, label: string) {
                 </svg>
                 <svg v-else-if="dockBadgeKind(row) === 'alt'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
                   <path d="M4 6h8l-2-2M12 10H4l2 2" />
+                </svg>
+                <svg v-else-if="dockBadgeKind(row) === 'upgrade'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M8 12V4M4.8 7.2 8 4l3.2 3.2" />
                 </svg>
                 <svg v-else-if="dockBadgeKind(row) === 'fail'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
                   <path d="M8 4v4.5" />
@@ -2135,7 +2263,7 @@ async function copyText(text: string, label: string) {
                 type="button"
                 class="status-line-btn"
                 :aria-expanded="showDetails"
-                @click="showDetails = !showDetails"
+                @click="toggleDetails"
               >
                 <span class="status-ratio">{{ statusLineRatio }}</span>
                 <span :key="currentTickerMessage" class="ticker-text">{{ currentTickerMessage }}</span>
@@ -2190,7 +2318,7 @@ async function copyText(text: string, label: string) {
                     :disabled="busy || aiRepairRunning"
                     @click="startInstall"
                   >
-                    一键补全
+                    {{ partialCtaText }}
                   </button>
                 </template>
 
@@ -2210,7 +2338,7 @@ async function copyText(text: string, label: string) {
                 type="button"
                 class="status-line-btn"
                 :aria-expanded="showDetails"
-                @click="showDetails = !showDetails"
+                @click="toggleDetails"
               >
                 <span
                   v-if="statusLineRatio"
@@ -2259,7 +2387,14 @@ async function copyText(text: string, label: string) {
                   <div class="sheet-info">
                     <div class="sheet-name-line">
                       <span class="sheet-name">{{ row.title }}</span>
-                      <span v-if="row.version" class="sheet-ver">v{{ row.version }}</span>
+                      <span
+                        v-if="row.needsUpgrade && row.installedVersion && row.version && row.installedVersion !== row.version"
+                        class="sheet-ver is-upgrade"
+                        :title="row.upgradeReason || row.detail"
+                      >
+                        v{{ row.installedVersion }} → v{{ row.version }}
+                      </span>
+                      <span v-else-if="row.version" class="sheet-ver">v{{ row.version }}</span>
                     </div>
                     <div v-if="row.status === 'failed' && row.detail" class="sheet-err">
                       {{ row.detail }}
@@ -2279,15 +2414,17 @@ async function copyText(text: string, label: string) {
                 </div>
 
                 <div class="sheet-right">
-                  <!-- 运行中或失败或未装 -->
+                  <!-- 运行中或失败或未装/需升级 -->
                   <template v-if="state.running || !isRowReady(row) || row.status === 'failed' || row.status === 'skipped'">
                     <span
                       class="sheet-status"
                       :class="{
                         'is-ok': isRowReady(row) && row.status !== 'failed',
                         'is-active': isRowActive(row),
+                        'is-warn': Boolean(row.needsUpgrade) && !isRowReady(row) && !isRowActive(row) && row.status !== 'failed',
                         'is-fail': row.status === 'failed',
                       }"
+                      :title="row.upgradeReason || row.detail"
                     >
                       {{ rowStatusText(row) }}
                     </span>
@@ -2415,10 +2552,58 @@ async function copyText(text: string, label: string) {
             </div>
           </div>
         </div>
+
+          <!-- 原位展开的大型运行日志抽屉（不遮挡主舞台，边看进度边盯实时日志） -->
+          <div
+            class="log-drawer-shell"
+            :class="{ open: showLogs }"
+            :aria-hidden="!showLogs"
+          >
+            <div class="log-drawer-inner" :inert="!showLogs">
+              <section class="glass-surface log-sheet" aria-label="运行日志">
+                <div class="log-sheet-header">
+                  <div class="log-sheet-title-wrap">
+                    <span class="log-sheet-title">运行日志</span>
+                    <span class="log-count-pill">{{ formattedLogEntries.length }}</span>
+                  </div>
+                  <div class="log-sheet-actions">
+                    <button
+                      v-if="formattedLogEntries.length > 0"
+                      type="button"
+                      class="text-link is-brand"
+                      @click="copyText(copyableLogText, 'logs')"
+                    >
+                      {{ copiedHint === "logs" ? "已复制" : "复制" }}
+                    </button>
+                    <button
+                      type="button"
+                      class="icon-close"
+                      aria-label="关闭日志"
+                      title="收起日志"
+                      @click="showLogs = false"
+                    >
+                      ×
+                    </button>
+                  </div>
+                </div>
+                <div v-if="formattedLogEntries.length > 0" ref="logStreamRef" class="log-stream-box">
+                  <div
+                    v-for="(entry, idx) in formattedLogEntries"
+                    :key="idx"
+                    class="log-line"
+                  >
+                    <span v-if="entry.time" class="log-ts">{{ entry.time }}</span>
+                    <span class="log-msg">{{ entry.text }}</span>
+                  </div>
+                </div>
+                <p v-else class="log-empty">暂无运行记录</p>
+              </section>
+            </div>
+          </div>
         </template>
       </section>
 
-      <!-- 极简底栏：版本更新 + 低存在感工具图标 -->
+      <!-- 极简底栏：版本更新 + 带中文说明的工具胶囊（突出 AI 修复） -->
       <footer class="shell-footer" aria-label="版本与工具">
         <div class="footer-left">
           <span v-if="currentAppVersion" class="footer-version">v{{ currentAppVersion }}</span>
@@ -2447,68 +2632,45 @@ async function copyText(text: string, label: string) {
 
         <div v-if="isLoggedIn && state" class="footer-tools">
           <button
-            v-if="state.hasInstalled || installedCliRows.length > 0 || visualStage === 'failed'"
+            v-if="state.hasInstalled || installedCliRows.length > 0 || visualStage === 'failed' || visualStage === 'partial'"
             type="button"
-            class="foot-ico-btn is-repair"
-            title="AI 修复"
-            aria-label="AI 修复"
+            class="foot-tool-btn is-repair"
+            :class="{ 'is-active': repairDisplayMode !== 'home' }"
+            title="遇到报错或配置异常时，使用 AI 自动排查修复"
             :disabled="busy || switchingCli !== null || state.running"
             @click="enterRepairPick"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" aria-hidden="true">
               <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z" />
             </svg>
+            <span>AI 修复</span>
           </button>
           <button
             type="button"
-            class="foot-ico-btn"
-            :title="`运行日志 (${state.events.length})`"
-            aria-label="运行日志"
-            @click="showLogs = true"
+            class="foot-tool-btn"
+            :class="{ 'is-active': showLogs }"
+            :title="`查看运行日志 (${state.events.length})`"
+            :aria-expanded="showLogs"
+            @click="toggleLogs"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M4 6h16M4 12h12M4 18h8" />
             </svg>
+            <span>日志</span>
           </button>
           <button
             type="button"
-            class="foot-ico-btn"
-            title="问题反馈"
-            aria-label="问题反馈"
+            class="foot-tool-btn"
+            title="提交问题反馈"
             @click="openFeedbackModal"
           >
-            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z" />
             </svg>
+            <span>反馈</span>
           </button>
         </div>
       </footer>
-    </div>
-
-    <!-- 运行日志弹窗 -->
-    <div v-if="showLogs && state" class="modal-backdrop" @click.self="showLogs = false">
-      <div class="glass-modal log-dialog" role="dialog" aria-modal="true" aria-labelledby="log-dialog-title">
-        <div class="modal-header">
-          <h2 id="log-dialog-title" class="modal-title">运行日志 ({{ state.events.length }})</h2>
-          <div class="modal-header-right">
-            <button
-              v-if="state.events.length > 0"
-              type="button"
-              class="text-link is-brand"
-              @click="copyText(state.events.join('\n'), 'logs')"
-            >
-              {{ copiedHint === "logs" ? "已复制" : "复制" }}
-            </button>
-            <button type="button" class="icon-close" aria-label="关闭日志" @click="showLogs = false">
-              ×
-            </button>
-          </div>
-        </div>
-        <div v-if="state.events.length > 0" class="log-box">
-          <div v-for="(line, idx) in state.events" :key="idx">{{ line }}</div>
-        </div>
-        <p v-else class="modal-empty">暂无运行记录</p>
-      </div>
     </div>
 
     <!-- 问题反馈弹窗 -->
