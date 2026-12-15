@@ -1,6 +1,6 @@
 [package]
 name = "matrix-setup"
-version = "0.5.0"
+version = "0.5.1"
 description = "Token Matrix Offline Setup Assistant"
 authors = ["Token Matrix"]
 edition = "2024"

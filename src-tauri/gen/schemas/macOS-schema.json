@@ -177,6 +177,12 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the setup_cancel_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-cancel-ai-repair",
+          "markdownDescription": "Enables the setup_cancel_ai_repair command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_check_update command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-check-update",
@@ -207,6 +213,12 @@
           "markdownDescription": "Enables the setup_login_email command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_note_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-note-ai-repair",
+          "markdownDescription": "Enables the setup_note_ai_repair command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_open_app command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-open-app",
@@ -225,6 +237,18 @@
           "markdownDescription": "Enables the setup_open_website command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_reorient_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-reorient-ai-repair",
+          "markdownDescription": "Enables the setup_reorient_ai_repair command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the setup_reply_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-reply-ai-repair",
+          "markdownDescription": "Enables the setup_reply_ai_repair command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_restore_configs command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-restore-configs",
@@ -241,6 +265,12 @@
           "type": "string",
           "const": "allow-setup-snapshot",
           "markdownDescription": "Enables the setup_snapshot command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the setup_start_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-start-ai-repair",
+          "markdownDescription": "Enables the setup_start_ai_repair command without any pre-configured scope."
         },
         {
           "description": "Enables the setup_start_install command without any pre-configured scope.",
@@ -265,6 +295,12 @@
           "type": "string",
           "const": "allow-setup-uninstall-cli",
           "markdownDescription": "Enables the setup_uninstall_cli command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_cancel_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-cancel-ai-repair",
+          "markdownDescription": "Denies the setup_cancel_ai_repair command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_check_update command without any pre-configured scope.",
@@ -297,6 +333,12 @@
           "markdownDescription": "Denies the setup_login_email command without any pre-configured scope."
         },
         {
+          "description": "Denies the setup_note_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-note-ai-repair",
+          "markdownDescription": "Denies the setup_note_ai_repair command without any pre-configured scope."
+        },
+        {
           "description": "Denies the setup_open_app command without any pre-configured scope.",
           "type": "string",
           "const": "deny-setup-open-app",
@@ -315,6 +357,18 @@
           "markdownDescription": "Denies the setup_open_website command without any pre-configured scope."
         },
         {
+          "description": "Denies the setup_reorient_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-reorient-ai-repair",
+          "markdownDescription": "Denies the setup_reorient_ai_repair command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_reply_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-reply-ai-repair",
+          "markdownDescription": "Denies the setup_reply_ai_repair command without any pre-configured scope."
+        },
+        {
           "description": "Denies the setup_restore_configs command without any pre-configured scope.",
           "type": "string",
           "const": "deny-setup-restore-configs",
@@ -331,6 +385,12 @@
           "type": "string",
           "const": "deny-setup-snapshot",
           "markdownDescription": "Denies the setup_snapshot command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_start_ai_repair command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-start-ai-repair",
+          "markdownDescription": "Denies the setup_start_ai_repair command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_start_install command without any pre-configured scope.",

@@ -17,12 +17,47 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
       hasInstalled: false,
       aiRepair: {
         running: false,
+        phase: "idle" as
+          | "idle"
+          | "preparing"
+          | "running"
+          | "waitingUser"
+          | "verifying"
+          | "succeeded"
+          | "failed"
+          | "cancelled",
         component: null as string | null,
         engine: null as string | null,
         round: 0,
         maxRounds: 3,
+        startedAt: 0,
+        elapsedMs: 0,
         message: "",
-        lastResult: null,
+        steps: [] as Array<{
+          id: number;
+          kind: "read" | "write" | "verify" | "user";
+          text: string;
+          detail: string | null;
+          timestampMs: number;
+        }>,
+        touchedFiles: [] as string[],
+        pendingQuestion: null as null | {
+          id: string;
+          question: string;
+          options: Array<{ id: string; label: string; recommended: boolean; danger: boolean }>;
+          allowFreeText: boolean;
+        },
+        hasPendingNote: false,
+        lastResult: null as null | {
+          ok: boolean;
+          component: string;
+          engine: string | null;
+          rounds: number;
+          elapsedMs: number;
+          summary: string;
+          error: string | null;
+          touchedFiles?: string[];
+        },
       },
       installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
       stubBundle: false,
@@ -211,7 +246,102 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
             elapsedMs: 3200,
             summary: "Claude Code 配置清洁度检查及 3/3 个主模型验收全部通过",
             error: null,
+            touchedFiles: ["~/.claude/settings.json"],
           };
+        }
+        if (cmd === "setup_start_ai_repair") {
+          const req = (args.request ?? {}) as { component?: string };
+          mockState.aiRepair = {
+            running: true,
+            phase: "running",
+            component: req.component ?? "claude",
+            engine: "Codex CLI",
+            round: 1,
+            maxRounds: 3,
+            startedAt: Date.now() - 4000,
+            elapsedMs: 4000,
+            message: "查看 ~/.claude/settings.json",
+            steps: [
+              {
+                id: 1,
+                kind: "read",
+                text: "查看 ~/.claude/settings.json",
+                detail: null,
+                timestampMs: Date.now() - 2000,
+              },
+              {
+                id: 2,
+                kind: "write",
+                text: "修改 ~/.claude/settings.json",
+                detail: "清理冲突键 ANTHROPIC_MODEL",
+                timestampMs: Date.now() - 1000,
+              },
+            ],
+            touchedFiles: ["~/.claude/settings.json"],
+            pendingQuestion: null,
+            hasPendingNote: false,
+            lastResult: null,
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_note_ai_repair") {
+          const req = (args.request ?? {}) as { text?: string };
+          mockState.aiRepair.steps.push({
+            id: mockState.aiRepair.steps.length + 1,
+            kind: "user",
+            text: `补充：${req.text ?? ""}`,
+            detail: null,
+            timestampMs: Date.now(),
+          });
+          mockState.aiRepair.hasPendingNote = true;
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_reorient_ai_repair") {
+          mockState.aiRepair.hasPendingNote = false;
+          mockState.aiRepair.phase = "waitingUser";
+          mockState.aiRepair.pendingQuestion = {
+            id: "q-1",
+            question: "检测到旧版 claude 遮蔽了新版，怎么处理？",
+            options: [
+              {
+                id: "prefer_new",
+                label: "优先使用新版并清理冲突配置",
+                recommended: true,
+                danger: false,
+              },
+              {
+                id: "keep_old",
+                label: "仅修复配置文件",
+                recommended: false,
+                danger: false,
+              },
+            ],
+            allowFreeText: true,
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_reply_ai_repair") {
+          mockState.aiRepair.running = false;
+          mockState.aiRepair.phase = "succeeded";
+          mockState.aiRepair.pendingQuestion = null;
+          mockState.aiRepair.elapsedMs = 9500;
+          mockState.aiRepair.lastResult = {
+            ok: true,
+            component: "claude",
+            engine: "Codex CLI",
+            rounds: 1,
+            elapsedMs: 9500,
+            summary: "Claude Code 配置清洁度检查及 3/3 个主模型验收全部通过",
+            error: null,
+            touchedFiles: ["~/.claude/settings.json"],
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_cancel_ai_repair") {
+          mockState.aiRepair.running = false;
+          mockState.aiRepair.phase = "cancelled";
+          mockState.aiRepair.pendingQuestion = null;
+          return structuredClone(mockState);
         }
         if (cmd === "plugin:clipboard-manager|write_text") {
           return String(args.text ?? "");
@@ -321,15 +451,37 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
   await expect(page.locator(".status-line-btn")).toContainText("4 / 4");
   await openOrcaBtn.click();
 
-  // 6. 底栏 AI 修复图标打开弹窗并完成修复闭环
+  // 6. 底栏 AI 修复图标进入无框原位变形交互（报错浮舱 -> 实时审计 -> 插话纠偏 -> 问询浮岛 -> 完成）
   await page.getByRole("button", { name: "AI 修复" }).click();
-  const repairDialog = page.getByRole("dialog");
-  await expect(repairDialog).toBeVisible();
-  await repairDialog.getByRole("button", { name: "模型列表不对 / 用不了 Opus" }).click();
-  await repairDialog.getByRole("button", { name: "开始 AI 修复" }).click();
-  await expect(repairDialog).toContainText("修复完成并通过验收");
-  await repairDialog.getByRole("button", { name: "关闭", exact: true }).click();
-  await expect(repairDialog).toHaveCount(0);
+  await expect(page.locator(".paste-composer")).toBeVisible();
+  await expect(page.getByRole("dialog")).toHaveCount(0);
+  await expect(page.getByPlaceholder("粘贴报错信息，可粘贴截图")).toBeVisible();
+  await page.locator(".soft-chip", { hasText: "模型列表不对" }).click();
+  await page.getByRole("button", { name: /开始修复/ }).click();
+
+  // 诊疗态：点击心电字幕展开本机改动审计抽屉，支持收起为灵动胶囊再展开
+  await expect(page.locator(".pulse-ticker-btn")).toBeVisible();
+  await page.locator(".pulse-ticker-btn").click();
+  await expect(page.locator(".audit-sheet")).toContainText("~/.claude/settings.json");
+
+  await page.getByRole("button", { name: "收起" }).click();
+  await expect(page.locator(".mini-island-btn")).toBeVisible();
+  await page.locator(".mini-island-btn").click();
+  await expect(page.locator(".pulse-ticker-btn")).toBeVisible();
+
+  // 运行中随时插话 + 立即调整 -> 进入问询浮岛 -> 点推荐选项完成修复
+  await page.getByPlaceholder("补充信息，可粘贴截图").fill("公司代理端口 7897");
+  await page.getByRole("button", { name: /发送/ }).click();
+  await expect(page.locator(".note-ack-pill")).toBeVisible();
+  await page.getByRole("button", { name: /立即调整/ }).click();
+
+  await expect(page.locator(".ask-island")).toBeVisible();
+  await expect(page.locator(".ask-island")).toContainText("检测到旧版 claude 遮蔽了新版");
+  await page.locator(".ask-opt-btn.is-rec").click();
+
+  await expect(page.locator(".done-summary")).toContainText("Claude Code 已修复");
+  await page.getByRole("button", { name: "完成", exact: true }).click();
+  await expect(page.locator(".paste-composer")).toHaveCount(0);
 
   // 7. 点击状态行丝滑展开高阶详情抽屉：可见探针、安装目录与恢复原配置
   await page.locator(".status-line-btn").click();

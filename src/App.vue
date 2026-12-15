@@ -5,17 +5,17 @@ import BrandLogo from "./BrandLogo.vue";
 import PlatformMark from "./PlatformMark.vue";
 import {
   api,
-  FALLBACK_REPAIR_COMPONENTS,
   formatError,
   parseLoginError,
-  type AiRepairResult,
+  type AiRepairPhase,
   type CliComponentId,
   type CliProviderOption,
   type ComponentId,
   type ComponentRow,
-  type InstallerRepairComponentPreset,
   type InstallerRepairConfig,
   type RepairImageAttachment,
+  type RepairQuestionOption,
+  type RepairStepKind,
   type SetupSnapshot,
   type StepStatus,
   type UpdateInfo,
@@ -73,18 +73,54 @@ const MAX_REPAIR_IMAGES = 3;
 const MAX_REPAIR_IMAGE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/webp"]);
 
-const showAiRepair = ref(false);
+type RepairViewMode = "none" | "pick" | "live";
+
+const SHORT_REPAIR_HINTS: Record<string, string[]> = {
+  claude: ["找不到命令", "对话报错连不上", "旧配置没生效"],
+  codex: ["找不到 codex", "发消息报错", "版本冲突"],
+  agy: ["登录不上", "连接超时", "找不到 agy"],
+  ccswitch: ["看不到配置", "切换没生效", "打不开"],
+  orca: ["打不开", "终端找不到 CLI"],
+};
+
+const TOOL_SHORT_TITLES: Record<string, string> = {
+  codex: "Codex",
+  claude: "Claude Code",
+  agy: "Antigravity",
+  ccswitch: "CC Switch",
+  orca: "Orca",
+};
+
+const STEP_BADGE_LABELS: Record<RepairStepKind, string> = {
+  read: "查看",
+  write: "改动",
+  verify: "验收",
+  user: "补充",
+};
+
+const repairView = ref<RepairViewMode>("none");
+const repairMinimized = ref(false);
+const repairAuditOpen = ref(false);
 const repairConfig = ref<InstallerRepairConfig | null>(null);
 const repairConfigLoading = ref(false);
-const repairComponent = ref("claude");
-const repairIssueIds = ref<string[]>([]);
+const repairComponent = ref<string>("claude");
+const repairSelectedIssueId = ref<string | null>(null);
 const repairCustomDesc = ref("");
 const repairImages = ref<LocalRepairImage[]>([]);
+const liveInputText = ref("");
+const liveImages = ref<LocalRepairImage[]>([]);
 const repairDragOver = ref(false);
 const repairInputError = ref("");
-const aiRepairBusy = ref(false);
-const aiRepairResult = ref<AiRepairResult | null>(null);
+const repairActionBusy = ref(false);
+const repairPulseId = ref<string | null>(null);
+let repairPulseTimer: ReturnType<typeof setTimeout> | undefined;
+const repairClockNow = ref(Date.now());
+let repairClockTimer: ReturnType<typeof setInterval> | undefined;
+
 const repairFileInputRef = ref<HTMLInputElement | null>(null);
+const liveFileInputRef = ref<HTMLInputElement | null>(null);
+const composerTextareaRef = ref<HTMLTextAreaElement | null>(null);
+const stepStreamRef = ref<HTMLDivElement | null>(null);
 
 const emailInputRef = ref<HTMLInputElement | null>(null);
 const totpInputRef = ref<HTMLInputElement | null>(null);
@@ -324,19 +360,164 @@ const statusLineText = computed(() => {
   return `${activeRows.value.length || 5} 个组件待就绪`;
 });
 
-const repairComponentPresets = computed<InstallerRepairComponentPreset[]>(() => {
-  const remote = repairConfig.value?.components;
-  return remote && remote.length > 0 ? remote : FALLBACK_REPAIR_COMPONENTS;
-});
+const aiRepairState = computed(() => state.value?.aiRepair ?? null);
 
-const activeRepairIssues = computed(() => {
-  const found = repairComponentPresets.value.find((c) => c.id === repairComponent.value);
-  return found?.issues ?? [];
-});
+const repairPhase = computed<AiRepairPhase>(() => aiRepairState.value?.phase ?? "idle");
 
-const aiRepairRunning = computed(
-  () => aiRepairBusy.value || Boolean(state.value?.aiRepair?.running)
+const repairIsActive = computed(() =>
+  ["preparing", "running", "waitingUser", "verifying"].includes(repairPhase.value)
 );
+
+const aiRepairRunning = computed(() => repairActionBusy.value || repairIsActive.value);
+
+const activeRepairTarget = computed<string>(
+  () => aiRepairState.value?.component || repairComponent.value || "claude"
+);
+
+const repairDisplayMode = computed<"home" | "pick" | "healing" | "asking" | "success" | "failed">(
+  () => {
+    if (repairView.value === "pick") return "pick";
+    if (repairView.value === "live" && !repairMinimized.value) {
+      if (repairPhase.value === "waitingUser") return "asking";
+      if (repairPhase.value === "succeeded") return "success";
+      if (repairPhase.value === "failed" || repairPhase.value === "cancelled") return "failed";
+      return "healing";
+    }
+    return "home";
+  }
+);
+
+const shellMood = computed<"idle" | "failed" | "healing" | "asking" | "success">(() => {
+  if (!isLoggedIn.value) return "idle";
+  if (repairMinimized.value && repairIsActive.value) {
+    return repairPhase.value === "waitingUser" ? "asking" : "healing";
+  }
+  if (repairDisplayMode.value === "pick" || repairDisplayMode.value === "healing") {
+    return "healing";
+  }
+  if (repairDisplayMode.value === "asking") return "asking";
+  if (repairDisplayMode.value === "success") return "success";
+  if (repairDisplayMode.value === "failed") return "failed";
+  if (visualStage.value === "failed") return "failed";
+  return "idle";
+});
+
+const isComposerCodeLike = computed(() =>
+  /error|exception|401|403|500|timeout|\/|\{|\}|at /i.test(repairCustomDesc.value)
+);
+
+const repairComponentLabel = computed(() => {
+  const id = repairView.value === "live" ? activeRepairTarget.value : repairComponent.value;
+  return TOOL_SHORT_TITLES[id] || orderedRows.value.find((r) => r.id === id)?.title || "Claude Code";
+});
+
+interface SoftRepairHintItem {
+  label: string;
+  issueId: string | null;
+}
+
+const softRepairHints = computed<SoftRepairHintItem[]>(() => {
+  const remoteComp = repairConfig.value?.components?.find((c) => c.id === repairComponent.value);
+  if (remoteComp && remoteComp.issues.length > 0) {
+    return remoteComp.issues.slice(0, 3).map((opt) => {
+      const compact = opt.label.split("/")[0]?.trim() || opt.label;
+      return {
+        label: compact.length > 12 ? `${compact.slice(0, 11)}…` : compact,
+        issueId: opt.id,
+      };
+    });
+  }
+  const defaults = SHORT_REPAIR_HINTS[repairComponent.value] ?? SHORT_REPAIR_HINTS.claude;
+  return defaults.slice(0, 3).map((label) => ({ label, issueId: null }));
+});
+
+const shortEngineName = computed(() => {
+  const raw = aiRepairState.value?.engine || "";
+  if (!raw) return "AI";
+  if (/codex/i.test(raw)) return "Codex";
+  if (/claude/i.test(raw)) return "Claude";
+  if (/antigravity|agy/i.test(raw)) return "Agy";
+  return raw;
+});
+
+const isClaudeEngine = computed(() => /claude/i.test(aiRepairState.value?.engine || ""));
+
+const repairSteps = computed(() => aiRepairState.value?.steps ?? []);
+
+const repairTouchedFiles = computed(() => aiRepairState.value?.touchedFiles ?? []);
+
+const repairPendingQuestion = computed(() => aiRepairState.value?.pendingQuestion ?? null);
+
+const repairElapsedSec = computed(() => {
+  const st = aiRepairState.value;
+  if (!st) return 0;
+  if (repairIsActive.value && st.startedAt > 0) {
+    const liveMs = Math.max(st.elapsedMs || 0, repairClockNow.value - st.startedAt);
+    return Math.max(0, Math.floor(liveMs / 1000));
+  }
+  return Math.max(0, Math.floor((st.elapsedMs || 0) / 1000));
+});
+
+const repairElapsedFormatted = computed(() => {
+  const s = repairElapsedSec.value;
+  const mm = String(Math.floor(s / 60)).padStart(2, "0");
+  const ss = String(s % 60).padStart(2, "0");
+  return `${mm}:${ss}`;
+});
+
+const repairLatestStep = computed(() => {
+  const list = repairSteps.value;
+  return list.length > 0 ? list[list.length - 1] : null;
+});
+
+const repairTickerDotKind = computed<"read" | "write" | "verify" | "user" | "ask">(() => {
+  if (repairDisplayMode.value === "asking") return "ask";
+  if (repairDisplayMode.value === "success") return "verify";
+  if (repairPhase.value === "verifying") return "verify";
+  return repairLatestStep.value?.kind ?? "read";
+});
+
+const repairTickerText = computed(() => {
+  if (repairDisplayMode.value === "asking") return "等待你确认处理方式";
+  if (repairDisplayMode.value === "success") return "已通过验收 · 查看改动";
+  if (repairDisplayMode.value === "failed") {
+    return aiRepairState.value?.lastResult?.error || aiRepairState.value?.message || "未通过自动验收";
+  }
+  if (repairPhase.value === "verifying") return "正在验证修复结果…";
+  return repairLatestStep.value?.text || aiRepairState.value?.message || "正在读取环境…";
+});
+
+const repairTickerMeta = computed(() => {
+  const changes = repairTouchedFiles.value.length;
+  if (changes > 0) return `改动 ${changes} 处 · ${repairElapsedFormatted.value}`;
+  return `${repairSteps.value.length} 步 · ${repairElapsedFormatted.value}`;
+});
+
+const repairedTargetRow = computed(
+  () => orderedRows.value.find((r) => r.id === activeRepairTarget.value) ?? null
+);
+
+const capsulePlaceholder = computed(() => {
+  if (repairDisplayMode.value === "asking") return "或输入其他想法，可粘贴截图";
+  if (repairDisplayMode.value === "success" || repairDisplayMode.value === "failed") {
+    return "还有问题？可粘贴截图继续修";
+  }
+  return "补充信息，可粘贴截图";
+});
+
+const capsuleSendLabel = computed(() => {
+  if (repairDisplayMode.value === "asking") return "回复";
+  if (repairDisplayMode.value === "success" || repairDisplayMode.value === "failed") return "继续";
+  return "发送";
+});
+
+function formatStepClock(tsMs: number): string {
+  if (!tsMs) return "";
+  const d = new Date(tsMs);
+  return [d.getHours(), d.getMinutes(), d.getSeconds()]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
 
 function triggerBounce(id: string) {
   bouncingMap[id] = false;
@@ -369,6 +550,16 @@ function isRowReady(row: ComponentRow): boolean {
 }
 
 function dockOrbStateClass(row: ComponentRow): string {
+  const mode = repairDisplayMode.value;
+  if (mode === "pick") {
+    return row.id === repairComponent.value ? "is-pick-selected" : "is-pick-other";
+  }
+  if (mode === "healing") {
+    return row.id === activeRepairTarget.value ? "is-repair-focus" : "is-repair-dim";
+  }
+  if (mode === "asking") {
+    return row.id === activeRepairTarget.value ? "is-repair-asking" : "is-repair-dim";
+  }
   if (row.status === "skipped") return "state-skipped";
   if (row.status === "failed") return "state-failed";
   if (isRowActive(row)) return "state-working";
@@ -377,7 +568,11 @@ function dockOrbStateClass(row: ComponentRow): string {
   return "state-idle";
 }
 
-function dockBadgeKind(row: ComponentRow): "ok" | "alt" | "fail" | null {
+function dockBadgeKind(row: ComponentRow): "ok" | "alt" | "fail" | "ai" | "ask" | null {
+  const mode = repairDisplayMode.value;
+  if ((mode === "healing" || mode === "asking") && row.id === activeRepairTarget.value) {
+    return mode === "asking" ? "ask" : "ai";
+  }
   if (row.status === "failed") return "fail";
   if (!isRowReady(row)) return null;
   if (
@@ -390,6 +585,15 @@ function dockBadgeKind(row: ComponentRow): "ok" | "alt" | "fail" | null {
 }
 
 function dockOrbTooltip(row: ComponentRow): string {
+  if (repairDisplayMode.value === "pick") {
+    return `选择 ${row.title}`;
+  }
+  if (
+    (repairDisplayMode.value === "healing" || repairDisplayMode.value === "asking") &&
+    row.id === activeRepairTarget.value
+  ) {
+    return `${row.title}：点击查看修复步骤`;
+  }
   if (row.status === "failed") return `${row.title}：异常（点击查看详情）`;
   if (isRowActive(row)) return `${row.title}：${rowStatusText(row)}`;
   if (isRowReady(row)) {
@@ -400,6 +604,21 @@ function dockOrbTooltip(row: ComponentRow): string {
     return `${row.title}：已安装（点击展开详情）`;
   }
   return `${row.title}：待安装（点击展开详情）`;
+}
+
+function onDockOrbClick(row: ComponentRow) {
+  if (repairDisplayMode.value === "pick") {
+    selectRepairComponent(row.id);
+    triggerBounce(row.id);
+    return;
+  }
+  if (repairView.value === "live" && !repairMinimized.value) {
+    if (row.id === activeRepairTarget.value) {
+      repairAuditOpen.value = !repairAuditOpen.value;
+    }
+    return;
+  }
+  showDetails.value = !showDetails.value;
 }
 
 function rowStatusText(row: ComponentRow): string {
@@ -470,7 +689,8 @@ async function selectCliProvider(row: ComponentRow, providerId: string) {
     !providerId ||
     busy.value ||
     switchingCli.value !== null ||
-    state.value?.running
+    state.value?.running ||
+    aiRepairRunning.value
   ) {
     return;
   }
@@ -506,12 +726,18 @@ function onProviderSelectChange(row: ComponentRow, ev: Event) {
 function handleKeydown(ev: KeyboardEvent) {
   if (ev.key === "Escape") {
     showAccountMenu.value = false;
-    if (showAiRepair.value && !aiRepairRunning.value) {
-      showAiRepair.value = false;
-    } else if (showLogs.value) {
+    if (showLogs.value) {
       showLogs.value = false;
     } else if (showFeedback.value && !feedbackBusy.value) {
       showFeedback.value = false;
+    } else if (repairView.value === "pick") {
+      exitRepairToHome();
+    } else if (repairView.value === "live" && !repairMinimized.value) {
+      if (repairIsActive.value) {
+        repairMinimized.value = true;
+      } else {
+        exitRepairToHome();
+      }
     }
   }
 }
@@ -523,7 +749,9 @@ function handleWindowClick() {
 }
 
 function handlePaste(ev: ClipboardEvent) {
-  if (!showAiRepair.value || aiRepairRunning.value) return;
+  const inPick = repairView.value === "pick";
+  const inLive = repairView.value === "live" && !repairMinimized.value;
+  if (!inPick && !inLive) return;
   const items = ev.clipboardData?.items;
   if (!items) return;
   const files: File[] = [];
@@ -536,7 +764,7 @@ function handlePaste(ev: ClipboardEvent) {
   }
   if (files.length > 0) {
     ev.preventDefault();
-    void appendRepairImageFiles(files);
+    void appendImageFilesTo(files, inPick ? repairImages.value : liveImages.value);
   }
 }
 
@@ -566,6 +794,19 @@ function observeRowTransitions(snap: SetupSnapshot) {
   }
 }
 
+function nextPollDelayMs(): number {
+  if (state.value?.running) return 350;
+  const phase = state.value?.aiRepair?.phase;
+  if (phase === "preparing" || phase === "running" || phase === "verifying") return 350;
+  if (phase === "waitingUser") return 1500;
+  return 2000;
+}
+
+function reschedulePoll(delayMs?: number) {
+  if (pollTimer) clearTimeout(pollTimer);
+  pollTimer = setTimeout(refresh, delayMs ?? nextPollDelayMs());
+}
+
 async function refresh() {
   try {
     const snap = await api.snapshot();
@@ -577,10 +818,7 @@ async function refresh() {
   } catch (err) {
     errorText.value = formatError(err);
   }
-  pollTimer = setTimeout(
-    refresh,
-    state.value?.running || aiRepairRunning.value ? 500 : 2000
-  );
+  reschedulePoll();
 }
 
 async function checkForUpdate(force = false) {
@@ -634,6 +872,59 @@ watch(
 );
 
 watch(
+  repairIsActive,
+  (active) => {
+    if (repairClockTimer) {
+      clearInterval(repairClockTimer);
+      repairClockTimer = undefined;
+    }
+    if (active) {
+      repairClockNow.value = Date.now();
+      repairClockTimer = setInterval(() => {
+        repairClockNow.value = Date.now();
+      }, 1000);
+      if (repairView.value === "none") {
+        repairView.value = "live";
+        repairMinimized.value = false;
+        if (aiRepairState.value?.component) {
+          repairComponent.value = aiRepairState.value.component;
+        }
+      }
+    }
+  },
+  { immediate: true }
+);
+
+watch(repairPhase, (phase, prev) => {
+  if (phase === "waitingUser") {
+    repairAuditOpen.value = false;
+  } else if (phase === "succeeded" && prev && prev !== "succeeded" && prev !== "idle") {
+    repairAuditOpen.value = false;
+    const target = activeRepairTarget.value;
+    triggerBounce(target);
+    DOCK_ORDER.filter((id) => id !== target).forEach((id, idx) => {
+      setTimeout(() => triggerBounce(id), 260 + idx * 80);
+    });
+  } else if (phase === "cancelled" && prev && prev !== "cancelled" && prev !== "idle") {
+    repairView.value = "none";
+    repairMinimized.value = false;
+    repairAuditOpen.value = false;
+    showToast("已停止 AI 修复");
+  }
+});
+
+watch(
+  () => repairSteps.value.length,
+  async () => {
+    if (!repairAuditOpen.value) return;
+    await nextTick();
+    if (stepStreamRef.value) {
+      stepStreamRef.value.scrollTop = stepStreamRef.value.scrollHeight;
+    }
+  }
+);
+
+watch(
   isLoggedIn,
   async (loggedIn) => {
     errorText.value = "";
@@ -643,7 +934,9 @@ watch(
       showDetails.value = false;
       showLogs.value = false;
       showFeedback.value = false;
-      showAiRepair.value = false;
+      repairView.value = "none";
+      repairMinimized.value = false;
+      repairAuditOpen.value = false;
       await nextTick();
       emailInputRef.value?.focus();
     }
@@ -672,6 +965,8 @@ onUnmounted(() => {
   if (pollTimer) clearTimeout(pollTimer);
   if (toastTimer) clearTimeout(toastTimer);
   if (tickerTimer) clearInterval(tickerTimer);
+  if (repairClockTimer) clearInterval(repairClockTimer);
+  if (repairPulseTimer) clearTimeout(repairPulseTimer);
   for (const t of bounceTimers.values()) clearTimeout(t);
 });
 
@@ -715,7 +1010,7 @@ async function submitLogin() {
 
 async function logout() {
   showAccountMenu.value = false;
-  if (busy.value || state.value?.running) return;
+  if (busy.value || state.value?.running || aiRepairRunning.value) return;
   busy.value = true;
   errorText.value = "";
   errorActionPath.value = null;
@@ -731,7 +1026,7 @@ async function logout() {
 }
 
 async function startInstall() {
-  if (busy.value || state.value?.running) return;
+  if (busy.value || state.value?.running || aiRepairRunning.value) return;
   busy.value = true;
   errorText.value = "";
   try {
@@ -743,53 +1038,60 @@ async function startInstall() {
   }
 }
 
-async function openAiRepairModal() {
+async function enterRepairPick() {
   if (state.value?.running) return;
+  if (repairIsActive.value) {
+    repairView.value = "live";
+    repairMinimized.value = false;
+    return;
+  }
   const firstFailed = failedRows.value[0];
   repairComponent.value = firstFailed ? firstFailed.id : "claude";
-  repairIssueIds.value = [];
+  repairSelectedIssueId.value = null;
+  repairCustomDesc.value = "";
+  repairImages.value = [];
   repairInputError.value = "";
-  aiRepairResult.value = null;
-  showAiRepair.value = true;
+  showDetails.value = false;
+  repairAuditOpen.value = false;
+  repairMinimized.value = false;
+  repairView.value = "pick";
 
-  if (!repairConfigLoading.value) {
+  void nextTick(() => composerTextareaRef.value?.focus());
+
+  if (!repairConfigLoading.value && !repairConfig.value) {
     repairConfigLoading.value = true;
     try {
       const cfg = await api.getRepairConfig();
       if (cfg && Array.isArray(cfg.components) && cfg.components.length > 0) {
         repairConfig.value = cfg;
-        if (!cfg.components.some((c) => c.id === repairComponent.value)) {
-          repairComponent.value = cfg.components[0].id;
-        }
       }
     } catch {
-      // 静默使用内置预设
+      // 静默使用本地短标签预设
     } finally {
       repairConfigLoading.value = false;
     }
   }
 }
 
-function closeAiRepairModal() {
-  if (aiRepairRunning.value) return;
-  showAiRepair.value = false;
-}
-
-function selectRepairComponent(id: string) {
-  if (aiRepairRunning.value || repairComponent.value === id) return;
-  repairComponent.value = id;
-  repairIssueIds.value = [];
+function exitRepairToHome() {
+  repairView.value = "none";
+  repairMinimized.value = false;
+  repairAuditOpen.value = false;
   repairInputError.value = "";
 }
 
-function toggleRepairIssue(issueId: string) {
-  if (aiRepairRunning.value) return;
-  const idx = repairIssueIds.value.indexOf(issueId);
-  if (idx >= 0) {
-    repairIssueIds.value.splice(idx, 1);
-  } else {
-    repairIssueIds.value.push(issueId);
-  }
+function selectRepairComponent(id: string) {
+  if (repairComponent.value === id) return;
+  repairComponent.value = id;
+  repairSelectedIssueId.value = null;
+  repairInputError.value = "";
+}
+
+function applySoftHint(item: SoftRepairHintItem) {
+  repairCustomDesc.value = item.label;
+  repairSelectedIssueId.value = item.issueId;
+  repairInputError.value = "";
+  composerTextareaRef.value?.focus();
 }
 
 function readFileAsDataUrl(file: File): Promise<string> {
@@ -801,11 +1103,11 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
-async function appendRepairImageFiles(files: File[]) {
+async function appendImageFilesTo(files: File[], targetList: LocalRepairImage[]) {
   repairInputError.value = "";
   for (const file of files) {
-    if (repairImages.value.length >= MAX_REPAIR_IMAGES) {
-      repairInputError.value = `最多支持上传 ${MAX_REPAIR_IMAGES} 张截图`;
+    if (targetList.length >= MAX_REPAIR_IMAGES) {
+      repairInputError.value = `最多支持 ${MAX_REPAIR_IMAGES} 张截图`;
       break;
     }
     const mime = file.type.toLowerCase();
@@ -820,8 +1122,8 @@ async function appendRepairImageFiles(files: File[]) {
     try {
       const dataUrl = await readFileAsDataUrl(file);
       const base64 = dataUrl.includes(",") ? dataUrl.split(",", 2)[1] : dataUrl;
-      repairImages.value.push({
-        name: file.name || `screenshot-${repairImages.value.length + 1}.png`,
+      targetList.push({
+        name: file.name || `screenshot-${targetList.length + 1}.png`,
         mimeType: mime,
         dataBase64: base64,
         previewUrl: dataUrl,
@@ -837,47 +1139,209 @@ function onRepairFileSelect(ev: Event) {
   const files = input.files ? Array.from(input.files) : [];
   input.value = "";
   if (files.length > 0) {
-    void appendRepairImageFiles(files);
+    void appendImageFilesTo(files, repairImages.value);
+  }
+}
+
+function onLiveFileSelect(ev: Event) {
+  const input = ev.target as HTMLInputElement;
+  const files = input.files ? Array.from(input.files) : [];
+  input.value = "";
+  if (files.length > 0) {
+    void appendImageFilesTo(files, liveImages.value);
   }
 }
 
 function onRepairDrop(ev: DragEvent) {
   repairDragOver.value = false;
-  if (aiRepairRunning.value) return;
   const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
   if (files.length > 0) {
-    void appendRepairImageFiles(files);
+    void appendImageFilesTo(files, repairImages.value);
+  }
+}
+
+function onLiveDrop(ev: DragEvent) {
+  const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+  if (files.length > 0) {
+    void appendImageFilesTo(files, liveImages.value);
   }
 }
 
 function removeRepairImage(index: number) {
-  if (aiRepairRunning.value) return;
   repairImages.value.splice(index, 1);
   repairInputError.value = "";
 }
 
-async function startManualAiRepair() {
-  if (aiRepairRunning.value || state.value?.running) return;
-  aiRepairBusy.value = true;
+function removeLiveImage(index: number) {
+  liveImages.value.splice(index, 1);
   repairInputError.value = "";
-  aiRepairResult.value = null;
+}
+
+function toAttachmentPayload(list: LocalRepairImage[]): RepairImageAttachment[] {
+  return list.map((img) => ({
+    name: img.name,
+    mimeType: img.mimeType,
+    dataBase64: img.dataBase64,
+  }));
+}
+
+async function startRepairSession(
+  component: string,
+  description: string,
+  issueIds: string[],
+  images: LocalRepairImage[]
+) {
+  if (repairActionBusy.value || state.value?.running || repairIsActive.value) return;
+  repairActionBusy.value = true;
+  repairInputError.value = "";
   try {
-    const res = await api.runAiRepair({
-      component: repairComponent.value,
-      issueIds: [...repairIssueIds.value],
-      customDescription: repairCustomDesc.value.trim(),
-      images: repairImages.value.map((img) => ({
-        name: img.name,
-        mimeType: img.mimeType,
-        dataBase64: img.dataBase64,
-      })),
+    const snap = await api.startAiRepair({
+      component,
+      issueIds,
+      customDescription: description.trim(),
+      images: toAttachmentPayload(images),
     });
-    aiRepairResult.value = res;
-    state.value = await api.snapshot();
+    state.value = snap;
+    repairComponent.value = component;
+    repairCustomDesc.value = "";
+    repairSelectedIssueId.value = null;
+    repairImages.value = [];
+    liveInputText.value = "";
+    liveImages.value = [];
+    repairAuditOpen.value = false;
+    repairMinimized.value = false;
+    repairView.value = "live";
+    reschedulePoll(350);
   } catch (err) {
     repairInputError.value = formatError(err);
   } finally {
-    aiRepairBusy.value = false;
+    repairActionBusy.value = false;
+  }
+}
+
+function startRepairFromComposer() {
+  void startRepairSession(
+    repairComponent.value,
+    repairCustomDesc.value,
+    repairSelectedIssueId.value ? [repairSelectedIssueId.value] : [],
+    repairImages.value
+  );
+}
+
+function onComposerKeydown(ev: KeyboardEvent) {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+    ev.preventDefault();
+    startRepairFromComposer();
+  }
+}
+
+async function submitAskOption(opt: RepairQuestionOption) {
+  if (repairActionBusy.value) return;
+  repairActionBusy.value = true;
+  repairInputError.value = "";
+  try {
+    const snap = await api.replyAiRepair({
+      optionId: opt.id,
+      optionLabel: opt.label,
+      text: liveInputText.value.trim(),
+      images: toAttachmentPayload(liveImages.value),
+    });
+    state.value = snap;
+    liveInputText.value = "";
+    liveImages.value = [];
+    reschedulePoll(350);
+  } catch (err) {
+    repairInputError.value = formatError(err);
+  } finally {
+    repairActionBusy.value = false;
+  }
+}
+
+async function submitLiveCapsule() {
+  const clean = liveInputText.value.trim();
+  if (!clean && liveImages.value.length === 0) return;
+  if (repairActionBusy.value) return;
+
+  if (repairDisplayMode.value === "asking") {
+    repairActionBusy.value = true;
+    repairInputError.value = "";
+    try {
+      const snap = await api.replyAiRepair({
+        text: clean,
+        images: toAttachmentPayload(liveImages.value),
+      });
+      state.value = snap;
+      liveInputText.value = "";
+      liveImages.value = [];
+      reschedulePoll(350);
+    } catch (err) {
+      repairInputError.value = formatError(err);
+    } finally {
+      repairActionBusy.value = false;
+    }
+    return;
+  }
+
+  if (repairDisplayMode.value === "healing") {
+    repairActionBusy.value = true;
+    repairInputError.value = "";
+    try {
+      const snap = await api.noteAiRepair({
+        text: clean,
+        images: toAttachmentPayload(liveImages.value),
+        reorient: false,
+      });
+      state.value = snap;
+      liveInputText.value = "";
+      liveImages.value = [];
+      reschedulePoll(350);
+    } catch (err) {
+      repairInputError.value = formatError(err);
+    } finally {
+      repairActionBusy.value = false;
+    }
+    return;
+  }
+
+  // 完成/失败态：在底部直接补充继续修同一组件
+  await startRepairSession(activeRepairTarget.value, clean, [], liveImages.value);
+}
+
+async function triggerReorient() {
+  if (repairActionBusy.value) return;
+  repairActionBusy.value = true;
+  repairInputError.value = "";
+  try {
+    const snap = await api.reorientAiRepair();
+    state.value = snap;
+    repairPulseId.value = activeRepairTarget.value;
+    if (repairPulseTimer) clearTimeout(repairPulseTimer);
+    repairPulseTimer = setTimeout(() => {
+      repairPulseId.value = null;
+    }, 680);
+    reschedulePoll(350);
+  } catch (err) {
+    repairInputError.value = formatError(err);
+  } finally {
+    repairActionBusy.value = false;
+  }
+}
+
+async function stopOrFinishRepair() {
+  if (!repairIsActive.value) {
+    exitRepairToHome();
+    return;
+  }
+  if (repairActionBusy.value) return;
+  repairActionBusy.value = true;
+  try {
+    const snap = await api.cancelAiRepair();
+    state.value = snap;
+    reschedulePoll(250);
+  } catch (err) {
+    repairInputError.value = formatError(err);
+  } finally {
+    repairActionBusy.value = false;
   }
 }
 
@@ -971,12 +1435,20 @@ async function copyText(text: string, label: string) {
 </script>
 
 <template>
-  <main class="shell" :class="{ 'is-failed-ambient': visualStage === 'failed' }">
+  <main
+    class="shell"
+    :class="{ 'is-failed-ambient': visualStage === 'failed' }"
+    :data-mood="shellMood"
+  >
     <!-- 流动环境极光（托出液态玻璃质感） -->
     <div class="ambient-layer" aria-hidden="true">
       <span class="ambient-blob blob-a" />
       <span class="ambient-blob blob-b" />
       <span class="ambient-blob blob-c" />
+      <span class="ambient-tint tint-failed" />
+      <span class="ambient-tint tint-healing" />
+      <span class="ambient-tint tint-asking" />
+      <span class="ambient-tint tint-success" />
     </div>
 
     <!-- 悬浮轻提示 -->
@@ -1005,6 +1477,34 @@ async function copyText(text: string, label: string) {
                 <polyline points="15 3 21 3 21 9" />
                 <line x1="10" y1="14" x2="21" y2="3" />
               </svg>
+            </button>
+          </template>
+          <template v-else-if="repairDisplayMode === 'pick'">
+            <button
+              type="button"
+              class="glass-pill top-action-pill"
+              @click="exitRepairToHome"
+            >
+              返回
+            </button>
+          </template>
+          <template v-else-if="repairView === 'live' && !repairMinimized">
+            <button
+              v-if="repairIsActive"
+              type="button"
+              class="glass-pill top-action-pill"
+              @click="repairMinimized = true"
+            >
+              收起
+            </button>
+            <button
+              type="button"
+              class="glass-pill top-action-pill"
+              :class="{ 'is-danger': repairIsActive }"
+              :disabled="repairActionBusy"
+              @click="stopOrFinishRepair"
+            >
+              {{ repairIsActive ? "停止" : "完成" }}
             </button>
           </template>
           <template v-else>
@@ -1193,160 +1693,557 @@ async function copyText(text: string, label: string) {
         </div>
       </section>
 
-      <!-- 阶段 2：扁平无框液态玻璃主舞台（5 枚官方大 Logo 作主角） -->
+      <!-- 阶段 2：扁平无框液态玻璃主舞台（5 枚官方大 Logo 作主角，原位变形支持 AI 交互修复） -->
       <section v-else-if="state" key="workspace" class="stage workspace-stage view-enter">
         <div v-if="errorText" class="msg-banner is-error stage-error" role="alert">
           <span>{{ errorText }}</span>
         </div>
 
-        <!-- 5 枚官方大号图标阵列（无冗余大框，完成时水球压扁弹起落下 + 水波涟漪） -->
-        <div class="logo-dock" role="list" aria-label="组件状态">
-          <button
-            v-for="(row, idx) in orderedRows"
-            :key="row.id"
-            type="button"
-            role="listitem"
-            class="logo-orb"
-            :class="[dockOrbStateClass(row), { 'water-bounce': bouncingMap[row.id] }]"
-            :style="{ '--i': idx }"
-            :title="dockOrbTooltip(row)"
-            :aria-label="dockOrbTooltip(row)"
-            @click="showDetails = !showDetails"
-          >
-            <span class="water-ripple" aria-hidden="true" />
-            <span class="logo-mark-box">
-              <PlatformMark :platform="row.id" />
-            </span>
-            <span
-              class="drop-badge"
-              :class="[dockBadgeKind(row) ? `show is-${dockBadgeKind(row)}` : '']"
-              aria-hidden="true"
-            >
-              <svg v-if="dockBadgeKind(row) === 'ok'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M3.5 8.5 6.8 11.8 12.8 4.8" />
-              </svg>
-              <svg v-else-if="dockBadgeKind(row) === 'alt'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
-                <path d="M4 6h8l-2-2M12 10H4l2 2" />
-              </svg>
-              <svg v-else-if="dockBadgeKind(row) === 'fail'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
-                <path d="M8 4v4.5" />
-                <circle cx="8" cy="11.5" r="0.8" fill="currentColor" />
-              </svg>
-            </span>
-          </button>
-        </div>
-
-        <!-- 核心动作与实时进度区（扁平直铺画布，状态间丝滑过渡） -->
-        <div class="action-zone">
-          <!-- 安装中：液态流光进度条 + 一句话活泼轮播（点该行展开详情） -->
-          <div v-if="visualStage === 'running'" class="progress-stage">
-            <div
-              class="liquid-bar-track"
-              role="progressbar"
-              :aria-valuenow="overallPercent"
-              aria-valuemin="0"
-              aria-valuemax="100"
-            >
-              <div class="liquid-bar-fill" :style="{ width: `${overallPercent}%` }" />
-            </div>
+        <!-- 5 枚官方大号图标阵列（主屏 / 选工具 / 诊疗聚焦 / 问询 / 完成水球弹跳共用同一物理锚点） -->
+        <div
+          class="logo-dock"
+          :class="{
+            'is-pick-mode': repairDisplayMode === 'pick',
+            'is-focused-mode': repairDisplayMode === 'healing' || repairDisplayMode === 'asking',
+          }"
+          role="list"
+          aria-label="组件状态"
+        >
+          <div v-for="(row, idx) in orderedRows" :key="row.id" class="orb-slot">
             <button
               type="button"
-              class="status-line-btn"
-              :aria-expanded="showDetails"
-              @click="showDetails = !showDetails"
+              role="listitem"
+              class="logo-orb"
+              :class="[
+                dockOrbStateClass(row),
+                {
+                  'water-bounce': bouncingMap[row.id],
+                  'is-repair-pulse': repairPulseId === row.id,
+                },
+              ]"
+              :style="{ '--i': idx }"
+              :title="dockOrbTooltip(row)"
+              :aria-label="dockOrbTooltip(row)"
+              @click="onDockOrbClick(row)"
             >
-              <span class="status-ratio">{{ statusLineRatio }}</span>
-              <span :key="currentTickerMessage" class="ticker-text">{{ currentTickerMessage }}</span>
-              <svg class="chev-svg" :class="{ open: showDetails }" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4.5 6.5 8 10l3.5-3.5" />
-              </svg>
+              <span class="aurora-ring" aria-hidden="true" />
+              <span class="water-ripple" aria-hidden="true" />
+              <span class="water-ripple-2" aria-hidden="true" />
+              <span
+                class="engine-pill-tag"
+                :class="{
+                  show:
+                    (repairDisplayMode === 'healing' || repairDisplayMode === 'asking') &&
+                    row.id === activeRepairTarget,
+                  'is-claude': isClaudeEngine && repairDisplayMode !== 'asking',
+                  'is-asking': repairDisplayMode === 'asking',
+                }"
+                aria-hidden="true"
+              >
+                <span class="engine-dot" />
+                <span>{{
+                  repairDisplayMode === "asking" ? `${shortEngineName} 提问` : shortEngineName
+                }}</span>
+              </span>
+              <span class="logo-mark-box">
+                <PlatformMark :platform="row.id" />
+              </span>
+              <span
+                class="drop-badge"
+                :class="[dockBadgeKind(row) ? `show is-${dockBadgeKind(row)}` : '']"
+                aria-hidden="true"
+              >
+                <svg v-if="dockBadgeKind(row) === 'ok'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3.5 8.5 6.8 11.8 12.8 4.8" />
+                </svg>
+                <svg v-else-if="dockBadgeKind(row) === 'alt'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round">
+                  <path d="M4 6h8l-2-2M12 10H4l2 2" />
+                </svg>
+                <svg v-else-if="dockBadgeKind(row) === 'fail'" width="10" height="10" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round">
+                  <path d="M8 4v4.5" />
+                  <circle cx="8" cy="11.5" r="0.8" fill="currentColor" />
+                </svg>
+                <span v-else-if="dockBadgeKind(row) === 'ai'">✦</span>
+                <span v-else-if="dockBadgeKind(row) === 'ask'">?</span>
+              </span>
             </button>
+            <span
+              class="orb-caption"
+              :class="{
+                show: repairDisplayMode === 'pick',
+                active: repairDisplayMode === 'pick' && row.id === repairComponent,
+              }"
+            >
+              {{ TOOL_SHORT_TITLES[row.id] || row.title }}
+            </span>
+          </div>
+        </div>
+
+        <!-- 视图 A：AI 修复极简报错输入浮舱（严格 v4 极简克制设计） -->
+        <div v-if="repairDisplayMode === 'pick'" class="composer-wrap">
+          <div
+            class="paste-composer"
+            :class="{ 'is-drag': repairDragOver }"
+            @dragover.prevent="repairDragOver = true"
+            @dragleave.prevent="repairDragOver = false"
+            @drop.prevent="onRepairDrop"
+          >
+            <div class="composer-head">
+              <span class="composer-title">AI修复</span>
+              <span class="composer-target-tag">{{ repairComponentLabel }}</span>
+            </div>
+
+            <textarea
+              ref="composerTextareaRef"
+              v-model="repairCustomDesc"
+              class="composer-textarea"
+              :class="{ 'has-code': isComposerCodeLike }"
+              maxlength="4000"
+              placeholder="粘贴报错信息，可粘贴截图"
+              @keydown="onComposerKeydown"
+            />
+
+            <div class="composer-footer">
+              <div class="composer-left">
+                <input
+                  ref="repairFileInputRef"
+                  type="file"
+                  accept="image/png,image/jpeg,image/webp"
+                  multiple
+                  hidden
+                  @change="onRepairFileSelect"
+                />
+                <button
+                  type="button"
+                  class="icon-tool-btn"
+                  title="添加截图"
+                  aria-label="添加截图"
+                  :disabled="repairImages.length >= MAX_REPAIR_IMAGES"
+                  @click="repairFileInputRef?.click()"
+                >
+                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="5" width="18" height="14" rx="3" />
+                    <circle cx="8.5" cy="10.5" r="1.5" />
+                    <path d="m21 15-4.5-4.5L9 18" />
+                  </svg>
+                </button>
+
+                <span
+                  v-for="(img, idx) in repairImages"
+                  :key="idx"
+                  class="shot-mini"
+                  :title="img.name"
+                >
+                  <img :src="img.previewUrl" :alt="img.name" class="shot-mini-img" />
+                  <button
+                    type="button"
+                    class="shot-mini-rm"
+                    aria-label="移除截图"
+                    @click="removeRepairImage(idx)"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+
+              <button
+                type="button"
+                class="composer-go-btn"
+                :disabled="repairActionBusy || state.running"
+                @click="startRepairFromComposer"
+              >
+                <span v-if="repairActionBusy" class="spinner" aria-hidden="true" />
+                <span v-else aria-hidden="true">✦</span>
+                <span>开始修复</span>
+              </button>
+            </div>
           </div>
 
-          <!-- 非安装态：唯一清晰主动作 + 轻触展开行 -->
-          <template v-else>
-            <div v-if="visualStage === 'failed' && updateAvailable && updateInfo" class="failed-upgrade-tip glass-surface">
-              <span>推荐下载 v{{ updateInfo.latestVersion }} 重新安装以修复问题</span>
-              <button type="button" class="msg-action" @click="downloadUpdate">下载新版 ↗</button>
-            </div>
+          <div v-if="repairInputError" class="msg-banner is-error repair-inline-err" role="alert">
+            <span>{{ repairInputError }}</span>
+          </div>
 
-            <div class="cta-wrap">
-              <template v-if="visualStage === 'ready' && primaryLaunchApp">
-                <button
-                  type="button"
-                  class="liquid-cta"
-                  @click="openTarget(primaryLaunchApp)"
-                >
-                  {{ primaryLaunchApp === "orca" ? "打开 Orca" : "打开 CC Switch" }}
-                </button>
-              </template>
+          <div v-if="softRepairHints.length > 0" class="soft-prompts">
+            <button
+              v-for="item in softRepairHints"
+              :key="item.label"
+              type="button"
+              class="soft-chip"
+              :class="{ active: repairCustomDesc.trim() === item.label }"
+              @click="applySoftHint(item)"
+            >
+              {{ item.label }}
+            </button>
+          </div>
+        </div>
 
-              <template v-else-if="visualStage === 'failed'">
-                <button
-                  type="button"
-                  class="liquid-cta"
-                  :disabled="busy || switchingCli !== null"
-                  @click="openAiRepairModal"
-                >
-                  <span aria-hidden="true">✦</span>
-                  <span>AI 修复</span>
-                </button>
-                <button
-                  type="button"
-                  class="glass-pill liquid-cta-ghost"
-                  :disabled="busy"
-                  @click="startInstall"
-                >
-                  重试安装
-                </button>
-              </template>
-
-              <template v-else-if="visualStage === 'partial'">
-                <button
-                  type="button"
-                  class="liquid-cta"
-                  :disabled="busy"
-                  @click="startInstall"
-                >
-                  一键补全
-                </button>
-              </template>
-
-              <template v-else>
-                <button
-                  type="button"
-                  class="liquid-cta"
-                  :disabled="busy"
-                  @click="startInstall"
-                >
-                  一键安装
-                </button>
-              </template>
-            </div>
-
+        <!-- 视图 B：AI 修复实况舞台（诊疗中 / 问询浮岛 / 修复完成 / 失败续修） -->
+        <template v-else-if="repairView === 'live' && !repairMinimized">
+          <div class="repair-live-wrap">
             <button
               type="button"
-              class="status-line-btn"
-              :aria-expanded="showDetails"
-              @click="showDetails = !showDetails"
+              class="pulse-ticker-btn"
+              :aria-expanded="repairAuditOpen"
+              @click="repairAuditOpen = !repairAuditOpen"
             >
               <span
-                v-if="statusLineRatio"
-                class="status-ratio"
-                :class="{ 'is-fail': visualStage === 'failed' }"
+                class="pulse-dot"
+                :class="[`kind-${repairTickerDotKind}`, { 'is-live': repairDisplayMode === 'healing' }]"
+                aria-hidden="true"
+              />
+              <span :key="repairTickerText" class="ticker-line">{{ repairTickerText }}</span>
+              <span
+                class="ticker-meta"
+                :class="{
+                  'is-done': repairDisplayMode === 'success',
+                  'has-change': repairDisplayMode !== 'success' && repairTouchedFiles.length > 0,
+                }"
               >
-                {{ statusLineRatio }}
+                {{ repairTickerMeta }}
               </span>
-              <span>{{ statusLineText }}</span>
-              <svg class="chev-svg" :class="{ open: showDetails }" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <svg
+                class="chev-svg"
+                :class="{ open: repairAuditOpen }"
+                width="13"
+                height="13"
+                viewBox="0 0 16 16"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                aria-hidden="true"
+              >
                 <path d="M4.5 6.5 8 10l3.5-3.5" />
               </svg>
             </button>
-          </template>
-        </div>
 
-        <!-- 高阶详情抽屉（默认收起，点击轮播行或任意大图标丝滑展开，内置 CC Switch 统一切换器） -->
-        <div class="drawer-shell" :class="{ open: showDetails }" :aria-hidden="!showDetails">
+            <!-- 本机改动审计抽屉 -->
+            <div class="drawer-shell" :class="{ open: repairAuditOpen }" :aria-hidden="!repairAuditOpen">
+              <div class="drawer-inner" :inert="!repairAuditOpen">
+                <div class="glass-surface audit-sheet">
+                  <div class="audit-changes-bar">
+                    <span class="audit-title">{{ repairTouchedFiles.length > 0 ? "已改" : "本机改动" }}</span>
+                    <template v-if="repairTouchedFiles.length > 0">
+                      <span
+                        v-for="file in repairTouchedFiles"
+                        :key="file"
+                        class="file-chip"
+                        :title="file"
+                      >
+                        ✎ {{ file }}
+                      </span>
+                    </template>
+                    <span v-else class="audit-empty-tag">暂未改动</span>
+                    <span class="backup-chip">
+                      {{ repairTouchedFiles.length > 0 ? "已备份 .orig" : "自动备份 .orig" }}
+                    </span>
+                  </div>
+
+                  <div ref="stepStreamRef" class="step-stream">
+                    <div
+                      v-for="step in repairSteps"
+                      :key="step.id"
+                      class="step-item"
+                      :class="{
+                        'is-write': step.kind === 'write',
+                        'is-user': step.kind === 'user',
+                      }"
+                    >
+                      <span class="step-badge" :class="step.kind">
+                        {{ STEP_BADGE_LABELS[step.kind] || "记录" }}
+                      </span>
+                      <div class="step-body">
+                        <div class="step-text">{{ step.text }}</div>
+                        <div v-if="step.detail" class="step-cmd">{{ step.detail }}</div>
+                      </div>
+                      <span class="step-time">{{ formatStepClock(step.timestampMs) }}</span>
+                    </div>
+                    <div v-if="repairSteps.length === 0" class="audit-empty-steps">
+                      正在准备诊断环境…
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- 问询浮岛（仅 waitingUser 态） -->
+            <div
+              v-if="repairDisplayMode === 'asking' && repairPendingQuestion"
+              class="ask-island"
+              role="region"
+              aria-label="AI 提问确认"
+            >
+              <div class="ask-question">{{ repairPendingQuestion.question }}</div>
+              <div v-if="repairPendingQuestion.options.length > 0" class="ask-options">
+                <button
+                  v-for="opt in repairPendingQuestion.options"
+                  :key="opt.id"
+                  type="button"
+                  class="ask-opt-btn"
+                  :class="{ 'is-rec': opt.recommended, 'is-warn': opt.danger }"
+                  :disabled="repairActionBusy"
+                  @click="submitAskOption(opt)"
+                >
+                  <span>{{ opt.label }}</span>
+                  <span v-if="opt.recommended" class="rec-tag">推荐</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- 修复成功极简摘要 -->
+            <div v-if="repairDisplayMode === 'success'" class="done-summary" role="status">
+              <div class="done-title">
+                <span>✦ {{ repairComponentLabel }} 已修复</span>
+                <span class="done-meta">
+                  {{ shortEngineName }} · {{ repairElapsedFormatted }}
+                </span>
+              </div>
+              <div
+                v-if="
+                  (repairedTargetRow?.modelProbes && repairedTargetRow.modelProbes.length > 0) ||
+                  repairedTargetRow?.version ||
+                  repairTouchedFiles.length > 0
+                "
+                class="probe-row"
+              >
+                <span v-if="repairedTargetRow?.version" class="probe-pill is-ok">
+                  {{ repairedTargetRow.id }} {{ repairedTargetRow.version }} ✓
+                </span>
+                <span
+                  v-for="probe in repairedTargetRow?.modelProbes ?? []"
+                  :key="probe.model"
+                  class="probe-pill"
+                  :class="probe.ok ? 'is-ok' : 'is-fail'"
+                >
+                  {{ probe.model }} {{ probe.ok ? "✓" : "✕" }}
+                </span>
+              </div>
+            </div>
+
+            <!-- 未通过验收摘要 -->
+            <div
+              v-if="repairDisplayMode === 'failed'"
+              class="done-summary is-failed"
+              role="alert"
+            >
+              <div class="done-title is-failed">
+                <span>{{ repairComponentLabel }} 未通过自动验收</span>
+                <span class="done-meta">{{ repairElapsedFormatted }}</span>
+              </div>
+              <div class="done-fail-reason">
+                {{ aiRepairState?.lastResult?.error || aiRepairState?.message || "可补充更多报错或截图继续修复" }}
+              </div>
+            </div>
+
+            <div v-if="repairInputError" class="msg-banner is-error repair-inline-err" role="alert">
+              <span>{{ repairInputError }}</span>
+            </div>
+          </div>
+
+          <!-- 常驻底部轻胶囊（随时补充 / 回复提问 / 续修） -->
+          <div class="capsule-dock" @dragover.prevent @drop.prevent="onLiveDrop">
+            <div
+              v-if="repairDisplayMode === 'healing' && aiRepairState?.hasPendingNote"
+              class="note-ack-pill"
+            >
+              <span>已记录补充</span>
+              <button
+                type="button"
+                class="reorient-btn"
+                :disabled="repairActionBusy"
+                @click="triggerReorient"
+              >
+                立即调整 ↻
+              </button>
+            </div>
+
+            <form class="liquid-capsule" @submit.prevent="submitLiveCapsule">
+              <input
+                ref="liveFileInputRef"
+                type="file"
+                accept="image/png,image/jpeg,image/webp"
+                multiple
+                hidden
+                @change="onLiveFileSelect"
+              />
+              <button
+                type="button"
+                class="cap-ico-btn"
+                title="添加截图"
+                aria-label="添加截图"
+                :disabled="liveImages.length >= MAX_REPAIR_IMAGES"
+                @click="liveFileInputRef?.click()"
+              >
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="5" width="18" height="14" rx="3" />
+                  <circle cx="8.5" cy="10.5" r="1.5" />
+                  <path d="m21 15-4.5-4.5L9 18" />
+                </svg>
+              </button>
+
+              <div v-if="liveImages.length > 0" class="cap-thumbs">
+                <span v-for="(img, idx) in liveImages" :key="idx" class="cap-thumb" :title="img.name">
+                  <img :src="img.previewUrl" :alt="img.name" class="shot-mini-img" />
+                  <button
+                    type="button"
+                    class="cap-thumb-rm"
+                    aria-label="移除截图"
+                    @click="removeLiveImage(idx)"
+                  >
+                    ×
+                  </button>
+                </span>
+              </div>
+
+              <input
+                v-model="liveInputText"
+                type="text"
+                class="cap-input"
+                autocomplete="off"
+                maxlength="2000"
+                :placeholder="capsulePlaceholder"
+              />
+
+              <button
+                type="submit"
+                class="cap-send-btn"
+                :disabled="repairActionBusy || (!liveInputText.trim() && liveImages.length === 0)"
+              >
+                <span>{{ capsuleSendLabel }}</span>
+                <span aria-hidden="true">↑</span>
+              </button>
+            </form>
+          </div>
+        </template>
+
+        <!-- 视图 C：原主屏核心动作与实时进度区（以及收起后的迷你灵动胶囊） -->
+        <template v-else>
+          <div class="action-zone">
+            <!-- 安装中：液态流光进度条 + 一句话活泼轮播（点该行展开详情） -->
+            <div v-if="visualStage === 'running'" class="progress-stage">
+              <div
+                class="liquid-bar-track"
+                role="progressbar"
+                :aria-valuenow="overallPercent"
+                aria-valuemin="0"
+                aria-valuemax="100"
+              >
+                <div class="liquid-bar-fill" :style="{ width: `${overallPercent}%` }" />
+              </div>
+              <button
+                type="button"
+                class="status-line-btn"
+                :aria-expanded="showDetails"
+                @click="showDetails = !showDetails"
+              >
+                <span class="status-ratio">{{ statusLineRatio }}</span>
+                <span :key="currentTickerMessage" class="ticker-text">{{ currentTickerMessage }}</span>
+                <svg class="chev-svg" :class="{ open: showDetails }" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 6.5 8 10l3.5-3.5" />
+                </svg>
+              </button>
+            </div>
+
+            <!-- 非安装态：唯一清晰主动作 + 轻触展开行 -->
+            <template v-else>
+              <div v-if="visualStage === 'failed' && updateAvailable && updateInfo" class="failed-upgrade-tip glass-surface">
+                <span>推荐下载 v{{ updateInfo.latestVersion }} 重新安装以修复问题</span>
+                <button type="button" class="msg-action" @click="downloadUpdate">下载新版 ↗</button>
+              </div>
+
+              <div class="cta-wrap">
+                <template v-if="visualStage === 'ready' && primaryLaunchApp">
+                  <button
+                    type="button"
+                    class="liquid-cta"
+                    @click="openTarget(primaryLaunchApp)"
+                  >
+                    {{ primaryLaunchApp === "orca" ? "打开 Orca" : "打开 CC Switch" }}
+                  </button>
+                </template>
+
+                <template v-else-if="visualStage === 'failed'">
+                  <button
+                    type="button"
+                    class="liquid-cta"
+                    :disabled="busy || switchingCli !== null"
+                    @click="enterRepairPick"
+                  >
+                    <span aria-hidden="true">✦</span>
+                    <span>AI 修复</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="glass-pill liquid-cta-ghost"
+                    :disabled="busy || aiRepairRunning"
+                    @click="startInstall"
+                  >
+                    重试安装
+                  </button>
+                </template>
+
+                <template v-else-if="visualStage === 'partial'">
+                  <button
+                    type="button"
+                    class="liquid-cta"
+                    :disabled="busy || aiRepairRunning"
+                    @click="startInstall"
+                  >
+                    一键补全
+                  </button>
+                </template>
+
+                <template v-else>
+                  <button
+                    type="button"
+                    class="liquid-cta"
+                    :disabled="busy || aiRepairRunning"
+                    @click="startInstall"
+                  >
+                    一键安装
+                  </button>
+                </template>
+              </div>
+
+              <button
+                type="button"
+                class="status-line-btn"
+                :aria-expanded="showDetails"
+                @click="showDetails = !showDetails"
+              >
+                <span
+                  v-if="statusLineRatio"
+                  class="status-ratio"
+                  :class="{ 'is-fail': visualStage === 'failed' }"
+                >
+                  {{ statusLineRatio }}
+                </span>
+                <span>{{ statusLineText }}</span>
+                <svg class="chev-svg" :class="{ open: showDetails }" width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 6.5 8 10l3.5-3.5" />
+                </svg>
+              </button>
+
+              <!-- 收起后的后台修复灵动胶囊 -->
+              <div v-if="repairMinimized && repairIsActive" class="mini-island-dock">
+                <button
+                  type="button"
+                  class="mini-island-btn"
+                  :class="{ 'is-asking': repairPhase === 'waitingUser' }"
+                  @click="repairMinimized = false"
+                >
+                  <span class="mini-spark">{{ repairPhase === "waitingUser" ? "?" : "✦" }}</span>
+                  <span>{{ repairPhase === "waitingUser" ? "AI 需要确认" : "AI 修复中" }}</span>
+                  <span class="mini-sub">{{ repairTickerText }}</span>
+                  <span class="mini-expand">展开 ↗</span>
+                </button>
+              </div>
+            </template>
+          </div>
+
+          <!-- 高阶详情抽屉（默认收起，点击轮播行或任意大图标丝滑展开，内置 CC Switch 统一切换器） -->
+          <div class="drawer-shell" :class="{ open: showDetails }" :aria-hidden="!showDetails">
           <div class="drawer-inner" :inert="!showDetails">
             <div class="glass-surface glass-sheet" aria-label="安装详情">
               <div
@@ -1518,6 +2415,7 @@ async function copyText(text: string, label: string) {
             </div>
           </div>
         </div>
+        </template>
       </section>
 
       <!-- 极简底栏：版本更新 + 低存在感工具图标 -->
@@ -1555,7 +2453,7 @@ async function copyText(text: string, label: string) {
             title="AI 修复"
             aria-label="AI 修复"
             :disabled="busy || switchingCli !== null || state.running"
-            @click="openAiRepairModal"
+            @click="enterRepairPick"
           >
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
               <path d="M12 3l2.2 6.8L21 12l-6.8 2.2L12 21l-2.2-6.8L3 12l6.8-2.2Z" />
@@ -1676,163 +2574,6 @@ async function copyText(text: string, label: string) {
           <span class="char-meta">{{ feedbackDesc.length }} / 1000</span>
           <button type="button" class="btn-modal-primary" :disabled="feedbackBusy" @click="sendFeedback">
             {{ feedbackBusy ? "提交中..." : "提交反馈" }}
-          </button>
-        </div>
-      </div>
-    </div>
-
-    <!-- AI 修复弹窗 -->
-    <div v-if="showAiRepair" class="modal-backdrop" @click.self="closeAiRepairModal">
-      <div class="glass-modal repair-dialog" role="dialog" aria-modal="true" aria-labelledby="ai-repair-dialog-title">
-        <div class="modal-header">
-          <div>
-            <h2 id="ai-repair-dialog-title" class="modal-title">✦ AI 修复</h2>
-            <p class="modal-subtitle">选择工具与现象，AI 自动排查配置并实测验收</p>
-          </div>
-          <button
-            type="button"
-            class="icon-close"
-            aria-label="关闭 AI 修复"
-            :disabled="aiRepairRunning"
-            @click="closeAiRepairModal"
-          >
-            ×
-          </button>
-        </div>
-
-        <div class="repair-section">
-          <div class="repair-label">1. 哪个工具遇到问题？</div>
-          <div class="chip-row">
-            <button
-              v-for="comp in repairComponentPresets"
-              :key="comp.id"
-              type="button"
-              class="chip"
-              :class="{ active: repairComponent === comp.id }"
-              :disabled="aiRepairRunning"
-              @click="selectRepairComponent(comp.id)"
-            >
-              {{ comp.label }}
-            </button>
-          </div>
-        </div>
-
-        <div v-if="activeRepairIssues.length > 0" class="repair-section">
-          <div class="repair-label">2. 遇到的现象（可多选）</div>
-          <div class="chip-row">
-            <button
-              v-for="opt in activeRepairIssues"
-              :key="opt.id"
-              type="button"
-              class="chip"
-              :class="{ active: repairIssueIds.includes(opt.id) }"
-              :title="opt.description"
-              :disabled="aiRepairRunning"
-              @click="toggleRepairIssue(opt.id)"
-            >
-              {{ opt.label }}
-            </button>
-          </div>
-        </div>
-
-        <div class="repair-section">
-          <div class="repair-label">3. 补充说明或截图（选填，最多 3 张）</div>
-          <textarea
-            v-model="repairCustomDesc"
-            class="glass-textarea"
-            rows="2"
-            maxlength="1000"
-            placeholder="选填：粘贴报错片段或 Ctrl/Cmd+V 粘贴截图"
-            :disabled="aiRepairRunning"
-          />
-
-          <div
-            class="repair-upload-zone"
-            :class="{ 'is-drag': repairDragOver, 'is-disabled': aiRepairRunning || repairImages.length >= MAX_REPAIR_IMAGES }"
-            @dragover.prevent="repairDragOver = true"
-            @dragleave.prevent="repairDragOver = false"
-            @drop.prevent="onRepairDrop"
-            @click="!aiRepairRunning && repairImages.length < MAX_REPAIR_IMAGES && repairFileInputRef?.click()"
-          >
-            <input
-              ref="repairFileInputRef"
-              type="file"
-              accept="image/png,image/jpeg,image/webp"
-              multiple
-              hidden
-              :disabled="aiRepairRunning || repairImages.length >= MAX_REPAIR_IMAGES"
-              @change="onRepairFileSelect"
-            />
-            <span>
-              {{
-                repairImages.length >= MAX_REPAIR_IMAGES
-                  ? `已达上限（${MAX_REPAIR_IMAGES}/${MAX_REPAIR_IMAGES}）`
-                  : `点击上传 / 拖入 / 粘贴截图（${repairImages.length}/${MAX_REPAIR_IMAGES}）`
-              }}
-            </span>
-          </div>
-
-          <div v-if="repairImages.length > 0" class="repair-thumbs">
-            <div v-for="(img, idx) in repairImages" :key="idx" class="repair-thumb">
-              <img :src="img.previewUrl" :alt="img.name" class="repair-thumb-img" />
-              <button
-                type="button"
-                class="repair-thumb-remove"
-                aria-label="移除截图"
-                :disabled="aiRepairRunning"
-                @click.stop="removeRepairImage(idx)"
-              >
-                ×
-              </button>
-            </div>
-          </div>
-        </div>
-
-        <div v-if="repairInputError" class="msg-banner is-error" role="alert">
-          <span>{{ repairInputError }}</span>
-        </div>
-
-        <div v-if="aiRepairRunning" class="msg-banner is-warn repair-live-box" role="status">
-          <div class="repair-live-row">
-            <span class="spinner spinner-warn" aria-hidden="true" />
-            <span>{{ state?.aiRepair?.message || "AI 正在排查环境与配置，请稍候..." }}</span>
-          </div>
-          <span v-if="state?.aiRepair?.round" class="repair-round-badge">
-            {{ state.aiRepair.engine ? `${state.aiRepair.engine} · ` : "" }}第 {{ state.aiRepair.round }}/{{ state.aiRepair.maxRounds || 3 }} 轮
-          </span>
-        </div>
-
-        <div
-          v-if="aiRepairResult && !aiRepairRunning"
-          class="msg-banner repair-result-box"
-          :class="aiRepairResult.ok ? 'is-ok' : 'is-error'"
-          role="status"
-        >
-          <div class="repair-result-content">
-            <div class="repair-result-title">
-              {{ aiRepairResult.ok ? "修复完成并通过验收" : "修复未通过验收" }}
-              <span v-if="aiRepairResult.engine" class="repair-result-meta">
-                （{{ aiRepairResult.engine }} · {{ aiRepairResult.rounds }} 轮）
-              </span>
-            </div>
-            <div class="repair-result-summary">
-              {{ aiRepairResult.ok ? aiRepairResult.summary : (aiRepairResult.error || aiRepairResult.summary) }}
-            </div>
-          </div>
-        </div>
-
-        <div class="modal-actions">
-          <button type="button" class="btn-modal-ghost" :disabled="aiRepairRunning" @click="closeAiRepairModal">
-            关闭
-          </button>
-          <button
-            type="button"
-            class="btn-modal-primary"
-            :disabled="aiRepairRunning || state?.running"
-            @click="startManualAiRepair"
-          >
-            <span v-if="aiRepairRunning" class="spinner" aria-hidden="true" />
-            <span>{{ aiRepairRunning ? "AI 修复中..." : "开始 AI 修复" }}</span>
           </button>
         </div>
       </div>

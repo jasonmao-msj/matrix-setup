@@ -2,15 +2,38 @@ use crate::bundle::{ComponentId, OfflineBundle};
 use crate::diagnostics::{Diagnostics, DoctorTaskRecord};
 use crate::installer::{ccswitch, cli, verify};
 use crate::models;
+use crate::repair::{
+    RepairConversationTurn, RepairPendingQuestion, RepairQuestionOption, RepairStepKind,
+    RepairUserNote,
+};
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
+use tokio::sync::{mpsc, watch};
 
-/// 单次异常最多允许 AI 自愈引擎迭代修复的轮次（绝不一次失败就放弃）。
+/// 单次异常最多允许 AI 自愈引擎迭代修复的失败轮次（绝不一次失败就放弃）。
 pub const MAX_REPAIR_ROUNDS: u32 = 3;
+
+/// 单次交互式修复会话最多允许 AI 向用户提问的次数，防止无限追问。
+pub const MAX_USER_TURNS: u32 = 6;
+
+/// 单次交互式修复会话最多允许用户中途触发「立即调整（不扣轮次）」的次数。
+pub const MAX_REORIENTS: u32 = 5;
+
+/// AI 自主结束/提问协议文件（位于隔离沙箱根目录）。
+pub const REPAIR_OUTCOME_FILE: &str = "repair-outcome.json";
+
+/// 前端快照中保留的最大实时动作步骤条数。
+pub const MAX_REPAIR_STEPS: usize = 40;
+
+const MAX_STREAM_LINE_BYTES: usize = 256 * 1024;
+const MAX_TAIL_BUFFER_BYTES: usize = 64 * 1024;
 
 /// 多 CLI 兜底自愈引擎固定优先级：Codex CLI -> Claude Code -> Antigravity CLI。
 pub const DOCTOR_PRIORITY: [ComponentId; 3] = [
@@ -19,7 +42,111 @@ pub const DOCTOR_PRIORITY: [ComponentId; 3] = [
     ComponentId::Agy,
 ];
 
-const ROUND_TIMEOUT: Duration = Duration::from_secs(120);
+/// 双阈值进程看门狗：彻底取消 120s 墙钟硬超时，改为“活跃心跳续命 + 安全兜底上限”。
+#[derive(Debug, Clone, Copy)]
+pub struct WatchdogConfig {
+    /// 连续无任何 stdout/stderr 输出达到该时长即判僵死（生产默认 180 秒）。
+    pub idle_stall_timeout: Duration,
+    /// 防止极端死循环刷屏的绝对安全上限（生产默认 20 分钟）。
+    pub hard_safety_cap: Duration,
+}
+
+impl Default for WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            idle_stall_timeout: Duration::from_secs(180),
+            hard_safety_cap: Duration::from_secs(1200),
+        }
+    }
+}
+
+/// 通过 `tokio::sync::watch` 传递的会话控制信号：
+/// - `cancel = true` 立刻优雅终止子进程并结束会话；
+/// - `reorient_gen` 单调递增，每次递增触发优雅中断当前轮次并不扣失败配额续跑。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RepairControlState {
+    pub cancel: bool,
+    pub reorient_gen: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RepairOutcomeStatus {
+    Fixed,
+    NeedUser,
+    Unfixable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RepairOutcome {
+    pub status: RepairOutcomeStatus,
+    pub summary: String,
+    pub touched_files: Vec<String>,
+    pub question: Option<String>,
+    pub options: Vec<RepairQuestionOption>,
+    pub allow_free_text: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum DoctorEvent {
+    RoundStart {
+        round: u32,
+        max_rounds: u32,
+        engine: ComponentId,
+    },
+    Step {
+        kind: RepairStepKind,
+        text: String,
+        detail: Option<String>,
+    },
+    TouchedFiles(Vec<String>),
+    PhaseMessage(String),
+    Verifying {
+        round: u32,
+        engine: ComponentId,
+    },
+    WaitingUser(RepairPendingQuestion),
+}
+
+#[derive(Debug, Clone)]
+pub struct UserReplyPayload {
+    pub reply_text: String,
+    pub image_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserWaitAbort {
+    Cancelled,
+}
+
+#[derive(Debug, Clone)]
+pub struct RepairSessionOutcome<T> {
+    pub value: T,
+    pub engine: ComponentId,
+    pub rounds: u32,
+    pub summary: String,
+    pub touched_files: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub enum RepairLoopError {
+    Cancelled,
+    Failed {
+        message: String,
+        engine: Option<ComponentId>,
+        rounds: u32,
+        summary: String,
+        touched_files: Vec<String>,
+    },
+}
+
+impl RepairLoopError {
+    pub fn into_message(self) -> String {
+        match self {
+            Self::Cancelled => "用户已停止 AI 修复".into(),
+            Self::Failed { message, .. } => message,
+        }
+    }
+}
 
 /// 单个可用于 AI 自愈的 CLI 引擎候选（由账号模型规划生成）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +229,16 @@ pub struct FaultContext {
     pub skill_markdown: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub image_paths: Vec<PathBuf>,
+    #[serde(default)]
+    pub interactive: bool,
+    #[serde(default)]
+    pub outcome_file: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conversation: Vec<RepairConversationTurn>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_notes: Vec<RepairUserNote>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_steps_summary: Vec<String>,
     #[serde(skip)]
     pub probe_nonce: Option<String>,
 }
@@ -333,6 +470,29 @@ fn prepare_agy_sandbox(
     Ok(agy_home)
 }
 
+fn collect_all_fault_images(fault: &FaultContext) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = Vec::new();
+    let mut push_unique = |p: &PathBuf| {
+        if p.is_file() && !out.iter().any(|existing| existing == p) {
+            out.push(p.clone());
+        }
+    };
+    for img in &fault.image_paths {
+        push_unique(img);
+    }
+    for turn in &fault.conversation {
+        for img in &turn.image_paths {
+            push_unique(img);
+        }
+    }
+    for note in &fault.user_notes {
+        for img in &note.image_paths {
+            push_unique(img);
+        }
+    }
+    out
+}
+
 fn build_engine_command(
     engine: &ResolvedDoctorEngine,
     sandbox_root: &Path,
@@ -341,6 +501,7 @@ fn build_engine_command(
     prompt: &str,
     summary_file: &Path,
 ) -> Result<Command, String> {
+    let all_images = collect_all_fault_images(fault);
     let mut cmd = match engine.engine {
         ComponentId::Codex => {
             let (doctor_bin, codex_home) = prepare_codex_sandbox(engine, sandbox_root, api_key)?;
@@ -357,6 +518,7 @@ fn build_engine_command(
             c.env("CODEX_HOME", &codex_home)
                 .args([
                     "exec",
+                    "--json",
                     "--skip-git-repo-check",
                     "--dangerously-bypass-approvals-and-sandbox",
                     "-c",
@@ -364,10 +526,8 @@ fn build_engine_command(
                     "--output-last-message",
                 ])
                 .arg(summary_file);
-            for img in &fault.image_paths {
-                if img.is_file() {
-                    c.arg("--image").arg(img);
-                }
+            for img in &all_images {
+                c.arg("--image").arg(img);
             }
             c.arg(prompt);
             c
@@ -402,7 +562,8 @@ fn build_engine_command(
                     "-p",
                     prompt,
                     "--output-format",
-                    "text",
+                    "stream-json",
+                    "--verbose",
                     "--dangerously-skip-permissions",
                     "--no-session-persistence",
                     "--strict-mcp-config",
@@ -417,7 +578,7 @@ fn build_engine_command(
                 c.arg("--add-dir").arg(&fault.managed_bin_dir);
             }
             let mut added_img_dirs: Vec<PathBuf> = Vec::new();
-            for img in &fault.image_paths {
+            for img in &all_images {
                 if let Some(parent) = img.parent().filter(|p| p.is_dir()) {
                     if !added_img_dirs.iter().any(|d| d == parent) {
                         c.arg("--add-dir").arg(parent);
@@ -439,6 +600,7 @@ fn build_engine_command(
             ] {
                 c.env_remove(var);
             }
+            // 移除 --print-timeout 110s（agy 默认 0s 等待本轮自然完成），改由流式活跃看门狗守护
             c.env("HOME", &agy_home)
                 .env("USERPROFILE", &agy_home)
                 .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
@@ -447,11 +609,9 @@ fn build_engine_command(
                     "-p",
                     prompt,
                     "--output-format",
-                    "json",
+                    "stream-json",
                     "--dangerously-skip-permissions",
                     "--disable-slash-commands",
-                    "--print-timeout",
-                    "110s",
                     "--model",
                     &engine.model,
                 ]);
@@ -462,7 +622,7 @@ fn build_engine_command(
                 c.arg("--add-dir").arg(&fault.managed_bin_dir);
             }
             let mut added_img_dirs: Vec<PathBuf> = Vec::new();
-            for img in &fault.image_paths {
+            for img in &all_images {
                 if let Some(parent) = img.parent().filter(|p| p.is_dir()) {
                     if !added_img_dirs.iter().any(|d| d == parent) {
                         c.arg("--add-dir").arg(parent);
@@ -478,7 +638,9 @@ fn build_engine_command(
     };
 
     cmd.current_dir(sandbox_root)
-        .stdin(std::process::Stdio::null())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .kill_on_drop(true);
 
     #[cfg(windows)]
@@ -577,6 +739,1022 @@ fn extract_engine_summary(
     )
 }
 
+/// 宽容解析 `<sandbox>/repair-outcome.json` 三态协议文件（支持意外包裹的 Markdown 代码块并全量脱敏）。
+pub fn parse_repair_outcome(raw: &str, api_key: Option<&str>) -> Option<RepairOutcome> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let cleaned = if trimmed.starts_with("```") {
+        let without_open = trimmed
+            .split_once('\n')
+            .map(|(_, rest)| rest)
+            .unwrap_or(trimmed);
+        without_open
+            .rsplit_once("```")
+            .map(|(body, _)| body.trim())
+            .unwrap_or(without_open.trim())
+    } else {
+        trimmed
+    };
+
+    let doc: Value = serde_json::from_str::<Value>(cleaned)
+        .ok()
+        .filter(Value::is_object)?;
+
+    let raw_status = doc.get("status").and_then(Value::as_str)?.trim();
+    let status = match raw_status.to_ascii_lowercase().as_str() {
+        "fixed" => RepairOutcomeStatus::Fixed,
+        "need_user" | "need-user" | "needuser" => RepairOutcomeStatus::NeedUser,
+        "unfixable" => RepairOutcomeStatus::Unfixable,
+        _ => return None,
+    };
+
+    let summary = doc
+        .get("summary")
+        .and_then(Value::as_str)
+        .map(|s| Diagnostics::redact_clip(s.trim(), api_key, 320))
+        .unwrap_or_default();
+
+    let mut touched_files: Vec<String> = Vec::new();
+    let files_val = doc
+        .get("touchedFiles")
+        .or_else(|| doc.get("touched_files"))
+        .and_then(Value::as_array);
+    if let Some(arr) = files_val {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                let safe = Diagnostics::redact(s, api_key);
+                if !touched_files.iter().any(|existing| existing == &safe) {
+                    touched_files.push(safe);
+                }
+            }
+        }
+    }
+
+    let question = doc
+        .get("question")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Diagnostics::redact_clip(s, api_key, 240));
+
+    let mut options: Vec<RepairQuestionOption> = Vec::new();
+    if let Some(arr) = doc.get("options").and_then(Value::as_array) {
+        for item in arr {
+            if options.len() >= 4 {
+                break;
+            }
+            let Some(obj) = item.as_object() else {
+                continue;
+            };
+            let Some(label) = obj
+                .get("label")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let id = obj
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("opt-{}", options.len() + 1));
+            let recommended = obj
+                .get("recommended")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let danger = obj.get("danger").and_then(Value::as_bool).unwrap_or(false);
+            options.push(RepairQuestionOption {
+                id,
+                label: Diagnostics::redact_clip(label, api_key, 100),
+                recommended,
+                danger,
+            });
+        }
+    }
+
+    let allow_free_text = doc
+        .get("allowFreeText")
+        .or_else(|| doc.get("allow_free_text"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+
+    Some(RepairOutcome {
+        status,
+        summary,
+        touched_files,
+        question,
+        options,
+        allow_free_text,
+    })
+}
+
+fn shorten_display_path(raw: &str, home_dir: &Path) -> String {
+    let trimmed = raw.trim();
+    let home_str = home_dir.to_string_lossy();
+    if !home_str.is_empty() && trimmed.starts_with(home_str.as_ref()) {
+        let rest = &trimmed[home_str.len()..];
+        if rest.is_empty() {
+            return "~".into();
+        }
+        if rest.starts_with('/') || rest.starts_with('\\') {
+            return format!("~{rest}");
+        }
+    }
+    trimmed.to_owned()
+}
+
+fn unwrap_shell_command(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    for prefix in [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "/bin/sh -lc ",
+        "/bin/zsh -c ",
+        "/bin/bash -c ",
+        "/bin/sh -c ",
+        "zsh -lc ",
+        "bash -lc ",
+        "sh -lc ",
+        "zsh -c ",
+        "bash -c ",
+        "sh -c ",
+        "cmd /c ",
+        "cmd /C ",
+        "powershell -Command ",
+        "pwsh -Command ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let inner = rest.trim();
+            if (inner.starts_with('\'') && inner.ends_with('\''))
+                || (inner.starts_with('"') && inner.ends_with('"'))
+            {
+                if inner.len() >= 2 {
+                    return &inner[1..inner.len() - 1];
+                }
+            }
+            return inner;
+        }
+    }
+    trimmed
+}
+
+/// 将 CLI 执行的 Shell 命令按保守安全原则归类为查看（Read）/ 验收（Verify）/ 改动（Write）。
+pub fn classify_shell_command(raw_command: &str) -> RepairStepKind {
+    let cmd = unwrap_shell_command(raw_command).trim();
+    if cmd.is_empty() {
+        return RepairStepKind::Read;
+    }
+
+    // 含重定向写入、命令替换副作用或高风险修改词一律归类为改动（Write），宁多提醒不漏报
+    let lower = cmd.to_ascii_lowercase();
+    let has_redirect = cmd.contains('>') && !cmd.contains("2>&1")
+        || cmd.contains(">>")
+        || cmd.contains(" > ")
+        || cmd.contains("1>");
+    if has_redirect {
+        return RepairStepKind::Write;
+    }
+
+    for write_hint in [
+        "rm ",
+        "mv ",
+        "cp ",
+        "chmod ",
+        "chown ",
+        "mkdir ",
+        "touch ",
+        "tee ",
+        "sed -i",
+        "kill ",
+        "pkill ",
+        "killall ",
+        "taskkill",
+        "reg add",
+        "reg delete",
+        "setx ",
+        "brew uninstall",
+        "brew install",
+        "npm uninstall",
+        "npm install",
+        "del ",
+        "rmdir ",
+        "remove-item",
+        "set-content",
+        "out-file",
+        "move-item",
+        "copy-item",
+        "stop-process",
+        "sqlite3 ",
+    ] {
+        if lower.contains(write_hint) {
+            return RepairStepKind::Write;
+        }
+    }
+
+    // 明确的版本/自检命令归类为 Verify
+    if (lower.contains("--version") || lower.ends_with(" -v") || lower.contains(" doctor"))
+        && !lower.contains("&&")
+        && !lower.contains(';')
+    {
+        return RepairStepKind::Verify;
+    }
+
+    const READ_ONLY_BINS: &[&str] = &[
+        "which",
+        "where",
+        "type",
+        "command",
+        "cat",
+        "head",
+        "tail",
+        "ls",
+        "dir",
+        "env",
+        "printenv",
+        "grep",
+        "rg",
+        "find",
+        "stat",
+        "test",
+        "[",
+        "readlink",
+        "realpath",
+        "file",
+        "wc",
+        "ps",
+        "pgrep",
+        "id",
+        "whoami",
+        "uname",
+        "pwd",
+        "echo",
+        "printf",
+        "sed",
+        "awk",
+        "jq",
+        "sort",
+        "uniq",
+        "cut",
+        "tr",
+        "get-content",
+        "get-command",
+        "get-childitem",
+        "test-path",
+        "get-process",
+        "get-item",
+        "where.exe",
+    ];
+
+    // 按 && / ; / || / | 拆段，仅当所有段的首命令均属于只读白名单时判为 Read
+    let mut saw_segment = false;
+    for seg in cmd.split(&['|', ';', '&'][..]) {
+        let seg = seg.trim();
+        if seg.is_empty() {
+            continue;
+        }
+        saw_segment = true;
+        // 跳过形如 FOO=bar 的临时环境变量前缀
+        let first_word = seg
+            .split_whitespace()
+            .find(|tok| !tok.contains('=') || tok.starts_with('-'))
+            .unwrap_or("");
+        let bin = first_word
+            .rsplit(&['/', '\\'][..])
+            .next()
+            .unwrap_or(first_word)
+            .to_ascii_lowercase();
+        if bin == "reg" {
+            let sub = seg.split_whitespace().nth(1).unwrap_or("").to_ascii_lowercase();
+            if sub == "query" {
+                continue;
+            }
+            return RepairStepKind::Write;
+        }
+        if !READ_ONLY_BINS.contains(&bin.as_str()) {
+            return RepairStepKind::Write;
+        }
+    }
+
+    if saw_segment {
+        RepairStepKind::Read
+    } else {
+        RepairStepKind::Write
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct StreamParseState {
+    seen_item_ids: HashSet<String>,
+    pub last_agent_message: Option<String>,
+    pub json_error: bool,
+    pub touched_files: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ParsedLineOutput {
+    pub steps: Vec<(RepairStepKind, String, Option<String>)>,
+    pub new_touched_files: Vec<String>,
+}
+
+fn push_unique_touched(
+    state: &mut StreamParseState,
+    out: &mut ParsedLineOutput,
+    raw_path: &str,
+    home_dir: &Path,
+    api_key: Option<&str>,
+) {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    // 忽略沙箱内部临时协议文件（如 repair-outcome.json），只向用户审计真实宿主机文件变更
+    let fname = Path::new(trimmed)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    if fname == REPAIR_OUTCOME_FILE || fname == "fault-context.json" || fname == "recent-install.log"
+    {
+        return;
+    }
+    let display = Diagnostics::redact(&shorten_display_path(trimmed, home_dir), api_key);
+    if !state.touched_files.iter().any(|existing| existing == &display) {
+        state.touched_files.push(display.clone());
+        out.new_touched_files.push(display);
+    }
+}
+
+fn classify_tool_use(
+    tool_name: &str,
+    input: &Value,
+    home_dir: &Path,
+    api_key: Option<&str>,
+    state: &mut StreamParseState,
+    out: &mut ParsedLineOutput,
+) {
+    let lower = tool_name.trim().to_ascii_lowercase();
+    let path_str = input
+        .get("file_path")
+        .or_else(|| input.get("path"))
+        .or_else(|| input.get("target_file"))
+        .or_else(|| input.get("notebook_path"))
+        .and_then(Value::as_str);
+
+    if matches!(
+        lower.as_str(),
+        "read" | "view" | "read_file" | "readfile" | "glob" | "grep" | "ls" | "list_directory" | "search"
+    ) {
+        let text = if let Some(p) = path_str {
+            let short = Diagnostics::redact(&shorten_display_path(p, home_dir), api_key);
+            format!("查看 {short}")
+        } else if let Some(pat) = input.get("pattern").and_then(Value::as_str) {
+            let safe_pat = Diagnostics::redact_clip(pat, api_key, 80);
+            format!("检索 {safe_pat}")
+        } else {
+            format!("查看本机环境（{tool_name}）")
+        };
+        out.steps.push((RepairStepKind::Read, text, None));
+        return;
+    }
+
+    if matches!(
+        lower.as_str(),
+        "edit"
+            | "write"
+            | "multiedit"
+            | "notebookedit"
+            | "write_file"
+            | "writefile"
+            | "replace"
+            | "edit_file"
+            | "apply_patch"
+    ) {
+        if let Some(p) = path_str {
+            let fname = Path::new(p)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("");
+            if fname == REPAIR_OUTCOME_FILE {
+                out.steps.push((
+                    RepairStepKind::Verify,
+                    "整理本轮诊断结论".into(),
+                    None,
+                ));
+                return;
+            }
+            push_unique_touched(state, out, p, home_dir, api_key);
+            let short = Diagnostics::redact(&shorten_display_path(p, home_dir), api_key);
+            out.steps
+                .push((RepairStepKind::Write, format!("修改 {short}"), None));
+        } else {
+            out.steps
+                .push((RepairStepKind::Write, format!("修改本机文件（{tool_name}）"), None));
+        }
+        return;
+    }
+
+    if matches!(
+        lower.as_str(),
+        "bash" | "shell" | "run_shell_command" | "execute_command" | "command"
+    ) {
+        if let Some(cmd) = input
+            .get("command")
+            .or_else(|| input.get("cmd"))
+            .and_then(Value::as_str)
+        {
+            let kind = classify_shell_command(cmd);
+            let inner = unwrap_shell_command(cmd);
+            let safe_cmd = Diagnostics::redact_clip(inner, api_key, 100);
+            let prefix = match kind {
+                RepairStepKind::Read => "检查",
+                RepairStepKind::Verify => "验证",
+                RepairStepKind::Write => "执行",
+                RepairStepKind::User => "补充",
+            };
+            out.steps.push((
+                kind,
+                format!("{prefix} {safe_cmd}"),
+                Some(Diagnostics::redact_clip(cmd, api_key, 180)),
+            ));
+            return;
+        }
+    }
+
+    out.steps.push((
+        RepairStepKind::Read,
+        format!("调用工具 {}", Diagnostics::redact_clip(tool_name, api_key, 60)),
+        None,
+    ));
+}
+
+/// 解析三大 CLI（Codex / Claude / Agy）的单行流式事件，提取脱敏步骤与修改文件路径。
+pub fn parse_stream_line(
+    engine: ComponentId,
+    raw_line: &str,
+    home_dir: &Path,
+    api_key: Option<&str>,
+    state: &mut StreamParseState,
+) -> ParsedLineOutput {
+    let mut out = ParsedLineOutput::default();
+    let trimmed = raw_line.trim();
+    if trimmed.is_empty() {
+        return out;
+    }
+
+    let Ok(doc) = serde_json::from_str::<Value>(trimmed) else {
+        return out;
+    };
+    let Some(obj) = doc.as_object() else {
+        return out;
+    };
+
+    match engine {
+        ComponentId::Codex => {
+            let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            if ev_type == "error" || ev_type == "turn.failed" {
+                state.json_error = true;
+                if let Some(msg) = obj
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .or_else(|| obj.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
+                {
+                    state.last_agent_message = Some(Diagnostics::redact_clip(msg, api_key, 320));
+                }
+                return out;
+            }
+
+            if let Some(item) = obj.get("item").and_then(Value::as_object) {
+                let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
+                let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                match item_type {
+                    "command_execution" => {
+                        let dedup_key = if item_id.is_empty() {
+                            None
+                        } else {
+                            Some(format!("codex-cmd:{item_id}"))
+                        };
+                        let already_seen = dedup_key
+                            .as_ref()
+                            .is_some_and(|k| !state.seen_item_ids.insert(k.clone()));
+                        if !already_seen {
+                            if let Some(cmd) = item.get("command").and_then(Value::as_str) {
+                                let kind = classify_shell_command(cmd);
+                                let inner = unwrap_shell_command(cmd);
+                                let safe_cmd = Diagnostics::redact_clip(inner, api_key, 100);
+                                let prefix = match kind {
+                                    RepairStepKind::Read => "检查",
+                                    RepairStepKind::Verify => "验证",
+                                    RepairStepKind::Write => "执行",
+                                    RepairStepKind::User => "补充",
+                                };
+                                out.steps.push((
+                                    kind,
+                                    format!("{prefix} {safe_cmd}"),
+                                    Some(Diagnostics::redact_clip(cmd, api_key, 180)),
+                                ));
+                            }
+                        }
+                    }
+                    "file_change" => {
+                        let dedup_key = if item_id.is_empty() {
+                            None
+                        } else {
+                            Some(format!("codex-file:{item_id}"))
+                        };
+                        let already_seen = dedup_key
+                            .as_ref()
+                            .is_some_and(|k| !state.seen_item_ids.insert(k.clone()));
+                        if !already_seen {
+                            if let Some(changes) = item.get("changes").and_then(Value::as_array) {
+                                for ch in changes {
+                                    if let Some(p) = ch.get("path").and_then(Value::as_str) {
+                                        let fname = Path::new(p)
+                                            .file_name()
+                                            .and_then(|n| n.to_str())
+                                            .unwrap_or("");
+                                        if fname == REPAIR_OUTCOME_FILE {
+                                            out.steps.push((
+                                                RepairStepKind::Verify,
+                                                "整理本轮诊断结论".into(),
+                                                None,
+                                            ));
+                                            continue;
+                                        }
+                                        push_unique_touched(state, &mut out, p, home_dir, api_key);
+                                        let short = Diagnostics::redact(
+                                            &shorten_display_path(p, home_dir),
+                                            api_key,
+                                        );
+                                        out.steps.push((
+                                            RepairStepKind::Write,
+                                            format!("修改 {short}"),
+                                            None,
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    "agent_message" => {
+                        if let Some(text) = item.get("text").and_then(Value::as_str) {
+                            let safe = Diagnostics::redact_clip(text.trim(), api_key, 320);
+                            if !safe.is_empty() {
+                                state.last_agent_message = Some(safe);
+                            }
+                        }
+                    }
+                    "mcp_tool_call" => {
+                        let dedup_key = if item_id.is_empty() {
+                            None
+                        } else {
+                            Some(format!("codex-mcp:{item_id}"))
+                        };
+                        let already_seen = dedup_key
+                            .as_ref()
+                            .is_some_and(|k| !state.seen_item_ids.insert(k.clone()));
+                        if !already_seen {
+                            if let Some(tool) = item.get("tool").and_then(Value::as_str) {
+                                out.steps.push((
+                                    RepairStepKind::Read,
+                                    format!("调用工具 {}", Diagnostics::redact_clip(tool, api_key, 60)),
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        ComponentId::Claude => {
+            let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            match ev_type {
+                "assistant" => {
+                    if let Some(contents) = obj
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        for block in contents {
+                            let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
+                            if btype == "tool_use" {
+                                let bid = block.get("id").and_then(Value::as_str).unwrap_or("");
+                                if !bid.is_empty()
+                                    && !state.seen_item_ids.insert(format!("claude-tu:{bid}"))
+                                {
+                                    continue;
+                                }
+                                let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let input = block.get("input").unwrap_or(&Value::Null);
+                                classify_tool_use(name, input, home_dir, api_key, state, &mut out);
+                            } else if btype == "text" {
+                                if let Some(txt) = block.get("text").and_then(Value::as_str) {
+                                    let safe = Diagnostics::redact_clip(txt.trim(), api_key, 320);
+                                    if !safe.is_empty() {
+                                        state.last_agent_message = Some(safe);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    if obj.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
+                        state.json_error = true;
+                    }
+                    if let Some(res) = obj.get("result").and_then(Value::as_str) {
+                        let safe = Diagnostics::redact_clip(res.trim(), api_key, 320);
+                        if !safe.is_empty() {
+                            state.last_agent_message = Some(safe);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        ComponentId::Agy => {
+            let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            match ev_type {
+                "tool_use" => {
+                    let name = obj
+                        .get("tool_name")
+                        .or_else(|| obj.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("tool");
+                    let input = obj
+                        .get("parameters")
+                        .or_else(|| obj.get("input"))
+                        .or_else(|| obj.get("args"))
+                        .unwrap_or(&Value::Null);
+                    classify_tool_use(name, input, home_dir, api_key, state, &mut out);
+                }
+                "assistant" | "message" => {
+                    if let Some(contents) = obj
+                        .get("message")
+                        .and_then(|m| m.get("content"))
+                        .and_then(Value::as_array)
+                    {
+                        for block in contents {
+                            if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
+                                let input = block.get("input").unwrap_or(&Value::Null);
+                                classify_tool_use(name, input, home_dir, api_key, state, &mut out);
+                            }
+                        }
+                    } else if let Some(txt) = obj
+                        .get("content")
+                        .or_else(|| obj.get("text"))
+                        .and_then(Value::as_str)
+                    {
+                        let role = obj.get("role").and_then(Value::as_str).unwrap_or("assistant");
+                        if role != "user" {
+                            let safe = Diagnostics::redact_clip(txt.trim(), api_key, 320);
+                            if !safe.is_empty() {
+                                state.last_agent_message = Some(safe);
+                            }
+                        }
+                    }
+                }
+                "result" => {
+                    let status_bad = obj
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|st| {
+                            st.eq_ignore_ascii_case("error") || st.eq_ignore_ascii_case("failed")
+                        });
+                    if status_bad
+                        || obj.get("is_error").and_then(Value::as_bool).unwrap_or(false)
+                        || obj.get("error").is_some_and(|e| !e.is_null())
+                    {
+                        state.json_error = true;
+                    }
+                    if let Some(resp) = obj
+                        .get("response")
+                        .or_else(|| obj.get("result"))
+                        .and_then(Value::as_str)
+                    {
+                        let safe = Diagnostics::redact_clip(resp.trim(), api_key, 320);
+                        if !safe.is_empty() {
+                            state.last_agent_message = Some(safe);
+                        }
+                    }
+                }
+                "error" => {
+                    state.json_error = true;
+                    if let Some(msg) = obj.get("message").or_else(|| obj.get("error")).and_then(Value::as_str) {
+                        state.last_agent_message = Some(Diagnostics::redact_clip(msg.trim(), api_key, 320));
+                    }
+                }
+                _ => {
+                    // 兼容旧版 Agy 单行 JSON 输出：{"response": "...", "status": "ok", "error": ...}
+                    if obj.contains_key("response") || obj.contains_key("error") {
+                        let (summary, err) = parse_agy_doctor_output(trimmed, "");
+                        if err {
+                            state.json_error = true;
+                        }
+                        let safe = Diagnostics::redact_clip(&summary, api_key, 320);
+                        if !safe.is_empty() {
+                            state.last_agent_message = Some(safe);
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+
+    out
+}
+
+fn push_tail_line(buf: &mut String, line: &str) {
+    if !buf.is_empty() {
+        buf.push('\n');
+    }
+    buf.push_str(line);
+    if buf.len() > MAX_TAIL_BUFFER_BYTES {
+        let mut cut = buf.len() - MAX_TAIL_BUFFER_BYTES;
+        while cut < buf.len() && !buf.is_char_boundary(cut) {
+            cut += 1;
+        }
+        buf.drain(..cut);
+    }
+}
+
+struct StreamLine {
+    is_stderr: bool,
+    line: String,
+}
+
+async fn read_bounded_lines<R: AsyncRead + Unpin>(
+    reader: R,
+    is_stderr: bool,
+    tx: mpsc::Sender<StreamLine>,
+) {
+    let mut br = BufReader::new(reader);
+    let mut line_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut skipping_oversize = false;
+
+    loop {
+        let available = match br.fill_buf().await {
+            Ok(b) if b.is_empty() => break,
+            Ok(b) => b,
+            Err(_) => break,
+        };
+
+        let mut consumed = 0usize;
+        while consumed < available.len() {
+            let slice = &available[consumed..];
+            if let Some(nl_pos) = slice.iter().position(|&b| b == b'\n') {
+                if !skipping_oversize {
+                    let take = nl_pos.min(MAX_STREAM_LINE_BYTES.saturating_sub(line_buf.len()));
+                    line_buf.extend_from_slice(&slice[..take]);
+                }
+                consumed += nl_pos + 1;
+                skipping_oversize = false;
+                if line_buf.ends_with(b"\r") {
+                    line_buf.pop();
+                }
+                let text = String::from_utf8_lossy(&line_buf).into_owned();
+                line_buf.clear();
+                if tx.send(StreamLine { is_stderr, line: text }).await.is_err() {
+                    return;
+                }
+            } else {
+                if !skipping_oversize {
+                    let remain = MAX_STREAM_LINE_BYTES.saturating_sub(line_buf.len());
+                    if slice.len() <= remain {
+                        line_buf.extend_from_slice(slice);
+                    } else {
+                        line_buf.extend_from_slice(&slice[..remain]);
+                        skipping_oversize = true;
+                    }
+                }
+                consumed = available.len();
+            }
+        }
+        br.consume(consumed);
+    }
+
+    if !line_buf.is_empty() {
+        if line_buf.ends_with(b"\r") {
+            line_buf.pop();
+        }
+        let text = String::from_utf8_lossy(&line_buf).into_owned();
+        let _ = tx.send(StreamLine { is_stderr, line: text }).await;
+    }
+}
+
+enum ProcessStop {
+    Exited(Option<i32>),
+    IdleTimeout,
+    HardCapTimeout,
+    Cancelled,
+    Reoriented,
+    WaitError(String),
+}
+
+struct StreamingRunOutput {
+    stop: ProcessStop,
+    stdout_tail: String,
+    stderr_tail: String,
+    parse_state: StreamParseState,
+    emitted_steps: Vec<String>,
+}
+
+async fn run_engine_process_streaming<E>(
+    mut cmd: Command,
+    engine: ComponentId,
+    home_dir: &Path,
+    api_key: &str,
+    watchdog: WatchdogConfig,
+    signal_rx: &mut watch::Receiver<RepairControlState>,
+    seen_reorient_gen: &mut u64,
+    on_event: &mut E,
+) -> Result<StreamingRunOutput, String>
+where
+    E: FnMut(DoctorEvent),
+{
+    let initial = *signal_rx.borrow();
+    if initial.cancel {
+        return Ok(StreamingRunOutput {
+            stop: ProcessStop::Cancelled,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            parse_state: StreamParseState::default(),
+            emitted_steps: Vec::new(),
+        });
+    }
+    if initial.reorient_gen > *seen_reorient_gen {
+        *seen_reorient_gen = initial.reorient_gen;
+        return Ok(StreamingRunOutput {
+            stop: ProcessStop::Reoriented,
+            stdout_tail: String::new(),
+            stderr_tail: String::new(),
+            parse_state: StreamParseState::default(),
+            emitted_steps: Vec::new(),
+        });
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("启动 {} 自愈进程失败: {e}", engine.title()))?;
+
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let (line_tx, mut line_rx) = mpsc::channel::<StreamLine>(128);
+
+    let stdout_task = stdout.map(|out| {
+        let tx = line_tx.clone();
+        tokio::spawn(read_bounded_lines(out, false, tx))
+    });
+    let stderr_task = stderr.map(|err| {
+        let tx = line_tx.clone();
+        tokio::spawn(read_bounded_lines(err, true, tx))
+    });
+    drop(line_tx);
+
+    let mut stdout_tail = String::new();
+    let mut stderr_tail = String::new();
+    let mut parse_state = StreamParseState::default();
+    let mut emitted_steps: Vec<String> = Vec::new();
+    let mut stream_closed = false;
+
+    let idle_sleep = tokio::time::sleep(watchdog.idle_stall_timeout);
+    let hard_sleep = tokio::time::sleep(watchdog.hard_safety_cap);
+    tokio::pin!(idle_sleep);
+    tokio::pin!(hard_sleep);
+
+    let stop = {
+        let wait_fut = child.wait();
+        tokio::pin!(wait_fut);
+
+        loop {
+            tokio::select! {
+                biased;
+                changed = signal_rx.changed() => {
+                    if changed.is_ok() {
+                        let sig = *signal_rx.borrow();
+                        if sig.cancel {
+                            break ProcessStop::Cancelled;
+                        }
+                        if sig.reorient_gen > *seen_reorient_gen {
+                            *seen_reorient_gen = sig.reorient_gen;
+                            break ProcessStop::Reoriented;
+                        }
+                    }
+                }
+                maybe_line = line_rx.recv(), if !stream_closed => {
+                    match maybe_line {
+                        Some(sl) => {
+                            idle_sleep
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + watchdog.idle_stall_timeout);
+                            if sl.is_stderr {
+                                push_tail_line(&mut stderr_tail, &sl.line);
+                            } else {
+                                push_tail_line(&mut stdout_tail, &sl.line);
+                                let parsed = parse_stream_line(
+                                    engine,
+                                    &sl.line,
+                                    home_dir,
+                                    Some(api_key),
+                                    &mut parse_state,
+                                );
+                                if !parsed.new_touched_files.is_empty() {
+                                    on_event(DoctorEvent::TouchedFiles(parsed.new_touched_files));
+                                }
+                                for (kind, text, detail) in parsed.steps {
+                                    if emitted_steps.len() < 30 {
+                                        emitted_steps.push(text.clone());
+                                    }
+                                    on_event(DoctorEvent::Step { kind, text, detail });
+                                }
+                            }
+                        }
+                        None => {
+                            stream_closed = true;
+                        }
+                    }
+                }
+                status_res = &mut wait_fut => {
+                    match status_res {
+                        Ok(st) => break ProcessStop::Exited(st.code()),
+                        Err(e) => break ProcessStop::WaitError(e.to_string()),
+                    }
+                }
+                _ = &mut idle_sleep => {
+                    break ProcessStop::IdleTimeout;
+                }
+                _ = &mut hard_sleep => {
+                    break ProcessStop::HardCapTimeout;
+                }
+            }
+        }
+    };
+
+    match stop {
+        ProcessStop::Exited(_) => {
+            // 进程已自然退出，短暂排空管道中尚未读完的尾部事件行，避免丢失最终 result/file_change
+            let drain_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+            while !stream_closed {
+                let Ok(maybe_line) = tokio::time::timeout_at(drain_deadline, line_rx.recv()).await
+                else {
+                    break;
+                };
+                let Some(sl) = maybe_line else {
+                    break;
+                };
+                if sl.is_stderr {
+                    push_tail_line(&mut stderr_tail, &sl.line);
+                } else {
+                    push_tail_line(&mut stdout_tail, &sl.line);
+                    let parsed = parse_stream_line(
+                        engine,
+                        &sl.line,
+                        home_dir,
+                        Some(api_key),
+                        &mut parse_state,
+                    );
+                    if !parsed.new_touched_files.is_empty() {
+                        on_event(DoctorEvent::TouchedFiles(parsed.new_touched_files));
+                    }
+                    for (kind, text, detail) in parsed.steps {
+                        if emitted_steps.len() < 30 {
+                            emitted_steps.push(text.clone());
+                        }
+                        on_event(DoctorEvent::Step { kind, text, detail });
+                    }
+                }
+            }
+        }
+        _ => {
+            // 非自然退出（取消 / 纠偏重算 / 空闲僵死 / 安全上限）：立刻终止子进程并回收，防止 Windows 文件句柄残留
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+    }
+
+    if let Some(t) = stdout_task {
+        t.abort();
+    }
+    if let Some(t) = stderr_task {
+        t.abort();
+    }
+
+    Ok(StreamingRunOutput {
+        stop,
+        stdout_tail,
+        stderr_tail,
+        parse_state,
+        emitted_steps,
+    })
+}
+
 fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
     let artifact_clause = match &fault.offline_artifact_path {
         Some(path) => format!(
@@ -626,9 +1804,9 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         String::new()
     };
 
-    let image_clause = if !fault.image_paths.is_empty() {
-        let paths = fault
-            .image_paths
+    let all_images = collect_all_fault_images(fault);
+    let image_clause = if !all_images.is_empty() {
+        let paths = all_images
             .iter()
             .map(|p| format!("`{}`", p.display()))
             .collect::<Vec<_>>()
@@ -636,6 +1814,45 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         format!(
             "- **用户附带的问题截图（请务必查看分析）**：{paths}（请直接读取/查看这些截图中的报错与界面信息）\n"
         )
+    } else {
+        String::new()
+    };
+
+    let conversation_clause = if !fault.conversation.is_empty() {
+        let turns = fault
+            .conversation
+            .iter()
+            .enumerate()
+            .map(|(i, t)| format!("  {}. 问：{}\n     用户答：{}", i + 1, t.question, t.user_reply))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n【用户已回答的确认问题（请直接按此决定推进，不要重复提问）】\n{turns}\n")
+    } else {
+        String::new()
+    };
+
+    let notes_clause = if !fault.user_notes.is_empty() {
+        let notes = fault
+            .user_notes
+            .iter()
+            .enumerate()
+            .map(|(i, n)| format!("  {}. {}", i + 1, n.text))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n【用户最新补充的线索（优先级最高，请立刻结合这些新信息调整排查方向）】\n{notes}\n")
+    } else {
+        String::new()
+    };
+
+    let prior_steps_clause = if !fault.prior_steps_summary.is_empty() {
+        let steps = fault
+            .prior_steps_summary
+            .iter()
+            .take(12)
+            .map(|s| format!("  - {s}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n【刚才已执行过的部分排查动作（避免无意义重复）】\n{steps}\n")
     } else {
         String::new()
     };
@@ -649,6 +1866,36 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         )
     } else {
         String::new()
+    };
+
+    let outcome_file = if fault.outcome_file.trim().is_empty() {
+        REPAIR_OUTCOME_FILE
+    } else {
+        fault.outcome_file.as_str()
+    };
+
+    let protocol_clause = if fault.interactive {
+        format!(
+            "\n【系统结束与交互协议（最高优先级，必须遵守）】\n\
+             你拥有自主结束权，进程不会因 120s 硬超时被强杀。请在退出前于当前工作目录写入 `{outcome_file}`（纯 JSON）：\n\
+             - 情况 A（已修好，请求确定性终验）：\n\
+               `{{\"status\":\"fixed\",\"summary\":\"一句话说明根因与改动\",\"touchedFiles\":[\"修改过的宿主机文件路径\"]}}`\n\
+             - 情况 B（必须请用户拍板或配合，如卸载外部旧程序、修改用户代理偏好、多路径取舍、需关闭杀软/点系统弹窗）：\n\
+               `{{\"status\":\"need_user\",\"summary\":\"已排查到卡点\",\"question\":\"一句话清晰提问\",\"options\":[{{\"id\":\"opt1\",\"label\":\"简短单行方案（推荐）\",\"recommended\":true,\"danger\":false}},{{\"id\":\"opt2\",\"label\":\"其他方案\",\"recommended\":false,\"danger\":false}}],\"allowFreeText\":true}}`\n\
+               写完 `need_user` 后请**立刻正常退出**，系统会自动把选项卡片呈给用户并带着回复唤起你继续；**严禁**只在文本回复里反问而不写 `{outcome_file}`！\n\
+               常规、安全、可逆的排查与配置修复请直接自主完成，不要为琐事打扰用户。\n\
+             - 情况 C（确认属于外部不可修复问题，如账号被封、物理断网、硬件权限锁死）：\n\
+               `{{\"status\":\"unfixable\",\"summary\":\"清晰说明具体外部阻碍与用户可采取的下一步\",\"touchedFiles\":[]}}`"
+        )
+    } else {
+        format!(
+            "\n【系统结束与交互协议（最高优先级，必须遵守）】\n\
+             **当前为无人值守模式，用户无法回复你的任何问题！严禁输出 `need_user`，严禁向用户提问或等待确认。**\n\
+             遇到配置或路径取舍时，一律采用最保守、无损、可恢复原配置的方案自主完成修复。\n\
+             退出前请在当前工作目录写入 `{outcome_file}`（纯 JSON）：\n\
+             - 已修好并请求确定性终验：`{{\"status\":\"fixed\",\"summary\":\"一句话说明根因与改动\",\"touchedFiles\":[\"修改过的宿主机文件路径\"]}}`\n\
+             - 确认外部不可修复：`{{\"status\":\"unfixable\",\"summary\":\"清晰说明具体外部阻碍\",\"touchedFiles\":[]}}`"
+        )
     };
 
     let probe_tag = fault
@@ -672,13 +1919,13 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
          \n\
          【你可以查看的现场信息】\n\
          - `fault-context.json`：包含全部组件实时安装进度（`installProgress`）、历史尝试记录（`previousAttempts`）、受管目录 `{}`、用户主目录 `{}`\n\
-         {}{}{}{}{}{}\
+         {}{}{}{}{}{}{}{}{}\
          \n\
          【严格约束】\n\
          1. 直接在本机实际排查并动手修复根因（例如清理残留进程锁、修复目录/文件权限、修复损坏配置冲突、排除异常代理/环境变量/第三方 MCP 干扰、或使用本地制品完成部署）；\n\
          2. 严禁修改、读取或输出任何 API Key / Token / 密码明文；\n\
          3. 严禁通过写假文件、空脚本或跳过检查来伪造成功，你的改动退出后会立即由独立的确定性验证器真实验收；\n\
-         4. 完成后简明输出你定位到的根因与已执行的修复步骤，然后退出。",
+         4. 修改用户既有配置前优先保留 `.orig` 或不破坏原备份，完成后写好 `{}` 并立即退出。{}",
         engine.title(),
         fault.round,
         fault.max_rounds,
@@ -695,7 +1942,12 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         home_path_clause,
         log_clause,
         artifact_clause,
-        retry_clause
+        conversation_clause,
+        notes_clause,
+        prior_steps_clause,
+        retry_clause,
+        outcome_file,
+        protocol_clause,
     )
 }
 
@@ -786,23 +2038,92 @@ pub async fn repair_with_ai_loop_using_engines_with_engine_cb<T, P, R, F, Fut>(
     api_key: &str,
     log: &Diagnostics,
     progress_provider: P,
-    on_round_start: R,
-    mut verify_fn: F,
+    mut on_round_start: R,
+    verify_fn: F,
 ) -> Result<(T, ComponentId, u32), String>
 where
     P: Fn() -> Vec<ComponentProgressBrief>,
-    R: Fn(u32, u32, ComponentId),
+    R: FnMut(u32, u32, ComponentId),
+    F: FnMut(u32) -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    fault.interactive = false;
+    let (_tx, mut rx) = watch::channel(RepairControlState::default());
+    repair_with_ai_session(
+        engines,
+        fault,
+        api_key,
+        log,
+        WatchdogConfig::default(),
+        &mut rx,
+        progress_provider,
+        move |ev| {
+            if let DoctorEvent::RoundStart {
+                round,
+                max_rounds,
+                engine,
+            } = ev
+            {
+                on_round_start(round, max_rounds, engine);
+            }
+        },
+        Vec::new,
+        |_q| async { Err(UserWaitAbort::Cancelled) },
+        verify_fn,
+    )
+    .await
+    .map(|outcome| (outcome.value, outcome.engine, outcome.rounds))
+    .map_err(RepairLoopError::into_message)
+}
+
+/// 统一流式交互/非交互多引擎自愈会话主循环：
+/// - 流式消费 Codex / Claude / Agy 输出并推送脱敏步骤和宿主机改动文件；
+/// - 活跃心跳看门狗（无 120s 硬超时）；
+/// - 支持 `repair-outcome.json` 三态（`fixed` / `need_user` / `unfixable`）；
+/// - 支持用户随时 `Cancel` 与不扣轮次的 `Reorient` 纠偏。
+#[allow(clippy::too_many_arguments)]
+pub async fn repair_with_ai_session<T, P, E, N, W, WFut, F, Fut>(
+    engines: &[ResolvedDoctorEngine],
+    mut fault: FaultContext,
+    api_key: &str,
+    log: &Diagnostics,
+    watchdog: WatchdogConfig,
+    signal_rx: &mut watch::Receiver<RepairControlState>,
+    progress_provider: P,
+    mut on_event: E,
+    mut drain_pending_notes: N,
+    mut wait_for_user_reply: W,
+    mut verify_fn: F,
+) -> Result<RepairSessionOutcome<T>, RepairLoopError>
+where
+    P: Fn() -> Vec<ComponentProgressBrief>,
+    E: FnMut(DoctorEvent),
+    N: FnMut() -> Vec<RepairUserNote>,
+    W: FnMut(RepairPendingQuestion) -> WFut,
+    WFut: Future<Output = Result<UserReplyPayload, UserWaitAbort>>,
     F: FnMut(u32) -> Fut,
     Fut: Future<Output = Result<T, String>>,
 {
     if engines.is_empty() {
-        return Err("未提供可用的 AI 自愈引擎".into());
+        return Err(RepairLoopError::Failed {
+            message: "未提供可用的 AI 自愈引擎".into(),
+            engine: None,
+            rounds: 0,
+            summary: "未提供可用的 AI 自愈引擎".into(),
+            touched_files: Vec::new(),
+        });
     }
 
     let sandbox = tempfile::Builder::new()
         .prefix("tm-ai-doctor-")
         .tempdir()
-        .map_err(|e| format!("创建 AI 隔离排障沙箱失败: {e}"))?;
+        .map_err(|e| RepairLoopError::Failed {
+            message: format!("创建 AI 隔离排障沙箱失败: {e}"),
+            engine: None,
+            rounds: 0,
+            summary: format!("创建 AI 隔离排障沙箱失败: {e}"),
+            touched_files: Vec::new(),
+        })?;
 
     if let Some(skill_md) = fault
         .skill_markdown
@@ -815,18 +2136,42 @@ where
     let max_rounds = fault.max_rounds.max(1);
     fault.max_rounds = max_rounds;
     fault.recent_log_file = "recent-install.log".into();
+    if fault.outcome_file.trim().is_empty() {
+        fault.outcome_file = REPAIR_OUTCOME_FILE.into();
+    }
+    let outcome_path = sandbox.path().join(&fault.outcome_file);
+    let initially_interactive = fault.interactive;
 
     let mut current_error = Diagnostics::redact(&fault.deterministic_error, Some(api_key));
     let mut history: Vec<RepairAttemptRecord> = Vec::new();
+    let mut all_touched_files: Vec<String> = Vec::new();
     let total_started = Instant::now();
     let mut engine_idx = 0usize;
     let mut round = 1u32;
+    let mut user_turns = 0u32;
+    let mut reorient_count = 0u32;
+    let mut seen_reorient_gen = signal_rx.borrow().reorient_gen;
 
     while round <= max_rounds && engine_idx < engines.len() {
+        if signal_rx.borrow().cancel {
+            return Err(RepairLoopError::Cancelled);
+        }
+
+        // 吸纳尚未注入的用户补充线索
+        let fresh_notes = drain_pending_notes();
+        if !fresh_notes.is_empty() {
+            fault.user_notes.extend(fresh_notes);
+        }
+
         let active = &engines[engine_idx];
-        on_round_start(round, max_rounds, active.engine);
+        on_event(DoctorEvent::RoundStart {
+            round,
+            max_rounds,
+            engine: active.engine,
+        });
 
         fault.round = round;
+        fault.interactive = initially_interactive && user_turns < MAX_USER_TURNS;
         fault.deterministic_error = current_error.clone();
         fault.install_progress = progress_provider();
         fault.previous_attempts = history.clone();
@@ -834,23 +2179,33 @@ where
         let recent_logs = log.report_logs(Some(api_key));
         let _ = fs::write(sandbox.path().join("recent-install.log"), recent_logs);
 
+        // 每轮启动前清除旧协议结果文件，避免误读上一轮残留
+        let _ = fs::remove_file(&outcome_path);
+
         let fault_json_path = sandbox.path().join("fault-context.json");
         fs::write(
             &fault_json_path,
             serde_json::to_vec_pretty(&fault).unwrap_or_default(),
         )
-        .map_err(|e| format!("写入故障上下文失败: {e}"))?;
+        .map_err(|e| RepairLoopError::Failed {
+            message: format!("写入故障上下文失败: {e}"),
+            engine: Some(active.engine),
+            rounds: round,
+            summary: format!("写入故障上下文失败: {e}"),
+            touched_files: all_touched_files.clone(),
+        })?;
 
         let prompt = build_round_prompt(&fault, active.engine);
         let summary_file = sandbox
             .path()
             .join(format!("round-{round}-{}-summary.txt", active.engine.as_str()));
+        let _ = fs::remove_file(&summary_file);
 
         log.write_stage(
             "WARN",
             "doctor.trigger",
             format!(
-                "[{} 自愈 第 {round}/{max_rounds} 轮] 组件={} 阶段={} 模型={} 来源={} 当前异常={}",
+                "[{} 自愈 第 {round}/{max_rounds} 轮] 组件={} 阶段={} 模型={} 来源={} 交互={} 当前异常={}",
                 active.engine.title(),
                 fault.component_title,
                 fault.stage,
@@ -860,13 +2215,14 @@ where
                 } else {
                     "内置制品"
                 },
+                fault.interactive,
                 Diagnostics::excerpt(&current_error, Some(api_key), 240)
             ),
             Some(api_key),
         );
 
         let round_started = Instant::now();
-        let mut cmd = match build_engine_command(
+        let cmd = match build_engine_command(
             active,
             sandbox.path(),
             &fault,
@@ -891,30 +2247,31 @@ where
                     engine_idx += 1;
                     continue;
                 }
-                return Err(prep_err);
+                return Err(RepairLoopError::Failed {
+                    message: prep_err.clone(),
+                    engine: Some(active.engine),
+                    rounds: round,
+                    summary: prep_err,
+                    touched_files: all_touched_files,
+                });
             }
         };
 
-        let output = tokio::time::timeout(ROUND_TIMEOUT, cmd.output()).await;
-        let elapsed_ms = round_started.elapsed().as_millis() as u64;
-
-        let (exit_code, ai_summary, fatal_auth, engine_errored) = match output {
-            Ok(Ok(out)) => {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                let (safe_summary, json_error) = extract_engine_summary(
-                    active.engine,
-                    &summary_file,
-                    &stdout,
-                    &stderr,
-                    api_key,
-                );
-                let auth_dead = !out.status.success() && is_doctor_auth_fatal(&stderr, &stdout);
-                let errored = !out.status.success() || json_error;
-                (out.status.code(), safe_summary, auth_dead, errored)
-            }
-            Ok(Err(e)) => {
-                let msg = format!("启动 {} 自愈进程失败: {e}", active.engine.title());
+        let run_out = match run_engine_process_streaming(
+            cmd,
+            active.engine,
+            &fault.home_dir,
+            api_key,
+            watchdog,
+            signal_rx,
+            &mut seen_reorient_gen,
+            &mut on_event,
+        )
+        .await
+        {
+            Ok(out) => out,
+            Err(spawn_msg) => {
+                let elapsed_ms = round_started.elapsed().as_millis() as u64;
                 if engine_idx + 1 < engines.len() {
                     let next = &engines[engine_idx + 1];
                     history.push(RepairAttemptRecord {
@@ -922,14 +2279,14 @@ where
                         round,
                         elapsed_ms,
                         exit_code: None,
-                        ai_summary: msg.clone(),
+                        ai_summary: spawn_msg.clone(),
                         verifier_error: current_error.clone(),
                     });
                     log.write_stage(
                         "WARN",
                         "doctor.failover",
                         format!(
-                            "[AI 自愈切换] {msg}，自动切换至 {}",
+                            "[AI 自愈切换] {spawn_msg}，自动切换至 {}",
                             next.engine.title()
                         ),
                         Some(api_key),
@@ -952,23 +2309,206 @@ where
                         rounds: round,
                         exit_code: None,
                         elapsed_ms,
-                        summary: msg.clone(),
+                        summary: spawn_msg.clone(),
                     },
                     Some(api_key),
                 );
-                return Err(msg);
+                return Err(RepairLoopError::Failed {
+                    message: spawn_msg.clone(),
+                    engine: Some(active.engine),
+                    rounds: round,
+                    summary: spawn_msg,
+                    touched_files: all_touched_files,
+                });
             }
-            Err(_) => (
+        };
+
+        let elapsed_ms = round_started.elapsed().as_millis() as u64;
+        for f in &run_out.parse_state.touched_files {
+            if !all_touched_files.iter().any(|existing| existing == f) {
+                all_touched_files.push(f.clone());
+            }
+        }
+
+        // 处理取消与用户触发的不扣轮次纠偏重算
+        match run_out.stop {
+            ProcessStop::Cancelled => {
+                log.write_stage(
+                    "INFO",
+                    "doctor.cancelled",
+                    format!("[{} 自愈已停止] 用户主动中止本轮排障", active.engine.title()),
+                    Some(api_key),
+                );
+                return Err(RepairLoopError::Cancelled);
+            }
+            ProcessStop::Reoriented => {
+                let extra_notes = drain_pending_notes();
+                if !extra_notes.is_empty() {
+                    fault.user_notes.extend(extra_notes);
+                }
+                for s in run_out.emitted_steps {
+                    if fault.prior_steps_summary.len() < 20 {
+                        fault.prior_steps_summary.push(s);
+                    }
+                }
+                if reorient_count < MAX_REORIENTS {
+                    reorient_count += 1;
+                    log.write_stage(
+                        "INFO",
+                        "doctor.reorient",
+                        format!(
+                            "[{} 自愈纠偏 第 {reorient_count}/{MAX_REORIENTS} 次] 按用户新线索不扣轮次重新开始第 {round} 轮",
+                            active.engine.title()
+                        ),
+                        Some(api_key),
+                    );
+                    on_event(DoctorEvent::PhaseMessage(
+                        "已结合你的新线索调整修复方案...".into(),
+                    ));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+
+        // 读取 AI 写入的 repair-outcome.json（若存在）
+        let parsed_outcome = fs::read_to_string(&outcome_path)
+            .ok()
+            .and_then(|raw| parse_repair_outcome(&raw, Some(api_key)));
+
+        if let Some(outcome) = &parsed_outcome {
+            let mut newly_added = Vec::new();
+            for f in &outcome.touched_files {
+                let short = shorten_display_path(f, &fault.home_dir);
+                if !all_touched_files.iter().any(|existing| existing == &short) {
+                    all_touched_files.push(short.clone());
+                    newly_added.push(short);
+                }
+            }
+            if !newly_added.is_empty() {
+                on_event(DoctorEvent::TouchedFiles(newly_added));
+            }
+        }
+
+        let (exit_code, mut ai_summary, fatal_auth, engine_errored) = match run_out.stop {
+            ProcessStop::Exited(code) => {
+                let (fallback_summary, json_error_fallback) = extract_engine_summary(
+                    active.engine,
+                    &summary_file,
+                    &run_out.stdout_tail,
+                    &run_out.stderr_tail,
+                    api_key,
+                );
+                let safe_summary = parsed_outcome
+                    .as_ref()
+                    .map(|o| o.summary.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| run_out.parse_state.last_agent_message.clone())
+                    .unwrap_or(fallback_summary);
+                let ok_exit = code == Some(0);
+                let auth_dead = !ok_exit
+                    && is_doctor_auth_fatal(&run_out.stderr_tail, &run_out.stdout_tail);
+                let errored = !ok_exit || run_out.parse_state.json_error || json_error_fallback;
+                (code, safe_summary, auth_dead, errored)
+            }
+            ProcessStop::IdleTimeout => (
                 None,
-                format!("本轮排障超时（>{} 秒）", ROUND_TIMEOUT.as_secs()),
+                format!(
+                    "本轮进程连续 {} 秒无任何输出（疑似挂起），已中止并准备重试",
+                    watchdog.idle_stall_timeout.as_secs()
+                ),
                 false,
                 true,
             ),
+            ProcessStop::HardCapTimeout => (
+                None,
+                format!(
+                    "本轮排障达到 {} 秒安全上限，已中止并准备重试",
+                    watchdog.hard_safety_cap.as_secs()
+                ),
+                false,
+                true,
+            ),
+            ProcessStop::WaitError(e) => (None, format!("等待子进程状态失败: {e}"), false, true),
+            ProcessStop::Cancelled | ProcessStop::Reoriented => (
+                None,
+                "已达到单次会话最大纠偏重算次数，转入常规验证".into(),
+                false,
+                false,
+            ),
         };
 
-        // 无论 AI 进程退出码如何，均交给独立确定性验证器真实验收（防止误判或漏掉已完成修复）
+        // 处理 AI 主动提问（need_user）
+        if let Some(outcome) = &parsed_outcome {
+            if outcome.status == RepairOutcomeStatus::NeedUser {
+                if fault.interactive {
+                    if let Some(q_text) = outcome.question.clone().filter(|q| !q.is_empty()) {
+                        let pending_q = RepairPendingQuestion {
+                            id: format!("q-{}", user_turns + 1),
+                            question: q_text.clone(),
+                            options: outcome.options.clone(),
+                            allow_free_text: outcome.allow_free_text,
+                        };
+                        log.write_stage(
+                            "INFO",
+                            "doctor.need_user",
+                            format!(
+                                "[{} 发起提问 第 {}/{} 次] {}",
+                                active.engine.title(),
+                                user_turns + 1,
+                                MAX_USER_TURNS,
+                                Diagnostics::excerpt(&q_text, Some(api_key), 180)
+                            ),
+                            Some(api_key),
+                        );
+                        on_event(DoctorEvent::WaitingUser(pending_q.clone()));
+                        match wait_for_user_reply(pending_q).await {
+                            Ok(reply) => {
+                                user_turns += 1;
+                                fault.conversation.push(RepairConversationTurn {
+                                    question: q_text,
+                                    user_reply: Diagnostics::redact(&reply.reply_text, Some(api_key)),
+                                    image_paths: reply.image_paths,
+                                });
+                                let extra_notes = drain_pending_notes();
+                                if !extra_notes.is_empty() {
+                                    fault.user_notes.extend(extra_notes);
+                                }
+                                // 问答不扣减失败轮次，立刻带入答复续跑
+                                continue;
+                            }
+                            Err(UserWaitAbort::Cancelled) => {
+                                return Err(RepairLoopError::Cancelled);
+                            }
+                        }
+                    }
+                } else {
+                    ai_summary = format!(
+                        "违规在非交互模式下请求用户输入（{}）；下一轮严禁提问，必须自主采用最保守无损方案修完",
+                        outcome.summary
+                    );
+                }
+            }
+        }
+
+        // 无论 AI 宣告 fixed / unfixable 还是自然退出，均强制回交独立确定性验证器真实验收
+        on_event(DoctorEvent::Verifying {
+            round,
+            engine: active.engine,
+        });
+        on_event(DoctorEvent::Step {
+            kind: RepairStepKind::Verify,
+            text: format!("正在执行 {} 独立确定性验收...", fault.component_title),
+            detail: None,
+        });
+
         match verify_fn(round).await {
             Ok(verified) => {
+                let done_summary = format!(
+                    "[{}] 第 {round}/{max_rounds} 轮自愈后通过确定性复验 | {}",
+                    active.engine.title(),
+                    ai_summary
+                );
                 log.record_task_summary(
                     DoctorTaskRecord {
                         component: fault.component.as_str().to_owned(),
@@ -984,11 +2524,7 @@ where
                         rounds: round,
                         exit_code,
                         elapsed_ms: total_started.elapsed().as_millis() as u64,
-                        summary: format!(
-                            "[{}] 第 {round}/{max_rounds} 轮自愈后通过确定性复验 | {}",
-                            active.engine.title(),
-                            ai_summary
-                        ),
+                        summary: done_summary.clone(),
                     },
                     Some(api_key),
                 );
@@ -1003,10 +2539,55 @@ where
                     ),
                     Some(api_key),
                 );
-                return Ok((verified, active.engine, round));
+                return Ok(RepairSessionOutcome {
+                    value: verified,
+                    engine: active.engine,
+                    rounds: round,
+                    summary: ai_summary,
+                    touched_files: all_touched_files,
+                });
             }
             Err(verify_err) => {
                 let safe_verify_err = Diagnostics::redact(&verify_err, Some(api_key));
+
+                // 若 AI 明确宣告 unfixable 且确定性终验也确认未通过，体面提前收尾不再空耗剩余轮次
+                if parsed_outcome
+                    .as_ref()
+                    .is_some_and(|o| o.status == RepairOutcomeStatus::Unfixable)
+                {
+                    let reason = if ai_summary.trim().is_empty() {
+                        safe_verify_err.clone()
+                    } else {
+                        ai_summary.clone()
+                    };
+                    log.record_task_summary(
+                        DoctorTaskRecord {
+                            component: fault.component.as_str().to_owned(),
+                            stage: fault.stage.to_owned(),
+                            deterministic_error: safe_verify_err,
+                            doctor_triggered: true,
+                            doctor_engine: Some(active.engine.as_str().to_owned()),
+                            engine_source: Some(active.engine_source_tag().to_owned()),
+                            trigger_code: None,
+                            post_verify_passed: Some(false),
+                            doctor_model: Some(active.model.clone()),
+                            outcome: "unfixable".into(),
+                            rounds: round,
+                            exit_code,
+                            elapsed_ms: total_started.elapsed().as_millis() as u64,
+                            summary: reason.clone(),
+                        },
+                        Some(api_key),
+                    );
+                    return Err(RepairLoopError::Failed {
+                        message: reason.clone(),
+                        engine: Some(active.engine),
+                        rounds: round,
+                        summary: reason,
+                        touched_files: all_touched_files,
+                    });
+                }
+
                 history.push(RepairAttemptRecord {
                     engine: active.engine.as_str().to_owned(),
                     round,
@@ -1032,7 +2613,7 @@ where
                     Some(api_key),
                 );
 
-                // 当前引擎执行报错（非零退出/超时/JSON错误），或该引擎尝试修复自身问题未果时，
+                // 当前引擎执行报错（非零退出/空闲僵死/JSON错误），或该引擎尝试修复自身问题未果时，
                 // 自动按 Codex -> Claude Code -> Antigravity CLI 顺位切换到下一可用引擎继续排障
                 let should_failover = engine_errored || fault.component == active.engine;
                 if should_failover && engine_idx + 1 < engines.len() {
@@ -1073,7 +2654,13 @@ where
                         },
                         Some(api_key),
                     );
-                    return Err(msg);
+                    return Err(RepairLoopError::Failed {
+                        message: msg.clone(),
+                        engine: Some(active.engine),
+                        rounds: round,
+                        summary: msg,
+                        touched_files: all_touched_files,
+                    });
                 }
 
                 round += 1;
@@ -1120,7 +2707,13 @@ where
         },
         Some(api_key),
     );
-    Err(final_err)
+    Err(RepairLoopError::Failed {
+        message: final_err.clone(),
+        engine: last_engine.map(|e| e.engine),
+        rounds: history.len() as u32,
+        summary: format!("{final_err} | {final_summary}"),
+        touched_files: all_touched_files,
+    })
 }
 
 #[cfg(all(test, unix))]
@@ -1307,6 +2900,11 @@ exit 0
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            interactive: false,
+            outcome_file: REPAIR_OUTCOME_FILE.into(),
+            conversation: Vec::new(),
+            user_notes: Vec::new(),
+            prior_steps_summary: Vec::new(),
             probe_nonce: None,
         };
 
@@ -1405,6 +3003,11 @@ exit 0
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            interactive: false,
+            outcome_file: REPAIR_OUTCOME_FILE.into(),
+            conversation: Vec::new(),
+            user_notes: Vec::new(),
+            prior_steps_summary: Vec::new(),
             probe_nonce: None,
         };
 
@@ -1490,6 +3093,11 @@ exit 0
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            interactive: false,
+            outcome_file: REPAIR_OUTCOME_FILE.into(),
+            conversation: Vec::new(),
+            user_notes: Vec::new(),
+            prior_steps_summary: Vec::new(),
             probe_nonce: None,
         };
 
@@ -1550,13 +3158,581 @@ exit 0
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            interactive: false,
+            outcome_file: REPAIR_OUTCOME_FILE.into(),
+            conversation: Vec::new(),
+            user_notes: Vec::new(),
+            prior_steps_summary: Vec::new(),
             probe_nonce: Some("tmprobe-abc12345".into()),
         };
 
         let prompt = build_round_prompt(&fault, ComponentId::Codex);
         assert!(prompt.contains("tmprobe-abc12345"));
+        assert!(prompt.contains("无人值守模式"));
+        assert!(prompt.contains("严禁输出 `need_user`"));
 
         let serialized = serde_json::to_string(&fault).unwrap();
         assert!(!serialized.contains("tmprobe-abc12345"));
+    }
+
+    #[test]
+    fn parses_repair_outcome_three_states_fences_redaction_and_fallbacks() {
+        let fixed = parse_repair_outcome(
+            r#"```json
+{"status":"FIXED","summary":"已清理 ANTHROPIC_MODEL，密钥 sk-super-secret-12345 已脱敏","touchedFiles":["~/.claude/settings.json","~/.claude/settings.json"]}
+```"#,
+            Some("sk-super-secret-12345"),
+        )
+        .unwrap();
+        assert_eq!(fixed.status, RepairOutcomeStatus::Fixed);
+        assert!(!fixed.summary.contains("sk-super-secret-12345"));
+        assert_eq!(fixed.touched_files, vec!["~/.claude/settings.json"]);
+
+        let ask = parse_repair_outcome(
+            r#"{"status":"need_user","summary":"发现旧版冲突","question":"是否卸载旧版？","options":[{"label":"仅优先新版","recommended":true},{"id":"rm","label":"卸载旧版","danger":true},{"label":"保留"},{"label":"忽略"},{"label":"超出第5项应被截断"}]}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(ask.status, RepairOutcomeStatus::NeedUser);
+        assert_eq!(ask.question.as_deref(), Some("是否卸载旧版？"));
+        assert_eq!(ask.options.len(), 4);
+        assert_eq!(ask.options[0].id, "opt-1");
+        assert!(ask.options[0].recommended);
+        assert!(ask.options[1].danger);
+        assert!(ask.allow_free_text);
+
+        let unfixable = parse_repair_outcome(
+            r#"{"status":"unfixable","summary":"账号已被禁用"}"#,
+            None,
+        )
+        .unwrap();
+        assert_eq!(unfixable.status, RepairOutcomeStatus::Unfixable);
+
+        assert!(parse_repair_outcome("not json at all", None).is_none());
+        assert!(parse_repair_outcome(r#"{"status":"unknown"}"#, None).is_none());
+    }
+
+    #[test]
+    fn parses_codex_claude_agy_stream_events_and_redacts_secrets() {
+        let home = PathBuf::from("/Users/tester");
+        let secret = "sk-live-secret-token-987654";
+
+        // 1. Codex JSONL: command_execution + file_change + agent_message
+        let mut codex_state = StreamParseState::default();
+        let o1 = parse_stream_line(
+            ComponentId::Codex,
+            r#"{"type":"item.started","item":{"id":"c1","type":"command_execution","command":"which codex"}}"#,
+            &home,
+            Some(secret),
+            &mut codex_state,
+        );
+        assert_eq!(o1.steps.len(), 1);
+        assert_eq!(o1.steps[0].0, RepairStepKind::Read);
+
+        // 同一 item.id 的 completed 不重复发射步骤
+        let o1_dup = parse_stream_line(
+            ComponentId::Codex,
+            r#"{"type":"item.completed","item":{"id":"c1","type":"command_execution","command":"which codex"}}"#,
+            &home,
+            Some(secret),
+            &mut codex_state,
+        );
+        assert!(o1_dup.steps.is_empty());
+
+        let o2 = parse_stream_line(
+            ComponentId::Codex,
+            r#"{"type":"item.completed","item":{"id":"f1","type":"file_change","changes":[{"path":"/Users/tester/.claude/settings.json","kind":"update"},{"path":"repair-outcome.json","kind":"create"}]}}"#,
+            &home,
+            Some(secret),
+            &mut codex_state,
+        );
+        assert_eq!(o2.new_touched_files, vec!["~/.claude/settings.json"]);
+        assert_eq!(o2.steps[0].0, RepairStepKind::Write);
+
+        // 2. Claude stream-json: Edit + Bash + result + secret redaction
+        let mut claude_state = StreamParseState::default();
+        let c1 = parse_stream_line(
+            ComponentId::Claude,
+            &format!(
+                r#"{{"type":"assistant","message":{{"content":[{{"type":"tool_use","id":"t1","name":"Edit","input":{{"file_path":"/Users/tester/.codex/config.toml"}}}},{{"type":"tool_use","id":"t2","name":"Bash","input":{{"command":"curl -H 'Authorization: Bearer {secret}' https://example.com > /tmp/out"}}}}]}}}}"#
+            ),
+            &home,
+            Some(secret),
+            &mut claude_state,
+        );
+        assert_eq!(c1.new_touched_files, vec!["~/.codex/config.toml"]);
+        assert_eq!(c1.steps.len(), 2);
+        assert_eq!(c1.steps[1].0, RepairStepKind::Write);
+        assert!(!c1.steps[1].1.contains(secret));
+
+        // 3. Agy stream-json: tool_use + result
+        let mut agy_state = StreamParseState::default();
+        let a1 = parse_stream_line(
+            ComponentId::Agy,
+            r#"{"type":"tool_use","tool_name":"read_file","parameters":{"path":"/Users/tester/.gemini/config/config.json"}}"#,
+            &home,
+            Some(secret),
+            &mut agy_state,
+        );
+        assert_eq!(a1.steps.len(), 1);
+        assert_eq!(a1.steps[0].0, RepairStepKind::Read);
+        assert!(a1.steps[0].1.contains("~/.gemini/config/config.json"));
+
+        let _ = parse_stream_line(
+            ComponentId::Agy,
+            r#"{"type":"result","status":"ok","response":"done"}"#,
+            &home,
+            Some(secret),
+            &mut agy_state,
+        );
+        assert_eq!(agy_state.last_agent_message.as_deref(), Some("done"));
+        assert!(!agy_state.json_error);
+    }
+
+    fn make_base_fault(tmp: &Path, interactive: bool) -> FaultContext {
+        FaultContext {
+            component: ComponentId::Claude,
+            component_title: "Claude Code",
+            stage: "manual_ai_repair",
+            goal: "修复 Claude Code 配置".into(),
+            acceptance_criteria: vec!["marker 存在".into()],
+            deterministic_error: "initial error".into(),
+            offline_artifact_path: None,
+            expected_sha256: None,
+            target_os: std::env::consts::OS,
+            target_arch: std::env::consts::ARCH,
+            managed_bin_dir: tmp.to_path_buf(),
+            home_dir: tmp.to_path_buf(),
+            log_file_path: None,
+            recent_log_file: "recent-install.log".into(),
+            install_progress: Vec::new(),
+            round: 1,
+            max_rounds: 3,
+            previous_attempts: Vec::new(),
+            skill_markdown: None,
+            image_paths: Vec::new(),
+            interactive,
+            outcome_file: REPAIR_OUTCOME_FILE.into(),
+            conversation: Vec::new(),
+            user_notes: Vec::new(),
+            prior_steps_summary: Vec::new(),
+            probe_nonce: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_watchdog_keeps_alive_on_heartbeats_and_kills_stalled_process() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("heartbeat-ok.flag");
+
+        // 进程总时长 ~700ms，但每 120ms 打印一次心跳，远小于 350ms idle 阈值 -> 应存活并成功
+        let heartbeat_script = tmp.path().join("mock-heartbeat");
+        write_exec_script(
+            &heartbeat_script,
+            &format!(
+                r#"#!/bin/sh
+for i in 1 2 3 4 5; do
+  printf '{{"type":"item.started","item":{{"id":"h%s","type":"command_execution","command":"which claude"}}}}\n' "$i"
+  sleep 0.12
+done
+printf "ok" > "{}"
+printf '{{"status":"fixed","summary":"heartbeat completed"}}' > repair-outcome.json
+exit 0
+"#,
+                marker.display()
+            ),
+        );
+
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: heartbeat_script,
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let diag = Diagnostics::in_memory();
+        let (_tx, mut rx) = watch::channel(RepairControlState::default());
+        let marker_v = marker.clone();
+        let mut step_count = 0usize;
+
+        let res = repair_with_ai_session(
+            &engines,
+            make_base_fault(tmp.path(), true),
+            "sk-test",
+            &diag,
+            WatchdogConfig {
+                idle_stall_timeout: Duration::from_millis(450),
+                hard_safety_cap: Duration::from_secs(10),
+            },
+            &mut rx,
+            Vec::new,
+            |ev| {
+                if matches!(ev, DoctorEvent::Step { .. }) {
+                    step_count += 1;
+                }
+            },
+            Vec::new,
+            |_| async { Err(UserWaitAbort::Cancelled) },
+            move |_| {
+                let m = marker_v.clone();
+                async move {
+                    if m.is_file() {
+                        Ok("verified".to_owned())
+                    } else {
+                        Err("missing".to_owned())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res.value, "verified");
+        assert!(step_count >= 5);
+
+        // 真正卡死无输出的进程 -> 应在 ~250ms 被空闲看门狗终止
+        let stalled_script = tmp.path().join("mock-stalled");
+        write_exec_script(&stalled_script, "#!/bin/sh\nsleep 30\n");
+        let stalled_engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: stalled_script,
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let mut fault_stall = make_base_fault(tmp.path(), false);
+        fault_stall.max_rounds = 1;
+        let started = Instant::now();
+        let (_tx2, mut rx2) = watch::channel(RepairControlState::default());
+        let err = repair_with_ai_session(
+            &stalled_engines,
+            fault_stall,
+            "sk-test",
+            &diag,
+            WatchdogConfig {
+                idle_stall_timeout: Duration::from_millis(250),
+                hard_safety_cap: Duration::from_secs(5),
+            },
+            &mut rx2,
+            Vec::new,
+            |_| {},
+            Vec::new,
+            |_| async { Err(UserWaitAbort::Cancelled) },
+            |_| async { Err::<(), String>("still broken".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(matches!(err, RepairLoopError::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn interactive_need_user_resumes_without_consuming_round_and_non_interactive_rejects_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("answered.flag");
+
+        // 首次看到 conversation 为空时写 need_user；第二次看到用户答复后写 marker 和 fixed
+        let ask_script = tmp.path().join("mock-ask");
+        write_exec_script(
+            &ask_script,
+            &format!(
+                r#"#!/bin/sh
+set -e
+turns=$(python3 -c 'import json; d=json.load(open("fault-context.json")); print(len(d.get("conversation", [])))')
+if [ "$turns" = "0" ]; then
+  printf '{{"status":"need_user","summary":"发现旧版","question":"如何处理旧版？","options":[{{"id":"keep","label":"保留旧版","recommended":true}}]}}' > repair-outcome.json
+  exit 0
+fi
+python3 -c 'import json; d=json.load(open("fault-context.json")); assert "保留旧版" in d["conversation"][0]["userReply"]'
+printf "fixed" > "{}"
+printf '{{"status":"fixed","summary":"已按用户偏好修复","touchedFiles":["~/.claude/settings.json"]}}' > repair-outcome.json
+exit 0
+"#,
+                marker.display()
+            ),
+        );
+
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: ask_script.clone(),
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let diag = Diagnostics::in_memory();
+        let (_tx, mut rx) = watch::channel(RepairControlState::default());
+        let asked = Arc::new(AtomicU32::new(0));
+        let asked_c = Arc::clone(&asked);
+        let marker_v = marker.clone();
+
+        let mut fault = make_base_fault(tmp.path(), true);
+        fault.max_rounds = 1; // 仅 1 轮配额，验证 need_user 绝不消耗失败轮次
+
+        let outcome = repair_with_ai_session(
+            &engines,
+            fault,
+            "sk-test",
+            &diag,
+            WatchdogConfig::default(),
+            &mut rx,
+            Vec::new,
+            |_| {},
+            Vec::new,
+            move |q| {
+                let asked_c = Arc::clone(&asked_c);
+                async move {
+                    asked_c.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(q.question, "如何处理旧版？");
+                    Ok(UserReplyPayload {
+                        reply_text: "保留旧版".into(),
+                        image_paths: Vec::new(),
+                    })
+                }
+            },
+            move |_| {
+                let m = marker_v.clone();
+                async move {
+                    if m.is_file() {
+                        Ok("ok".to_owned())
+                    } else {
+                        Err("not yet".to_owned())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+        assert_eq!(outcome.rounds, 1);
+        assert!(outcome
+            .touched_files
+            .contains(&"~/.claude/settings.json".to_owned()));
+
+        // 非交互模式：同样输出 need_user 的脚本绝不触发 wait_for_user_reply
+        let _ = fs::remove_file(&marker);
+        let asked_non_interactive = Arc::new(AtomicU32::new(0));
+        let asked_ni_c = Arc::clone(&asked_non_interactive);
+        let (_tx2, mut rx2) = watch::channel(RepairControlState::default());
+        let mut fault_ni = make_base_fault(tmp.path(), false);
+        fault_ni.max_rounds = 1;
+
+        let err = repair_with_ai_session(
+            &engines,
+            fault_ni,
+            "sk-test",
+            &diag,
+            WatchdogConfig::default(),
+            &mut rx2,
+            Vec::new,
+            |_| {},
+            Vec::new,
+            move |_| {
+                let c = Arc::clone(&asked_ni_c);
+                async move {
+                    c.fetch_add(1, Ordering::SeqCst);
+                    Ok(UserReplyPayload {
+                        reply_text: "should-not-run".into(),
+                        image_paths: Vec::new(),
+                    })
+                }
+            },
+            |_| async { Err::<String, String>("not fixed".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(asked_non_interactive.load(Ordering::SeqCst), 0);
+        assert!(matches!(err, RepairLoopError::Failed { .. }));
+    }
+
+    #[tokio::test]
+    async fn reorient_carries_user_notes_without_consuming_round_and_cancel_aborts_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("reoriented.flag");
+
+        // 首次调用没有 userNotes 时先发一行心跳然后长时间等待；收到 Reorient 后重新启动看到 userNotes 立即修复完成
+        let reorient_script = tmp.path().join("mock-reorient");
+        write_exec_script(
+            &reorient_script,
+            &format!(
+                r#"#!/bin/sh
+set -e
+notes=$(python3 -c 'import json; d=json.load(open("fault-context.json")); print(len(d.get("userNotes", [])))')
+if [ "$notes" = "0" ]; then
+  printf '{{"type":"item.started","item":{{"id":"r1","type":"command_execution","command":"which claude"}}}}\n'
+  sleep 20
+  exit 0
+fi
+python3 -c 'import json; d=json.load(open("fault-context.json")); assert "公司代理7890" in d["userNotes"][0]["text"]'
+printf "done" > "{}"
+printf '{{"status":"fixed","summary":"已结合新线索修复"}}' > repair-outcome.json
+exit 0
+"#,
+                marker.display()
+            ),
+        );
+
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: reorient_script,
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let diag = Diagnostics::in_memory();
+        let (tx, mut rx) = watch::channel(RepairControlState::default());
+        let pending_notes = Arc::new(std::sync::Mutex::new(Vec::<RepairUserNote>::new()));
+        let notes_for_drain = Arc::clone(&pending_notes);
+        let notes_for_trigger = Arc::clone(&pending_notes);
+        let tx_trigger = tx.clone();
+        let triggered = Arc::new(AtomicU32::new(0));
+        let triggered_c = Arc::clone(&triggered);
+        let marker_v = marker.clone();
+
+        let mut fault = make_base_fault(tmp.path(), true);
+        fault.max_rounds = 1; // 验证 Reorient 不扣失败轮次
+
+        let outcome = repair_with_ai_session(
+            &engines,
+            fault,
+            "sk-test",
+            &diag,
+            WatchdogConfig::default(),
+            &mut rx,
+            Vec::new,
+            move |ev| {
+                if matches!(ev, DoctorEvent::Step { .. })
+                    && triggered_c.fetch_add(1, Ordering::SeqCst) == 0
+                {
+                    notes_for_trigger.lock().unwrap().push(RepairUserNote {
+                        text: "我开了公司代理7890".into(),
+                        image_paths: Vec::new(),
+                        at: 1,
+                    });
+                    let _ = tx_trigger.send(RepairControlState {
+                        cancel: false,
+                        reorient_gen: 1,
+                    });
+                }
+            },
+            move || std::mem::take(&mut *notes_for_drain.lock().unwrap()),
+            |_| async { Err(UserWaitAbort::Cancelled) },
+            move |_| {
+                let m = marker_v.clone();
+                async move {
+                    if m.is_file() {
+                        Ok("reoriented-ok".to_owned())
+                    } else {
+                        Err("missing".to_owned())
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(outcome.value, "reoriented-ok");
+        assert_eq!(outcome.rounds, 1);
+
+        // Cancel 应立刻终止正在运行的进程
+        let slow_script = tmp.path().join("mock-cancel");
+        write_exec_script(&slow_script, "#!/bin/sh\nsleep 30\n");
+        let slow_engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: slow_script,
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let (tx_c, mut rx_c) = watch::channel(RepairControlState::default());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            let _ = tx_c.send(RepairControlState {
+                cancel: true,
+                reorient_gen: 0,
+            });
+        });
+        let started = Instant::now();
+        let err = repair_with_ai_session(
+            &slow_engines,
+            make_base_fault(tmp.path(), true),
+            "sk-test",
+            &diag,
+            WatchdogConfig::default(),
+            &mut rx_c,
+            Vec::new,
+            |_| {},
+            Vec::new,
+            |_| async { Err(UserWaitAbort::Cancelled) },
+            |_| async { Err::<(), String>("nope".into()) },
+        )
+        .await
+        .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(matches!(err, RepairLoopError::Cancelled));
+    }
+
+    #[tokio::test]
+    async fn unfixable_checks_verifier_once_then_stops_early_without_wasting_rounds() {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = tmp.path().join("mock-unfixable");
+        write_exec_script(
+            &script,
+            r#"#!/bin/sh
+printf '{"status":"unfixable","summary":"账号已被停用，请先联系管理员恢复"}' > repair-outcome.json
+exit 0
+"#,
+        );
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: script,
+            model: "gpt-5.3-codex".into(),
+            candidate_models: vec!["gpt-5.3-codex".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let diag = Diagnostics::in_memory();
+        let (_tx, mut rx) = watch::channel(RepairControlState::default());
+        let verify_calls = Arc::new(AtomicU32::new(0));
+        let vc = Arc::clone(&verify_calls);
+
+        let err = repair_with_ai_session(
+            &engines,
+            make_base_fault(tmp.path(), true),
+            "sk-test",
+            &diag,
+            WatchdogConfig::default(),
+            &mut rx,
+            Vec::new,
+            |_| {},
+            Vec::new,
+            |_| async { Err(UserWaitAbort::Cancelled) },
+            move |_| {
+                let vc = Arc::clone(&vc);
+                async move {
+                    vc.fetch_add(1, Ordering::SeqCst);
+                    Err::<(), String>("auth 403".into())
+                }
+            },
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(verify_calls.load(Ordering::SeqCst), 1);
+        match err {
+            RepairLoopError::Failed {
+                message, rounds, ..
+            } => {
+                assert_eq!(rounds, 1);
+                assert!(message.contains("账号已被停用"));
+            }
+            _ => panic!("expected Failed"),
+        }
+        assert_eq!(diag.last_task().unwrap().outcome, "unfixable");
     }
 }

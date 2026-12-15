@@ -40,6 +40,110 @@ pub struct AiRepairRequest {
     pub images: Vec<RepairImageAttachment>,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum AiRepairPhase {
+    #[default]
+    Idle,
+    Preparing,
+    Running,
+    WaitingUser,
+    Verifying,
+    Succeeded,
+    Failed,
+    Cancelled,
+}
+
+impl AiRepairPhase {
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Preparing | Self::Running | Self::WaitingUser | Self::Verifying
+        )
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum RepairStepKind {
+    Read,
+    Write,
+    Verify,
+    User,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairStep {
+    pub id: u64,
+    pub kind: RepairStepKind,
+    pub text: String,
+    pub detail: Option<String>,
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairQuestionOption {
+    pub id: String,
+    pub label: String,
+    #[serde(default)]
+    pub recommended: bool,
+    #[serde(default)]
+    pub danger: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairPendingQuestion {
+    pub id: String,
+    pub question: String,
+    pub options: Vec<RepairQuestionOption>,
+    pub allow_free_text: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairConversationTurn {
+    pub question: String,
+    pub user_reply: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairUserNote {
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_paths: Vec<PathBuf>,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairReplyRequest {
+    #[serde(default)]
+    pub option_id: Option<String>,
+    #[serde(default)]
+    pub option_label: Option<String>,
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub images: Vec<RepairImageAttachment>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairNoteRequest {
+    #[serde(default)]
+    pub text: String,
+    #[serde(default)]
+    pub images: Vec<RepairImageAttachment>,
+    #[serde(default)]
+    pub reorient: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiRepairResult {
@@ -50,17 +154,26 @@ pub struct AiRepairResult {
     pub elapsed_ms: u64,
     pub summary: String,
     pub error: Option<String>,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AiRepairState {
     pub running: bool,
+    pub phase: AiRepairPhase,
     pub component: Option<String>,
     pub engine: Option<String>,
     pub round: u32,
     pub max_rounds: u32,
+    pub started_at: u64,
+    pub elapsed_ms: u64,
     pub message: String,
+    pub steps: Vec<RepairStep>,
+    pub touched_files: Vec<String>,
+    pub pending_question: Option<RepairPendingQuestion>,
+    pub has_pending_note: bool,
     pub last_result: Option<AiRepairResult>,
 }
 
@@ -194,6 +307,15 @@ pub fn materialize_repair_attachments(
     images: &[RepairImageAttachment],
     attachments_dir: &Path,
 ) -> Result<Vec<PathBuf>, String> {
+    materialize_repair_attachments_prefixed(images, attachments_dir, "image")
+}
+
+/// 带文件名前缀的附件落盘，用于多轮补充线索与问答回复不覆盖首轮截图。
+pub fn materialize_repair_attachments_prefixed(
+    images: &[RepairImageAttachment],
+    attachments_dir: &Path,
+    prefix: &str,
+) -> Result<Vec<PathBuf>, String> {
     if images.is_empty() {
         return Ok(Vec::new());
     }
@@ -203,11 +325,21 @@ pub fn materialize_repair_attachments(
     fs::create_dir_all(attachments_dir)
         .map_err(|e| format!("创建截图临时目录失败: {e}"))?;
 
+    let safe_prefix: String = prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    let prefix = if safe_prefix.is_empty() {
+        "image"
+    } else {
+        safe_prefix.as_str()
+    };
+
     let mut paths = Vec::with_capacity(images.len());
     for (idx, img) in images.iter().enumerate() {
         let ext = extension_for_mime(&img.mime_type)?;
         let bytes = decode_base64_bounded(&img.data_base64, MAX_REPAIR_IMAGE_BYTES)?;
-        let file_path = attachments_dir.join(format!("image-{}.{ext}", idx + 1));
+        let file_path = attachments_dir.join(format!("{prefix}-{}.{ext}", idx + 1));
         fs::write(&file_path, &bytes)
             .map_err(|e| format!("写入截图附件 {} 失败: {e}", img.name))?;
         paths.push(file_path);
@@ -383,6 +515,11 @@ pub fn build_manual_repair_fault(
         previous_attempts: Vec::new(),
         skill_markdown: Some(repair_config.skill_markdown.clone()),
         image_paths,
+        interactive: false,
+        outcome_file: doctor::REPAIR_OUTCOME_FILE.into(),
+        conversation: Vec::new(),
+        user_notes: Vec::new(),
+        prior_steps_summary: Vec::new(),
         probe_nonce: None,
     }
 }

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-cancel-ai-repair"
+description = "Enables the setup_cancel_ai_repair command without any pre-configured scope."
+commands.allow = ["setup_cancel_ai_repair"]
+
+[[permission]]
+identifier = "deny-setup-cancel-ai-repair"
+description = "Denies the setup_cancel_ai_repair command without any pre-configured scope."
+commands.deny = ["setup_cancel_ai_repair"]
