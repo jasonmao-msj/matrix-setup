@@ -5,6 +5,7 @@
 //! 2. 探针窗口：`POST /api/installer/probe/start` 与 `POST /api/installer/probe/finish`，确保一次性安装验收不计入 C 端用量明细；
 //! 3. 量化结果上报：`POST /api/installer/reports`，向后台「安装包」监控页提交结构化成功/失败/AI 兜底/模型验收结果。
 
+use crate::bundle::ComponentId;
 use crate::diagnostics::Diagnostics;
 use crate::installer::preflight::LegacyMigrationReport;
 use reqwest::Client;
@@ -79,6 +80,69 @@ pub struct InstallerRepairConfig {
     pub components: Vec<InstallerRepairComponentPreset>,
 }
 
+/// 网关服务下发的客户端版本区间限制（留空/`None` 表示该侧不限制）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientVersionConstraint {
+    #[serde(
+        default,
+        alias = "min_version",
+        alias = "minimumVersion",
+        alias = "minimum_version"
+    )]
+    pub min_version: Option<String>,
+    #[serde(
+        default,
+        alias = "max_version",
+        alias = "maximumVersion",
+        alias = "maximum_version"
+    )]
+    pub max_version: Option<String>,
+}
+
+impl ClientVersionConstraint {
+    pub fn normalized(&self) -> Self {
+        let clean = |v: &Option<String>| {
+            v.as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        Self {
+            min_version: clean(&self.min_version),
+            max_version: clean(&self.max_version),
+        }
+    }
+}
+
+/// 按组件划分的客户端版本限制（对应后台「系统设置 -> 网关服务」中的客户端限制配置）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ClientConstraintsConfig {
+    #[serde(default)]
+    pub codex: Option<ClientVersionConstraint>,
+    #[serde(default)]
+    pub claude: Option<ClientVersionConstraint>,
+    #[serde(default)]
+    pub agy: Option<ClientVersionConstraint>,
+    #[serde(default)]
+    pub ccswitch: Option<ClientVersionConstraint>,
+    #[serde(default)]
+    pub orca: Option<ClientVersionConstraint>,
+}
+
+impl ClientConstraintsConfig {
+    pub fn for_component(&self, id: ComponentId) -> Option<&ClientVersionConstraint> {
+        match id {
+            ComponentId::Codex => self.codex.as_ref(),
+            ComponentId::Claude => self.claude.as_ref(),
+            ComponentId::Agy => self.agy.as_ref(),
+            ComponentId::Ccswitch => self.ccswitch.as_ref(),
+            ComponentId::Orca => self.orca.as_ref(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallerSiteConfig {
@@ -86,6 +150,8 @@ pub struct InstallerSiteConfig {
     pub probe_models: ProbeModelsByFamily,
     #[serde(default = "default_repair_config")]
     pub repair: InstallerRepairConfig,
+    #[serde(default, alias = "client_constraints")]
+    pub client_constraints: ClientConstraintsConfig,
 }
 
 impl Default for InstallerSiteConfig {
@@ -93,6 +159,7 @@ impl Default for InstallerSiteConfig {
         Self {
             probe_models: ProbeModelsByFamily::default(),
             repair: default_repair_config(),
+            client_constraints: ClientConstraintsConfig::default(),
         }
     }
 }
@@ -746,7 +813,7 @@ mod tests {
                 let (status, body) = if first_line.starts_with("GET /api/installer/config") {
                     (
                         "200 OK",
-                        r##"{"probeModels":{"gpt":[{"id":"gpt-6.3-astra","name":"GPT-6.3 Astra","tier":"旗舰"}],"claude":[{"id":"claude-opus-5-5","name":"Claude Opus 5.5","tier":"旗舰"}],"gemini":[{"id":"gemini-4-carbon","name":"Gemini 4 Carbon","tier":"旗舰"}]},"repair":{"version":2,"updatedAt":"2026-12-14T00:00:00Z","skillMarkdown":"# Custom Skill","components":[{"id":"claude","label":"Claude Code","issues":[{"id":"c1","label":"模型不对","description":"desc","symptomPrompt":"fix it"}]}]}}"##,
+                        r##"{"probeModels":{"gpt":[{"id":"gpt-6.3-astra","name":"GPT-6.3 Astra","tier":"旗舰"}],"claude":[{"id":"claude-opus-5-5","name":"Claude Opus 5.5","tier":"旗舰"}],"gemini":[{"id":"gemini-4-carbon","name":"Gemini 4 Carbon","tier":"旗舰"}]},"repair":{"version":2,"updatedAt":"2026-12-14T00:00:00Z","skillMarkdown":"# Custom Skill","components":[{"id":"claude","label":"Claude Code","issues":[{"id":"c1","label":"模型不对","description":"desc","symptomPrompt":"fix it"}]}]},"clientConstraints":{"codex":{"minVersion":"0.142.0","maxVersion":"0.200.0"},"claude":{"minVersion":"  ","maxVersion":null}}}"##,
                     )
                 } else if first_line.starts_with("POST /api/installer/probe/start") {
                     (
@@ -776,6 +843,20 @@ mod tests {
         assert_eq!(cfg.probe_models.gpt[0].id, "gpt-6.3-astra");
         assert_eq!(cfg.repair.version, 2);
         assert_eq!(cfg.repair.skill_markdown, "# Custom Skill");
+        let codex_c = cfg
+            .client_constraints
+            .for_component(ComponentId::Codex)
+            .unwrap()
+            .normalized();
+        assert_eq!(codex_c.min_version.as_deref(), Some("0.142.0"));
+        assert_eq!(codex_c.max_version.as_deref(), Some("0.200.0"));
+        let claude_c = cfg
+            .client_constraints
+            .for_component(ComponentId::Claude)
+            .unwrap()
+            .normalized();
+        assert_eq!(claude_c.min_version, None);
+        assert_eq!(claude_c.max_version, None);
 
         let session = start_probe_window(
             &root,

@@ -243,12 +243,14 @@ pub fn extract_semver_from_version_output(output: &str) -> Option<String> {
     None
 }
 
-/// 判断本机已安装的 CLI 是否满足复用条件：版本 >= `minimum_version` 且健康完整（Codex 必须拥有完整本地包）。
+/// 判断本机已安装的 CLI 是否满足复用条件：
+/// 版本落在 `[min_version, max_version]` 区间（留空表示该侧不限制）且健康完整（Codex 必须拥有完整本地包）。
 pub fn evaluate_cli_reuse(
     id: ComponentId,
     candidate_binary: &Path,
     version_output: &str,
-    minimum_version: &str,
+    min_version: Option<&str>,
+    max_version: Option<&str>,
     install_method: &'static str,
 ) -> CliReuseDecision {
     let Some(parsed_str) = extract_semver_from_version_output(version_output) else {
@@ -257,21 +259,41 @@ pub fn evaluate_cli_reuse(
             reason: format!("无法解析本机 {} 版本输出", id.title()),
         };
     };
-    let (Some(actual_ver), Some(min_ver)) = (
-        parse_normalized_semver(&parsed_str),
-        parse_normalized_semver(minimum_version),
-    ) else {
+    let Some(actual_ver) = parse_normalized_semver(&parsed_str) else {
         return CliReuseDecision::NeedsInstall {
             existing_version: Some(parsed_str),
             reason: "版本格式无法比较，执行标准安装".into(),
         };
     };
 
-    if actual_ver.cmp_precedence(&min_ver).is_lt() {
-        return CliReuseDecision::NeedsInstall {
-            existing_version: Some(parsed_str.clone()),
-            reason: format!("本机版本 v{parsed_str} 低于最低要求 v{minimum_version}"),
+    if let Some(min_raw) = min_version.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(min_ver) = parse_normalized_semver(min_raw) else {
+            return CliReuseDecision::NeedsInstall {
+                existing_version: Some(parsed_str),
+                reason: format!("最低版本限制 '{min_raw}' 格式无效，执行标准安装"),
+            };
         };
+        if actual_ver.cmp_precedence(&min_ver).is_lt() {
+            return CliReuseDecision::NeedsInstall {
+                existing_version: Some(parsed_str.clone()),
+                reason: format!("本机版本 v{parsed_str} 低于最低要求 v{min_raw}"),
+            };
+        }
+    }
+
+    if let Some(max_raw) = max_version.map(str::trim).filter(|s| !s.is_empty()) {
+        let Some(max_ver) = parse_normalized_semver(max_raw) else {
+            return CliReuseDecision::NeedsInstall {
+                existing_version: Some(parsed_str),
+                reason: format!("最高版本限制 '{max_raw}' 格式无效，执行标准安装"),
+            };
+        };
+        if actual_ver.cmp_precedence(&max_ver).is_gt() {
+            return CliReuseDecision::NeedsInstall {
+                existing_version: Some(parsed_str.clone()),
+                reason: format!("本机版本 v{parsed_str} 高于最高限制 v{max_raw}"),
+            };
+        }
     }
 
     if id == ComponentId::Codex {
@@ -875,7 +897,8 @@ mod tests {
             ComponentId::Codex,
             &bare,
             "codex-cli 0.177.4",
-            "0.177.0",
+            Some("0.177.0"),
+            None,
             "external_other",
         );
         assert!(matches!(decision, CliReuseDecision::NeedsInstall { .. }));
@@ -904,19 +927,44 @@ mod tests {
             ComponentId::Codex,
             &installed.binary_path,
             "codex-cli 0.177.4",
-            "0.177.0",
+            Some("0.177.0"),
+            None,
             "official_standalone",
         );
         assert!(matches!(reuse, CliReuseDecision::Reuse { .. }));
 
+        // 网关未限制版本时，完整本地包 v0.159.3 也应直接复用
+        let reuse_unbounded = evaluate_cli_reuse(
+            ComponentId::Codex,
+            &installed.binary_path,
+            "codex-cli 0.159.3",
+            None,
+            None,
+            "official_standalone",
+        );
+        assert!(matches!(reuse_unbounded, CliReuseDecision::Reuse { .. }));
+
+        // 低于网关下限时需升级
         let upgrade = evaluate_cli_reuse(
             ComponentId::Codex,
             &installed.binary_path,
             "codex-cli 0.176.9",
-            "0.177.0",
+            Some("0.177.0"),
+            None,
             "official_standalone",
         );
         assert!(matches!(upgrade, CliReuseDecision::NeedsInstall { .. }));
+
+        // 高于网关上限时需切换至兼容版本
+        let too_new = evaluate_cli_reuse(
+            ComponentId::Codex,
+            &installed.binary_path,
+            "codex-cli 0.205.0",
+            Some("0.142.0"),
+            Some("0.200.0"),
+            "official_standalone",
+        );
+        assert!(matches!(too_new, CliReuseDecision::NeedsInstall { .. }));
 
         let claude_src = tmp.path().join("claude-bin");
         fs::write(&claude_src, b"claude-v2").unwrap();

@@ -530,6 +530,7 @@ pub fn run() {
 
                 let coord_initial_plan = Arc::clone(&coordinator);
                 tauri::async_runtime::spawn(async move {
+                    coord_initial_plan.refresh_local_inspection().await;
                     coord_initial_plan.refresh_stored_key_plan().await;
                 });
 

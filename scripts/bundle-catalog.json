@@ -4,7 +4,7 @@
     "ccswitch": {
       "title": "CC Switch",
       "kind": "desktop",
-      "minimumVersion": "4.0.50",
+      "minimumVersion": "4.0.45",
       "targets": {
         "windows-x64": {
           "version": "4.0.51",
