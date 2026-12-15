@@ -432,6 +432,23 @@ impl Diagnostics {
         };
         serde_json::to_string(&clipped).unwrap_or_else(|_| format!("\"{}\"", HIDDEN))
     }
+
+    /// 面向 UI 展示的单行脱敏截断（不包裹 JSON 引号，按字符数安全截断并折叠换行空白）。
+    pub fn redact_clip(text: &str, active_secret: Option<&str>, max_chars: usize) -> String {
+        let clean = Self::redact(text, active_secret);
+        let collapsed: String = clean
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        let max_chars = max_chars.max(8);
+        let mut chars = collapsed.chars();
+        let head: String = chars.by_ref().take(max_chars).collect();
+        if chars.next().is_some() {
+            format!("{head}…")
+        } else {
+            head
+        }
+    }
 }
 
 fn append_with_rotation(path: &Path, line: &[u8], limit: u64) -> io::Result<()> {

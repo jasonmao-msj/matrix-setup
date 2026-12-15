@@ -93,6 +93,53 @@ export interface AiRepairRequest {
   images: RepairImageAttachment[];
 }
 
+export type AiRepairPhase =
+  | "idle"
+  | "preparing"
+  | "running"
+  | "waitingUser"
+  | "verifying"
+  | "succeeded"
+  | "failed"
+  | "cancelled";
+
+export type RepairStepKind = "read" | "write" | "verify" | "user";
+
+export interface RepairStep {
+  id: number;
+  kind: RepairStepKind;
+  text: string;
+  detail: string | null;
+  timestampMs: number;
+}
+
+export interface RepairQuestionOption {
+  id: string;
+  label: string;
+  recommended: boolean;
+  danger: boolean;
+}
+
+export interface RepairPendingQuestion {
+  id: string;
+  question: string;
+  options: RepairQuestionOption[];
+  allowFreeText: boolean;
+}
+
+export interface RepairReplyRequest {
+  optionId?: string | null;
+  optionLabel?: string | null;
+  text?: string;
+  images?: RepairImageAttachment[];
+}
+
+export interface RepairNoteRequest {
+  text: string;
+  images?: RepairImageAttachment[];
+  reorient?: boolean;
+}
+
 export interface AiRepairResult {
   ok: boolean;
   component: string;
@@ -101,15 +148,23 @@ export interface AiRepairResult {
   elapsedMs: number;
   summary: string;
   error: string | null;
+  touchedFiles?: string[];
 }
 
 export interface AiRepairState {
   running: boolean;
+  phase: AiRepairPhase;
   component: string | null;
   engine: string | null;
   round: number;
   maxRounds: number;
+  startedAt: number;
+  elapsedMs: number;
   message: string;
+  steps: RepairStep[];
+  touchedFiles: string[];
+  pendingQuestion: RepairPendingQuestion | null;
+  hasPendingNote: boolean;
   lastResult: AiRepairResult | null;
 }
 
@@ -308,6 +363,14 @@ export const api = {
   getRepairConfig: () => invoke<InstallerRepairConfig>("setup_get_repair_config"),
   runAiRepair: (request: AiRepairRequest) =>
     invoke<AiRepairResult>("setup_run_ai_repair", { request }),
+  startAiRepair: (request: AiRepairRequest) =>
+    invoke<SetupSnapshot>("setup_start_ai_repair", { request }),
+  replyAiRepair: (request: RepairReplyRequest) =>
+    invoke<SetupSnapshot>("setup_reply_ai_repair", { request }),
+  noteAiRepair: (request: RepairNoteRequest) =>
+    invoke<SetupSnapshot>("setup_note_ai_repair", { request }),
+  reorientAiRepair: () => invoke<SetupSnapshot>("setup_reorient_ai_repair"),
+  cancelAiRepair: () => invoke<SetupSnapshot>("setup_cancel_ai_repair"),
   checkUpdate: (force = false) =>
     invoke<UpdateInfo | null>("setup_check_update", { force }),
   openUpdateDownload: () => invoke<void>("setup_open_update_download"),

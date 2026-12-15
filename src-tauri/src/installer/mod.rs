@@ -13,7 +13,10 @@ use crate::diagnostics::{Diagnostics, DoctorTaskRecord};
 use crate::doctor::{self, ComponentProgressBrief, FaultContext, MAX_REPAIR_ROUNDS};
 use crate::feedback::{self, FeedbackReceipt, FeedbackRequest, FeedbackStage};
 use crate::models::{self, AgentModelPlan, ModelPlan, ProbeModelSpec};
-use crate::repair::{self, AiRepairRequest, AiRepairResult, AiRepairState};
+use crate::repair::{
+    self, AiRepairPhase, AiRepairRequest, AiRepairResult, AiRepairState, RepairNoteRequest,
+    RepairReplyRequest, RepairStep, RepairStepKind, RepairUserNote,
+};
 use crate::site_config::{
     self, InstallGateReport, InstallReportAiTask, InstallReportComponent, InstallReportDevice,
     InstallReportPayload, InstallerRepairConfig, InstallerSiteConfig, ModelProbeResult,
@@ -140,12 +143,21 @@ struct InnerState {
     legacy_migration: Option<LegacyMigrationReport>,
 }
 
+struct ActiveRepairSession {
+    control_tx: tokio::sync::watch::Sender<doctor::RepairControlState>,
+    reply_tx: Option<tokio::sync::oneshot::Sender<doctor::UserReplyPayload>>,
+    pending_notes: Vec<RepairUserNote>,
+    attachments_dir: PathBuf,
+    attachment_seq: u32,
+}
+
 pub struct SetupCoordinator {
     pub bundle: OfflineBundle,
     pub log: Diagnostics,
-    gate: tokio::sync::Mutex<()>,
+    gate: Arc<tokio::sync::Mutex<()>>,
     update_gate: tokio::sync::Mutex<()>,
     state: Arc<Mutex<InnerState>>,
+    repair_session: Arc<Mutex<Option<ActiveRepairSession>>>,
 }
 
 impl SetupCoordinator {
@@ -158,7 +170,7 @@ impl SetupCoordinator {
         Self {
             bundle,
             log,
-            gate: tokio::sync::Mutex::new(()),
+            gate: Arc::new(tokio::sync::Mutex::new(())),
             update_gate: tokio::sync::Mutex::new(()),
             state: Arc::new(Mutex::new(InnerState {
                 running: false,
@@ -174,6 +186,35 @@ impl SetupCoordinator {
                 telemetry: BTreeMap::new(),
                 legacy_migration: None,
             })),
+            repair_session: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn push_repair_step(
+        repair_state: &mut AiRepairState,
+        kind: RepairStepKind,
+        text: String,
+        detail: Option<String>,
+    ) {
+        let next_id = repair_state.steps.last().map(|s| s.id + 1).unwrap_or(1);
+        repair_state.steps.push(RepairStep {
+            id: next_id,
+            kind,
+            text,
+            detail,
+            timestamp_ms: now_ms(),
+        });
+        if repair_state.steps.len() > doctor::MAX_REPAIR_STEPS {
+            let excess = repair_state.steps.len() - doctor::MAX_REPAIR_STEPS;
+            repair_state.steps.drain(..excess);
+        }
+    }
+
+    fn merge_repair_touched_files(repair_state: &mut AiRepairState, files: Vec<String>) {
+        for f in files {
+            if !f.is_empty() && !repair_state.touched_files.iter().any(|x| x == &f) {
+                repair_state.touched_files.push(f);
+            }
         }
     }
 
@@ -389,6 +430,10 @@ impl SetupCoordinator {
         let install_dir = bin_dir.as_ref().map(|p| p.display().to_string());
         let has_installed = (guard.started_at > 0 && !guard.running)
             || rows_vec.iter().any(|r| r.kind == "cli" && r.installed);
+        let mut ai_repair = guard.ai_repair.clone();
+        if ai_repair.started_at > 0 && ai_repair.phase.is_active() {
+            ai_repair.elapsed_ms = now_ms().saturating_sub(ai_repair.started_at);
+        }
         SetupSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             update_info: guard.update_cache.as_ref().map(|u| u.info.clone()),
@@ -401,7 +446,7 @@ impl SetupCoordinator {
             bundle_mode: self.bundle.manifest.mode,
             install_orca: true,
             has_installed,
-            ai_repair: guard.ai_repair.clone(),
+            ai_repair,
             install_dir,
             stub_bundle: self.bundle.manifest.stub,
             running: guard.running,
@@ -1453,19 +1498,27 @@ impl SetupCoordinator {
             repair::materialize_repair_attachments(&req.images, attachments_tmp.path())?;
 
         let started = Instant::now();
+        let started_epoch = now_ms();
         self.log.clear_run_tasks();
         {
             let mut s = self.state.lock().unwrap();
             s.ai_repair = AiRepairState {
                 running: true,
+                phase: AiRepairPhase::Preparing,
                 component: Some(component_key.to_owned()),
                 engine: None,
                 round: 0,
                 max_rounds: MAX_REPAIR_ROUNDS,
+                started_at: started_epoch,
+                elapsed_ms: 0,
                 message: format!(
                     "正在准备 {} 的 AI 修复环境...",
                     repair::repair_component_label(component_key)
                 ),
+                steps: Vec::new(),
+                touched_files: Vec::new(),
+                pending_question: None,
+                has_pending_note: false,
                 last_result: None,
             };
         }
@@ -1473,8 +1526,16 @@ impl SetupCoordinator {
         let finish_state = |res: &AiRepairResult| {
             let mut s = self.state.lock().unwrap();
             s.ai_repair.running = false;
+            s.ai_repair.phase = if res.ok {
+                AiRepairPhase::Succeeded
+            } else {
+                AiRepairPhase::Failed
+            };
             s.ai_repair.engine = res.engine.clone();
             s.ai_repair.round = res.rounds;
+            s.ai_repair.elapsed_ms = res.elapsed_ms;
+            s.ai_repair.pending_question = None;
+            s.ai_repair.has_pending_note = false;
             s.ai_repair.message = if res.ok {
                 "AI 修复已完成并通过验收".into()
             } else {
@@ -1508,6 +1569,7 @@ impl SetupCoordinator {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     summary: "测试模式模拟 AI 修复完成".into(),
                     error: None,
+                    touched_files: Vec::new(),
                 };
                 return Ok(res);
             }
@@ -1559,6 +1621,7 @@ impl SetupCoordinator {
                 move |round, max_rounds, engine_id| {
                     let mut s = state_arc.lock().unwrap();
                     s.ai_repair.running = true;
+                    s.ai_repair.phase = AiRepairPhase::Running;
                     s.ai_repair.engine = Some(engine_id.title().to_owned());
                     s.ai_repair.round = round;
                     s.ai_repair.max_rounds = max_rounds;
@@ -1596,6 +1659,7 @@ impl SetupCoordinator {
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     summary: verify_summary,
                     error: None,
+                    touched_files: Vec::new(),
                 }),
                 Err(err) => {
                     let last = self.log.last_task();
@@ -1610,6 +1674,7 @@ impl SetupCoordinator {
                             .map(|t| t.summary.clone())
                             .unwrap_or_else(|| err.clone()),
                         error: Some(err),
+                        touched_files: Vec::new(),
                     })
                 }
             }
@@ -1626,6 +1691,7 @@ impl SetupCoordinator {
                 elapsed_ms: started.elapsed().as_millis() as u64,
                 summary: err.clone(),
                 error: Some(err),
+                touched_files: Vec::new(),
             },
         };
 
@@ -1665,6 +1731,611 @@ impl SetupCoordinator {
         }
 
         Ok(final_res)
+    }
+
+    /// 桌面交互式「AI 修复」异步会话入口：
+    /// 立即校验互斥、凭据与附件并拉起后台流式自愈会话，支持实时动作流、AI 提问挂起、补充线索纠偏与随时停止。
+    pub fn start_ai_repair_session(
+        self: &Arc<Self>,
+        req: AiRepairRequest,
+    ) -> Result<SetupSnapshot, String> {
+        let gate_guard = Arc::clone(&self.gate)
+            .try_lock_owned()
+            .map_err(|_| "当前正在执行安装或 AI 修复，请待完成后再试".to_string())?;
+
+        let component_key = repair::normalize_repair_component(&req.component)?;
+        let api_key = credential::load_api_key()?
+            .ok_or_else(|| "请先登录 Token Matrix 账号后再使用 AI 修复".to_string())?;
+
+        let attachments_tmp = tempfile::Builder::new()
+            .prefix("tm-repair-attachments-")
+            .tempdir()
+            .map_err(|e| format!("创建附件临时目录失败: {e}"))?;
+        let image_paths =
+            repair::materialize_repair_attachments(&req.images, attachments_tmp.path())?;
+
+        let (control_tx, mut control_rx) =
+            tokio::sync::watch::channel(doctor::RepairControlState::default());
+
+        let started_epoch = now_ms();
+        let comp_label = repair::repair_component_label(component_key);
+        self.log.clear_run_tasks();
+
+        {
+            let mut sess_guard = self.repair_session.lock().unwrap();
+            *sess_guard = Some(ActiveRepairSession {
+                control_tx,
+                reply_tx: None,
+                pending_notes: Vec::new(),
+                attachments_dir: attachments_tmp.path().to_path_buf(),
+                attachment_seq: 1,
+            });
+        }
+
+        {
+            let mut s = self.state.lock().unwrap();
+            s.ai_repair = AiRepairState {
+                running: true,
+                phase: AiRepairPhase::Preparing,
+                component: Some(component_key.to_owned()),
+                engine: None,
+                round: 0,
+                max_rounds: MAX_REPAIR_ROUNDS,
+                started_at: started_epoch,
+                elapsed_ms: 0,
+                message: format!("正在准备 {comp_label} 的修复环境..."),
+                steps: Vec::new(),
+                touched_files: Vec::new(),
+                pending_question: None,
+                has_pending_note: false,
+                last_result: None,
+            };
+        }
+
+        let snap = self.snapshot();
+        let coord = Arc::clone(self);
+
+        tokio::spawn(async move {
+            let _gate_guard = gate_guard;
+            let _attachments_tmp = attachments_tmp;
+            let started = Instant::now();
+
+            let finalize = |phase: AiRepairPhase, res: AiRepairResult, msg: String| {
+                {
+                    let mut sess_guard = coord.repair_session.lock().unwrap();
+                    *sess_guard = None;
+                }
+                {
+                    let mut s = coord.state.lock().unwrap();
+                    s.ai_repair.running = false;
+                    s.ai_repair.phase = phase;
+                    s.ai_repair.engine = res.engine.clone();
+                    s.ai_repair.round = res.rounds;
+                    s.ai_repair.elapsed_ms = res.elapsed_ms;
+                    s.ai_repair.pending_question = None;
+                    s.ai_repair.has_pending_note = false;
+                    Self::merge_repair_touched_files(
+                        &mut s.ai_repair,
+                        res.touched_files.clone(),
+                    );
+                    s.ai_repair.message = msg;
+                    s.ai_repair.last_result = Some(res.clone());
+                }
+
+                // 仅在自然终态（Succeeded / Failed）上报量化报告，用户主动取消不误报失败
+                if phase != AiRepairPhase::Cancelled
+                    && !(coord.bundle.manifest.stub
+                        && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none())
+                {
+                    let report_snap = coord.snapshot();
+                    let report_payload = coord.build_quantitative_report(
+                        &api_key,
+                        &report_snap,
+                        res.error.as_deref(),
+                        true,
+                        Some(res.elapsed_ms),
+                        Some(if res.ok { "success" } else { "failed" }),
+                        Some(format!(
+                            "[手动 AI 修复:{}] {}",
+                            comp_label, res.summary
+                        )),
+                    );
+                    let site_root = auth::effective_website_root();
+                    let secret_r = api_key.clone();
+                    let log_r = coord.log.clone();
+                    tokio::spawn(async move {
+                        let _ =
+                            site_config::submit_install_report(&site_root, &secret_r, &report_payload)
+                                .await
+                                .map_err(|e| {
+                                    log_r.write_stage(
+                                        "WARN",
+                                        "report.repair",
+                                        format!("AI 修复报告未送达（不影响修复结果）: {e}"),
+                                        Some(&secret_r),
+                                    );
+                                });
+                    });
+                }
+            };
+
+            if control_rx.borrow().cancel {
+                let res = AiRepairResult {
+                    ok: false,
+                    component: component_key.to_owned(),
+                    engine: None,
+                    rounds: 0,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary: "已停止修复".into(),
+                    error: Some("已停止修复".into()),
+                    touched_files: Vec::new(),
+                };
+                finalize(AiRepairPhase::Cancelled, res, "已停止修复".into());
+                return;
+            }
+
+            // 占位测试包模式：快速模拟流式步骤与验收，方便离线开发与前端验收
+            if coord.bundle.manifest.stub {
+                {
+                    let mut s = coord.state.lock().unwrap();
+                    s.ai_repair.phase = AiRepairPhase::Running;
+                    s.ai_repair.engine = Some("Codex CLI".into());
+                    s.ai_repair.round = 1;
+                    Self::push_repair_step(
+                        &mut s.ai_repair,
+                        RepairStepKind::Read,
+                        format!("检查 {comp_label} 配置与环境"),
+                        None,
+                    );
+                    s.ai_repair.message = format!("检查 {comp_label} 配置与环境");
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(220)).await;
+                if control_rx.borrow().cancel {
+                    let res = AiRepairResult {
+                        ok: false,
+                        component: component_key.to_owned(),
+                        engine: Some("Codex CLI".into()),
+                        rounds: 1,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: "已停止修复".into(),
+                        error: Some("已停止修复".into()),
+                        touched_files: Vec::new(),
+                    };
+                    finalize(AiRepairPhase::Cancelled, res, "已停止修复".into());
+                    return;
+                }
+                let res = AiRepairResult {
+                    ok: true,
+                    component: component_key.to_owned(),
+                    engine: Some("Codex CLI".into()),
+                    rounds: 1,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    summary: "测试模式模拟 AI 修复完成".into(),
+                    error: None,
+                    touched_files: Vec::new(),
+                };
+                finalize(AiRepairPhase::Succeeded, res, "测试模式模拟 AI 修复完成".into());
+                return;
+            }
+
+            let prep: Result<_, String> = async {
+                let bin_dir = preflight::managed_bin_dir()?;
+                let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+                let plan = coord.ensure_active_plan(&api_key).await?;
+                let repair_config = coord.fetch_and_cache_site_config().await.repair;
+                let doctor_candidates = plan.doctor_candidates();
+                if doctor_candidates.is_empty() {
+                    return Err("当前账号暂无可用于 AI 修复的模型授权，请检查账号权限".into());
+                }
+                let broken_cli =
+                    repair::repair_component_to_id(component_key).filter(|id| id.is_cli());
+                let engines = repair::resolve_manual_repair_engines(
+                    &coord.bundle,
+                    &bin_dir,
+                    &doctor_candidates,
+                    broken_cli,
+                )
+                .await;
+                if engines.is_empty() {
+                    return Err(
+                        "本机暂无可运行的 AI 修复工具（Codex / Claude Code / Antigravity CLI 均未就绪），请先重新一键安装"
+                            .into(),
+                    );
+                }
+                let fallback_id = plan
+                    .authorized_agents()
+                    .into_iter()
+                    .next()
+                    .unwrap_or(ComponentId::Codex);
+                let mut fault = repair::build_manual_repair_fault(
+                    component_key,
+                    &req,
+                    &repair_config,
+                    &bin_dir,
+                    &home,
+                    coord.log.log_file_path().map(PathBuf::from),
+                    coord.progress_briefs(),
+                    image_paths,
+                    fallback_id,
+                );
+                fault.interactive = true;
+                Ok((bin_dir, home, plan, engines, fault))
+            }
+            .await;
+
+            let (bin_dir, home, plan, engines, fault) = match prep {
+                Ok(v) => v,
+                Err(err) => {
+                    let res = AiRepairResult {
+                        ok: false,
+                        component: component_key.to_owned(),
+                        engine: None,
+                        rounds: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: err.clone(),
+                        error: Some(err.clone()),
+                        touched_files: Vec::new(),
+                    };
+                    finalize(AiRepairPhase::Failed, res, err);
+                    return;
+                }
+            };
+
+            let state_for_ev = Arc::clone(&coord.state);
+            let session_for_notes = Arc::clone(&coord.repair_session);
+            let state_for_notes = Arc::clone(&coord.state);
+            let session_for_wait = Arc::clone(&coord.repair_session);
+            let state_for_wait = Arc::clone(&coord.state);
+            let coord_for_verify = Arc::clone(&coord);
+            let bd_v = bin_dir.clone();
+            let home_v = home.clone();
+            let key_v = api_key.clone();
+            let plan_v = plan.clone();
+
+            let loop_res = doctor::repair_with_ai_session(
+                &engines,
+                fault,
+                &api_key,
+                &coord.log,
+                doctor::WatchdogConfig::default(),
+                &mut control_rx,
+                || coord.progress_briefs(),
+                move |ev| {
+                    let mut s = state_for_ev.lock().unwrap();
+                    match ev {
+                        doctor::DoctorEvent::RoundStart {
+                            round,
+                            max_rounds,
+                            engine,
+                        } => {
+                            s.ai_repair.running = true;
+                            s.ai_repair.phase = AiRepairPhase::Running;
+                            s.ai_repair.engine = Some(engine.title().to_owned());
+                            s.ai_repair.round = round;
+                            s.ai_repair.max_rounds = max_rounds;
+                            s.ai_repair.pending_question = None;
+                            s.ai_repair.has_pending_note = false;
+                            s.ai_repair.message = if round <= 1 {
+                                format!("正在排查 {comp_label}...")
+                            } else {
+                                format!("正在换方案排查 {comp_label}（第 {round}/{max_rounds} 轮）...")
+                            };
+                        }
+                        doctor::DoctorEvent::Step { kind, text, detail } => {
+                            s.ai_repair.message = text.clone();
+                            Self::push_repair_step(&mut s.ai_repair, kind, text, detail);
+                        }
+                        doctor::DoctorEvent::TouchedFiles(files) => {
+                            Self::merge_repair_touched_files(&mut s.ai_repair, files);
+                        }
+                        doctor::DoctorEvent::PhaseMessage(msg) => {
+                            s.ai_repair.message = msg;
+                        }
+                        doctor::DoctorEvent::Verifying { round, engine } => {
+                            s.ai_repair.phase = AiRepairPhase::Verifying;
+                            s.ai_repair.engine = Some(engine.title().to_owned());
+                            s.ai_repair.round = round;
+                            s.ai_repair.pending_question = None;
+                            s.ai_repair.message = format!("正在验证 {comp_label} 修复结果...");
+                        }
+                        doctor::DoctorEvent::WaitingUser(q) => {
+                            s.ai_repair.phase = AiRepairPhase::WaitingUser;
+                            s.ai_repair.pending_question = Some(q);
+                            s.ai_repair.has_pending_note = false;
+                            s.ai_repair.message = "需要你确认下一步".into();
+                        }
+                    }
+                },
+                move || {
+                    let drained = {
+                        let mut sg = session_for_notes.lock().unwrap();
+                        sg.as_mut()
+                            .map(|sess| std::mem::take(&mut sess.pending_notes))
+                            .unwrap_or_default()
+                    };
+                    if !drained.is_empty() {
+                        let mut st = state_for_notes.lock().unwrap();
+                        st.ai_repair.has_pending_note = false;
+                    }
+                    drained
+                },
+                move |pending_q| {
+                    let session_w = Arc::clone(&session_for_wait);
+                    let state_w = Arc::clone(&state_for_wait);
+                    async move {
+                        let (reply_tx, reply_rx) =
+                            tokio::sync::oneshot::channel::<doctor::UserReplyPayload>();
+                        {
+                            let mut sg = session_w.lock().unwrap();
+                            let Some(sess) = sg.as_mut() else {
+                                return Err(doctor::UserWaitAbort::Cancelled);
+                            };
+                            if sess.control_tx.borrow().cancel {
+                                return Err(doctor::UserWaitAbort::Cancelled);
+                            }
+                            sess.reply_tx = Some(reply_tx);
+                        }
+                        {
+                            let mut st = state_w.lock().unwrap();
+                            st.ai_repair.phase = AiRepairPhase::WaitingUser;
+                            st.ai_repair.pending_question = Some(pending_q);
+                            st.ai_repair.has_pending_note = false;
+                            st.ai_repair.message = "需要你确认下一步".into();
+                        }
+                        match reply_rx.await {
+                            Ok(payload) => Ok(payload),
+                            Err(_) => Err(doctor::UserWaitAbort::Cancelled),
+                        }
+                    }
+                },
+                move |_| {
+                    let c = Arc::clone(&coord_for_verify);
+                    let bd_i = bd_v.clone();
+                    let home_i = home_v.clone();
+                    let key_i = key_v.clone();
+                    let plan_i = plan_v.clone();
+                    async move {
+                        c.verify_after_manual_repair(
+                            component_key,
+                            &bd_i,
+                            &home_i,
+                            &key_i,
+                            &plan_i,
+                        )
+                        .await
+                    }
+                },
+            )
+            .await;
+
+            match loop_res {
+                Ok(outcome) => {
+                    let res = AiRepairResult {
+                        ok: true,
+                        component: component_key.to_owned(),
+                        engine: Some(outcome.engine.title().to_owned()),
+                        rounds: outcome.rounds,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: outcome.value,
+                        error: None,
+                        touched_files: outcome.touched_files,
+                    };
+                    finalize(
+                        AiRepairPhase::Succeeded,
+                        res,
+                        format!("{comp_label} 已修复并通过验证"),
+                    );
+                }
+                Err(doctor::RepairLoopError::Cancelled) => {
+                    let res = AiRepairResult {
+                        ok: false,
+                        component: component_key.to_owned(),
+                        engine: None,
+                        rounds: 0,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary: "已停止修复".into(),
+                        error: Some("已停止修复".into()),
+                        touched_files: Vec::new(),
+                    };
+                    finalize(AiRepairPhase::Cancelled, res, "已停止修复".into());
+                }
+                Err(doctor::RepairLoopError::Failed {
+                    message,
+                    engine,
+                    rounds,
+                    summary,
+                    touched_files,
+                }) => {
+                    let res = AiRepairResult {
+                        ok: false,
+                        component: component_key.to_owned(),
+                        engine: engine.map(|e| e.title().to_owned()),
+                        rounds,
+                        elapsed_ms: started.elapsed().as_millis() as u64,
+                        summary,
+                        error: Some(message.clone()),
+                        touched_files,
+                    };
+                    finalize(AiRepairPhase::Failed, res, message);
+                }
+            }
+        });
+
+        Ok(snap)
+    }
+
+    /// 回答 AI 发起的确认提问（选项或自由文本/截图），立即唤醒挂起会话继续执行。
+    pub fn reply_ai_repair(&self, req: RepairReplyRequest) -> Result<SetupSnapshot, String> {
+        let opt_label = req
+            .option_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let opt_id = req
+            .option_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let free_text = req.text.trim();
+
+        let reply_text = match (opt_label.or(opt_id), free_text.is_empty()) {
+            (Some(label), true) => label.to_owned(),
+            (Some(label), false) => format!("{label}（补充：{free_text}）"),
+            (None, false) => free_text.to_owned(),
+            (None, true) if !req.images.is_empty() => "（附带截图回复）".to_owned(),
+            (None, true) => return Err("请选择一个方案或输入回复内容".into()),
+        };
+
+        let (reply_tx, image_paths) = {
+            let mut sg = self.repair_session.lock().unwrap();
+            let Some(sess) = sg.as_mut() else {
+                return Err("当前没有正在进行的 AI 修复会话".into());
+            };
+            if sess.reply_tx.is_none() {
+                return Err("当前没有等待你回复的提问".into());
+            }
+            let prefix = format!("reply-{}", sess.attachment_seq);
+            let paths = repair::materialize_repair_attachments_prefixed(
+                &req.images,
+                &sess.attachments_dir,
+                &prefix,
+            )?;
+            sess.attachment_seq += 1;
+            (sess.reply_tx.take().unwrap(), paths)
+        };
+
+        let safe_text = Diagnostics::redact(&reply_text, None);
+        {
+            let mut s = self.state.lock().unwrap();
+            s.ai_repair.phase = AiRepairPhase::Running;
+            s.ai_repair.pending_question = None;
+            s.ai_repair.has_pending_note = false;
+            s.ai_repair.message = "已收到你的选择，正在继续修复...".into();
+            Self::push_repair_step(
+                &mut s.ai_repair,
+                RepairStepKind::User,
+                format!("你的回复：{}", Diagnostics::redact_clip(&safe_text, None, 110)),
+                None,
+            );
+        }
+
+        let _ = reply_tx.send(doctor::UserReplyPayload {
+            reply_text: safe_text,
+            image_paths,
+        });
+        Ok(self.snapshot())
+    }
+
+    /// 在 AI 运行中随时补充新线索/截图；若 `reorient == true` 则立即优雅中断并按新线索续跑（不扣轮次）。
+    pub fn note_ai_repair(&self, req: RepairNoteRequest) -> Result<SetupSnapshot, String> {
+        let trimmed = req.text.trim();
+        if trimmed.is_empty() && req.images.is_empty() {
+            return Err("请输入补充线索或粘贴截图".into());
+        }
+
+        // 若正好处于等待用户回复状态，将本次输入平滑路由为自由文本答复，消除前端竞态
+        let waiting_for_reply = {
+            let sg = self.repair_session.lock().unwrap();
+            sg.as_ref().is_some_and(|sess| sess.reply_tx.is_some())
+        };
+        if waiting_for_reply {
+            return self.reply_ai_repair(RepairReplyRequest {
+                option_id: None,
+                option_label: None,
+                text: req.text,
+                images: req.images,
+            });
+        }
+
+        let note_text = if trimmed.is_empty() {
+            "（附带补充截图）".to_owned()
+        } else {
+            Diagnostics::redact(trimmed, None)
+        };
+
+        {
+            let mut sg = self.repair_session.lock().unwrap();
+            let Some(sess) = sg.as_mut() else {
+                return Err("当前没有正在进行的 AI 修复会话".into());
+            };
+            let prefix = format!("note-{}", sess.attachment_seq);
+            let paths = repair::materialize_repair_attachments_prefixed(
+                &req.images,
+                &sess.attachments_dir,
+                &prefix,
+            )?;
+            sess.attachment_seq += 1;
+            sess.pending_notes.push(RepairUserNote {
+                text: note_text.clone(),
+                image_paths: paths,
+                at: now_ms(),
+            });
+            if req.reorient {
+                sess.control_tx.send_modify(|c| {
+                    c.reorient_gen = c.reorient_gen.saturating_add(1);
+                });
+            }
+        }
+
+        {
+            let mut s = self.state.lock().unwrap();
+            Self::push_repair_step(
+                &mut s.ai_repair,
+                RepairStepKind::User,
+                format!("补充：{}", Diagnostics::redact_clip(&note_text, None, 110)),
+                None,
+            );
+            s.ai_repair.has_pending_note = !req.reorient;
+            if req.reorient {
+                s.ai_repair.message = "正在按你的新线索调整修复方案...".into();
+            }
+        }
+
+        Ok(self.snapshot())
+    }
+
+    /// 立即按已记录的补充线索优雅中止当前步并重算（不扣失败轮次）。
+    pub fn reorient_ai_repair(&self) -> Result<SetupSnapshot, String> {
+        {
+            let sg = self.repair_session.lock().unwrap();
+            let Some(sess) = sg.as_ref() else {
+                return Err("当前没有正在进行的 AI 修复会话".into());
+            };
+            if sess.reply_tx.is_some() {
+                return Err("当前正在等待你回答 AI 的提问".into());
+            }
+            sess.control_tx.send_modify(|c| {
+                c.reorient_gen = c.reorient_gen.saturating_add(1);
+            });
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            s.ai_repair.has_pending_note = false;
+            s.ai_repair.message = "正在按你的新线索立即调整...".into();
+        }
+        Ok(self.snapshot())
+    }
+
+    /// 优雅停止当前交互式 AI 修复会话并释放子进程。
+    pub fn cancel_ai_repair(&self) -> Result<SetupSnapshot, String> {
+        {
+            let mut sg = self.repair_session.lock().unwrap();
+            if let Some(sess) = sg.as_mut() {
+                sess.control_tx.send_modify(|c| {
+                    c.cancel = true;
+                });
+                let _ = sess.reply_tx.take();
+            }
+        }
+        {
+            let mut s = self.state.lock().unwrap();
+            if s.ai_repair.phase.is_active() {
+                s.ai_repair.message = "正在停止修复...".into();
+                s.ai_repair.pending_question = None;
+                s.ai_repair.has_pending_note = false;
+            }
+        }
+        Ok(self.snapshot())
     }
 
     async fn verify_after_manual_repair(
@@ -3163,6 +3834,11 @@ impl SetupCoordinator {
             previous_attempts: Vec::new(),
             skill_markdown: None,
             image_paths: Vec::new(),
+            interactive: false,
+            outcome_file: doctor::REPAIR_OUTCOME_FILE.into(),
+            conversation: Vec::new(),
+            user_notes: Vec::new(),
+            prior_steps_summary: Vec::new(),
             probe_nonce: self.active_probe_nonce(),
         }
     }
@@ -4547,6 +5223,110 @@ mod tests {
         assert_eq!(codex.install_action.as_deref(), Some("migrated"));
         assert_eq!(codex.install_method.as_deref(), Some("official_standalone"));
         assert_eq!(codex.gates.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn interactive_repair_session_controls_mutex_note_reorient_reply_and_cancel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": crate::bundle::host_target(),
+            "stub": true,
+            "components": {
+                "ccswitch": { "id": "ccswitch", "title": "CC Switch", "kind": "desktop", "version": "4.0.51", "minimumVersion": "4.0.50", "format": "msi", "relativePath": "payload/ccswitch/stub", "sha256": "00" },
+                "orca": { "id": "orca", "title": "Orca", "kind": "desktop", "version": "1.4.299", "minimumVersion": "1.4.298", "format": "nsis", "relativePath": "payload/orca/stub", "sha256": "00" },
+                "codex": { "id": "codex", "title": "Codex CLI", "kind": "cli", "version": "0.177.4", "minimumVersion": "0.177.0", "format": "codex_package", "relativePath": "payload/codex/stub", "sha256": "00" },
+                "claude": { "id": "claude", "title": "Claude Code", "kind": "cli", "version": "2.1.334", "minimumVersion": "2.1.334", "format": "binary", "relativePath": "payload/claude/stub", "sha256": "00" },
+                "agy": { "id": "agy", "title": "Antigravity CLI", "kind": "cli", "version": "1.5.30", "minimumVersion": "1.5.30", "format": "binary", "relativePath": "payload/agy/stub", "sha256": "00" }
+            }
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = Arc::new(SetupCoordinator::new(bundle));
+
+        // 1. 占用互斥锁 gate 时，重复启动安装或修复均被立即拒绝
+        let held_gate = Arc::clone(&coord.gate).try_lock_owned().unwrap();
+        let dup_repair = coord.start_ai_repair_session(AiRepairRequest {
+            component: "claude".into(),
+            issue_ids: Vec::new(),
+            custom_description: String::new(),
+            images: Vec::new(),
+        });
+        assert!(dup_repair.is_err());
+        let dup_install = coord.run_full_install().await;
+        assert!(dup_install.is_err());
+        drop(held_gate);
+
+        // 2. 注入模拟活跃会话，验证 note -> reorient -> reply -> cancel 全链路状态机与通道信号
+        let attach_dir = tmp.path().join("attach");
+        let (control_tx, control_rx) =
+            tokio::sync::watch::channel(doctor::RepairControlState::default());
+        {
+            let mut sg = coord.repair_session.lock().unwrap();
+            *sg = Some(ActiveRepairSession {
+                control_tx,
+                reply_tx: None,
+                pending_notes: Vec::new(),
+                attachments_dir: attach_dir.clone(),
+                attachment_seq: 1,
+            });
+            let mut st = coord.state.lock().unwrap();
+            st.ai_repair.running = true;
+            st.ai_repair.phase = AiRepairPhase::Running;
+            st.ai_repair.started_at = now_ms();
+        }
+
+        // note_ai_repair 记录线索 + 附件并点亮 has_pending_note
+        let snap1 = coord
+            .note_ai_repair(RepairNoteRequest {
+                text: "代理端口是 7897".into(),
+                images: vec![repair::RepairImageAttachment {
+                    name: "clue.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: "iVBORw0KGgo=".into(),
+                }],
+                reorient: false,
+            })
+            .unwrap();
+        assert!(snap1.ai_repair.has_pending_note);
+        assert_eq!(snap1.ai_repair.steps.len(), 1);
+        assert_eq!(snap1.ai_repair.steps[0].kind, RepairStepKind::User);
+        assert!(attach_dir.join("note-1-1.png").is_file());
+
+        // reorient_ai_repair 递增 reorient_gen 并清除 has_pending_note
+        let snap2 = coord.reorient_ai_repair().unwrap();
+        assert!(!snap2.ai_repair.has_pending_note);
+        assert_eq!(control_rx.borrow().reorient_gen, 1);
+
+        // 挂载 reply_tx 模拟 WaitingUser，验证 reply_ai_repair 唤醒并回到 Running
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        {
+            coord.repair_session.lock().unwrap().as_mut().unwrap().reply_tx = Some(reply_tx);
+            coord.state.lock().unwrap().ai_repair.phase = AiRepairPhase::WaitingUser;
+        }
+        let snap3 = coord
+            .reply_ai_repair(RepairReplyRequest {
+                option_id: Some("prefer_new".into()),
+                option_label: Some("优先使用新版".into()),
+                text: String::new(),
+                images: Vec::new(),
+            })
+            .unwrap();
+        assert_eq!(snap3.ai_repair.phase, AiRepairPhase::Running);
+        let received = reply_rx.await.unwrap();
+        assert_eq!(received.reply_text, "优先使用新版");
+
+        // cancel_ai_repair 置位 cancel 并释放悬挂中的 reply_tx
+        let (reply_tx2, reply_rx2) = tokio::sync::oneshot::channel();
+        coord.repair_session.lock().unwrap().as_mut().unwrap().reply_tx = Some(reply_tx2);
+        let _ = coord.cancel_ai_repair().unwrap();
+        assert!(control_rx.borrow().cancel);
+        assert!(reply_rx2.await.is_err());
     }
 }
 

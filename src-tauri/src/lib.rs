@@ -15,7 +15,7 @@ use bundle::{ComponentId, OfflineBundle};
 use diagnostics::Diagnostics;
 use feedback::{FeedbackReceipt, FeedbackRequest};
 use installer::{SetupCoordinator, SetupSnapshot, StepStatus};
-use repair::{AiRepairRequest, AiRepairResult};
+use repair::{AiRepairRequest, AiRepairResult, RepairNoteRequest, RepairReplyRequest};
 use site_config::InstallerRepairConfig;
 use update::UpdateInfo;
 use serde_json::json;
@@ -103,6 +103,44 @@ async fn setup_run_ai_repair(
     coord: State<'_, Arc<SetupCoordinator>>,
 ) -> Result<AiRepairResult, String> {
     coord.run_ai_repair(request).await
+}
+
+#[tauri::command]
+async fn setup_start_ai_repair(
+    request: AiRepairRequest,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.start_ai_repair_session(request)
+}
+
+#[tauri::command]
+fn setup_reply_ai_repair(
+    request: RepairReplyRequest,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.reply_ai_repair(request)
+}
+
+#[tauri::command]
+fn setup_note_ai_repair(
+    request: RepairNoteRequest,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.note_ai_repair(request)
+}
+
+#[tauri::command]
+fn setup_reorient_ai_repair(
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.reorient_ai_repair()
+}
+
+#[tauri::command]
+fn setup_cancel_ai_repair(
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.cancel_ai_repair()
 }
 
 #[tauri::command]
@@ -516,6 +554,11 @@ pub fn run() {
             setup_restore_configs,
             setup_get_repair_config,
             setup_run_ai_repair,
+            setup_start_ai_repair,
+            setup_reply_ai_repair,
+            setup_note_ai_repair,
+            setup_reorient_ai_repair,
+            setup_cancel_ai_repair,
             setup_check_update,
             setup_open_update_download,
             setup_switch_cli_config,
@@ -579,6 +622,18 @@ mod acl_consistency_tests {
             commands.contains("setup_run_ai_repair"),
             "未解析到 setup_run_ai_repair 命令"
         );
+        for interactive_cmd in [
+            "setup_start_ai_repair",
+            "setup_reply_ai_repair",
+            "setup_note_ai_repair",
+            "setup_reorient_ai_repair",
+            "setup_cancel_ai_repair",
+        ] {
+            assert!(
+                commands.contains(interactive_cmd),
+                "未解析到 {interactive_cmd} 命令"
+            );
+        }
         assert!(
             commands.contains("setup_check_update"),
             "未解析到 setup_check_update 命令"

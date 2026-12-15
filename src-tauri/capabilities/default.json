@@ -19,6 +19,11 @@
     "allow-setup-restore-configs",
     "allow-setup-get-repair-config",
     "allow-setup-run-ai-repair",
+    "allow-setup-start-ai-repair",
+    "allow-setup-reply-ai-repair",
+    "allow-setup-note-ai-repair",
+    "allow-setup-reorient-ai-repair",
+    "allow-setup-cancel-ai-repair",
     "allow-setup-check-update",
     "allow-setup-open-update-download",
     "allow-setup-switch-cli-config"
