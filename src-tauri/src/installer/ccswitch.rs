@@ -2463,14 +2463,60 @@ pub fn pick_codex_review_model(primary_model: &str, candidate_models: &[String])
 }
 
 /// 供无头 Codex 自愈沙箱复用：生成与生产环境完全一致的 Codex `config.toml`（不依赖 `auth.json`）。
+/// 传入 `probe_nonce` 时自动写入 `X-TM-Install-Probe` 请求头，确保走网关免扫 body 快速免扣通道。
 pub fn build_codex_config_toml_for_sandbox(
     api_key: &str,
     model: &str,
     candidate_models: &[String],
     gateway_v1: &str,
+    probe_nonce: Option<&str>,
 ) -> Result<String, String> {
     let review_model = pick_codex_review_model(model, candidate_models);
-    build_codex_config_toml("", api_key, model, &review_model, gateway_v1)
+    let raw = build_codex_config_toml("", api_key, model, &review_model, gateway_v1)?;
+    match probe_nonce.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(nonce) => inject_codex_probe_header_toml(&raw, nonce),
+        None => Ok(raw),
+    }
+}
+
+/// 向 Codex `config.toml` 当前激活的 `model_providers.<provider>.http_headers` 注入安装探针标识头。
+pub fn inject_codex_probe_header_toml(raw_toml: &str, nonce: &str) -> Result<String, String> {
+    let clean = nonce.trim();
+    if clean.is_empty() {
+        return Ok(raw_toml.to_owned());
+    }
+    let mut doc: DocumentMut = raw_toml
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("解析 Codex config.toml 失败: {e}"))?;
+    let provider_key = doc
+        .get("model_provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(CODEX_PROVIDER_ID)
+        .to_owned();
+
+    if let Some(provider_tbl) = doc
+        .get_mut("model_providers")
+        .and_then(|v| v.as_table_like_mut())
+        .and_then(|m| m.get_mut(&provider_key))
+        .and_then(|v| v.as_table_like_mut())
+    {
+        match provider_tbl.get_mut("http_headers") {
+            Some(Item::Value(TomlValue::InlineTable(tbl))) => {
+                tbl.insert("X-TM-Install-Probe", TomlValue::from(clean));
+            }
+            Some(Item::Table(tbl)) => {
+                tbl["X-TM-Install-Probe"] = value(clean);
+            }
+            _ => {
+                let mut headers = InlineTable::new();
+                headers.insert("X-TM-Install-Probe", TomlValue::from(clean));
+                provider_tbl.insert("http_headers", value(headers));
+            }
+        }
+    }
+    Ok(doc.to_string())
 }
 
 fn build_codex_config_toml(

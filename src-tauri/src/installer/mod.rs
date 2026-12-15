@@ -158,11 +158,26 @@ struct ActiveRepairSession {
     attachment_seq: u32,
 }
 
+/// 懒开启 + 自动续期的安装探针免扣窗口状态：
+/// 在真正调用模型网关前（首次自动 AI 自愈或 Stage 3 模型探针）才触发 `/probe/start`，
+/// 避免下载数百 MB 安装包耗尽 TTL；长耗时排查期间每隔 5 分钟自动调用 `/probe/extend` 续期。
+struct ProbeWindowGuardState {
+    site_root: String,
+    api_key: String,
+    models: Vec<String>,
+    attempted_start: bool,
+    session: Option<site_config::ProbeWindowSession>,
+    last_renewed_at: Option<std::time::Instant>,
+}
+
+const PROBE_WINDOW_RENEW_INTERVAL: std::time::Duration = std::time::Duration::from_secs(300);
+
 pub struct SetupCoordinator {
     pub bundle: OfflineBundle,
     pub log: Diagnostics,
     gate: Arc<tokio::sync::Mutex<()>>,
     update_gate: tokio::sync::Mutex<()>,
+    probe_window_mgr: tokio::sync::Mutex<Option<ProbeWindowGuardState>>,
     state: Arc<Mutex<InnerState>>,
     repair_session: Arc<Mutex<Option<ActiveRepairSession>>>,
 }
@@ -179,6 +194,7 @@ impl SetupCoordinator {
             log,
             gate: Arc::new(tokio::sync::Mutex::new(())),
             update_gate: tokio::sync::Mutex::new(()),
+            probe_window_mgr: tokio::sync::Mutex::new(None),
             state: Arc::new(Mutex::new(InnerState {
                 running: false,
                 started_at: 0,
@@ -2771,6 +2787,7 @@ impl SetupCoordinator {
                     bin_dir,
                     home,
                     &[id],
+                    &[(id, bin.clone())],
                     if id == ComponentId::Codex {
                         &expected_codex_models
                     } else {
@@ -2836,10 +2853,17 @@ impl SetupCoordinator {
                     .filter(|cid| cli::detect_managed_cli(*cid, bin_dir).is_some())
                     .collect();
                 if !installed_auth.is_empty() {
+                    let resolved_bins: Vec<(ComponentId, PathBuf)> = installed_auth
+                        .iter()
+                        .filter_map(|&cid| {
+                            cli::detect_managed_cli(cid, bin_dir).map(|p| (cid, p))
+                        })
+                        .collect();
                     verify::verify_orca_cli_readiness(
                         bin_dir,
                         home,
                         &installed_auth,
+                        &resolved_bins,
                         &expected_codex_models,
                         &selection.claude_tiers,
                     )?;
@@ -2858,10 +2882,17 @@ impl SetupCoordinator {
                 if installed_auth.is_empty() {
                     return Err("本机尚未安装任何已授权的编程助手 CLI".into());
                 }
+                let resolved_bins: Vec<(ComponentId, PathBuf)> = installed_auth
+                    .iter()
+                    .filter_map(|&cid| {
+                        cli::detect_managed_cli(cid, bin_dir).map(|p| (cid, p))
+                    })
+                    .collect();
                 verify::verify_orca_cli_readiness(
                     bin_dir,
                     home,
                     &installed_auth,
+                    &resolved_bins,
                     &expected_codex_models,
                     &selection.claude_tiers,
                 )?;
@@ -2997,29 +3028,18 @@ impl SetupCoordinator {
             return Ok(());
         }
 
-        // 在正式安装与可能触发的 AI 自动排障开始前即开启一次性免扣探针窗口（汇总三端精选主模型 + 自愈候选模型），
-        // 并在流水线结束（无论成功或中途报错退出）时无条件关闭结算，确保新用户安装全程不扣模型钱包余额、无消费记录。
+        // 注册懒开启的安装探针免扣窗口上下文（直到首次真正需要调用模型网关——自动 AI 自愈或 Stage 3 模型探针——才发起 /probe/start，
+        // 避免下载数百 MB 安装包期间提前耗尽 TTL），流水线结束（无论成败）时无条件关闭结算。
         let all_probe_models = Self::collect_install_window_models(&plan, &doctor_candidates);
         let site_root = auth::effective_website_root();
-        let probe_session =
-            site_config::start_probe_window(&site_root, api_key, &all_probe_models, &self.log)
-                .await;
-        self.set_active_probe_nonce(probe_session.as_ref().map(|s| s.nonce.clone()));
+        self.init_probe_window_context(&site_root, api_key, all_probe_models)
+            .await;
 
         let res = self
             .execute_real_pipeline(api_key, &bin_dir, &home, &plan, &doctor_candidates, has_doctor)
             .await;
 
-        self.set_active_probe_nonce(None);
-        if let Some(session) = probe_session {
-            let _ = site_config::finish_probe_window(
-                &site_root,
-                api_key,
-                &session.session_id,
-                &self.log,
-            )
-            .await;
-        }
+        self.close_probe_window_context().await;
         res
     }
 
@@ -3056,17 +3076,19 @@ impl SetupCoordinator {
         // 阶段 0A（最高优先级基石）：确保官方标准 CLI 目录就绪并优先安装 Codex CLI 完整包
         if let Err(err) = preflight::prepare_managed_bin_dir(&bin_dir) {
             if has_doctor {
-                let fault = self.build_fault_context(
-                    ComponentId::Codex,
-                    "preflight",
-                    format!("创建并确保受管工具目录 {} 可写", bin_dir.display()),
-                    vec![format!("目录 {} 存在且当前用户具备创建/写入权限", bin_dir.display())],
-                    err.clone(),
-                    None,
-                    None,
-                    &bin_dir,
-                    &home,
-                );
+                let fault = self
+                    .build_fault_context(
+                        ComponentId::Codex,
+                        "preflight",
+                        format!("创建并确保受管工具目录 {} 可写", bin_dir.display()),
+                        vec![format!("目录 {} 存在且当前用户具备创建/写入权限", bin_dir.display())],
+                        err.clone(),
+                        None,
+                        None,
+                        &bin_dir,
+                        &home,
+                    )
+                    .await;
                 let bin_dir_c = bin_dir.clone();
                 doctor::repair_with_ai_loop(
                     &self.bundle,
@@ -3151,17 +3173,19 @@ impl SetupCoordinator {
                     "检测到本机已安装的旧版 CC Switch 正在后台运行，低于最低要求 v{cc_floor}，需退出后才能覆盖升级"
                 );
                 if has_doctor {
-                    let fault = self.build_fault_context(
-                        ComponentId::Ccswitch,
-                        "preflight_ccswitch",
-                        "安全关闭正在后台运行的旧版 CC Switch 进程以便完成无损覆盖升级".into(),
-                        vec!["CC Switch 后台进程已退出且无残留进程锁".into()],
-                        err_msg.clone(),
-                        None,
-                        None,
-                        &bin_dir,
-                        &home,
-                    );
+                    let fault = self
+                        .build_fault_context(
+                            ComponentId::Ccswitch,
+                            "preflight_ccswitch",
+                            "安全关闭正在后台运行的旧版 CC Switch 进程以便完成无损覆盖升级".into(),
+                            vec!["CC Switch 后台进程已退出且无残留进程锁".into()],
+                            err_msg.clone(),
+                            None,
+                            None,
+                            &bin_dir,
+                            &home,
+                        )
+                        .await;
                     doctor::repair_with_ai_loop(
                         &self.bundle,
                         fault,
@@ -3196,17 +3220,19 @@ impl SetupCoordinator {
             Ok(st) => st,
             Err(err_msg) => {
                 if has_doctor {
-                    let fault = self.build_fault_context(
-                        ComponentId::Ccswitch,
-                        "preflight_proxy",
-                        "安全退出启用了 PROXY_MANAGED 本地代理的 CC Switch 或关闭本地代理，解除配置同步阻塞".into(),
-                        vec!["CC Switch 代理接管已解除，允许安全写入直连配置".into()],
-                        err_msg.clone(),
-                        None,
-                        None,
-                        &bin_dir,
-                        &home,
-                    );
+                    let fault = self
+                        .build_fault_context(
+                            ComponentId::Ccswitch,
+                            "preflight_proxy",
+                            "安全退出启用了 PROXY_MANAGED 本地代理的 CC Switch 或关闭本地代理，解除配置同步阻塞".into(),
+                            vec!["CC Switch 代理接管已解除，允许安全写入直连配置".into()],
+                            err_msg.clone(),
+                            None,
+                            None,
+                            &bin_dir,
+                            &home,
+                        )
+                        .await;
                     let home_c = home.clone();
                     doctor::repair_with_ai_loop(
                         &self.bundle,
@@ -3363,17 +3389,19 @@ impl SetupCoordinator {
                         .map(|p| p.display().to_string())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    let fault = self.build_fault_context(
-                        ComponentId::Codex,
-                        "ensure_path",
-                        format!("将官方标准 CLI 目录 ({dirs_desc}) 持久化加入当前用户 PATH 环境变量"),
-                        vec![format!("用户 PATH 已包含 {dirs_desc} 且 env::ensure_user_paths 成功返回")],
-                        err.clone(),
-                        None,
-                        None,
-                        &bin_dir,
-                        &home,
-                    );
+                    let fault = self
+                        .build_fault_context(
+                            ComponentId::Codex,
+                            "ensure_path",
+                            format!("将官方标准 CLI 目录 ({dirs_desc}) 持久化加入当前用户 PATH 环境变量"),
+                            vec![format!("用户 PATH 已包含 {dirs_desc} 且 env::ensure_user_paths 成功返回")],
+                            err.clone(),
+                            None,
+                            None,
+                            &bin_dir,
+                            &home,
+                        )
+                        .await;
                     let dirs_c = official_dirs.clone();
                     if doctor::repair_with_ai_loop(
                         &self.bundle,
@@ -3462,20 +3490,22 @@ impl SetupCoordinator {
             Ok(summary) => Ok(summary),
             Err(err) => {
                 if has_doctor {
-                    let fault = self.build_fault_context(
-                        ComponentId::Ccswitch,
-                        "seed_config",
-                        "解除配置文件权限、SQLite 数据库锁或代理冲突，使客户端 Live 配置与 CC Switch 激活态成功落盘".into(),
-                        vec![
-                            "~/.claude/settings.json、~/.codex/{config.toml,auth.json}、~/.gemini/config/config.json 可正常写入".into(),
-                            "若存在 ~/.cc-switch/cc-switch.db 与 settings.json，无锁占且可同步激活 token-matrix".into(),
-                        ],
-                        err.clone(),
-                        None,
-                        None,
-                        &bin_dir,
-                        &home,
-                    );
+                    let fault = self
+                        .build_fault_context(
+                            ComponentId::Ccswitch,
+                            "seed_config",
+                            "解除配置文件权限、SQLite 数据库锁或代理冲突，使客户端 Live 配置与 CC Switch 激活态成功落盘".into(),
+                            vec![
+                                "~/.claude/settings.json、~/.codex/{config.toml,auth.json}、~/.gemini/config/config.json 可正常写入".into(),
+                                "若存在 ~/.cc-switch/cc-switch.db 与 settings.json，无锁占且可同步激活 token-matrix".into(),
+                            ],
+                            err.clone(),
+                            None,
+                            None,
+                            &bin_dir,
+                            &home,
+                        )
+                        .await;
                     let home_c = home.clone();
                     let sel_c = selection.clone();
                     let key_c = api_key.to_owned();
@@ -3609,17 +3639,19 @@ impl SetupCoordinator {
                         format!("{} 关 1 入口一致性未通过: {g1_err}", id.title()),
                         Some(api_key),
                     );
-                    let fault = self.build_fault_context(
-                        id,
-                        "gate1_entry",
-                        format!("消除外部旧版 PATH 遮蔽，使新终端/Orca 第一顺位命中官方 {}", id.title()),
-                        vec![format!("模拟用户新壳解析 {} 第一顺位命中 {}", id.as_str(), bin_path.display())],
-                        g1_err,
-                        None,
-                        None,
-                        &bin_dir,
-                        &home,
-                    );
+                    let fault = self
+                        .build_fault_context(
+                            id,
+                            "gate1_entry",
+                            format!("消除外部旧版 PATH 遮蔽，使新终端/Orca 第一顺位命中官方 {}", id.title()),
+                            vec![format!("模拟用户新壳解析 {} 第一顺位命中 {}", id.as_str(), bin_path.display())],
+                            g1_err,
+                            None,
+                            None,
+                            &bin_dir,
+                            &home,
+                        )
+                        .await;
                     let bin_c = bin_path.to_path_buf();
                     let home_c = home.clone();
                     if let Ok((re_gate, re_path)) = doctor::repair_with_ai_loop(
@@ -3679,17 +3711,19 @@ impl SetupCoordinator {
                         format!("{} 关 2 安装形态/Daemon 预检未通过: {g2_err}", id.title()),
                         Some(api_key),
                     );
-                    let fault = self.build_fault_context(
-                        id,
-                        "gate2_integrity",
-                        format!("修复 {} 官方完整包结构或后台 Daemon 异常，使其通过完整性预检", id.title()),
-                        vec![format!("{} 通过完整包结构与可执行预检，不报 no complete local package", id.title())],
-                        g2_err,
-                        None,
-                        None,
-                        &bin_dir,
-                        &home,
-                    );
+                    let fault = self
+                        .build_fault_context(
+                            id,
+                            "gate2_integrity",
+                            format!("修复 {} 官方完整包结构或后台 Daemon 异常，使其通过完整性预检", id.title()),
+                            vec![format!("{} 通过完整包结构与可执行预检，不报 no complete local package", id.title())],
+                            g2_err,
+                            None,
+                            None,
+                            &bin_dir,
+                            &home,
+                        )
+                        .await;
                     let bin_c = bin_path.to_path_buf();
                     if let Ok(re_gate) = doctor::repair_with_ai_loop(
                         &self.bundle,
@@ -3732,10 +3766,19 @@ impl SetupCoordinator {
 
             // 3A. 关 3（配置清洁与宿主环境变量冲突校验，异常时触发 AI 自愈）
             if !installed_clis.is_empty() {
+                let resolved_cli_bins: Vec<(ComponentId, PathBuf)> = [
+                    (ComponentId::Codex, codex_bin.as_ref()),
+                    (ComponentId::Claude, claude_bin.as_ref()),
+                    (ComponentId::Agy, agy_bin.as_ref()),
+                ]
+                .into_iter()
+                .filter_map(|(id, p)| p.map(|pb| (id, pb.clone())))
+                .collect();
                 match verify::verify_orca_cli_readiness(
                     &bin_dir,
                     &home,
                     &installed_clis,
+                    &resolved_cli_bins,
                     &expected_codex_models,
                     &selection.claude_tiers,
                 ) {
@@ -3767,25 +3810,31 @@ impl SetupCoordinator {
                             Some(api_key),
                         );
                         if has_doctor {
-                            let primary_cli = installed_clis[0];
-                            let fault = self.build_fault_context(
-                                primary_cli,
-                                "verify_readiness",
-                                "修复 Orca 启动 PATH 优先级或已授权 CLI 持久化配置残留冲突，使配置清洁度校验通过".into(),
-                                vec![
-                                    "Orca 启动 PATH 首位解析到受管目录中的各 CLI 可执行文件".into(),
-                                    "Claude settings.json 无 ANTHROPIC_MODEL / ANTHROPIC_API_KEY / ANTHROPIC_SMALL_FAST_MODEL 等冲突键".into(),
-                                    "Codex / Antigravity 配置文件合法且指向 Token Matrix 网关".into(),
-                                ],
-                                readiness_err,
-                                None,
-                                None,
-                                &bin_dir,
-                                &home,
+                            let primary_cli = Self::infer_readiness_error_component(
+                                &readiness_err,
+                                &installed_clis,
                             );
+                            let fault = self
+                                .build_fault_context(
+                                    primary_cli,
+                                    "verify_readiness",
+                                    "修复 Orca 启动 PATH 优先级或已授权 CLI 持久化配置残留冲突，使配置清洁度校验通过".into(),
+                                    vec![
+                                        "Orca 启动 PATH 首位解析到受管目录中的各 CLI 可执行文件".into(),
+                                        "Claude settings.json 无 ANTHROPIC_MODEL / ANTHROPIC_API_KEY / ANTHROPIC_SMALL_FAST_MODEL 等冲突键".into(),
+                                        "Codex / Antigravity 配置文件合法且指向 Token Matrix 网关".into(),
+                                    ],
+                                    readiness_err,
+                                    None,
+                                    None,
+                                    &bin_dir,
+                                    &home,
+                                )
+                                .await;
                             let bd_c = bin_dir.clone();
                             let home_c = home.clone();
                             let clis_c = installed_clis.clone();
+                            let resolved_c = resolved_cli_bins.clone();
                             let codex_m_c = expected_codex_models.clone();
                             let tiers_c = selection.claude_tiers.clone();
                             if let Ok(warnings) = doctor::repair_with_ai_loop(
@@ -3807,11 +3856,12 @@ impl SetupCoordinator {
                                     let bd_i = bd_c.clone();
                                     let home_i = home_c.clone();
                                     let clis_i = clis_c.clone();
+                                    let rb_i = resolved_c.clone();
                                     let cm_i = codex_m_c.clone();
                                     let t_i = tiers_c.clone();
                                     async move {
                                         verify::verify_orca_cli_readiness(
-                                            &bd_i, &home_i, &clis_i, &cm_i, &t_i,
+                                            &bd_i, &home_i, &clis_i, &rb_i, &cm_i, &t_i,
                                         )
                                     }
                                 },
@@ -3865,9 +3915,25 @@ impl SetupCoordinator {
                 }
             }
 
-            // 3B. 复用流水线启动时已开启的一次性安装免扣窗口（不可达/不满足资格时为 None，优雅降级继续验收）
-            let probe_nonce_owned = self.active_probe_nonce();
+            // 3B. 懒开启或自动续期安装免扣探针窗口；若无免扣窗口（如未充够 ¥10、官网不可达或已耗尽终身免扣额度），
+            // 自动降级为每端仅验收 1 个轻量主模型，避免老用户重装时全测 9 模型产生不必要消耗。
+            let probe_nonce_owned = self.ensure_probe_window_active().await;
             let probe_nonce = probe_nonce_owned.as_deref();
+            let (codex_specs, claude_specs, agy_specs) = if probe_nonce.is_some() {
+                (codex_specs, claude_specs, agy_specs)
+            } else {
+                self.log.write_stage(
+                    "INFO",
+                    "probe.window",
+                    "当前未启用免扣探针窗口，每端仅验收 1 个轻量主模型以降低用量消耗",
+                    Some(api_key),
+                );
+                (
+                    Self::lightweight_probe_specs(&codex_specs),
+                    Self::lightweight_probe_specs(&claude_specs),
+                    Self::lightweight_probe_specs(&agy_specs),
+                )
+            };
 
             for (id, bin_opt) in [
                 (ComponentId::Codex, &codex_bin),
@@ -3879,7 +3945,7 @@ impl SetupCoordinator {
                 }
             }
 
-            // 3C. 三端并发验收，每端内部按顺序逐一验收全部精选主模型（旗舰 / 日常 / 普通）
+            // 3C. 三端并发验收，每端内部按顺序逐一验收精选主模型（免扣窗口内全测旗舰/日常/普通，否则仅测 1 个轻量模型）
             let (r_codex, r_claude, r_agy) = tokio::join!(
                 async {
                     match codex_bin.as_deref() {
@@ -3958,7 +4024,27 @@ impl SetupCoordinator {
                     .cloned()
                     .collect();
 
-                if !failed_specs.is_empty() && has_doctor {
+                let failed_results: Vec<&ModelProbeResult> =
+                    results.iter().filter(|r| !r.ok).collect();
+                let all_upstream_non_local = !failed_results.is_empty()
+                    && failed_results.iter().all(|r| {
+                        r.error
+                            .as_deref()
+                            .is_some_and(verify::is_upstream_non_local_error_text)
+                    });
+                if all_upstream_non_local {
+                    self.log.write_stage(
+                        "WARN",
+                        "verify.probe",
+                        format!(
+                            "[跳过 AI 自愈] {} 失败原因为云端通道/上游异常，非本机环境问题，跳过本机排障",
+                            id.title()
+                        ),
+                        Some(api_key),
+                    );
+                }
+
+                if !failed_specs.is_empty() && has_doctor && !all_upstream_non_local {
                     if let Some(bin_path) = bin_opt {
                         let cfg_dirs = ccswitch::resolve_ccswitch_config_dir_overrides(&home);
                         let cfg_hint = match id {
@@ -3979,44 +4065,46 @@ impl SetupCoordinator {
                             })
                             .collect::<Vec<_>>()
                             .join("；");
-                        let fault = self.build_fault_context(
-                            id,
-                            "verify_probe",
-                            format!(
-                                "排查并修复本机阻碍 {} 验收主模型（{}）的环境/配置/运行库问题",
-                                id.title(),
-                                failed_specs
-                                    .iter()
-                                    .map(|s| s.id.as_str())
-                                    .collect::<Vec<_>>()
-                                    .join(", ")
-                            ),
-                            vec![
+                        let fault = self
+                            .build_fault_context(
+                                id,
+                                "verify_probe",
                                 format!(
-                                    "{} 配置文件 {} 有效且指向 Token Matrix 网关，无冲突残留键",
+                                    "排查并修复本机阻碍 {} 验收主模型（{}）的环境/配置/运行库问题",
                                     id.title(),
-                                    cfg_hint.display()
+                                    failed_specs
+                                        .iter()
+                                        .map(|s| s.id.as_str())
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
                                 ),
-                                format!(
-                                    "独立探针调用 {} 全部失败主模型均可通过真实口令校验",
-                                    id.title()
-                                ),
-                            ],
-                            failed_desc,
-                            Some(bin_path.to_path_buf()),
-                            self.bundle
-                                .manifest
-                                .components
-                                .get(&id)
-                                .map(|m| m.sha256.clone()),
-                            &bin_dir,
-                            &home,
-                        );
+                                vec![
+                                    format!(
+                                        "{} 配置文件 {} 有效且指向 Token Matrix 网关，无冲突残留键",
+                                        id.title(),
+                                        cfg_hint.display()
+                                    ),
+                                    format!(
+                                        "独立探针调用 {} 全部失败主模型均可通过真实口令校验",
+                                        id.title()
+                                    ),
+                                ],
+                                failed_desc,
+                                Some(bin_path.to_path_buf()),
+                                self.bundle
+                                    .manifest
+                                    .components
+                                    .get(&id)
+                                    .map(|m| m.sha256.clone()),
+                                &bin_dir,
+                                &home,
+                            )
+                            .await;
                         let bin_owned = bin_path.to_path_buf();
                         let home_c = home.clone();
                         let key_c = api_key.to_owned();
                         let failed_c = failed_specs.clone();
-                        let nonce_owned = probe_nonce.map(str::to_owned);
+                        let nonce_owned = self.active_probe_nonce();
 
                         if let Ok(reprobed) = doctor::repair_with_ai_loop(
                             &self.bundle,
@@ -4209,7 +4297,7 @@ impl SetupCoordinator {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn build_fault_context(
+    async fn build_fault_context(
         &self,
         id: ComponentId,
         stage: &'static str,
@@ -4221,6 +4309,7 @@ impl SetupCoordinator {
         bin_dir: &std::path::Path,
         home_dir: &std::path::Path,
     ) -> FaultContext {
+        let probe_nonce = self.ensure_probe_window_active().await;
         FaultContext {
             component: id,
             component_title: id.title(),
@@ -4247,7 +4336,87 @@ impl SetupCoordinator {
             conversation: Vec::new(),
             user_notes: Vec::new(),
             prior_steps_summary: Vec::new(),
-            probe_nonce: self.active_probe_nonce(),
+            probe_nonce,
+        }
+    }
+
+    async fn init_probe_window_context(
+        &self,
+        site_root: &str,
+        api_key: &str,
+        models: Vec<String>,
+    ) {
+        self.set_active_probe_nonce(None);
+        let mut guard = self.probe_window_mgr.lock().await;
+        *guard = Some(ProbeWindowGuardState {
+            site_root: site_root.to_owned(),
+            api_key: api_key.to_owned(),
+            models,
+            attempted_start: false,
+            session: None,
+            last_renewed_at: None,
+        });
+    }
+
+    async fn ensure_probe_window_active(&self) -> Option<String> {
+        let mut guard = self.probe_window_mgr.lock().await;
+        let Some(ctx) = guard.as_mut() else {
+            return self.active_probe_nonce();
+        };
+        if !ctx.attempted_start {
+            ctx.attempted_start = true;
+            let session = site_config::start_probe_window(
+                &ctx.site_root,
+                &ctx.api_key,
+                &ctx.models,
+                &self.log,
+            )
+            .await;
+            let nonce = session.as_ref().map(|s| s.nonce.clone());
+            self.set_active_probe_nonce(nonce.clone());
+            if session.is_some() {
+                ctx.last_renewed_at = Some(std::time::Instant::now());
+            }
+            ctx.session = session;
+            return nonce;
+        }
+        if let Some(session) = ctx.session.as_mut() {
+            let needs_renew = ctx
+                .last_renewed_at
+                .is_none_or(|t| t.elapsed() >= PROBE_WINDOW_RENEW_INTERVAL);
+            if needs_renew {
+                if let Some(new_exp) = site_config::extend_probe_window(
+                    &ctx.site_root,
+                    &ctx.api_key,
+                    &session.session_id,
+                    &self.log,
+                )
+                .await
+                {
+                    if new_exp.is_some() {
+                        session.expires_at = new_exp;
+                    }
+                    ctx.last_renewed_at = Some(std::time::Instant::now());
+                }
+            }
+            return Some(session.nonce.clone());
+        }
+        None
+    }
+
+    async fn close_probe_window_context(&self) {
+        self.set_active_probe_nonce(None);
+        let taken = self.probe_window_mgr.lock().await.take();
+        if let Some(ctx) = taken {
+            if let Some(session) = ctx.session {
+                let _ = site_config::finish_probe_window(
+                    &ctx.site_root,
+                    &ctx.api_key,
+                    &session.session_id,
+                    &self.log,
+                )
+                .await;
+            }
         }
     }
 
@@ -4257,6 +4426,49 @@ impl SetupCoordinator {
 
     fn set_active_probe_nonce(&self, nonce: Option<String>) {
         self.state.lock().unwrap().active_probe_nonce = nonce;
+    }
+
+    /// 无免扣探针窗口时，从主模型列表中挑出 1 个成本最低的轻量/日常模型用于连通验收，
+    /// 避免老用户重装或未达免扣门槛时对全部 9 个含旗舰模型计费。
+    fn lightweight_probe_specs(specs: &[ProbeModelSpec]) -> Vec<ProbeModelSpec> {
+        if specs.len() <= 1 {
+            return specs.to_vec();
+        }
+        const CHEAP_TIER_ORDER: &[&str] = &["轻量", "低成本", "普通", "日常", "主力"];
+        for tier_kw in CHEAP_TIER_ORDER {
+            if let Some(found) = specs.iter().find(|s| s.tier.contains(tier_kw)) {
+                return vec![found.clone()];
+            }
+        }
+        // 兜底优先取列表末尾（通常按 旗舰 -> 日常 -> 轻量 排列）
+        specs.last().cloned().into_iter().collect()
+    }
+
+    /// 根据关 3（就绪度校验）报错文本定位对应的 CLI 组件，避免错误归因到无关组件。
+    fn infer_readiness_error_component(
+        err: &str,
+        installed_clis: &[ComponentId],
+    ) -> ComponentId {
+        let lower = err.to_ascii_lowercase();
+        let pick_if_installed = |target: ComponentId| -> Option<ComponentId> {
+            installed_clis.iter().copied().find(|&c| c == target)
+        };
+        if lower.contains("claude") || lower.contains("anthropic_") {
+            if let Some(c) = pick_if_installed(ComponentId::Claude) {
+                return c;
+            }
+        }
+        if lower.contains("antigravity") || lower.contains("agy") || lower.contains(".gemini") {
+            if let Some(c) = pick_if_installed(ComponentId::Agy) {
+                return c;
+            }
+        }
+        if lower.contains("codex") || lower.contains(".codex") {
+            if let Some(c) = pick_if_installed(ComponentId::Codex) {
+                return c;
+            }
+        }
+        installed_clis.first().copied().unwrap_or(ComponentId::Codex)
     }
 
     fn collect_install_window_models(
@@ -4335,7 +4547,7 @@ impl SetupCoordinator {
                 StepStatus::Verifying,
                 format!("正在验收模型 ({}/{total}): {}...", idx + 1, spec.id),
             );
-            match verify::probe_agent_connection(
+            let probe_res = match verify::probe_agent_connection(
                 id,
                 bin,
                 Some(api_key),
@@ -4345,6 +4557,40 @@ impl SetupCoordinator {
             )
             .await
             {
+                Err(first_err) if verify::is_transient_probe_timeout(&first_err) => {
+                    self.log.write_stage(
+                        "WARN",
+                        "verify.probe",
+                        format!(
+                            "component={} model={} tier={} outcome=timeout_retry elapsedMs={} err={} detail={}",
+                            id.as_str(),
+                            spec.id,
+                            spec.tier,
+                            first_err.elapsed_ms,
+                            first_err.user_message,
+                            first_err.diagnostic_detail
+                        ),
+                        Some(api_key),
+                    );
+                    self.update_row(
+                        id,
+                        StepStatus::Verifying,
+                        format!("模型响应较慢，正在重试 ({}/{total}): {}...", idx + 1, spec.id),
+                    );
+                    verify::probe_agent_connection(
+                        id,
+                        bin,
+                        Some(api_key),
+                        Some(&spec.id),
+                        home,
+                        probe_nonce,
+                    )
+                    .await
+                }
+                other => other,
+            };
+
+            match probe_res {
                 Ok(outcome) => {
                     self.log.write_stage(
                         "INFO",
@@ -4555,17 +4801,19 @@ impl SetupCoordinator {
 
         // 确定性下载耗尽后，按 Codex -> Claude Code -> Antigravity CLI 顺序交由已安装/可用 AI 引擎排查本地缓存目录/代理/锁占并复验下载
         if !doctor_candidates.is_empty() {
-            let fault = self.build_fault_context(
-                id,
-                "download",
-                format!("排查并修复阻碍下载 {}（含伴随运行库）的本机缓存权限、残留锁或网络代理异常", id.title()),
-                vec![format!("{} 制品及伴随运行库成功通过 SHA-256 校验落盘到本地缓存", id.title())],
-                last_err.clone(),
-                None,
-                Some(meta.sha256.clone()),
-                bin_dir,
-                home,
-            );
+            let fault = self
+                .build_fault_context(
+                    id,
+                    "download",
+                    format!("排查并修复阻碍下载 {}（含伴随运行库）的本机缓存权限、残留锁或网络代理异常", id.title()),
+                    vec![format!("{} 制品及伴随运行库成功通过 SHA-256 校验落盘到本地缓存", id.title())],
+                    last_err.clone(),
+                    None,
+                    Some(meta.sha256.clone()),
+                    bin_dir,
+                    home,
+                )
+                .await;
             let healed = doctor::repair_with_ai_loop(
                 &self.bundle,
                 fault,
@@ -4641,21 +4889,23 @@ impl SetupCoordinator {
         if id == ComponentId::Codex {
             criteria.push("Codex 完整本地包含 codex-package.json 及全部伴生运行库".into());
         }
-        let fault = self.build_fault_context(
-            id,
-            "cross_cli_heal",
-            format!(
-                "使用当前已安装的其他可用 CLI 排查并修复 {} 的下载/安装异常，使其按官方标准布局完整部署至 {} 并通过校验",
-                id.title(),
-                expected_bin.display()
-            ),
-            criteria,
-            format!("{} 在常规下载/安装阶段失败，现由其他已安装 CLI 接力排障修复", id.title()),
-            None,
-            Some(meta.sha256.clone()),
-            bin_dir,
-            home,
-        );
+        let fault = self
+            .build_fault_context(
+                id,
+                "cross_cli_heal",
+                format!(
+                    "使用当前已安装的其他可用 CLI 排查并修复 {} 的下载/安装异常，使其按官方标准布局完整部署至 {} 并通过校验",
+                    id.title(),
+                    expected_bin.display()
+                ),
+                criteria,
+                format!("{} 在常规下载/安装阶段失败，现由其他已安装 CLI 接力排障修复", id.title()),
+                None,
+                Some(meta.sha256.clone()),
+                bin_dir,
+                home,
+            )
+            .await;
         self.log.record(
             format!(
                 "[跨 CLI 互助] 检测到 {} 安装未完成，将按 Codex -> Claude Code -> Antigravity CLI 顺序调用已安装 CLI 进行自动修复",
@@ -4883,17 +5133,19 @@ impl SetupCoordinator {
             }
             Err(err) => {
                 if !doctor_candidates.is_empty() {
-                    let fault = self.build_fault_context(
-                        id,
-                        "download",
-                        format!("排查并修复阻碍下载 {} 安装包的本机缓存权限、锁占或代理环境异常", id.title()),
-                        vec![format!("{} 安装包成功通过 SHA-256 校验并缓存至本地", id.title())],
-                        err.clone(),
-                        None,
-                        Some(effective_meta.sha256.clone()),
-                        bin_dir,
-                        home,
-                    );
+                    let fault = self
+                        .build_fault_context(
+                            id,
+                            "download",
+                            format!("排查并修复阻碍下载 {} 安装包的本机缓存权限、锁占或代理环境异常", id.title()),
+                            vec![format!("{} 安装包成功通过 SHA-256 校验并缓存至本地", id.title())],
+                            err.clone(),
+                            None,
+                            Some(effective_meta.sha256.clone()),
+                            bin_dir,
+                            home,
+                        )
+                        .await;
                     let meta_for_retry = effective_meta.clone();
                     if let Ok(src) = doctor::repair_with_ai_loop(
                         &self.bundle,
@@ -5146,21 +5398,23 @@ impl SetupCoordinator {
                 if id == ComponentId::Codex {
                     criteria.push("Codex 官方完整包包含 codex-package.json 及全部伴生运行库".into());
                 }
-                let fault = self.build_fault_context(
-                    id,
-                    "install_cli",
-                    format!(
-                        "解除阻碍 {} 官方标准落盘或启动的环境问题，部署到 {} 并通过版本校验",
-                        id.title(),
-                        expected_bin.display()
-                    ),
-                    criteria,
-                    err.clone(),
-                    Some(src.clone()),
-                    Some(meta.sha256.clone()),
-                    bin_dir,
-                    home,
-                );
+                let fault = self
+                    .build_fault_context(
+                        id,
+                        "install_cli",
+                        format!(
+                            "解除阻碍 {} 官方标准落盘或启动的环境问题，部署到 {} 并通过版本校验",
+                            id.title(),
+                            expected_bin.display()
+                        ),
+                        criteria,
+                        err.clone(),
+                        Some(src.clone()),
+                        Some(meta.sha256.clone()),
+                        bin_dir,
+                        home,
+                    )
+                    .await;
                 let src_c = src.clone();
                 let fmt_c = meta.format.clone();
                 let ver_c = meta.version.clone();
@@ -5292,25 +5546,27 @@ impl SetupCoordinator {
                 } else {
                     "install_desktop"
                 };
-                let fault = self.build_fault_context(
-                    id,
-                    stage,
-                    format!(
-                        "使用本地已校验安装包完成 {} v{} 的静默{}并确保应用入口可用",
-                        id.title(),
-                        meta.version,
-                        if upgrading { "升级" } else { "安装" }
-                    ),
-                    vec![
-                        format!("本机可检测到 {} 的有效主程序入口", id.title()),
-                        format!("已安装版本不低于 v{}", meta.minimum_version),
-                    ],
-                    err.clone(),
-                    Some(src.clone()),
-                    Some(meta.sha256.clone()),
-                    bin_dir,
-                    home,
-                );
+                let fault = self
+                    .build_fault_context(
+                        id,
+                        stage,
+                        format!(
+                            "使用本地已校验安装包完成 {} v{} 的静默{}并确保应用入口可用",
+                            id.title(),
+                            meta.version,
+                            if upgrading { "升级" } else { "安装" }
+                        ),
+                        vec![
+                            format!("本机可检测到 {} 的有效主程序入口", id.title()),
+                            format!("已安装版本不低于 v{}", meta.minimum_version),
+                        ],
+                        err.clone(),
+                        Some(src.clone()),
+                        Some(meta.sha256.clone()),
+                        bin_dir,
+                        home,
+                    )
+                    .await;
                 let min_ver = meta.minimum_version.clone();
                 let ver_fallback = meta.version.clone();
                 let verified = doctor::repair_with_ai_loop(
@@ -5847,6 +6103,45 @@ mod tests {
         assert_eq!(cc.installed_version.as_deref(), Some("3.20.0"));
 
         let _ = credential::delete_api_key();
+    }
+
+    #[test]
+    fn lightweight_probe_specs_picks_cheapest_tier_when_unsubsidized() {
+        let specs = vec![
+            ProbeModelSpec { id: "claude-fable-5-2".into(), tier: "旗舰".into() },
+            ProbeModelSpec { id: "claude-sonnet-5-5".into(), tier: "日常".into() },
+            ProbeModelSpec { id: "claude-haiku-5-5".into(), tier: "轻量".into() },
+        ];
+        let picked = SetupCoordinator::lightweight_probe_specs(&specs);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "claude-haiku-5-5");
+
+        let codex_specs = vec![
+            ProbeModelSpec { id: "gpt-6.3-astra".into(), tier: "旗舰".into() },
+            ProbeModelSpec { id: "gpt-6.2-sol".into(), tier: "日常".into() },
+        ];
+        let codex_picked = SetupCoordinator::lightweight_probe_specs(&codex_specs);
+        assert_eq!(codex_picked.len(), 1);
+        assert_eq!(codex_picked[0].id, "gpt-6.2-sol");
+    }
+
+    #[test]
+    fn infer_readiness_error_component_attributes_claude_errors_accurately() {
+        let installed = [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy];
+        assert_eq!(
+            SetupCoordinator::infer_readiness_error_component(
+                "Claude Code 标准程序缺失: C:\\Users\\test\\.local\\bin\\claude.exe",
+                &installed,
+            ),
+            ComponentId::Claude
+        );
+        assert_eq!(
+            SetupCoordinator::infer_readiness_error_component(
+                "Antigravity CLI 配置文件缺失",
+                &installed,
+            ),
+            ComponentId::Agy
+        );
     }
 }
 
