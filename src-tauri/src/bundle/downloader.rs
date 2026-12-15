@@ -619,6 +619,7 @@ fn decompress_gzip_and_hash(src_gz: &Path, dest_raw: &Path) -> io::Result<String
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+#[allow(unused_variables)]
 fn verify_and_finalize(
     downloaded_part: &Path,
     final_dest: &Path,

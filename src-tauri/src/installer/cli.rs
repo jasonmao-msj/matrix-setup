@@ -403,8 +403,10 @@ fn replace_windows_junction(link_path: &Path, target_dir: &Path) -> Result<(), S
     let mut backup_dir: Option<PathBuf> = None;
     if fs::symlink_metadata(link_path).is_ok() {
         if junction::exists(link_path).unwrap_or(false) {
+            // `junction::delete` 仅清除 NTFS 重解析点，随后需 `remove_dir` 移除空壳目录才能重新创建联接
             junction::delete(link_path)
                 .map_err(|e| format!("移除旧目录联接 {} 失败: {e}", link_path.display()))?;
+            let _ = fs::remove_dir(link_path);
         } else {
             // 若旧路径是普通目录或文件，先重命名备份再建 Junction，失败时可回滚
             let ts = SystemTime::now()
