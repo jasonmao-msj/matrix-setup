@@ -138,6 +138,39 @@ jobs:
           retention-days: 5
           compression-level: 0
 
+      - name: 准备 Windows 代码签名配置 (配置证书 Secret 后自动启用)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WIN_CERT_B64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WIN_CERT_B64)) {
+            Write-Host "[sign] 未配置 WINDOWS_CERTIFICATE_BASE64，跳过 Windows 代码签名"
+            exit 0
+          }
+          $pfxPath = Join-Path $env:RUNNER_TEMP "win-codesign.pfx"
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_B64))
+          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $signtool) { throw "未找到 Windows SDK signtool.exe" }
+          $signScript = (Resolve-Path "scripts/windows-sign.mjs").Path -replace '\\', '/'
+          $signCfgPath = Join-Path $env:RUNNER_TEMP "tauri-win-sign.json"
+          $signCfgJson = @{
+            bundle = @{
+              windows = @{
+                signCommand = @{
+                  cmd  = "node"
+                  args = @($signScript, "%1")
+                }
+              }
+            }
+          } | ConvertTo-Json -Depth 6
+          [IO.File]::WriteAllText($signCfgPath, $signCfgJson, [Text.UTF8Encoding]::new($false))
+          "WIN_CERT_PFX_PATH=$pfxPath" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "WIN_SIGNTOOL_PATH=$($signtool.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TAURI_WIN_SIGN_CONFIG=$($signCfgPath -replace '\\', '/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "[sign] 已接入 Tauri signCommand（将自动覆盖主程序、NSIS 插件、uninstall.exe 与最终安装包）"
+
       - name: 构建桌面安装包 (${{ needs.plan_matrix.outputs.bundle_mode }} / ${{ matrix.bundle_kind }})
         shell: bash
         env:
@@ -147,6 +180,7 @@ jobs:
           RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
           RAW_APPLE_PWD: ${{ secrets.APPLE_PASSWORD }}
           RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          WIN_CERT_PWD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
           if [[ -n "$RAW_APPLE_CERT" ]]; then
             export APPLE_CERTIFICATE="$RAW_APPLE_CERT"
@@ -158,33 +192,23 @@ jobs:
             export APPLE_PASSWORD="$RAW_APPLE_PWD"
             export APPLE_TEAM_ID="$RAW_APPLE_TEAM_ID"
           fi
-          npm run tauri -- build --ci --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundle_kind }} -- --locked
+          extra_args=()
+          if [[ -n "${TAURI_WIN_SIGN_CONFIG:-}" ]]; then
+            extra_args+=(--config "$TAURI_WIN_SIGN_CONFIG")
+          fi
+          npm run tauri -- build --ci "${extra_args[@]}" --target ${{ matrix.rust_target }} --bundles ${{ matrix.bundle_kind }} -- --locked
 
-      - name: Windows 单文件安装包条件数字签名 (配置证书 Secret 后自动启用)
+      - name: 核验 Windows 安装包数字签名 (启用签名时)
         if: runner.os == 'Windows'
         shell: pwsh
-        env:
-          WIN_CERT_B64: ${{ secrets.WINDOWS_CERTIFICATE_BASE64 }}
-          WIN_CERT_PWD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
         run: |
-          if ([string]::IsNullOrWhiteSpace($env:WIN_CERT_B64)) {
-            Write-Host "[sign] 未配置 WINDOWS_CERTIFICATE_BASE64，跳过 Windows 代码签名"
+          if ([string]::IsNullOrWhiteSpace($env:WIN_SIGNTOOL_PATH)) {
             exit 0
           }
-          $pfxPath = Join-Path $env:RUNNER_TEMP "win-codesign.pfx"
-          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WIN_CERT_B64))
-          try {
-            $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" |
-              Sort-Object FullName -Descending | Select-Object -First 1
-            if (-not $signtool) { throw "未找到 Windows SDK signtool.exe" }
-            $pkg = Get-ChildItem "src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
-            & $signtool.FullName sign /f $pfxPath /p $env:WIN_CERT_PWD /fd SHA256 /tr "http://timestamp.digicert.com" /td SHA256 $pkg.FullName
-            if ($LASTEXITCODE -ne 0) { throw "signtool 签名失败 ($LASTEXITCODE)" }
-            & $signtool.FullName verify /pa /v $pkg.FullName
-            if ($LASTEXITCODE -ne 0) { throw "signtool 验签失败 ($LASTEXITCODE)" }
-          } finally {
-            Remove-Item -Force -ErrorAction SilentlyContinue $pfxPath
-          }
+          $pkg = Get-ChildItem "src-tauri/target/${{ matrix.rust_target }}/release/bundle/nsis/*.exe" | Select-Object -First 1
+          if (-not $pkg) { throw "未找到待验签的 NSIS 安装包" }
+          & $env:WIN_SIGNTOOL_PATH verify /pa /v $pkg.FullName
+          if ($LASTEXITCODE -ne 0) { throw "NSIS 安装包 signtool 验签失败 ($LASTEXITCODE)" }
 
       - name: 静默安装 Windows x64 单文件 NSIS 离线包
         if: matrix.native_e2e && runner.os == 'Windows'
@@ -210,6 +234,19 @@ jobs:
             Select-Object -First 1
           if (-not $appExe) {
             throw "未在安装目录 $dest 找到主程序 .exe"
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:WIN_SIGNTOOL_PATH)) {
+            $uninstaller = Join-Path $dest "uninstall.exe"
+            if (-not (Test-Path $uninstaller)) {
+              throw "未在安装目录 $dest 找到 uninstall.exe"
+            }
+            foreach ($signedFile in @($appExe.FullName, $uninstaller)) {
+              & $env:WIN_SIGNTOOL_PATH verify /pa /v $signedFile
+              if ($LASTEXITCODE -ne 0) {
+                throw "已安装文件 signtool 验签失败 ($LASTEXITCODE): $signedFile"
+              }
+            }
+            Write-Host "[sign] 已核验主程序与 uninstall.exe 均具备有效 Authenticode 签名"
           }
           "DESKTOP_EXECUTABLE=$($appExe.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
@@ -261,6 +298,14 @@ jobs:
           if-no-files-found: error
           retention-days: 5
           compression-level: 0
+
+      - name: 清理 Windows 临时签名证书与配置
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Remove-Item -Force -ErrorAction SilentlyContinue `
+            (Join-Path $env:RUNNER_TEMP "win-codesign.pfx"), `
+            (Join-Path $env:RUNNER_TEMP "tauri-win-sign.json")
 
   publish_release:
     name: 汇总发布 GitHub Release、预压缩组件清单与 COS 镜像

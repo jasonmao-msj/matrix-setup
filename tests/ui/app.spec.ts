@@ -616,8 +616,9 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
   await expect(banner).toContainText("发现新版本 v0.4.2");
 
   await banner.getByRole("button", { name: "下载新版 ↗" }).click();
-  await expect(banner).toContainText("已在浏览器开始下载");
+  await expect(banner).toContainText("已在浏览器开始下载；运行新版安装器前请先退出当前窗口");
   await expect(banner).toContainText("Windows 已保护你的电脑");
+  await expect(banner).toContainText("直接覆盖安装（不卸载旧版本）");
 
   await page.getByRole("button", { name: "暂不升级" }).click();
   await expect(banner).toHaveCount(0);

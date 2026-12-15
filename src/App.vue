@@ -159,6 +159,25 @@ const showUpdateBanner = computed(
   () => updateAvailable.value && !updateDismissed.value
 );
 
+const isWindowsTarget = computed(() =>
+  (state.value?.target ?? "").startsWith("windows-")
+);
+
+const updateDownloadDesc = computed(() =>
+  isWindowsTarget.value
+    ? "已在浏览器开始下载；运行新版安装器前请先退出当前窗口"
+    : "已在浏览器开始下载；安装替换新版前请先退出当前窗口"
+);
+
+const updateDownloadNote = computed(() => {
+  const rawNote = updateInfo.value?.installNote?.trim() ?? "";
+  if (isWindowsTarget.value) {
+    const fallbackTip = "若安装向导提示无法卸载，先退出本窗口再改选“直接覆盖安装（不卸载旧版本）”即可。";
+    return rawNote ? `${rawNote} ${fallbackTip}` : fallbackTip;
+  }
+  return rawNote;
+});
+
 const accountLabel = computed(() => {
   if (!state.value?.connected) return "";
   const nick = (state.value.accountNickname || "").trim();
@@ -1696,12 +1715,12 @@ async function copyText(text: string, label: string) {
           <div class="update-banner-desc">
             {{
               updateDownloadStarted
-                ? "已在浏览器开始下载，完成后运行安装即可"
+                ? updateDownloadDesc
                 : "下载新版重新安装可自动修复旧版本问题"
             }}
           </div>
-          <div v-if="updateDownloadStarted && updateInfo.installNote" class="update-banner-note">
-            {{ updateInfo.installNote }}
+          <div v-if="updateDownloadStarted && updateDownloadNote" class="update-banner-note">
+            {{ updateDownloadNote }}
           </div>
         </div>
         <div class="update-banner-actions">
