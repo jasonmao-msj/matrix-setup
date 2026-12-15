@@ -1,0 +1,16 @@
+# 脱敏回归夹具：模拟老用户 Codex config.toml 含慢/坏 MCP 服务、第三方插件与历史工作区配置
+# 探针必须隔离至临时 CODEX_HOME 剥离这些无关段，同时不得破坏宿主机原文件中的用户段
+model_provider = "legacy_provider"
+model = "gpt-5-legacy"
+
+[mcp_servers.broken_local_mcp]
+command = "nonexistent-mcp-server-binary"
+args = ["--broken-port", "19999"]
+startup_timeout_sec = 60
+
+[plugins.third_party_helper]
+enabled = true
+endpoint = "http://127.0.0.1:19998"
+
+[projects."~/workspace/demo"]
+trust_level = "trusted"

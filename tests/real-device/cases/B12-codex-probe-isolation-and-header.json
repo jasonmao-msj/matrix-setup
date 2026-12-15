@@ -1,0 +1,97 @@
+{
+  "schemaVersion": 1,
+  "id": "B12-codex-probe-isolation-and-header",
+  "title": "老用户 Codex 含坏 MCP/插件与旧 auth.json 时探针隔离宿主机目录且携带 X-TM-Install-Probe 免扣头",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/site_config.rs"
+  ],
+  "tags": ["codex", "legacy-config", "subsidy", "zero-cost"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-15",
+    "os": "windows/macos",
+    "appVersion": "0.5.3",
+    "symptom": "宿主机 ~/.codex/config.toml 含第三方 MCP/插件且存在旧 OAuth auth.json 时，Codex 探针直接读取宿主机目录被拖慢超时，且子进程未携带免扣标识头",
+    "rootCause": "Codex 探针未隔离用户侧无关表段与旧 auth.json，且未通过 http_headers 注入 X-TM-Install-Probe 头",
+    "fixedIn": "PR #34 (v0.5.4)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.codex", "~/.claude", "~/.gemini", "~/.cc-switch"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/config.toml",
+      "fixture": "codex-dirty-mcp-and-plugins.toml"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/auth.json",
+      "fixture": "codex-stale-auth.json"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "预置含不可达 MCP 服务、第三方插件的 ~/.codex/config.toml 与旧 OAuth ~/.codex/auth.json，并启动本地 0 元 Mock 网关",
+      "自动执行完整安装流，验证 Codex 在隔离 CODEX_HOME 中快速通过探针、携带 X-TM-Install-Probe 头，且不破坏宿主机原有配置与 auth.json"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready",
+        "claude": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": [
+        "model_providers.openai.base_url",
+        "mcp_servers.broken_local_mcp.command",
+        "plugins.third_party_helper.enabled"
+      ]
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.codex/auth.json",
+      "keys": ["auth_mode"],
+      "equals": {
+        "auth_mode": "chatgpt"
+      }
+    },
+    {
+      "block": "mock_gateway_assert",
+      "expectProbeWindow": true,
+      "expectProbeHeaderEngines": ["codex", "claude"],
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认宿主机 ~/.codex/config.toml 中的用户 MCP/插件段与 ~/.codex/auth.json 完好保留，且 Codex 探针秒级通过"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

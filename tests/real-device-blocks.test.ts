@@ -703,3 +703,230 @@ test("云端 VM 自动模式：Mock 网关多账号画像、/v1beta/models、真
     await cleanup();
   }
 });
+
+test("Mock 网关新契约：/probe/extend、probeEligible=false 轻量降级断言、clientConstraints、探针头校验与 Agy 云端通道报错", async () => {
+  const { root, ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    // 1. probeEligible=false + lightweight model assertions + autorun_result_assert expectMaxProbes
+    const gw1 = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      probeEligible: false,
+    }, ctx);
+    assert.equal(gw1.ok, true, gw1.detail);
+    const base1 = ctx.mockGateway.url;
+
+    const startRes = await fetch(`${base1}/api/installer/probe/start`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ models: ["gpt-6.2-sol"] }),
+    });
+    const startBody = await startRes.json();
+    assert.equal(startBody.eligible, false);
+    assert.equal(startBody.reason, "already_subsidized");
+
+    const extInactive = await fetch(`${base1}/api/installer/probe/extend`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: "none" }),
+    });
+    assert.equal((await extInactive.json()).extended, false);
+
+    // Send 1 lightweight probe per engine
+    await fetch(`${base1}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.2-sol", input: "Reply with only OK-tm-probe-a" }),
+    });
+    await fetch(`${base1}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-haiku-5-5", messages: [{ role: "user", content: "Reply with only OK-tm-probe-b" }] }),
+    });
+    await fetch(`${base1}/v1beta/models/gemini-4-hydrogen:generateContent`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply with only OK-tm-probe-c" }] }] }),
+    });
+
+    const assertLight = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      expectProbeStartRequested: true,
+      forbidProbeWindow: true,
+      maxDistinctProbeModelsPerEngine: 1,
+      forbidProbeModels: ["gpt-6.3-astra", "claude-fable-5-2", "gemini-4-carbon"],
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(assertLight.ok, true, assertLight.detail);
+
+    // Sending a flagship model must trip both maxDistinctProbeModelsPerEngine and forbidProbeModels
+    await fetch(`${base1}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "Reply with only OK-tm-probe-d" }),
+    });
+    const assertFlagshipFail = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      maxDistinctProbeModelsPerEngine: 1,
+      forbidProbeModels: ["gpt-6.3-astra"],
+    }, ctx);
+    assert.equal(assertFlagshipFail.ok, false);
+    assert.match(assertFlagshipFail.detail, /gpt-6\.3-astra/);
+
+    // Verify autorun_result_assert expectMaxProbes
+    const receiptPath = path.join(root, "autorun-max-probes.json");
+    await fs.writeFile(
+      receiptPath,
+      JSON.stringify({
+        ready: true,
+        outcome: "ready",
+        rows: [
+          { id: "codex", status: "ready", modelProbes: [{ model: "gpt-6.2-sol", ok: true }] },
+          { id: "claude", status: "ready", modelProbes: [{ model: "claude-haiku-5-5", ok: true }] },
+          { id: "agy", status: "ready", modelProbes: [{ model: "gemini-4-hydrogen", ok: true }] },
+        ],
+      }),
+      "utf8"
+    );
+    ctx.autorunResultPath = receiptPath;
+    const maxOk = await runBlock("verifyAuto", {
+      block: "autorun_result_assert",
+      expectOutcome: "ready",
+      expectMinProbes: 3,
+      expectMaxProbes: 3,
+    }, ctx);
+    assert.equal(maxOk.ok, true, maxOk.detail);
+    const maxFail = await runBlock("verifyAuto", {
+      block: "autorun_result_assert",
+      expectMaxProbes: 2,
+    }, ctx);
+    assert.equal(maxFail.ok, false);
+
+    // 2. clientConstraints + /probe/extend active + expectProbeHeaderEngines
+    const gw2 = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      clientConstraints: {
+        claude: { minVersion: "2.1.300", maxVersion: "2.9.999" },
+      },
+    }, ctx);
+    assert.equal(gw2.ok, true, gw2.detail);
+    const base2 = ctx.mockGateway.url;
+
+    const cfgJson = await (await fetch(`${base2}/api/installer/config`)).json();
+    assert.equal(cfgJson.clientConstraints.claude.minVersion, "2.1.300");
+
+    const open2 = await (
+      await fetch(`${base2}/api/installer/probe/start`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ models: ["gpt-6.3-astra"] }),
+      })
+    ).json();
+    assert.equal(open2.eligible, true);
+    const extActive = await (
+      await fetch(`${base2}/api/installer/probe/extend`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ sessionId: open2.sessionId }),
+      })
+    ).json();
+    assert.equal(extActive.extended, true);
+
+    await fetch(`${base2}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-TM-Install-Probe": open2.nonce },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: `Reply with only OK-${open2.nonce}` }),
+    });
+    await fetch(`${base2}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json", "X-TM-Install-Probe": open2.nonce },
+      body: JSON.stringify({ model: "claude-haiku-5-5", messages: [{ role: "user", content: `Reply with only OK-${open2.nonce}` }] }),
+    });
+    await fetch(`${base2}/api/installer/probe/finish`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ sessionId: open2.sessionId }),
+    });
+
+    const hdrOk = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      expectProbeWindow: true,
+      expectProbeHeaderEngines: ["codex", "claude"],
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(hdrOk.ok, true, hdrOk.detail);
+
+    // 3. agy_upstream_tool_schema_error returns HTTP 200 toolbox error & keeps doctorCalls == 0
+    const gw3 = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "agy_upstream_tool_schema_error",
+      mockSite: true,
+    }, ctx);
+    assert.equal(gw3.ok, true, gw3.detail);
+    const base3 = ctx.mockGateway.url;
+
+    const agyProbeResp = await (
+      await fetch(`${base3}/v1beta/models/gemini-4-carbon:generateContent`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ contents: [{ role: "user", parts: [{ text: "Reply with only OK-tmprobe-1" }] }] }),
+      })
+    ).json();
+    const agyText = agyProbeResp.candidates?.[0]?.content?.parts?.[0]?.text || "";
+    assert.match(agyText, /agent executor error: building toolbox:/);
+
+    // Non-doctor auxiliary request must not falsely increment doctorCalls
+    await fetch(`${base3}/v1/messages`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-haiku-5-5", messages: [{ role: "user", content: "warmup" }] }),
+    });
+    const noDocOk = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      maxDoctorCalls: 0,
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(noDocOk.ok, true, noDocOk.detail);
+
+    // A genuine doctor prompt must increment doctorCalls and fail maxDoctorCalls=0
+    await fetch(`${base3}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ model: "gpt-6.3-astra", input: "AI 兜底自愈引擎 fault-context.json" }),
+    });
+    const docFail = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      maxDoctorCalls: 0,
+    }, ctx);
+    assert.equal(docFail.ok, false);
+
+    // 4. place_shadow_cli_on_path with persistInUserShell=true stays isolated & restores cleanly
+    const snap = await runBlock("setup", {
+      block: "snapshot_home_paths",
+      paths: ["$MANAGED_BIN_DIR"],
+      includeUserPath: true,
+    }, ctx);
+    assert.equal(snap.ok, true, snap.detail);
+    const shadowRes = await runBlock("setup", {
+      block: "place_shadow_cli_on_path",
+      binaryName: "claude",
+      fakeVersion: "2.1.100 (Claude Code)",
+      persistInUserShell: true,
+    }, ctx);
+    assert.equal(shadowRes.ok, true, shadowRes.detail);
+    if (!ctx.isWindows) {
+      const zshrc = await fs.readFile(path.join(ctx.homeDir, ".zshrc"), "utf8");
+      assert.match(zshrc, /^export PATH=".*tm-rd-shadow-/);
+    }
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+    if (!ctx.isWindows) {
+      assert.equal(existsSync(path.join(ctx.homeDir, ".zshrc")), false);
+    }
+  } finally {
+    await cleanup();
+  }
+});

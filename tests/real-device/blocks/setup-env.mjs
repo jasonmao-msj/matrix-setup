@@ -1,6 +1,8 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { registerTempDir } from "./snapshot.mjs";
 
 function escapePosixDoubleQuotes(str) {
@@ -76,6 +78,71 @@ export const setConflictEnvBlock = {
   },
 };
 
+function appendShadowDirToWindowsUserPath(ctx, shadowDir) {
+  const cleanShadow = shadowDir.replace(/[\\]+$/, "");
+  const isRealHost =
+    ctx.allowHostMutation &&
+    typeof ctx.mockRegQueryOutput !== "string" &&
+    path.resolve(ctx.homeDir).toLowerCase() === path.resolve(os.homedir()).toLowerCase();
+  if (!isRealHost) {
+    return { persisted: false, note: "隔离测试模式跳过真实注册表写入" };
+  }
+
+  const query = spawnSync("reg.exe", ["query", "HKCU\\Environment", "/v", "Path"], {
+    encoding: "utf8",
+    windowsHide: true,
+  });
+  let regType = "REG_EXPAND_SZ";
+  let existing = "";
+  if (query.status === 0 && !query.error) {
+    const m = (query.stdout || "").match(/^\s*Path\s+(REG_[A-Z0-9_]+)\s+(.*)$/im);
+    if (m) {
+      regType = m[1].toUpperCase() === "REG_SZ" ? "REG_SZ" : "REG_EXPAND_SZ";
+      existing = m[2].replace(/\r?\n$/, "").trim();
+    }
+  }
+  const parts = existing
+    .split(";")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!parts.some((p) => p.replace(/[\\]+$/, "").toLowerCase() === cleanShadow.toLowerCase())) {
+    parts.push(cleanShadow);
+  }
+  const nextVal = parts.join(";");
+  const add = spawnSync(
+    "reg.exe",
+    ["add", "HKCU\\Environment", "/v", "Path", "/t", regType, "/d", nextVal, "/f"],
+    { encoding: "utf8", windowsHide: true }
+  );
+  if (add.error || add.status !== 0) {
+    throw new Error(
+      `写入 HKCU\\Environment\\Path 失败: ${add.error?.message || add.stderr || add.stdout || add.status}`
+    );
+  }
+  return { persisted: true, note: `已追加至 HKCU\\Environment\\Path (${regType})` };
+}
+
+function prependShadowDirToUnixProfiles(ctx, shadowDir) {
+  const escaped = escapePosixDoubleQuotes(shadowDir);
+  const line = `export PATH="${escaped}:$PATH"`;
+  const touched = [];
+  for (const rel of [".zprofile", ".zshrc", ".bashrc", ".profile"]) {
+    const filePath = path.join(ctx.homeDir, rel);
+    const shouldCreate = rel === ".zprofile" || rel === ".zshrc";
+    if (!fs.existsSync(filePath) && !shouldCreate) {
+      continue;
+    }
+    const existing = fs.existsSync(filePath) ? fs.readFileSync(filePath, "utf8") : "";
+    if (!existing.includes(line)) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+      const next = existing ? `${line}\n${existing}` : `${line}\n`;
+      fs.writeFileSync(filePath, next, "utf8");
+    }
+    touched.push(rel);
+  }
+  return { persisted: true, note: `已写入用户 Shell 配置顶部 (${touched.join(", ")})` };
+}
+
 export const placeShadowCliOnPathBlock = {
   name: "place_shadow_cli_on_path",
   phases: ["setup"],
@@ -90,6 +157,12 @@ export const placeShadowCliOnPathBlock = {
     }
     if (typeof params.fakeVersion !== "string" || !params.fakeVersion.trim()) {
       errors.push("fakeVersion 必须为非空字符串");
+    }
+    if (
+      params.persistInUserShell !== undefined &&
+      typeof params.persistInUserShell !== "boolean"
+    ) {
+      errors.push("persistInUserShell 必须为布尔值");
     }
     return errors;
   },
@@ -120,9 +193,21 @@ export const placeShadowCliOnPathBlock = {
       ctx.prependPathDirs.push(shadowDir);
     }
 
+    let persistNote = "";
+    if (params.persistInUserShell) {
+      if (!Array.isArray(ctx.persistedShadowDirs)) {
+        ctx.persistedShadowDirs = [];
+      }
+      ctx.persistedShadowDirs.push(shadowDir);
+      const res = ctx.isWindows
+        ? appendShadowDirToWindowsUserPath(ctx, shadowDir)
+        : prependShadowDirToUnixProfiles(ctx, shadowDir);
+      persistNote = `；${res.note}`;
+    }
+
     return {
       ok: true,
-      detail: `已在前置 PATH 目录放置遮蔽旧版 CLI: ${scriptPath} (${params.fakeVersion})`,
+      detail: `已在前置 PATH 目录放置遮蔽旧版 CLI: ${scriptPath} (${params.fakeVersion})${persistNote}`,
     };
   },
 };

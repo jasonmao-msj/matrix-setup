@@ -35,9 +35,9 @@
     "repairIssueIds": ["claude-model-list"],
     "repairDescription": "云端 0 元 Mock 验证常驻 AI 修复与计费隔离",
     "steps": [
-      "注入本地 0 元 Mock 网关后打开安装助手，确认装完态常驻「AI 修复」按钮可见并点开修复面板",
+      "注入本地 0 元 Mock 网关后打开安装助手，确认底栏常驻「AI 修复」胶囊入口可见并展开原位流式修复浮舱，核对标题栏明确标注「按实际模型用量计费」",
       "点选一个常见症状，使用 fixtures/repair-sample-screenshot.png 依次测试上传超过 3 张与超过 2 MiB 图片的前端拦截提示",
-      "保留 1 张合规截图提交手动「AI 修复」，等待本地 Mock 网关完成响应"
+      "保留 1 张合规截图提交手动「AI 修复」，观察流式心电字幕与改动审计抽屉并等待本地 Mock 网关完成响应"
     ]
   },
   "verifyAuto": [
@@ -50,7 +50,7 @@
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [
-    "确认常驻「AI 修复」按钮随时可点，超过 3 张或单张超过 2 MiB 的截图均被明确拦截提示",
+    "确认底栏常驻「AI 修复」入口随时可点，原位浮舱标题栏明确提示「按实际模型用量计费」，超过 3 张或单张超过 2 MiB 的截图均被明确拦截提示",
     "确认手动发起的「AI 修复」全程未调用 /api/installer/probe/start 免费窗口（走常规计费口径）"
   ],
   "cleanup": [

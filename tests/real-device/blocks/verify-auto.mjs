@@ -1259,6 +1259,12 @@ export const autorunResultAssertBlock = {
     ) {
       errors.push("expectMinProbes 必须为非负整数");
     }
+    if (
+      params.expectMaxProbes !== undefined &&
+      (!Number.isInteger(params.expectMaxProbes) || params.expectMaxProbes < 0)
+    ) {
+      errors.push("expectMaxProbes 必须为非负整数");
+    }
     return errors;
   },
   async run(ctx, params = {}) {
@@ -1321,7 +1327,7 @@ export const autorunResultAssertBlock = {
       }
     }
 
-    if (params.expectMinProbes !== undefined) {
+    if (params.expectMinProbes !== undefined || params.expectMaxProbes !== undefined) {
       let totalProbes = 0;
       for (const row of rows) {
         const probes = row.modelProbes ?? row.model_probes;
@@ -1332,9 +1338,14 @@ export const autorunResultAssertBlock = {
       if (totalProbes === 0 && typeof doc.probeCount === "number") {
         totalProbes = doc.probeCount;
       }
-      if (totalProbes < params.expectMinProbes) {
+      if (params.expectMinProbes !== undefined && totalProbes < params.expectMinProbes) {
         failures.push(
           `模型探针数量 ${totalProbes} 低于预期下限 ${params.expectMinProbes}`
+        );
+      }
+      if (params.expectMaxProbes !== undefined && totalProbes > params.expectMaxProbes) {
+        failures.push(
+          `模型探针数量 ${totalProbes} 高于预期上限 ${params.expectMaxProbes}`
         );
       }
     }
