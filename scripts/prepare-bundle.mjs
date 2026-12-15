@@ -267,7 +267,9 @@ async function prepare() {
       const placeholder = `STUB:${id}:${target}:${entry.version}\n`;
       const stubDigest = createHash("sha256").update(placeholder).digest("hex");
       const rawSize = Buffer.byteLength(placeholder, "utf8");
-      const compression = mode === "thin" && comp.kind === "cli" ? "gzip" : "none";
+      const isPrecompressedPackage = entry.format === "codex_package";
+      const compression =
+        mode === "thin" && comp.kind === "cli" && !isPrecompressedPackage ? "gzip" : "none";
       const normalizedFormat = entry.format === "archive_binary" ? "binary" : entry.format;
 
       let relativePath = "";
@@ -485,7 +487,12 @@ async function prepare() {
         }
       }
 
-      if (!target.startsWith("windows-") && (comp.kind === "cli" || entry.format === "appimage")) {
+      const isPrecompressedPackage = entry.format === "codex_package";
+      if (
+        !target.startsWith("windows-") &&
+        !isPrecompressedPackage &&
+        (comp.kind === "cli" || entry.format === "appimage")
+      ) {
         await chmod(destFile, 0o755);
         for (const spec of companionSpecs) {
           await chmod(join(compDir, spec.filename), 0o755);
@@ -496,9 +503,10 @@ async function prepare() {
       const finalSha = await sha256File(destFile);
       const normalizedFormat = entry.format === "archive_binary" ? "binary" : entry.format;
 
-      // CLI 二进制（claude/agy/codex 及伴随运行库）在 thin 模式下采用 gzip -9 预压缩（实测可削减 50%-65% 流量）；
-      // 桌面安装包（.msi/.dmg/.exe/.AppImage）本身已高度压缩，保持原样直传。
-      const compression = mode === "thin" && comp.kind === "cli" ? "gzip" : "none";
+      // 裸 CLI 二进制（claude / agy）在 thin 模式下采用 gzip -9 预压缩（可削减 50%-65% 流量）；
+      // Codex 官方整包（codex_package = .tar.gz）及桌面安装包（.msi/.dmg/.exe/.AppImage）本身已压缩，保持原样直传。
+      const compression =
+        mode === "thin" && comp.kind === "cli" && !isPrecompressedPackage ? "gzip" : "none";
       const assetName = componentAssetName(id, entry.version, target, entry.filename, compression);
       let compressedSha = finalSha;
       let compressedSize = rawInfo.size;

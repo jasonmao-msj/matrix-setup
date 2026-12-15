@@ -34,6 +34,12 @@ pub struct DoctorTaskRecord {
     pub doctor_triggered: bool,
     #[serde(default)]
     pub doctor_engine: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub post_verify_passed: Option<bool>,
     pub doctor_model: Option<String>,
     pub outcome: String,
     #[serde(default)]
@@ -492,6 +498,9 @@ mod tests {
                 deterministic_error: format!("NSIS 退出码 2, key={secret}"),
                 doctor_triggered: true,
                 doctor_engine: Some("codex".into()),
+                engine_source: Some("installed_standard".into()),
+                trigger_code: None,
+                post_verify_passed: Some(false),
                 doctor_model: Some("gpt-5.2-codex".into()),
                 outcome: "failed".into(),
                 rounds: 1,

@@ -487,7 +487,7 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
   expect(downloadCalls).toBe(2);
 });
 
-test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应商两段开关 & 3+ 供应商下拉）与单工具卸载", async ({
+test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应商两段开关 & 3+ 供应商下拉，且统一官方标准 CLI 后不提供破坏性卸载按钮）", async ({
   page,
 }) => {
   await page.addInitScript(() => {
@@ -631,16 +631,6 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
           }
           return structuredClone(mockState);
         }
-        if (cmd === "setup_uninstall_cli") {
-          const comp = String(args.component ?? "");
-          const row = mockState.rows.find((r) => r.id === comp);
-          if (row) {
-            row.installed = false;
-            row.status = "pending";
-            row.detail = "已卸载";
-          }
-          return structuredClone(mockState);
-        }
         throw new Error(`Unexpected Tauri command: ${cmd}`);
       },
     });
@@ -674,26 +664,12 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
   await expect(claudeSelect).toHaveValue("token-matrix");
   await expect(page.locator(".toast-float")).toContainText("Token Matrix");
 
-  // 2C. Antigravity（1 供应商）：无切换器，仅显示「已安装」与卸载图标
+  // 2C. Antigravity（1 供应商）：无切换器，仅显示「已安装」
   const agyRow = sheet.locator(".sheet-row", { hasText: "Antigravity CLI" });
   await expect(agyRow).toContainText("已安装");
   await expect(agyRow.locator(".glass-seg")).toHaveCount(0);
 
-  // 2D. CC Switch / Orca 桌面端不提供卸载按钮，仅提供打开图标
-  await expect(sheet.getByRole("button", { name: "卸载 Orca" })).toHaveCount(0);
-  await expect(sheet.getByRole("button", { name: "卸载 CC Switch" })).toHaveCount(0);
+  // 2D. 统一官方标准 CLI 后，所有工具均不提供危险的二进制卸载按钮，桌面端提供快捷打开图标
+  await expect(sheet.getByRole("button", { name: /^卸载 / })).toHaveCount(0);
   await expect(sheet.getByRole("button", { name: "打开 CC Switch" })).toBeVisible();
-
-  // 3. 单独卸载 Antigravity CLI -> 二次确认先取消再执行 -> 主界面丝滑变为「一键补全」与「4 / 5」
-  await sheet.getByRole("button", { name: "卸载 Antigravity CLI" }).click();
-  const dialog = page.getByRole("alertdialog");
-  await expect(dialog).toBeVisible();
-  await dialog.getByRole("button", { name: "取消" }).click();
-  await expect(dialog).toHaveCount(0);
-
-  await sheet.getByRole("button", { name: "卸载 Antigravity CLI" }).click();
-  await page.getByRole("alertdialog").getByRole("button", { name: "确认卸载" }).click();
-  await expect(page.getByRole("button", { name: "一键补全" })).toBeVisible();
-  await expect(page.locator(".status-line-btn")).toContainText("4 / 5");
-  await expect(page.locator(".status-line-btn")).toContainText("还差 Antigravity CLI");
 });

@@ -133,22 +133,6 @@ async fn setup_switch_cli_config(
     coord.switch_cli_config(id, provider_id).await
 }
 
-#[tauri::command]
-async fn setup_uninstall_cli(
-    component: String,
-    coord: State<'_, Arc<SetupCoordinator>>,
-) -> Result<SetupSnapshot, String> {
-    let id = match component.as_str() {
-        "codex" => ComponentId::Codex,
-        "claude" => ComponentId::Claude,
-        "agy" => ComponentId::Agy,
-        "orca" | "ccswitch" => {
-            return Err("桌面应用请通过系统自带的卸载程序进行卸载".into());
-        }
-        _ => return Err("不支持卸载该组件".into()),
-    };
-    coord.uninstall_cli(id).await
-}
 
 fn try_ingest_deeplink_urls<I, S>(
     urls: I,
@@ -204,9 +188,7 @@ enum AutorunAction {
     ConnectOnly,
     InstallThenRestore,
     InstallThenSwitch(ComponentId),
-    InstallThenUninstall(ComponentId),
     InstallThenRepair(String),
-    Uninstall(ComponentId),
     Repair(String),
 }
 
@@ -235,17 +217,9 @@ fn parse_autorun_action(raw: &str) -> Result<AutorunAction, String> {
             parse_cli_component_arg(rest)?,
         ));
     }
-    if let Some(rest) = trimmed.strip_prefix("install_then_uninstall:") {
-        return Ok(AutorunAction::InstallThenUninstall(
-            parse_cli_component_arg(rest)?,
-        ));
-    }
     if let Some(rest) = trimmed.strip_prefix("install_then_repair:") {
         let comp = repair::normalize_repair_component(rest)?;
         return Ok(AutorunAction::InstallThenRepair(comp.to_owned()));
-    }
-    if let Some(rest) = trimmed.strip_prefix("uninstall:") {
-        return Ok(AutorunAction::Uninstall(parse_cli_component_arg(rest)?));
     }
     if let Some(rest) = trimmed.strip_prefix("repair:") {
         let comp = repair::normalize_repair_component(rest)?;
@@ -333,13 +307,6 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                         error_msg = Some(format!("switch_cli_config failed: {e}"));
                     }
                 }
-                AutorunAction::InstallThenUninstall(comp) => {
-                    if let Err(e) = coord.run_full_install().await {
-                        error_msg = Some(format!("run_full_install failed: {e}"));
-                    } else if let Err(e) = coord.uninstall_cli(*comp).await {
-                        error_msg = Some(format!("uninstall_cli failed: {e}"));
-                    }
-                }
                 AutorunAction::InstallThenRepair(comp) => {
                     if let Err(e) = coord.run_full_install().await {
                         error_msg = Some(format!("run_full_install failed: {e}"));
@@ -354,11 +321,6 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                             Ok(res) => repair_result = Some(res),
                             Err(e) => error_msg = Some(format!("run_ai_repair failed: {e}")),
                         }
-                    }
-                }
-                AutorunAction::Uninstall(comp) => {
-                    if let Err(e) = coord.uninstall_cli(*comp).await {
-                        error_msg = Some(format!("uninstall_cli failed: {e}"));
                     }
                 }
                 AutorunAction::Repair(comp) => {
@@ -406,9 +368,6 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
             Ok(AutorunAction::ConnectOnly) => error_msg.is_none() && snap.plan_ready,
             Ok(AutorunAction::InstallThenRestore) | Ok(AutorunAction::InstallThenSwitch(_)) => {
                 error_msg.is_none() && rows_all_ready
-            }
-            Ok(AutorunAction::InstallThenUninstall(_)) | Ok(AutorunAction::Uninstall(_)) => {
-                error_msg.is_none()
             }
             Ok(AutorunAction::InstallThenRepair(_)) | Ok(AutorunAction::Repair(_)) => {
                 error_msg.is_none() && repair_result.as_ref().is_some_and(|r| r.ok)
@@ -560,7 +519,6 @@ pub fn run() {
             setup_check_update,
             setup_open_update_download,
             setup_switch_cli_config,
-            setup_uninstall_cli,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Token Matrix Setup");
@@ -630,10 +588,10 @@ mod acl_consistency_tests {
             "未解析到 setup_open_update_download 命令"
         );
         assert!(
-            commands.contains("setup_uninstall_cli"),
-            "未解析到 setup_uninstall_cli 命令"
+            !commands.contains("setup_uninstall_cli"),
+            "v0.5.0 统一官方标准 CLI 后不应再保留 setup_uninstall_cli 命令"
         );
-        assert!(commands.len() >= 14, "命令数量异常: {commands:?}");
+        assert!(commands.len() >= 13, "命令数量异常: {commands:?}");
 
 
 
@@ -680,14 +638,6 @@ mod acl_consistency_tests {
             AutorunAction::InstallThenSwitch(ComponentId::Codex)
         );
         assert_eq!(
-            parse_autorun_action("install_then_uninstall:codex").unwrap(),
-            AutorunAction::InstallThenUninstall(ComponentId::Codex)
-        );
-        assert_eq!(
-            parse_autorun_action("uninstall:agy").unwrap(),
-            AutorunAction::Uninstall(ComponentId::Agy)
-        );
-        assert_eq!(
             parse_autorun_action("repair:claude").unwrap(),
             AutorunAction::Repair("claude".into())
         );
@@ -695,7 +645,7 @@ mod acl_consistency_tests {
             parse_autorun_action("install_then_repair:general").unwrap(),
             AutorunAction::InstallThenRepair("general".into())
         );
-        assert!(parse_autorun_action("uninstall:orca").is_err());
+        assert!(parse_autorun_action("uninstall:codex").is_err());
         assert!(parse_autorun_action("unknown_action").is_err());
     }
 }

@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "D05-update-prompt-and-cli-uninstall-heal",
-  "title": "低版本启动弹出更新提醒，单项卸载遇坏软链触发 AI 兜底与多引擎顺位切换（0 元）",
+  "title": "低版本启动弹出更新提醒，安装遇坏软链触发 AI 兜底与多引擎顺位切换（0 元）",
   "scene": "D-AI救火与维护",
   "tier": "ai-repair",
   "status": "active",
@@ -14,7 +14,7 @@
     "src-tauri/src/installer/mod.rs",
     "src/App.vue"
   ],
-  "tags": ["ai-repair", "zero-cost", "update", "uninstall"],
+  "tags": ["ai-repair", "zero-cost", "update", "path"],
   "aiMode": "mock",
   "liveSelected": false,
   "accountProfile": "full",
@@ -38,8 +38,8 @@
     "mode": "manual",
     "steps": [
       "注入本地 0 元 Mock 网关与模拟官网（返回更高版本号），启动低版本安装助手并确认弹出更新推荐提醒",
-      "在受管目录存在失效软链的前提下，点击对应 CLI 的「单项卸载」按钮",
-      "观察卸载遇阻触发 AI 兜底，且 Mock 网关对 Codex 返回 401 后顺位切换至 Claude Code 引擎"
+      "在标准工具目录存在失效软链的前提下，触发 AI 修复或一键安装自愈",
+      "观察遇阻触发 AI 兜底，且 Mock 网关对 Codex 返回 401 后顺位切换至 Claude Code 引擎"
     ]
   },
   "verifyAuto": [
@@ -54,7 +54,7 @@
   ],
   "verifyManual": [
     "确认低版本启动可见清晰的升级推荐提示且可正常跳过或跳转下载",
-    "确认单项卸载遇坏软链时顺利进入 AI 兜底流程并可正常结束，不卡死且不留孤儿进程"
+    "确认遇坏软链时顺利进入 AI 兜底流程并完成修复，不卡死且不留孤儿进程"
   ],
   "cleanup": [
     { "block": "restore_home_snapshot" }

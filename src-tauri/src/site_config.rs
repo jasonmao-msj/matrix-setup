@@ -6,6 +6,7 @@
 //! 3. 量化结果上报：`POST /api/installer/reports`，向后台「安装包」监控页提交结构化成功/失败/AI 兜底/模型验收结果。
 
 use crate::diagnostics::Diagnostics;
+use crate::installer::preflight::LegacyMigrationReport;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -127,6 +128,19 @@ pub struct ModelProbeResult {
     pub error: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallGateReport {
+    pub gate: String,
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healed_by_ai: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallReportDevice {
@@ -135,6 +149,7 @@ pub struct InstallReportDevice {
     pub os_version: String,
     pub target: String,
     pub install_orca: bool,
+    pub schema_version: u32,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -147,6 +162,16 @@ pub struct InstallReportComponent {
     pub version: Option<String>,
     pub selected_model: Option<String>,
     pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_action: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub install_method: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gates: Vec<InstallGateReport>,
     pub model_probes: Vec<ModelProbeResult>,
 }
 
@@ -156,6 +181,12 @@ pub struct InstallReportAiTask {
     pub component: String,
     pub stage: String,
     pub engine: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub engine_source: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trigger_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub post_verify_passed: Option<bool>,
     pub model: Option<String>,
     pub triggered: bool,
     pub outcome: String,
@@ -175,6 +206,11 @@ pub struct InstallReportPayload {
     pub ai_fallback_count: usize,
     pub ai_fallback_healed: bool,
     pub elapsed_ms: u64,
+    pub trigger_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_failure_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub legacy_migration: Option<LegacyMigrationReport>,
     pub device: InstallReportDevice,
     pub components: Vec<InstallReportComponent>,
     pub ai_tasks: Vec<InstallReportAiTask>,
@@ -214,7 +250,8 @@ pub fn default_repair_config() -> InstallerRepairConfig {
 - 清除遗留第三方供应商冲突键：顶层 `apiKeyHelper` / `apiBaseUrl` / `apiKey` / `primaryModel` / `smallFastModel` / `model` / `fallbackModel` / `modelOverrides` / `modelPicker` / `advisorModel` / `awsAuthRefresh` / `awsCredentialExport` / `gcpAuthRefresh`；`env` 下第三方 `ANTHROPIC_API_KEY`、`AWS_*`、`VERTEX_REGION_*`、`CLAUDE_CODE_USE_*`、`CLAUDE_CODE_OAUTH_*` 等。
 - 仅保留 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`（指向 `https://token-matrix.com`）以及对应档位的 `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_DEFAULT_FABLE_MODEL`（只写对应家族，绝不跨档位回填）。
 
-### Codex CLI (`~/.codex/config.toml`, `~/.codex/token-matrix-model-catalog.json`)
+### Codex CLI（官方 Standalone 完整包、`~/.codex/config.toml`、`~/.codex/token-matrix-model-catalog.json`）
+- **报错 `this CLI has no complete local package` 或后台 Daemon 失败**：Codex 0.157+ 要求官方完整包布局（`~/.codex/packages/standalone/<version>/` 内含 `codex-package.json`、`codex-resources` 及伴生程序），不能仅凭单个裸 `codex.exe` 运行。用 `where codex` / `which -a codex` 核对第一顺位命中路径，清理旧版私有目录（如 `%LOCALAPPDATA%\TokenMatrix\bin`）残缺单文件并确保 Windows 通过 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`（Junction）、macOS/Linux 通过 `~/.local/bin/codex`（Symlink）命中官方完整包；若存在僵死旧进程占管道，结束旧进程后复验。
 - 确保 `config.toml` 中 `model_provider = "OpenAI"`、`model_catalog_json = "token-matrix-model-catalog.json"`、`web_search = "live"`，且 `[model_providers.OpenAI]` 指向 `https://token-matrix.com/v1`、`model_catalog_url = "https://token-matrix.com/v1/models"`、`wire_api = "responses"`、`requires_openai_auth = false`、`experimental_bearer_token` 非空；移除桌面端遗留且 CLI 未识别的 `computer_use.windows.always_allowed_app_ids` 及顶层废弃键。
 - **切勿删除或覆写 `~/.codex/auth.json`**（保留用户原有的 ChatGPT OAuth 或官方凭据，便于随时切回原配置）。
 - 确认 `token-matrix-model-catalog.json` 存在且包含当前授权主模型。
@@ -225,7 +262,7 @@ pub fn default_repair_config() -> InstallerRepairConfig {
 - 如本机第三方 `~/.gemini/config/mcp_config.json` 含非法工具 Schema 导致 CLI 报错，定位并提示或隔离异常 MCP 条目。
 
 ### Orca 与 PATH
-- 确认受管工具目录排在系统 PATH 优先级前列，避免旧版全局 `claude` / `codex` / `agy` 遮蔽安装器部署的版本。
+- 确认官方标准工具目录（Windows：`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` 与 `%USERPROFILE%\.local\bin`；macOS/Linux：`~/.local/bin`）在登录 Shell 与系统 PATH 中第一顺位命中，清理 Windows HKLM（如 `Program Files\nodejs\codex.cmd`）、旧 `TokenMatrix\bin` 或 `~/.zshrc` 中 `nvm` / `oh-my-zsh` 造成的旧版 PATH 遮蔽。
 - 检查宿主环境变量是否残留覆盖网关的 `ANTHROPIC_*` / `OPENAI_*` 变量。
 
 ### CC Switch (`~/.cc-switch/`)
@@ -263,6 +300,12 @@ pub fn default_repair_config() -> InstallerRepairConfig {
                 id: "codex".into(),
                 label: "Codex CLI".into(),
                 issues: vec![
+                    InstallerRepairOption {
+                        id: "codex-incomplete-package".into(),
+                        label: "报无完整本地包 / Daemon 启动失败".into(),
+                        description: "提示 this CLI has no complete local package 或后台服务无法启动".into(),
+                        symptom_prompt: "用户反馈 Codex 启动提示 this CLI has no complete local package 或后台 Daemon 启动失败。请用 where / which -a 检查第一顺位命中的 codex 路径，确认是否指向缺少 codex-package.json 的旧版单文件副本，清理旧残留并核对 ~/.codex/packages/standalone 完整包与 Junction/Symlink 入口，必要时结束僵死后台进程后复验。".into(),
+                    },
                     InstallerRepairOption {
                         id: "codex-model-missing".into(),
                         label: "看不到最新 GPT 模型".into(),
@@ -305,6 +348,12 @@ pub fn default_repair_config() -> InstallerRepairConfig {
                 id: "orca".into(),
                 label: "Orca".into(),
                 issues: vec![
+                    InstallerRepairOption {
+                        id: "orca-path-shadowed".into(),
+                        label: "Orca 里命中了旧版 CLI / 多版本冲突".into(),
+                        description: "电脑装过多个版本，Orca 终端启动的是旧版或残缺版 CLI".into(),
+                        symptom_prompt: "用户反馈 Orca 中调用的 CLI 命中了旧版或残缺版本。请模拟 Orca 新壳环境检查 which -a / where 的第一顺位路径，排查旧版私有 bin 目录、全局 npm 或 ~/.zshrc 中 nvm/oh-my-zsh 对 PATH 的遮蔽，统一到官方标准安装入口并完成复验。".into(),
+                    },
                     InstallerRepairOption {
                         id: "orca-cli-missing".into(),
                         label: "Orca 里识别不到已装工具".into(),
@@ -747,18 +796,22 @@ mod tests {
             "sk-test-probe-key",
             &InstallReportPayload {
                 report_key: generate_report_uuid(),
-                app_version: "0.3.2".into(),
+                app_version: "0.5.0".into(),
                 outcome: "success".into(),
                 ai_fallback: false,
                 ai_fallback_count: 0,
                 ai_fallback_healed: false,
                 elapsed_ms: 1200,
+                trigger_mode: "auto_install".into(),
+                primary_failure_code: None,
+                legacy_migration: None,
                 device: InstallReportDevice {
                     os: "macos".into(),
                     arch: "aarch64".into(),
                     os_version: "macos".into(),
                     target: "macos-arm64".into(),
                     install_orca: true,
+                    schema_version: 2,
                 },
                 components: Vec::new(),
                 ai_tasks: Vec::new(),

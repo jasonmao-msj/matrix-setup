@@ -16,10 +16,14 @@ export function normalizePlatformName(raw = process.platform) {
   return String(raw).toLowerCase();
 }
 
-export function defaultManagedBinDir(platform, homeDir, env = process.env) {
+export function defaultManagedBinDir(_platform, homeDir) {
+  return path.join(homeDir, ".local", "bin");
+}
+
+export function defaultCodexBinDir(platform, homeDir, env = process.env) {
   if (platform === "windows") {
     const localAppData = env.LOCALAPPDATA || path.join(homeDir, "AppData", "Local");
-    return path.join(localAppData, "TokenMatrix", "bin");
+    return path.join(localAppData, "Programs", "OpenAI", "Codex", "bin");
   }
   return path.join(homeDir, ".local", "bin");
 }
@@ -70,6 +74,8 @@ export function createBlockContext(options = {}) {
   const homeDir = options.homeDir || os.homedir();
   const managedBinDir =
     options.managedBinDir || defaultManagedBinDir(platform, homeDir, env);
+  const codexBinDir =
+    options.codexBinDir || defaultCodexBinDir(platform, homeDir, env);
   const appLogFile =
     options.appLogFile || defaultAppLogFile(platform, homeDir, env);
   const componentCacheDir =
@@ -83,6 +89,7 @@ export function createBlockContext(options = {}) {
     isMacOS: platform === "macos",
     homeDir,
     managedBinDir,
+    codexBinDir,
     appLogFile,
     componentCacheDir,
     tmpDir,
@@ -136,6 +143,7 @@ export function resolvePathTemplate(rawPath, ctx) {
   }
 
   expanded = expanded
+    .replaceAll("$CODEX_BIN_DIR", ctx.codexBinDir || ctx.managedBinDir)
     .replaceAll("$MANAGED_BIN_DIR", ctx.managedBinDir)
     .replaceAll("$APP_LOG_FILE", ctx.appLogFile)
     .replaceAll("$COMPONENT_CACHE_DIR", ctx.componentCacheDir)

@@ -901,11 +901,17 @@ export const cliVersionOkBlock = {
           ? [rawBinary]
           : [`${rawBinary}.exe`, `${rawBinary}.cmd`, `${rawBinary}.bat`, rawBinary]
         : [rawBinary];
+      const primaryDir =
+        rawBinary.toLowerCase().replace(/\.exe$/i, "") === "codex" && ctx.codexBinDir
+          ? ctx.codexBinDir
+          : ctx.managedBinDir;
+      const searchDirs =
+        primaryDir === ctx.managedBinDir ? [ctx.managedBinDir] : [primaryDir, ctx.managedBinDir];
       binaryPath =
-        candidates
-          .map((c) => path.join(ctx.managedBinDir, c))
+        searchDirs
+          .flatMap((dir) => candidates.map((c) => path.join(dir, c)))
           .find((p) => fs.existsSync(p)) ||
-        path.join(ctx.managedBinDir, candidates[0]);
+        path.join(primaryDir, candidates[0]);
     } else {
       binaryPath = resolvePathTemplate(rawBinary, ctx);
     }
