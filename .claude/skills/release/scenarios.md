@@ -10,7 +10,7 @@
 | `offline-bundle.yml` 的 `package_and_verify` | 否（`publish_release` 未跑） | 诊断具体平台日志，修复后升新号或重试瞬断 | 仅涉及证书/Secret 失效时 |
 | `publish_release` 草稿上传或 COS 直推 | **否**（Release 仍是 Draft，未转正） | 查日志；若为跨洋网络瞬断直接 `gh run rerun <id> --failed`；**绝不手动把草稿转正** | COS 凭证/桶异常时 |
 | `publish_release` 原子转正后 Webhook 推送 | GitHub 与 COS 已就绪，仅官网秒级同步延迟 | 查 Webhook HTTP 报错；确认官网定时轮询（30 分钟）或让运维在后台点「立即同步」 | Webhook Secret 错配或 401/500 时 |
-| 正式发版后真机/用户反馈严重故障 | **是**（新用户可能已下载） | 立刻取证，请运维在官网 `/admin/downloads` 锁定回上一稳定 Tag，随后修 bug 升补丁号 | **立刻** |
+| 正式发版后真机/用户反馈严重故障 | **是**（新用户可能已下载） | 立刻取证，请运维在官网后台「安装包」管理页锁定回上一稳定 Tag，随后修 bug 升补丁号 | **立刻** |
 
 ## 版本号、标签与打包
 
@@ -64,11 +64,11 @@
   - GitHub Release 与 COS 均已就绪，**不需要重跑整次打包**；
   - 官网 `matrix` 内置 30 分钟定时轮询（且遇 GitHub API 403/429 会自动降级拉公开 `release-manifest.json` 与 Atom 源），不会永久卡住；
   - 若是 401/403（签名不匹配）：多为官网后台轮换了 Webhook 密钥而 `matrix-setup` 的 `RELEASE_WEBHOOK_SECRET` 未同步更新，告诉运维核对；
-  - 需要秒级生效时，请运维在官网后台 `/admin/downloads` 点「保存并立即同步」。
+  - 需要秒级生效时，请运维在官网后台「安装包」管理页点「保存并立即同步」。
 
-**官网下载页仍显示旧版本，即使 Release 和 Webhook 都成功。**
-- 常见原因：官网后台 `/admin/downloads` 当前处于「锁定指定版本 Tag」模式，或开启了自动同步关闭开关，或本次发的是 `prerelease`（`-rc`/`-beta`）而后台是 `latest_stable` 模式。
-- 处理：核实后台模式（只读查看或询问运维），不要误以为同步失败而重复打新 tag。
+**官网下载页仍显示旧版本，即使 Release 成功且 Webhook 返回 HTTP 200。**
+- 常见原因：官网 Webhook 仅在真正触发同步时返回 **HTTP 202（`"triggered":true`）**；返回 **HTTP 200（`"triggered":false`）** 表示被策略忽略——通常是官网后台「安装包」管理页当前锁定了指定历史 Tag、关闭了「自动同步」开关、仓库配置不匹配，或本次发的是 `prerelease`（`-rc`/`-beta`）而后台处于「最新正式版（`tag` 留空，自动跟随正式 Release）」模式。
+- 处理：查看 Webhook 响应体中的忽略原因并核实后台配置（只读查看或询问运维），不要误以为发版失败而重复打新 tag。
 
 ## 验收测试与上游组件巡检
 

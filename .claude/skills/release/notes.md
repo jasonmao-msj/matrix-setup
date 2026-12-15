@@ -21,7 +21,7 @@
 
 `jasonmao-msj/matrix-setup` 对公网公开，以下内容**一条都不能出现**：
 
-- 任何密钥、API Key、令牌（`sk-`、`tmk_`、`cak_`）、COS/S3 桶名与凭据、Webhook URL/Secret、代码签名证书密码；
+- 任何密钥、API Key、访问/管理令牌（含 `sk-` 及后台密钥）、COS/S3 桶名与凭据、Webhook URL/Secret、代码签名证书密码；
 - 真实用户 `userId`、`userEmail`、`keyFingerprint`、原始 `setup.log`、用户报错截图或个人本机用户目录绝对路径（路径示例一律用 `~` / `$MANAGED_BIN_DIR` / `$APP_LOG_FILE` 占位）；
 - 内部服务器 IP、主机名、后台管理地址、未公开内部接口、定价策略、上游供应商名或风控策略细节；
 - 未经核实的绝对承诺（“彻底解决”“绝不再出现”）；diff 里没有对应修复不写“修复”。
@@ -55,7 +55,7 @@ R="jasonmao-msj/matrix-setup"
 D="$(mktemp -d)"
 
 # 将写好的中文发布说明写入 $D/notes.md，先自查是否误含敏感词/本机路径
-grep -nE 'sk-|tmk_|cak_|/Users/|C:\\Users\\|[0-9]{1,3}(\.[0-9]{1,3}){3}|myqcloud|webhook' "$D/notes.md" && \
+grep -nE 'sk-|Bearer |/Users/|C:\\Users\\|[0-9]{1,3}(\.[0-9]{1,3}){3}|myqcloud|webhook|/admin/' "$D/notes.md" && \
   echo "⚠ 检测到疑似敏感信息，请人工核对后再更新" || true
 
 gh release edit "$TAG" --repo "$R" --notes-file "$D/notes.md"

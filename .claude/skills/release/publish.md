@@ -5,7 +5,6 @@
 下文约定：
 ```bash
 R=jasonmao-msj/matrix-setup
-SITE_REPO=jasonmao-msj/matrix
 ```
 
 ## 1. 授权
@@ -18,7 +17,7 @@ SITE_REPO=jasonmao-msj/matrix
 | 跨仓协议联动 | diff 改了 `src-tauri/src/site_config.rs`、`auth.rs`、`feedback.rs` 或探针/版本约束/Webhook 协议，依赖 `matrix` 或 `token2api` 新增接口/字段；**须确认服务端已上线**再发客户端 |
 | 打包形态、平台矩阵或签名/Secrets 调整 | 要发 `offline` 全量包、改动 `.github/workflows/offline-bundle.yml` 目标矩阵（勿私自恢复 Linux）、涉及 `WINDOWS_CERTIFICATE_*` / `APPLE_*` / `COS_*` / `RELEASE_WEBHOOK_*` 变更 |
 | 开启付费真实大模型验收 | 准备在 `cloud-e2e.yml` 勾选 `include_ai_live=true`，或在 `offline-bundle.yml` 勾选 `live=true`（消耗 `TOKEN_MATRIX_E2E_KEY` 真实额度，仅大版本按需） |
-| 官网后台锁定回滚 / 下架坏版本 | 桌面包发出后只能通过官网 `/admin/downloads` 切回上一稳定 Tag 止损；改动官网后台设置属于改生产，需运维操作或当场批准 |
+| 官网后台锁定回滚 / 下架坏版本 | 桌面包发出后只能通过官网后台「安装包」管理页切回上一稳定 Tag 止损；改动官网后台设置属于改生产，需运维操作或当场批准 |
 
 - 问运维时给一个一句话能答的问题：改了什么、风险在哪、你建议怎么办、不处理会怎样。运维的「可以」只对你问的那次范围有效；范围变了或上下文压缩后记不清批准边界，重新确认。
 
@@ -41,7 +40,7 @@ SITE_REPO=jasonmao-msj/matrix
   ```
 - **确认当前对外生效版本：**
   - GitHub 最新正式版：`gh release view --repo $R --json tagName,isDraft,isPrerelease,publishedAt`
-  - 官网实际对买家下发的版本可能被后台锁定在某个历史 Tag（不一定等于 GitHub Latest），核对官网公开接口或让运维/官网 `deploy/admin-api.sh GET /api/admin/downloads` 确认。
+  - 官网实际对买家下发的版本可能被后台锁定在某个历史 Tag（不一定等于 GitHub Latest），核对官网公开下载接口或按私有官网仓库文档用只读管理接口确认。
 
 ## 3. 发什么、什么时候发
 
@@ -59,7 +58,7 @@ SITE_REPO=jasonmao-msj/matrix
 1. **确定目标版本号 `vX.Y.Z`：**
    - 常规修复、体验优化、组件版本更新、NSIS/签名加固 → **Patch**（如 `v0.5.4` → `v0.5.5`）；
    - 架构/落盘形态/核心交互大里程碑 → **Minor**（如 `v0.4.2` → `v0.5.0`），先问运维；
-   - 需要内部灰度或真机预验且不想官网 `latest_stable` 自动切流 → **Prerelease**（如 `v0.6.0-rc.1`，`generate-release-manifest.mjs` 自动设 `prerelease: true`）。
+   - 需要内部灰度或真机预验且不想官网「最新正式版（`tag` 留空，自动跟随正式 Release）」自动切流 → **Prerelease**（如 `v0.6.0-rc.1`，`generate-release-manifest.mjs` 自动设 `prerelease: true`）。
 2. **盘点所有带上的 PR：**
    ```bash
    prev_tag="$(git tag --sort=-creatordate | head -n 1)"
@@ -78,6 +77,7 @@ SITE_REPO=jasonmao-msj/matrix
    - `src-tauri/nsis/` 与 `scripts/windows-sign.mjs`：Windows 升级/卸载钩子与签名逻辑；
    - `tests/real-device/cases/` 与 `fixtures/`：是否有新防回归 Case，且公开仓 PII 门禁无违例。
 2. **发版前点将（只读）：**
+   > 注意：`tests/real-device/run-plan.mjs` 的 `--since <ref>` 实际比对的是 `<ref>..HEAD`（加工作区未提交文件），**运行前务必确认当前 worktree 的 `HEAD` 已对齐 `origin/main`**（例如基于 `origin/main` 切出的新分支或 `git checkout --detach origin/main`），否则会漏掉刚合入的 PR 改动。
    ```bash
    npm run test:plan -- --since "${prev_tag}" --platform windows
    npm run test:plan -- --since "${prev_tag}" --platform macos
@@ -157,10 +157,10 @@ SITE_REPO=jasonmao-msj/matrix
    查看本次 `offline-bundle.yml` 日志：
    - Windows `signtool` 与 macOS `codesign` 是用了正式证书，还是因未配 Secret 跳过/ad-hoc 签名（如实写入汇报）；
    - `publish_release` 中「直推安装包与预压缩组件至腾讯云 COS / S3」上传/跳过计数正常、无失败；
-   - 「主动推送 Release 清单至管理后台 Webhook」返回 HTTP 2xx（若失败按 `scenarios.md` 排查并触发官网同步）。
+   - 「主动推送 Release 清单至管理后台 Webhook」检查响应码与 JSON 体：**HTTP 202 且 `"triggered":true`** 才表示官网已触发立即同步；**HTTP 200 且 `"triggered":false`** 表示请求被官网按策略忽略（例如关闭了「自动同步」、仓库不匹配、后台锁定了指定 Tag，或预发布被跳过），不能报成“已即时同步”；若返回 4xx/5xx 或超时按 `scenarios.md` 排查。
 
 3. **核对官网实际同步结果：**
-   - 通过 `matrix` 仓库的只读管理接口（如 `../matrix/deploy/admin-api.sh GET /api/admin/downloads`，不读密钥文件）或站点公开 `/api/downloads`，确认官网已收录 `vX.Y.Z` 及 4 平台 COS/下载地址（若后台手动锁定了旧版，在汇报中注明）。
+   - 通过官网公开 `/api/downloads` 或按私有官网仓库文档提供的只读管理接口（不读密钥文件），确认官网已收录 `vX.Y.Z` 及 4 平台 COS/下载地址（若后台手动锁定了旧版，在汇报中注明）。
 
 4. **按 `notes.md` 补写面向用户的中文 Release 说明：**
    流水线默认用 `--generate-notes` 生成英文标题列表，核对通过后用 `gh release edit vX.Y.Z --repo $R --notes-file ...` 替换为规范、脱敏的中文说明（不会重新触发构建或 Webhook）。
@@ -188,7 +188,7 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 - CI（Windows + macOS）：通过（<链接或结论>）
 - 云端 VM E2E（0 元 Mock）：<通过（报告摘要） / 本次未跑及原因>
 - 产物与 COS：GitHub Release 已原子转正（27 个产物齐全），COS 同步成功（上传 N / 跳过 M）
-- 官网同步：<Webhook 200 即时同步，官网当前生效版本已切至 vX.Y.Z / 官网后台处于锁定模式仍停在 vPrev / Webhook 异常已改由轮询或待手动同步>
+- 官网同步：<Webhook 202（triggered=true）即时同步，官网当前生效版本已切至 vX.Y.Z / Webhook 200（triggered=false，原因：如后台锁定 vPrev 或关闭自动同步）/ Webhook 异常已改由轮询或待手动同步>
 - 真机功能验证：已通知 <会话名> 按「上线验证」在真机核对（<要看什么>），结果由其回复；我只核对包与分发。
 
 ## 跨仓依赖与配置
@@ -207,7 +207,7 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 确认是本次 vX.Y.Z 引起的？ ──不是或不确定──▶ 继续观察并说明观察窗口
   │是
   ▼
-立刻通知运维在官网后台 `/admin/downloads` 将版本模式切为「锁定指定版本」（选回上一稳定 Tag <vPrev>）
+立刻通知运维在官网后台「安装包」管理页将版本切换为「锁定指定版本」（选回上一稳定 Tag <vPrev>）
   ▼
 在坏版本 GitHub Release 说明顶部注明已知问题，按运维意见决定是否改为 prerelease（绝不删 tag 复用旧号！）
   ▼
@@ -223,7 +223,7 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 | 某次提交是否已发版 | `git tag --contains <commit>` |
 | 仓库当前配了哪些发版 Secret | `gh secret list --repo $R`（只看名字，绝不读取值） |
 
-- 预发布检测由 `scripts/generate-release-manifest.mjs` 自动执行：版本号匹配 `-(alpha|beta|rc|preview|dev)`（忽略大小写）时自动标记 `prerelease: true`，`offline-bundle.yml` 会带 `--prerelease` 转正，官网 `latest_stable` 不会自动推送。
+- 预发布检测由 `scripts/generate-release-manifest.mjs` 自动执行：版本号匹配 `-(alpha|beta|rc|preview|dev)`（忽略大小写）时自动标记 `prerelease: true`，`offline-bundle.yml` 会带 `--prerelease` 转正，官网处于「最新正式版（`tag` 留空，自动跟随正式 Release）」模式时不会自动推送给用户。
 - **绝不删 tag 复用同一个版本号**：COS 对象键（`installers/matrix-setup/<version>/...`）使用 `HEAD` 长度比对跳过已上传文件，且 GitHub Release CDN、客户端本地缓存与官网数据库均按版本号索引；复用旧版本号会导致新旧包哈希错乱、用户下载失败。
 
 ## 9. 省时间与稳健习惯

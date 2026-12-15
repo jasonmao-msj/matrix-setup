@@ -43,18 +43,18 @@
   - `matrix-setup` 目前未开启 `main` 分支保护，更要自律：**绝不直接推 `main`**，统一经 PR 以合并提交合入：`gh pr merge <N> --repo jasonmao-msj/matrix-setup --merge`。
 - **关于在功能 PR 里顺手升版本号：** 如果你确定合并后立刻由自己拿租约发版，可以在 PR 里同步升好 5 处版本号；但如果另有其他会话并发合并 PR，**建议功能 PR 不动版本号**，由拿着租约的发版会话在发版前统一开升版 PR（避免合并冲突或版本跳号）。
 - **别的会话在发布（`lease.sh` 显示别人持有）：** 它在准备升版 PR 到推送 `v*` 标签这段时间，不要往 `main` 合并新 PR（会把未验收的代码混进它准备打的 tag）。想一起发，按 `SKILL.md` 发消息商量。
-- **公开仓脱敏自查：** 推送前确认改动（尤其 `tests/real-device/cases/`、`fixtures/`、PR 正文）绝不含真实 `userId`、`userEmail`、`keyFingerprint`、原始 `setup.log`、`sk-`/`tmk_`/`cak_` 密钥或个人本机绝对路径；`npm test` 会跑自动门禁，但 PR 文案和提交信息仍须人工把关。
+- **公开仓脱敏自查：** 推送前确认改动（尤其 `tests/real-device/cases/`、`fixtures/`、PR 正文）绝不含真实 `userId`、`userEmail`、`keyFingerprint`、原始 `setup.log`、任意 API Key 或管理/访问令牌、内部后台路径或个人本机绝对路径；`npm test` 会跑自动门禁，但 PR 文案和提交信息仍须人工把关。
 
 ## 发版后你负责真机验证和盯反馈
 
 你的改动发版后（你自己发的，或别的会话发完通知你「已发版 `vX.Y.Z`」），**功能是否真正在用户电脑上跑通，是你的事**，发版会话只核对包与分发链路。
 
 - **真机验证。** 下载正式发布的安装包（或经官网下载页验证完整链路），按你 PR 的「上线验证」在真机过一遍（Windows 最高优先级 + macOS）；涉及系统级行为（SmartScreen/Gatekeeper 提示、Deep Link `tokenmatrix://connect`、覆盖升级卸载旧版、国内网络 COS 拉取组件、打开 Orca 发消息）必须在真机确认。
-- **盯安装量化与反馈。** 观察新版本发出后一段时间的真实用户安装成功率、四关失败分布与 `/v1/feedback` 脱敏反馈（如需查询官网后台量化，可通过 `matrix` 仓库的只读 `deploy/admin-api.sh GET /api/admin/downloads/metrics`，绝不把用户 PII 写入本公开仓）。
+- **盯安装量化与反馈。** 观察新版本发出后一段时间的真实用户安装成功率、四关失败分布与 `/v1/feedback` 脱敏反馈（如需查询官网后台量化，请按私有官网仓库文档提供的只读管理接口查询，绝不把用户 PII 写入本公开仓）。
 - **出问题，立刻响应，不等运维。** 通常是三选一：
   1. 继续观察（偶发网络或单机环境问题）；
   2. **修复前进**：开修复 PR（同步补防回归 Case），CI + 云端 E2E 全绿后合入，拿租约升下一个补丁号（`vX.Y.(Z+1)`）紧急发版；
-  3. **止损回退**：桌面包无法强制撤回已下载文件，但可立刻止损新下载——取证后通知运维在官网后台 `/admin/downloads` 将版本模式切换为「锁定指定版本」（切回上一稳定 Tag），并在坏版本 GitHub Release 说明顶部注明已知问题（详见 `publish.md` 第 7 节）。
+  3. **止损回退**：桌面包无法强制撤回已下载文件，但可立刻止损新下载——取证后通知运维在官网后台「安装包」管理页将版本切换为「锁定指定版本」（切回上一稳定 Tag），并在坏版本 GitHub Release 说明顶部注明已知问题（详见 `publish.md` 第 7 节）。
 - **汇报。** 验证完成或出了事，用一两句话告诉运维结果；没出事也报一声「`vX.Y.Z` 真机已验证」。会话结束前没验完也要交接说明。
 - **删掉自己的 worktree。** 合入且（若由你发版）发版完成后即删：`git worktree remove ../matrix-setup-wt-<名字> && git branch -D <分支>`；要补修从 `origin/main` 新开。不要手工删别的会话的 worktree（闲置清理用 `scripts/worktree-clean.sh`）。
 

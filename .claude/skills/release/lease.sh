@@ -7,7 +7,7 @@
 #   lease.sh give            发布做完后交还租约
 #
 # 持有者不在线（会话已退出，或被 Orca 回收），或者拿了超过 2 小时，租约算失效，可以直接 take；
-# 但 offline-bundle.yml 正在跑 v* 标签发版时不接手失效的租约。
+# 但 offline-bundle.yml 正在运行或排队执行 v* 标签发版（或无法查询状态）时不接手失效的租约。
 # 退出码：0 空闲、你持有、或操作成功；1 别的会话持有且在线（或发版流水线正在运行）；3 用法或环境错误。
 set -euo pipefail
 
@@ -85,10 +85,18 @@ need_me() {
   [ -n "$me" ] || { echo "不在会话环境里（没有 CLAUDE_CODE_SESSION_ID 或 ORCA_AGENT_SESSION_ID）" >&2; exit 3; }
 }
 
-release_workflow_running() {
-  gh run list --repo "$repo" --workflow offline-bundle.yml --status in_progress \
-    --json databaseId,headBranch \
-    -q '.[] | select((.headBranch // "") | startswith("v")) | .databaseId' | grep -q .
+# 返回码：0 检测到运行或排队中的 v* 标签 push 发版；1 无在途发版；2 查询失败（fail-safe 拒绝接手）。
+release_workflow_status() {
+  local out
+  if ! out="$(gh run list --repo "$repo" --workflow offline-bundle.yml -L 20 \
+    --json databaseId,headBranch,event,status \
+    -q '.[] | select(.event == "push" and (.status == "in_progress" or .status == "queued") and ((.headBranch // "") | startswith("v"))) | .databaseId')"; then
+    return 2
+  fi
+  if [ -n "$out" ]; then
+    return 0
+  fi
+  return 1
 }
 
 case "${1:-}" in
@@ -114,9 +122,16 @@ take)
     contact_hint
     exit 1
   fi
-  if [ "$st" = stale ] && release_workflow_running; then
-    echo "租约已失效，但 offline-bundle.yml 正在执行 v* 标签发版：等它结束再接手（gh run list --repo $repo --workflow offline-bundle.yml -L 3）" >&2
-    exit 1
+  if [ "$st" = stale ]; then
+    rc=0
+    release_workflow_status || rc=$?
+    if [ "$rc" -eq 0 ]; then
+      echo "租约已失效，但 offline-bundle.yml 正在执行或排队执行 v* 标签发版：等它结束再接手（gh run list --repo $repo --workflow offline-bundle.yml -L 3）" >&2
+      exit 1
+    elif [ "$rc" -ne 1 ]; then
+      echo "租约已失效，但无法查询 offline-bundle.yml 状态（网络或 gh 鉴权异常），为防撞发暂不接手" >&2
+      exit 1
+    fi
   fi
   if [ "$st" = stale ]; then echo "接手失效的租约：$(describe)"; fi
   name="$(lookup "$me" | cut -f1)"
