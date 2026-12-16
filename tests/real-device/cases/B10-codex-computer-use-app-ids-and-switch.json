@@ -77,6 +77,13 @@
       "path": "~/.cc-switch/matrix-setup-backups/codex-config.toml.orig"
     },
     { "block": "cli_version_ok", "binary": "codex" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready"
+      }
+    },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [

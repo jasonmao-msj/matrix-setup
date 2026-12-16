@@ -64,7 +64,7 @@ export const PRESETS = {
     includeAiLive: false,
   },
   "device-only": {
-    description: "发版前真机不可替代清单（仅需人工在真实 Win/macOS 过一遍的 5~6 项，约 5 分钟）",
+    description: "发版前真机不可替代清单（云端 VM 无法真测的 UI/签名/坏代理/中文路径/真实账本/线上 UA 项）",
     includeAllActive: true,
     excludeCloudAuto: true,
     includeAiLive: false,
@@ -311,6 +311,23 @@ export async function validateCaseObject(
       typeof doc.action.repairDescription !== "string"
     ) {
       errors.push("action.repairDescription 必须为字符串");
+    }
+    if (
+      doc.action.repeatRuns !== undefined &&
+      (!Number.isInteger(doc.action.repeatRuns) ||
+        doc.action.repeatRuns < 1 ||
+        doc.action.repeatRuns > 5)
+    ) {
+      errors.push("action.repeatRuns 必须为 1~5 之间的整数");
+    }
+    if (doc.action.repeatResetPaths !== undefined) {
+      if (
+        !Array.isArray(doc.action.repeatResetPaths) ||
+        doc.action.repeatResetPaths.length === 0 ||
+        doc.action.repeatResetPaths.some((p) => typeof p !== "string" || !p.trim())
+      ) {
+        errors.push("action.repeatResetPaths 必须为非空字符串数组");
+      }
     }
     if (!Array.isArray(doc.action.steps) || doc.action.steps.length === 0) {
       errors.push("action.steps 必须为非空字符串数组");

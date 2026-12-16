@@ -83,6 +83,12 @@
       "expectPreservedIds": ["litellm"],
       "checkSettingsJsonPointer": true
     },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "agy",
+      "expectCurrentId": "token-matrix",
+      "checkSettingsJsonPointer": true
+    },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [

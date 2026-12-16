@@ -35,6 +35,14 @@
       "expectOutcome": "ready",
       "expectMinProbes": 3
     },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "minReports": 1,
+      "expectReportOutcome": "success",
+      "expectReportMinProbes": 3,
+      "zeroUpstreamLeak": true
+    },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [

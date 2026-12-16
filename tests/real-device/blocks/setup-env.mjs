@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { loadRealThinComponentsCatalog } from "./mock-server.mjs";
 import { registerTempDir } from "./snapshot.mjs";
 
 function escapePosixDoubleQuotes(str) {
@@ -212,17 +213,33 @@ export const placeShadowCliOnPathBlock = {
   },
 };
 
+function resolveCurrentBundleTargetKey(ctx) {
+  const platform = ctx.platform || (process.platform === "win32" ? "windows" : process.platform === "darwin" ? "macos" : "linux");
+  const arch = process.arch === "arm64" ? "arm64" : "x64";
+  return `${platform}-${arch}`;
+}
+
 export const isolateComponentCacheBlock = {
   name: "isolate_component_cache",
   phases: ["setup"],
   validate(params = {}) {
+    const errors = [];
     if (
       params.preloadCorrupt !== undefined &&
       typeof params.preloadCorrupt !== "boolean"
     ) {
-      return ["preloadCorrupt 必须为布尔值"];
+      errors.push("preloadCorrupt 必须为布尔值");
     }
-    return [];
+    if (params.components !== undefined) {
+      if (
+        !Array.isArray(params.components) ||
+        params.components.length === 0 ||
+        params.components.some((c) => typeof c !== "string" || !c.trim())
+      ) {
+        errors.push("components 必须为非空字符串数组");
+      }
+    }
+    return errors;
   },
   async run(ctx, params = {}) {
     const rand = crypto.randomBytes(4).toString("hex");
@@ -232,18 +249,51 @@ export const isolateComponentCacheBlock = {
 
     ctx.componentCacheDir = cacheDir;
     ctx.childEnv.TOKEN_MATRIX_COMPONENT_CACHE_DIR = cacheDir;
+    ctx.preloadedCorruptFiles = [];
 
     let note = "";
     if (params.preloadCorrupt) {
       const corruptBytes = Buffer.from("CORRUPTED_COMPONENT_CACHE_PAYLOAD_INVALID_SHA256\n");
-      for (const name of [
-        "codex-preload-corrupt.gz",
-        "claude-preload-corrupt.bin",
-        "ccswitch-preload-corrupt.gz",
-      ]) {
-        fs.writeFileSync(path.join(cacheDir, name), corruptBytes);
+      const corruptSha256 = crypto.createHash("sha256").update(corruptBytes).digest("hex");
+      const realComponentsDir = ctx.componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
+      const realTargets = loadRealThinComponentsCatalog(realComponentsDir);
+      const targetKey = resolveCurrentBundleTargetKey(ctx);
+      const selectedTarget =
+        realTargets?.get(targetKey) ||
+        (realTargets && realTargets.size === 1 ? Array.from(realTargets.values())[0] : null);
+
+      if (selectedTarget && selectedTarget.components) {
+        const wanted = Array.isArray(params.components) && params.components.length > 0
+          ? params.components
+          : Object.keys(selectedTarget.components);
+        for (const compKey of wanted) {
+          const meta = selectedTarget.components[compKey];
+          if (!meta || typeof meta.sha256 !== "string" || !meta.sha256.trim() || !meta.filename) {
+            continue;
+          }
+          const expectedSha256 = meta.sha256.trim().toLowerCase();
+          const entryDir = path.join(cacheDir, expectedSha256);
+          fs.mkdirSync(entryDir, { recursive: true });
+          const targetFile = path.join(entryDir, meta.filename);
+          fs.writeFileSync(targetFile, corruptBytes);
+          ctx.preloadedCorruptFiles.push({
+            component: compKey,
+            path: targetFile,
+            expectedSha256,
+            corruptSha256,
+          });
+        }
+        note = `（已按真实 <sha256>/<filename> 预置 ${ctx.preloadedCorruptFiles.length} 个损坏缓存文件）`;
+      } else {
+        for (const name of [
+          "codex-preload-corrupt.gz",
+          "claude-preload-corrupt.bin",
+          "ccswitch-preload-corrupt.gz",
+        ]) {
+          fs.writeFileSync(path.join(cacheDir, name), corruptBytes);
+        }
+        note = "（未提供 thin componentsDir，已写入 3 个兜底损坏占位文件）";
       }
-      note = "（已预置 3 个损坏缓存文件）";
     }
 
     return {

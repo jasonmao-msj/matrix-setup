@@ -1242,6 +1242,12 @@ export const autorunResultAssertBlock = {
     ) {
       errors.push('expectOutcome 必须为 "ready" 或 "failed"');
     }
+    if (
+      params.expectAction !== undefined &&
+      (typeof params.expectAction !== "string" || !params.expectAction.trim())
+    ) {
+      errors.push("expectAction 必须为非空字符串");
+    }
     if (params.expectComponents !== undefined) {
       if (!isPlainObject(params.expectComponents)) {
         errors.push("expectComponents 必须为组件状态映射对象");
@@ -1308,6 +1314,15 @@ export const autorunResultAssertBlock = {
       if (actualOutcome !== params.expectOutcome) {
         failures.push(
           `outcome 应为 ${params.expectOutcome}，实际为 ${actualOutcome}`
+        );
+      }
+    }
+
+    if (params.expectAction !== undefined) {
+      const actualAction = typeof doc.action === "string" ? doc.action : "";
+      if (actualAction !== params.expectAction) {
+        failures.push(
+          `action 应为 "${params.expectAction}"，实际为 "${actualAction || "<missing>"}"`
         );
       }
     }

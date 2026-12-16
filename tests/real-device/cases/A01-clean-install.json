@@ -29,7 +29,7 @@
     }
   ],
   "action": {
-    "mode": "manual",
+    "mode": "autorun",
     "steps": [
       "在干净环境启动 Token Matrix 瘦包安装助手并登录全权限测试账号",
       "确认 Orca 为必装组件（不可取消勾选），点击「一键安装」并记录总耗时",
@@ -75,6 +75,28 @@
       "equals": {
         "gateway.enabled": true
       }
+    },
+    {
+      "block": "windows_registry_path_type_ok",
+      "platforms": ["windows"],
+      "expectContains": "OpenAI\\Codex\\bin"
+    },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      },
+      "expectMinProbes": 3
+    },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "maxDoctorCalls": 0,
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
     },
     { "block": "log_no_secret_leak" }
   ],
