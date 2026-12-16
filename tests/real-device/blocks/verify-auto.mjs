@@ -1334,15 +1334,46 @@ export const autorunResultAssertBlock = {
     }
 
     const rows = Array.isArray(doc.rows) ? doc.rows : [];
+    const describeRowDiag = (row) => {
+      if (!row || typeof row !== "object") return "";
+      const bits = [];
+      if (typeof row.detail === "string" && row.detail.trim()) {
+        bits.push(`detail=${row.detail.trim().slice(0, 180)}`);
+      }
+      const failedGates = Array.isArray(row.gates)
+        ? row.gates.filter((g) => g && g.ok === false)
+        : [];
+      if (failedGates.length > 0) {
+        bits.push(
+          `failedGates=[${failedGates
+            .map((g) => `${g.gate}:${g.code || ""}:${String(g.message || "").slice(0, 120)}`)
+            .join("; ")}]`
+        );
+      }
+      const probes = row.modelProbes ?? row.model_probes;
+      const failedProbes = Array.isArray(probes)
+        ? probes.filter((p) => p && p.ok === false)
+        : [];
+      if (failedProbes.length > 0) {
+        bits.push(
+          `failedProbes=[${failedProbes
+            .map((p) => `${p.model}:${String(p.error || "fail").slice(0, 120)}`)
+            .join("; ")}]`
+        );
+      }
+      return bits.length > 0 ? ` (${bits.join(" | ")})` : "";
+    };
+
     if (params.expectComponents) {
-      const rowStatusMap = new Map(rows.map((r) => [r.id, r.status]));
+      const rowMap = new Map(rows.map((r) => [r.id, r]));
       for (const [compId, expectedStatus] of Object.entries(
         params.expectComponents
       )) {
-        const actualStatus = rowStatusMap.get(compId);
+        const row = rowMap.get(compId);
+        const actualStatus = row?.status;
         if (actualStatus !== expectedStatus) {
           failures.push(
-            `组件 ${compId} 状态应为 ${expectedStatus}，实际为 ${actualStatus ?? "<missing>"}`
+            `组件 ${compId} 状态应为 ${expectedStatus}，实际为 ${actualStatus ?? "<missing>"}${describeRowDiag(row)}`
           );
         }
       }
@@ -1372,9 +1403,13 @@ export const autorunResultAssertBlock = {
     }
 
     if (failures.length > 0) {
+      const errNote =
+        typeof doc.error === "string" && doc.error.trim()
+          ? `；autorunError=${doc.error.trim().slice(0, 220)}`
+          : "";
       return {
         ok: false,
-        detail: `自动验收结果断言失败 (${ctx.autorunResultPath}): ${failures.join("；")}`,
+        detail: `自动验收结果断言失败 (${ctx.autorunResultPath}): ${failures.join("；")}${errNote}`,
       };
     }
 
