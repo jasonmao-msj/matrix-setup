@@ -923,7 +923,13 @@ export const cliVersionOkBlock = {
     const res = spawnSync(binaryPath, ["--version"], {
       encoding: "utf8",
       timeout: 15_000,
-      env: { ...process.env, ...ctx.childEnv },
+      env: {
+        ...process.env,
+        ...ctx.childEnv,
+        DISABLE_AUTOUPDATER: "1",
+        CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+        AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+      },
       shell: useShell,
       windowsHide: true,
     });

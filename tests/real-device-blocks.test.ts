@@ -7,7 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { createBlockContext, resolvePathTemplate } from "./real-device/blocks/paths.mjs";
 import { runBlock } from "./real-device/blocks/registry.mjs";
-import { removePathWithRetry } from "./real-device/blocks/snapshot.mjs";
+import { copyDirWithRetry, removePathWithRetry } from "./real-device/blocks/snapshot.mjs";
 import { parseWindowsRegPathQuery } from "./real-device/blocks/verify-auto.mjs";
 import { executeSingleCase, renderRunReportMarkdown } from "./real-device/run-plan.mjs";
 
@@ -1176,6 +1176,20 @@ test("云端挤水分加固：真实损坏缓存替换、二次重装零流量�
       },
     });
     assert.equal(rmAttempts, 3);
+
+    let cpAttempts = 0;
+    await copyDirWithRetry(path.join(root, "src-dir"), path.join(root, "dst-dir"), true, {
+      delaysMs: [5, 5],
+      cpImpl: () => {
+        cpAttempts += 1;
+        if (cpAttempts === 1) {
+          const e = new Error("ENOENT: transient file vanished mid-copy") as NodeJS.ErrnoException;
+          e.code = "ENOENT";
+          throw e;
+        }
+      },
+    });
+    assert.equal(cpAttempts, 2);
 
     await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
   } finally {

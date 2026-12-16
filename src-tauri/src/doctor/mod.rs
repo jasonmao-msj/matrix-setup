@@ -574,6 +574,7 @@ fn build_engine_command(
             c.env("CLAUDE_CONFIG_DIR", &claude_home)
                 .env("ANTHROPIC_AUTH_TOKEN", api_key)
                 .env("ANTHROPIC_BASE_URL", &gateway_root)
+                .env("DISABLE_AUTOUPDATER", "1")
                 .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
                 .args([
                     "-p",
