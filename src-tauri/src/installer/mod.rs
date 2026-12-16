@@ -3612,6 +3612,21 @@ impl SetupCoordinator {
 
         let config_seeded = match seed_res {
             Ok(seed_summary) => {
+                // 若 seed_config 阶段曾触发 AI 自愈将 CC Switch 置为 Healing，自愈通过后恢复其就绪状态
+                let cc_was_healing = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .rows
+                    .get(&ComponentId::Ccswitch)
+                    .is_some_and(|r| r.status == StepStatus::Healing);
+                if cc_was_healing {
+                    self.update_row(
+                        ComponentId::Ccswitch,
+                        StepStatus::Ready,
+                        "已完成配置修复与同步，可直接使用",
+                    );
+                }
                 if seed_summary.cleaned_orphan_proxy {
                     self.log.record(
                         "[CC Switch 自愈] 已隔离备份并清理残留的本地代理占位符 (PROXY_MANAGED)，恢复直连配置",

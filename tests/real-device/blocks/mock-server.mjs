@@ -302,7 +302,7 @@ const MOCK_SITE_CONFIG = {
   },
 };
 
-function readRequestBody(req, maxBytes = 2 * 1024 * 1024) {
+function readRequestBody(req, maxBytes = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -927,7 +927,7 @@ export const startMockGatewayBlock = {
           }
           if (method === "POST" && pathname === "/v1/feedback") {
             state.feedbacks.push(parsedBody ?? rawBody);
-            sendJson(res, 200, { id: "550e8400-e29b-41d4-a716-446655440000" });
+            sendJson(res, 201, { id: "550e8400-e29b-41d4-a716-446655440000" });
             return;
           }
         }

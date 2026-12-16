@@ -50,7 +50,7 @@ async function verifyCliArtifactRunnable(id, comp, rawArtifactPath, scratchDir) 
     ...process.env,
     DISABLE_AUTOUPDATER: "1",
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
-    AGY_CLI_DISABLE_AUTO_UPDATE: "1",
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
   };
   if (comp.format === "codex_package") {
     const extractDir = join(scratchDir, "codex-pkg");

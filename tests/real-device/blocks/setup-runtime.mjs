@@ -267,25 +267,17 @@ export const lockRunningExeBlock = {
     const targetPath = resolvePathTemplate(params.path, ctx);
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
 
-    if (!fs.existsSync(targetPath)) {
-      // 严禁复制 node.exe：node.exe --version 输出 v22.x.x 会被 evaluate_cli_reuse 误判为已满足最低版本而跳过覆盖安装。
-      // 写入非 PE 占位字节并用系统文件句柄锁定：既确保版本探测判定 NeedsInstall，又在原子落盘时真实触发 Windows .old.<ts>.exe 热替换。
-      fs.writeFileSync(targetPath, "TM_REAL_DEVICE_LOCKED_STALE_EXE_PLACEHOLDER\n", "utf8");
-    }
-
-    const psScript = [
-      "$f = [System.IO.File]::Open($env:TM_LOCK_TARGET, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read);",
-      "[Console]::Out.WriteLine('LOCKED');",
-      "[Console]::Out.Flush();",
-      "Start-Sleep -Seconds 600;",
-      "$f.Close();",
-    ].join(" ");
+    // Windows 11 / Server 2025 NTFS POSIX Rename 允许直接覆盖普通数据文件句柄；
+    // 只有真正作为活动进程运行的 PE 映像（内核 SEC_IMAGE 映射锁）才会拒绝直接覆盖并触发 .old.<ts>.exe 热替换。
+    // 使用系统自带 ping.exe 覆盖目标并直接启动驻留：--version 返回非 0（确保触发 NeedsInstall），同时持有真实 SEC_IMAGE 进程映像锁。
+    const sysRoot = process.env.SystemRoot || "C:\\Windows";
+    const pingExe = path.join(sysRoot, "System32", "ping.exe");
+    fs.copyFileSync(pingExe, targetPath);
 
     const child = spawn(
-      "powershell.exe",
-      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      targetPath,
+      ["-n", "600", "127.0.0.1"],
       {
-        env: { ...process.env, TM_LOCK_TARGET: targetPath },
         stdio: ["ignore", "pipe", "pipe"],
         windowsHide: true,
       }
@@ -297,7 +289,7 @@ export const lockRunningExeBlock = {
       const timer = setTimeout(() => {
         cleanupListeners();
         resolve();
-      }, 4000);
+      }, 1500);
       timer.unref();
 
       function cleanupListeners() {
@@ -309,7 +301,7 @@ export const lockRunningExeBlock = {
       }
       function onData(chunk) {
         stdoutBuf += chunk.toString("utf8");
-        if (stdoutBuf.includes("LOCKED")) {
+        if (stdoutBuf.length > 0) {
           cleanupListeners();
           resolve();
         }
@@ -323,7 +315,7 @@ export const lockRunningExeBlock = {
       }
       function onExit(code) {
         cleanupListeners();
-        reject(new Error(`文件锁子进程提前退出 (code=${code}): ${stderrBuf.trim()}`));
+        reject(new Error(`占用映像子进程提前退出 (code=${code}): ${stderrBuf.trim()}`));
       }
 
       child.stdout?.on("data", onData);
@@ -336,7 +328,7 @@ export const lockRunningExeBlock = {
 
     return {
       ok: true,
-      detail: `已通过保活进程 (pid=${child.pid}) 锁定文件句柄: ${targetPath}`,
+      detail: `已启动真实 PE 映像进程 (pid=${child.pid}) 锁定可执行文件: ${targetPath}`,
     };
   },
 };

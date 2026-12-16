@@ -47,7 +47,8 @@ pub async fn verify_cli_version(id: ComponentId, binary: &Path) -> Result<String
                 .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
         }
         ComponentId::Agy => {
-            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+            // Antigravity CLI (Go) 内部严格校验 `os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"`
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         }
         _ => {}
     }
@@ -972,7 +973,7 @@ pub async fn probe_agent_connection(
             cmd.env("HOME", &isolated_home)
                 .env("USERPROFILE", &isolated_home)
                 .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
-                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             cmd.args([
                 "-p",
                 &prompt,
