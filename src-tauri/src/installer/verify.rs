@@ -41,6 +41,16 @@ pub async fn verify_cli_version(id: ComponentId, binary: &Path) -> Result<String
     let mut cmd = Command::new(binary);
     cmd.arg("--version")
         .stdin(std::process::Stdio::null());
+    match id {
+        ComponentId::Claude => {
+            cmd.env("DISABLE_AUTOUPDATER", "1")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
+        ComponentId::Agy => {
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+        }
+        _ => {}
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
 
@@ -928,6 +938,9 @@ pub async fn probe_agent_connection(
                     format!("X-TM-Install-Probe: {nonce}"),
                 );
             }
+            // 禁止探针期拉起 Claude Code 后台自动更新器（否则会在 ~/.local/bin 写入 .new 临时文件并与安装器/快照竞争）
+            cmd.env("DISABLE_AUTOUPDATER", "1")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
             cmd.args([
                 "-p",
                 &prompt,

@@ -62,6 +62,51 @@ export async function removePathWithRetry(
   if (lastErr) throw lastErr;
 }
 
+const RETRYABLE_CP_CODES = new Set([
+  "ENOENT",
+  "EBUSY",
+  "EPERM",
+  "EACCES",
+  "EMFILE",
+  "ENFILE",
+]);
+
+export async function copyDirWithRetry(
+  srcPath,
+  destPath,
+  isWindows,
+  {
+    delaysMs = [200, 400, 800, 1200, 1500],
+    cpImpl = (src, dest) =>
+      fs.cpSync(src, dest, {
+        recursive: true,
+        verbatimSymlinks: true,
+        force: true,
+      }),
+  } = {}
+) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt += 1) {
+    try {
+      cpImpl(srcPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err && typeof err.code === "string" ? err.code : "";
+      if (!RETRYABLE_CP_CODES.has(code) || attempt === delaysMs.length) {
+        throw lastErr;
+      }
+      try {
+        await removePathWithRetry(destPath, isWindows, { delaysMs: [100, 200] });
+      } catch {
+        // Best-effort cleanup of partial copy before retry
+      }
+      await sleepMs(delaysMs[attempt]);
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
 function sanitizeTag(raw) {
   return String(raw || "adhoc").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 48);
 }
@@ -325,11 +370,7 @@ export const snapshotHomePathsBlock = {
 
       const backupPath = path.join(snap.backupDir, `entry-${snap.entries.length}`);
       if (stat.isDirectory()) {
-        fs.cpSync(targetPath, backupPath, {
-          recursive: true,
-          verbatimSymlinks: true,
-          force: true,
-        });
+        await copyDirWithRetry(targetPath, backupPath, ctx.isWindows);
         snap.entries.push({
           targetPath,
           existed: true,
@@ -446,11 +487,7 @@ export const restoreHomeSnapshotBlock = {
               ctx.isWindows ? "file" : undefined
             );
           } else if (entry.kind === "dir") {
-            fs.cpSync(entry.backupPath, entry.targetPath, {
-              recursive: true,
-              verbatimSymlinks: true,
-              force: true,
-            });
+            await copyDirWithRetry(entry.backupPath, entry.targetPath, ctx.isWindows);
             if (typeof entry.mode === "number") {
               try {
                 fs.chmodSync(entry.targetPath, entry.mode & 0o777);
