@@ -52,7 +52,12 @@ const VALID_DOWNLOAD_MODES = new Set([
 
 function selectModelsForAccountProfile(accountProfile = "full") {
   if (accountProfile === "partial") {
-    return MOCK_MODELS_CATALOG.filter((m) => m.family !== "gemini");
+    return MOCK_MODELS_CATALOG.filter(
+      (m) =>
+        m.family !== "gemini" &&
+        m.id !== "claude-fable-5-2" &&
+        m.id !== "claude-opus-5-5"
+    );
   }
   if (accountProfile === "no-gpt") {
     return MOCK_MODELS_CATALOG.filter((m) => m.family !== "gpt");
@@ -916,7 +921,7 @@ export const startMockGatewayBlock = {
   },
 };
 
-function loadRealThinComponentsCatalog(componentsDir) {
+export function loadRealThinComponentsCatalog(componentsDir) {
   if (!componentsDir || !fs.existsSync(componentsDir)) return null;
   const targets = new Map();
 
@@ -1067,7 +1072,7 @@ export const startMockDownloadOriginBlock = {
 
     const mode = params.mode;
     const realComponentsDir =
-      params.componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
+      params.componentsDir || ctx.componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
     const realTargets = loadRealThinComponentsCatalog(realComponentsDir);
 
     // Deterministic 16 KiB synthetic fallback when no real exported thin components directory is configured
@@ -1087,6 +1092,9 @@ export const startMockDownloadOriginBlock = {
       mode,
       realComponentsBacked: Boolean(realTargets),
       requests: [],
+      assetDownloadHits: 0,
+      assetHitsAfterFirstRun: null,
+      completedRuns: 0,
       rangeRequestCount: 0,
       fallbackHits: 0,
       rawSha256,
@@ -1180,6 +1188,7 @@ export const startMockDownloadOriginBlock = {
         (method === "GET" || method === "HEAD") &&
         pathname.startsWith("/assets/")
       ) {
+        state.assetDownloadHits += 1;
         const assetRest = pathname.slice("/assets/".length);
         if (
           mode === "cos_timeout_fallback_upstream" &&
@@ -1344,10 +1353,49 @@ export const mockGatewayAssertBlock = {
     ) {
       errors.push("zeroUpstreamLeak 必须为布尔值");
     }
+    if (
+      params.whenMockActive !== undefined &&
+      typeof params.whenMockActive !== "boolean"
+    ) {
+      errors.push("whenMockActive 必须为布尔值");
+    }
+    if (
+      params.minReports !== undefined &&
+      (!Number.isInteger(params.minReports) || params.minReports < 0)
+    ) {
+      errors.push("minReports 必须为非负整数");
+    }
+    if (
+      params.expectReportOutcome !== undefined &&
+      params.expectReportOutcome !== "success" &&
+      params.expectReportOutcome !== "failed"
+    ) {
+      errors.push('expectReportOutcome 必须为 "success" 或 "failed"');
+    }
+    if (
+      params.expectReportMinProbes !== undefined &&
+      (!Number.isInteger(params.expectReportMinProbes) ||
+        params.expectReportMinProbes < 0)
+    ) {
+      errors.push("expectReportMinProbes 必须为非负整数");
+    }
+    if (
+      params.expectReportAiFallback !== undefined &&
+      typeof params.expectReportAiFallback !== "boolean"
+    ) {
+      errors.push("expectReportAiFallback 必须为布尔值");
+    }
     return errors;
   },
   async run(ctx, params = {}) {
     if (!ctx.mockGateway || !ctx.mockGateway.state) {
+      if (params.whenMockActive === true && !ctx.cloudMode) {
+        return {
+          ok: true,
+          skipped: true,
+          detail: "非云端 Mock 模式且未启动本地 Mock 网关，跳过 Mock 网关断言",
+        };
+      }
       return {
         ok: false,
         detail: "ctx.mockGateway 未启动，无法执行 Mock 网关断言",
@@ -1483,6 +1531,87 @@ export const mockGatewayAssertBlock = {
       }
     }
 
+    const reports = Array.isArray(state.reports) ? state.reports : [];
+    const needReportInspect =
+      params.minReports !== undefined ||
+      params.expectReportOutcome !== undefined ||
+      params.expectReportMinProbes !== undefined ||
+      params.expectReportAiFallback !== undefined;
+
+    if (params.minReports !== undefined && reports.length < params.minReports) {
+      failures.push(
+        `收到量化安装报告 ${reports.length} 份，低于预期下限 ${params.minReports}`
+      );
+    }
+
+    if (needReportInspect && reports.length > 0) {
+      const latest = reports[reports.length - 1];
+      if (!isPlainObject(latest)) {
+        failures.push("最新一份量化安装报告不是合法 JSON 对象");
+      } else {
+        if (typeof latest.reportKey !== "string" || !latest.reportKey.trim()) {
+          failures.push("量化安装报告缺少有效 reportKey");
+        }
+        if (typeof latest.appVersion !== "string" || !latest.appVersion.trim()) {
+          failures.push("量化安装报告缺少有效 appVersion");
+        }
+        if (!isPlainObject(latest.device)) {
+          failures.push("量化安装报告缺少 device 对象");
+        }
+        if (!Array.isArray(latest.components)) {
+          failures.push("量化安装报告缺少 components 数组");
+        }
+        if (!Array.isArray(latest.aiTasks)) {
+          failures.push("量化安装报告缺少 aiTasks 数组");
+        }
+        if (
+          params.expectReportOutcome !== undefined &&
+          latest.outcome !== params.expectReportOutcome
+        ) {
+          failures.push(
+            `量化安装报告 outcome 应为 "${params.expectReportOutcome}"，实际为 ${JSON.stringify(latest.outcome)}`
+          );
+        }
+        if (
+          params.expectReportAiFallback !== undefined &&
+          Boolean(latest.aiFallback) !== params.expectReportAiFallback
+        ) {
+          failures.push(
+            `量化安装报告 aiFallback 应为 ${params.expectReportAiFallback}，实际为 ${JSON.stringify(latest.aiFallback)}`
+          );
+        }
+        if (params.expectReportMinProbes !== undefined && Array.isArray(latest.components)) {
+          let totalProbes = 0;
+          for (const comp of latest.components) {
+            if (Array.isArray(comp?.modelProbes)) {
+              totalProbes += comp.modelProbes.length;
+            }
+          }
+          if (totalProbes < params.expectReportMinProbes) {
+            failures.push(
+              `量化安装报告 components[].modelProbes 总数=${totalProbes}，低于预期下限 ${params.expectReportMinProbes}`
+            );
+          }
+        }
+        const serializedReport = JSON.stringify(latest);
+        const rawLeak = serializedReport.match(/\bsk-[A-Za-z0-9_-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{12,}\b/i);
+        if (
+          rawLeak &&
+          !rawLeak[0].includes("***") &&
+          !/redacted/i.test(rawLeak[0])
+        ) {
+          failures.push("量化安装报告序列化载荷检出疑似明文密钥泄露");
+        }
+      }
+    } else if (
+      reports.length === 0 &&
+      (params.expectReportOutcome !== undefined ||
+        params.expectReportMinProbes !== undefined ||
+        params.expectReportAiFallback !== undefined)
+    ) {
+      failures.push("未收到任何 /api/installer/reports 量化安装报告，无法校验报告字段");
+    }
+
     if (failures.length > 0) {
       return {
         ok: false,
@@ -1492,7 +1621,147 @@ export const mockGatewayAssertBlock = {
 
     return {
       ok: true,
-      detail: `Mock 网关断言通过 (${url}，requests=${state.requests.length}，doctorCalls=${state.doctorCalls}，engines=[${state.engineSequence.join(",")}])`,
+      detail: `Mock 网关断言通过 (${url}，requests=${state.requests.length}，reports=${reports.length}，doctorCalls=${state.doctorCalls}，engines=[${state.engineSequence.join(",")}])`,
+    };
+  },
+};
+
+function sha256FileHexSync(filePath) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+
+export const mockDownloadAssertBlock = {
+  name: "mock_download_assert",
+  phases: ["verifyAuto"],
+  validate(params = {}) {
+    const errors = [];
+    if (
+      params.minFallbackHits !== undefined &&
+      (!Number.isInteger(params.minFallbackHits) || params.minFallbackHits < 0)
+    ) {
+      errors.push("minFallbackHits 必须为非负整数");
+    }
+    if (
+      params.minRangeRequests !== undefined &&
+      (!Number.isInteger(params.minRangeRequests) || params.minRangeRequests < 0)
+    ) {
+      errors.push("minRangeRequests 必须为非负整数");
+    }
+    if (
+      params.expectCorruptCacheReplaced !== undefined &&
+      typeof params.expectCorruptCacheReplaced !== "boolean"
+    ) {
+      errors.push("expectCorruptCacheReplaced 必须为布尔值");
+    }
+    if (
+      params.expectZeroAssetDownloadsOnRepeat !== undefined &&
+      typeof params.expectZeroAssetDownloadsOnRepeat !== "boolean"
+    ) {
+      errors.push("expectZeroAssetDownloadsOnRepeat 必须为布尔值");
+    }
+    const hasAny =
+      params.minFallbackHits !== undefined ||
+      params.minRangeRequests !== undefined ||
+      params.expectCorruptCacheReplaced !== undefined ||
+      params.expectZeroAssetDownloadsOnRepeat !== undefined;
+    if (!hasAny) {
+      errors.push(
+        "minFallbackHits / minRangeRequests / expectCorruptCacheReplaced / expectZeroAssetDownloadsOnRepeat 至少需提供一项"
+      );
+    }
+    return errors;
+  },
+  async run(ctx, params = {}) {
+    if (!ctx.mockDownloadOrigin || !ctx.mockDownloadOrigin.state) {
+      return {
+        ok: false,
+        detail: "ctx.mockDownloadOrigin 未启动，无法执行 Mock 下载源断言",
+      };
+    }
+
+    const { state, url } = ctx.mockDownloadOrigin;
+    const failures = [];
+
+    if (
+      params.minFallbackHits !== undefined &&
+      state.fallbackHits < params.minFallbackHits
+    ) {
+      failures.push(
+        `备用源回退命中次数 fallbackHits=${state.fallbackHits}，低于预期下限 ${params.minFallbackHits}`
+      );
+    }
+
+    if (
+      params.minRangeRequests !== undefined &&
+      state.rangeRequestCount < params.minRangeRequests
+    ) {
+      failures.push(
+        `Range 分片请求次数 rangeRequestCount=${state.rangeRequestCount}，低于预期下限 ${params.minRangeRequests}`
+      );
+    }
+
+    if (params.expectCorruptCacheReplaced === true) {
+      const preloaded = Array.isArray(ctx.preloadedCorruptFiles)
+        ? ctx.preloadedCorruptFiles
+        : [];
+      if (preloaded.length === 0) {
+        failures.push(
+          "未按真实 <sha256>/<filename> 预埋任何损坏缓存文件（缺少 thin componentsDir 或目标组件清单）"
+        );
+      } else {
+        for (const entry of preloaded) {
+          if (!fs.existsSync(entry.path)) {
+            failures.push(`预埋损坏缓存文件在安装后缺失: ${entry.component} (${entry.path})`);
+            continue;
+          }
+          const actualSha = sha256FileHexSync(entry.path);
+          if (actualSha === entry.corruptSha256) {
+            failures.push(
+              `组件 ${entry.component} 缓存仍为预埋的损坏占位字节，未触发 SHA-256 拦截重下 (${entry.path})`
+            );
+          } else if (actualSha !== entry.expectedSha256) {
+            failures.push(
+              `组件 ${entry.component} 重下后缓存 SHA-256 不匹配: 预期 ${entry.expectedSha256}，实际 ${actualSha}`
+            );
+          }
+        }
+      }
+    }
+
+    if (params.expectZeroAssetDownloadsOnRepeat === true) {
+      if (
+        state.completedRuns < 2 ||
+        !Number.isInteger(state.assetHitsAfterFirstRun)
+      ) {
+        failures.push(
+          `未完成至少 2 轮安装执行（completedRuns=${state.completedRuns}），无法校验二次重装零流量复用`
+        );
+      } else if (state.assetHitsAfterFirstRun <= 0) {
+        failures.push(
+          "首轮安装期间未产生任何 /assets/ 组件下载请求，无法证明缓存是从首轮建立的"
+        );
+      } else {
+        const repeatHits = state.assetDownloadHits - state.assetHitsAfterFirstRun;
+        if (repeatHits !== 0) {
+          failures.push(
+            `第 2 轮安装仍产生了 ${repeatHits} 次 /assets/ 下载请求（首轮=${state.assetHitsAfterFirstRun}，累计=${state.assetDownloadHits}），未命中本地缓存零流量复用`
+          );
+        }
+      }
+    }
+
+    if (failures.length > 0) {
+      return {
+        ok: false,
+        detail: `Mock 下载源断言失败 (${url}): ${failures.join("；")}`,
+      };
+    }
+
+    return {
+      ok: true,
+      detail: `Mock 下载源断言通过 (${url}，fallbackHits=${state.fallbackHits}，assetHits=${state.assetDownloadHits}，firstRun=${state.assetHitsAfterFirstRun ?? "n/a"}，runs=${state.completedRuns})`,
     };
   },
 };
@@ -1501,4 +1770,5 @@ export const mockServerBlocks = [
   startMockGatewayBlock,
   startMockDownloadOriginBlock,
   mockGatewayAssertBlock,
+  mockDownloadAssertBlock,
 ];

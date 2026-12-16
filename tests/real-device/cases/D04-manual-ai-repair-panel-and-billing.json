@@ -30,7 +30,7 @@
     }
   ],
   "action": {
-    "mode": "manual",
+    "mode": "autorun",
     "autorunAction": "repair:claude",
     "repairIssueIds": ["claude-model-list"],
     "repairDescription": "云端 0 元 Mock 验证常驻 AI 修复与计费隔离",
@@ -42,9 +42,15 @@
   },
   "verifyAuto": [
     {
+      "block": "autorun_result_assert",
+      "expectAction": "repair:claude"
+    },
+    {
       "block": "mock_gateway_assert",
       "minDoctorCalls": 1,
       "forbidProbeWindow": true,
+      "minReports": 1,
+      "expectReportAiFallback": true,
       "zeroUpstreamLeak": true
     },
     { "block": "log_no_secret_leak" }

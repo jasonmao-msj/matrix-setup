@@ -71,6 +71,15 @@
       "expectPreservedIds": ["custom-claude"],
       "checkSettingsJsonPointer": true
     },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [

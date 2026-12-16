@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
@@ -545,7 +546,11 @@ test("云端 VM 自动模式：Mock 网关多账号画像、/v1beta/models、真
     }, ctx);
     assert.equal(gwPartial.ok, true, gwPartial.detail);
     const partialModels = await (await fetch(`${ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL}/v1/models`)).json();
-    assert.ok(partialModels.data.some((m: { family: string }) => m.family === "claude"));
+    const partialIds = new Set(partialModels.data.map((m: { id: string }) => m.id));
+    assert.ok(partialIds.has("claude-sonnet-5-5"));
+    assert.ok(partialIds.has("claude-haiku-5-5"));
+    assert.ok(!partialIds.has("claude-opus-5-5"), "partial 账号不应含 Opus 档位以便校验绝不跨档回填");
+    assert.ok(!partialIds.has("claude-fable-5-2"), "partial 账号不应含 Fable 档位以便校验绝不跨档回填");
     assert.ok(!partialModels.data.some((m: { family: string }) => m.family === "gemini"));
     assert.ok(ctx.childEnv.NO_PROXY.includes("127.0.0.1"));
 
@@ -926,6 +931,231 @@ test("Mock 网关新契约：/probe/extend、probeEligible=false 轻量降级断
     if (!ctx.isWindows) {
       assert.equal(existsSync(path.join(ctx.homeDir, ".zshrc")), false);
     }
+  } finally {
+    await cleanup();
+  }
+});
+
+test("云端挤水分加固：真实损坏缓存替换、二次重装零流量、量化报告载荷断言、expectAction 与诚实报告边界", async () => {
+  const { root, ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    // 1. Prepare realistic thin export dir with real sha256 & filename
+    const thinExportDir = path.join(root, "thin-export");
+    const targetKey = `${ctx.platform}-${process.arch === "arm64" ? "arm64" : "x64"}`;
+    const targetDir = path.join(thinExportDir, targetKey);
+    await fs.mkdir(targetDir, { recursive: true });
+    const goodPayload = Buffer.from("REAL_CLAUDE_BINARY_PAYLOAD_VERIFIED\n");
+    const goodSha = createHash("sha256").update(goodPayload).digest("hex");
+    await fs.writeFile(path.join(targetDir, "claude-good.bin"), goodPayload);
+    await fs.writeFile(
+      path.join(targetDir, "target-components.json"),
+      JSON.stringify({
+        target: targetKey,
+        components: {
+          claude: {
+            version: "2.1.337",
+            filename: ctx.isWindows ? "claude.exe" : "claude",
+            assetName: "claude-good.bin",
+            sha256: goodSha,
+            size: goodPayload.length,
+            compression: "none",
+            compressedSha256: goodSha,
+            compressedSize: goodPayload.length,
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    // 2. executeSingleCase with repeatRuns=2 + repeatResetPaths + mock_download_assert
+    const binFile = path.join(root, "managed-bin", ctx.isWindows ? "claude.exe" : "claude");
+    const c05Case = {
+      schemaVersion: 1,
+      id: "C99-real-cache-repeat",
+      title: "损坏缓存替换与二次重装零流量验证",
+      scene: "C-网络与系统",
+      tier: "device-core",
+      status: "active",
+      platforms: ["windows", "macos", "linux"],
+      alwaysRunOnRelease: false,
+      cloudAuto: true,
+      watchPaths: ["src-tauri/src/bundle/downloader.rs"],
+      setup: [
+        { block: "snapshot_home_paths", paths: ["$MANAGED_BIN_DIR"] },
+        { block: "isolate_component_cache", preloadCorrupt: true, components: ["claude"] },
+        { block: "start_mock_download_origin", mode: "cos_timeout_fallback_upstream" },
+      ],
+      action: {
+        mode: "autorun",
+        repeatRuns: 2,
+        repeatResetPaths: ["$MANAGED_BIN_DIR/claude$EXE"],
+        steps: ["两轮模拟薄包安装"],
+      },
+      verifyAuto: [
+        { block: "autorun_result_assert", expectOutcome: "ready", expectAction: "install" },
+        {
+          block: "mock_download_assert",
+          minFallbackHits: 1,
+          expectCorruptCacheReplaced: true,
+          expectZeroAssetDownloadsOnRepeat: true,
+        },
+      ],
+      verifyManual: ["真机核对下载速度"],
+      cleanup: [{ block: "restore_home_snapshot" }],
+    };
+
+    const runIndices: number[] = [];
+    const repeatRes = await executeSingleCase(c05Case, {
+      cloudMode: true,
+      nonInteractive: true,
+      componentsDir: thinExportDir,
+      contextOptions: {
+        homeDir: path.join(root, "home-c99"),
+        managedBinDir: path.join(root, "managed-bin"),
+        appLogFile: path.join(root, "logs-c99", "setup.log"),
+        tmpDir: root,
+      },
+      actionRunner: async (_c, runCtx, runIndex) => {
+        runIndices.push(runIndex);
+        const cacheEntry = runCtx.preloadedCorruptFiles[0];
+        assert.ok(cacheEntry, "应按真实 <sha256>/<filename> 预埋损坏缓存");
+        if (runIndex === 1) {
+          // Simulate primary COS 504 -> fallback 200 -> replacing corrupt cache with valid file
+          const metaResp = await (
+            await fetch(`${runCtx.childEnv.TOKEN_MATRIX_DOWNLOAD_BASE_URL}/api/downloads/components/${targetKey}`)
+          ).json();
+          const primaryResp = await fetch(metaResp.components.claude.urls[0]);
+          assert.equal(primaryResp.status, 504);
+          const fallbackResp = await fetch(metaResp.components.claude.urls[1]);
+          assert.equal(fallbackResp.status, 200);
+          const bytes = Buffer.from(await fallbackResp.arrayBuffer());
+          await fs.writeFile(cacheEntry.path, bytes);
+          await fs.writeFile(binFile, bytes);
+        } else {
+          // Run 2: repeatResetPaths deleted installed binary; must read from cache with 0 HTTP /assets/ hits
+          assert.equal(existsSync(binFile), false, "第 2 轮前 repeatResetPaths 应已删除旧二进制");
+          const cachedBytes = await fs.readFile(cacheEntry.path);
+          await fs.writeFile(binFile, cachedBytes);
+        }
+        const outJson = path.join(root, `c99-autorun-${runIndex}.json`);
+        await fs.writeFile(
+          outJson,
+          JSON.stringify({ ready: true, action: "install", rows: [{ id: "claude", status: "ready" }] }),
+          "utf8"
+        );
+        runCtx.autorunResultPath = outJson;
+        return { ok: true, detail: `simulated run ${runIndex}` };
+      },
+      logger: () => {},
+    });
+
+    assert.deepEqual(runIndices, [1, 2]);
+    assert.equal(repeatRes.passed, true, JSON.stringify(repeatRes, null, 2));
+
+    // Cloud report must declare coverage boundary & label pending manual checks honestly
+    const cloudReport = renderRunReportMarkdown([repeatRes], { cloudMode: true });
+    assert.match(cloudReport, /覆盖边界声明/);
+    assert.match(cloudReport, /待真机\(1\)/);
+    assert.match(cloudReport, /另有 1 项人工核对未执行/);
+
+    // 3. mock_download_assert must FAIL when corrupt cache was never replaced or repeat run downloads again
+    ctx.componentsDir = thinExportDir;
+    await runBlock("setup", {
+      block: "isolate_component_cache",
+      preloadCorrupt: true,
+      components: ["claude"],
+    }, ctx);
+    await runBlock("setup", {
+      block: "start_mock_download_origin",
+      mode: "cos_timeout_fallback_upstream",
+    }, ctx);
+    ctx.mockDownloadOrigin.state.completedRuns = 2;
+    ctx.mockDownloadOrigin.state.assetHitsAfterFirstRun = 1;
+    ctx.mockDownloadOrigin.state.assetDownloadHits = 2;
+    const dlFail = await runBlock("verifyAuto", {
+      block: "mock_download_assert",
+      minFallbackHits: 1,
+      expectCorruptCacheReplaced: true,
+      expectZeroAssetDownloadsOnRepeat: true,
+    }, ctx);
+    assert.equal(dlFail.ok, false);
+    assert.match(dlFail.detail, /fallbackHits=0/);
+    assert.match(dlFail.detail, /损坏占位字节/);
+    assert.match(dlFail.detail, /第 2 轮安装仍产生了 1 次/);
+
+    // 4. mock_gateway_assert whenMockActive & report payload validation + secret leak guard
+    ctx.mockGateway = null;
+    ctx.cloudMode = false;
+    const skipNonCloud = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      whenMockActive: true,
+      minReports: 1,
+    }, ctx);
+    assert.equal(skipNonCloud.ok, true);
+    assert.equal(skipNonCloud.skipped, true);
+
+    ctx.cloudMode = true;
+    const failCloudNoMock = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      whenMockActive: true,
+      minReports: 1,
+    }, ctx);
+    assert.equal(failCloudNoMock.ok, false);
+
+    await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+    }, ctx);
+    const gwUrl = ctx.mockGateway.url;
+
+    const noReportFail = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      minReports: 1,
+      expectReportOutcome: "success",
+    }, ctx);
+    assert.equal(noReportFail.ok, false);
+
+    await fetch(`${gwUrl}/api/installer/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        reportKey: "00000000-0000-4000-8000-000000000002",
+        appVersion: "0.5.4",
+        outcome: "success",
+        aiFallback: true,
+        device: { os: "macos", arch: "arm64" },
+        components: [
+          { id: "claude", modelProbes: [{ model: "claude-sonnet-5-5", ok: true }] },
+          { id: "codex", modelProbes: [{ model: "gpt-6.3-astra", ok: true }] },
+          { id: "agy", modelProbes: [{ model: "gemini-4-neon", ok: true }] },
+        ],
+        aiTasks: [],
+        summary: "ok",
+      }),
+    });
+    const reportOk = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      minReports: 1,
+      expectReportOutcome: "success",
+      expectReportMinProbes: 3,
+      expectReportAiFallback: true,
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(reportOk.ok, true, reportOk.detail);
+
+    // 5. autorun_result_assert expectAction mismatch must fail
+    const badActionJson = path.join(root, "bad-action.json");
+    await fs.writeFile(badActionJson, JSON.stringify({ ready: true, action: "install", rows: [] }), "utf8");
+    ctx.autorunResultPath = badActionJson;
+    const actionMismatch = await runBlock("verifyAuto", {
+      block: "autorun_result_assert",
+      expectAction: "repair:claude",
+    }, ctx);
+    assert.equal(actionMismatch.ok, false);
+    assert.match(actionMismatch.detail, /repair:claude/);
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
   } finally {
     await cleanup();
   }

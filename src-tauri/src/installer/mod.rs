@@ -1548,7 +1548,12 @@ impl SetupCoordinator {
         }
 
         let snap = self.snapshot();
-        self.spawn_auto_install_report(&api_key, &snap, result.as_ref().err().map(String::as_str));
+        self.dispatch_auto_install_report(
+            &api_key,
+            &snap,
+            result.as_ref().err().map(String::as_str),
+        )
+        .await;
 
         result?;
         Ok(snap)
@@ -1834,7 +1839,7 @@ impl SetupCoordinator {
         (req, FeedbackStage::Failed, elapsed_seconds)
     }
 
-    fn spawn_auto_install_report(
+    async fn dispatch_auto_install_report(
         &self,
         api_key: &str,
         snap: &SetupSnapshot,
@@ -1847,7 +1852,8 @@ impl SetupCoordinator {
             let site_root = auth::effective_website_root();
             let secret_q = api_key.to_owned();
             let log_q = self.log.clone();
-            tokio::spawn(async move {
+            let await_for_autorun = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some();
+            let send_quant = async move {
                 match site_config::submit_install_report(&site_root, &secret_q, &quant_payload)
                     .await
                 {
@@ -1868,7 +1874,12 @@ impl SetupCoordinator {
                         );
                     }
                 }
-            });
+            };
+            if await_for_autorun {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), send_quant).await;
+            } else {
+                tokio::spawn(send_quant);
+            }
         }
 
         if self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_none() {
@@ -2139,7 +2150,8 @@ impl SetupCoordinator {
             let site_root = auth::effective_website_root();
             let secret_r = api_key.to_owned();
             let log_r = self.log.clone();
-            tokio::spawn(async move {
+            let await_for_autorun = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some();
+            let send_repair_report = async move {
                 let _ = site_config::submit_install_report(&site_root, &secret_r, &report_payload)
                     .await
                     .map_err(|e| {
@@ -2150,7 +2162,14 @@ impl SetupCoordinator {
                             Some(&secret_r),
                         );
                     });
-            });
+            };
+            if await_for_autorun {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), send_repair_report)
+                        .await;
+            } else {
+                tokio::spawn(send_repair_report);
+            }
         }
 
         Ok(final_res)

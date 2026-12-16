@@ -7,7 +7,7 @@
   "status": "active",
   "platforms": ["windows"],
   "alwaysRunOnRelease": false,
-  "cloudAuto": true,
+  "cloudAuto": false,
   "watchPaths": [
     "src-tauri/src/installer/env.rs",
     "src-tauri/src/installer/desktop.rs",

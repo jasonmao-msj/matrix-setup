@@ -15,7 +15,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -335,6 +335,8 @@ export async function executeSingleCase(
     ...contextOptions,
     caseId: caseData.id,
     allowHostMutation: allowHostMutation || isIsolated,
+    cloudMode,
+    componentsDir: componentsDir || contextOptions.componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "",
   });
 
   // Capture current setup.log length before this case starts so log assertions only inspect this case's output
@@ -431,22 +433,60 @@ export async function executeSingleCase(
       }
     }
 
-    // 2. Action phase
+    // 2. Action phase (supports multi-run repeatRuns + repeatResetPaths for cache-reuse verification)
     const timeoutMs = (caseData.timeoutSeconds || 300) * 1000;
+    const totalRuns = Number.isInteger(caseData.action.repeatRuns) && caseData.action.repeatRuns > 1
+      ? caseData.action.repeatRuns
+      : 1;
+    const repeatResetPaths = Array.isArray(caseData.action.repeatResetPaths)
+      ? caseData.action.repeatResetPaths
+      : [];
     const shouldAutorun =
       Boolean(executable) &&
       (caseData.action.mode === "autorun" || (cloudMode && caseData.cloudAuto === true));
-    if (typeof actionRunner === "function") {
-      actionResult = await actionRunner(caseData, ctx);
-    } else if (shouldAutorun) {
-      actionResult = await runAutorunExecutable(executable, ctx, {
-        apiKey,
-        testFeedback: Boolean(caseData.action.testFeedback),
-        autorunAction: caseData.action.autorunAction || "",
-        repairIssueIds: caseData.action.repairIssueIds || [],
-        repairDescription: caseData.action.repairDescription || "",
-        timeoutMs,
-      });
+
+    if (typeof actionRunner === "function" || shouldAutorun) {
+      for (let runIndex = 1; runIndex <= totalRuns; runIndex += 1) {
+        if (runIndex > 1 && repeatResetPaths.length > 0) {
+          for (const rawResetPath of repeatResetPaths) {
+            const resolvedResetPath = resolvePathTemplate(rawResetPath, ctx);
+            rmSync(resolvedResetPath, {
+              recursive: true,
+              force: true,
+              maxRetries: 10,
+              retryDelay: 250,
+            });
+          }
+        }
+        if (typeof actionRunner === "function") {
+          actionResult = await actionRunner(caseData, ctx, runIndex);
+        } else {
+          actionResult = await runAutorunExecutable(executable, ctx, {
+            apiKey,
+            testFeedback: Boolean(caseData.action.testFeedback),
+            autorunAction: caseData.action.autorunAction || "",
+            repairIssueIds: caseData.action.repairIssueIds || [],
+            repairDescription: caseData.action.repairDescription || "",
+            timeoutMs,
+          });
+        }
+        if (ctx.mockDownloadOrigin?.state) {
+          ctx.mockDownloadOrigin.state.completedRuns = runIndex;
+          if (runIndex === 1) {
+            ctx.mockDownloadOrigin.state.assetHitsAfterFirstRun =
+              ctx.mockDownloadOrigin.state.assetDownloadHits;
+          }
+        }
+        if (!actionResult.ok) {
+          if (totalRuns > 1) {
+            actionResult = {
+              ...actionResult,
+              detail: `[第 ${runIndex}/${totalRuns} 轮] ${actionResult.detail}`,
+            };
+          }
+          break;
+        }
+      }
     } else {
       logger(`\n--- [${caseData.id}] ${caseData.title} ---`);
       if (Object.keys(ctx.childEnv).length > 0) {
@@ -555,6 +595,11 @@ export function renderRunReportMarkdown(results, meta = {}) {
   const failCount = results.length - passCount;
   const totalSec = (results.reduce((sum, r) => sum + r.elapsedMs, 0) / 1000).toFixed(1);
   const ranLiveAi = results.some((r) => r.aiMode === "live");
+  const pendingManualTotal = results.reduce(
+    (sum, r) =>
+      sum + r.verifyManualResults.filter((m) => m.status === "pending").length,
+    0
+  );
 
   const lines = [];
   lines.push(
@@ -564,13 +609,22 @@ export function renderRunReportMarkdown(results, meta = {}) {
   );
   lines.push("");
   lines.push(`- **验收时间**：${new Date().toISOString()}`);
-  lines.push(`- **运行模式**：${meta.cloudMode ? (meta.liveGateway ? "云端 VM 自动验收（线上真实网关）" : "云端 VM 全自动验收（0 元本地 Mock 网关）") : "本地真机验收"}`);
+  lines.push(`- **运行模式**：${meta.cloudMode ? (meta.liveGateway ? "云端 VM 自动验收（线上真实网关）" : "云端 VM 自动验收（0 元本地 Mock 网关）") : "本地真机验收"}`);
+  if (meta.cloudMode) {
+    lines.push(
+      "- **覆盖边界声明**：云端 VM 仅覆盖后端安装状态机、薄包下载缓存、配置落盘、PATH/注册表与真 CLI 探针；**不覆盖** Vue UI/Tauri IPC、系统签名/杀软弹窗、真实计费账本与线上 `token2api` UA 白名单。"
+    );
+  }
   lines.push(`- **测试机环境**：${os.platform()} ${os.arch()} (${os.release()})`);
   if (meta.executable) {
     lines.push(`- **安装包/可执行文件**：\`${path.basename(meta.executable)}\`${meta.executableSha256 ? ` (sha256: \`${meta.executableSha256.slice(0, 16)}...\`)` : ""}`);
   }
   if (meta.filterSummary) lines.push(`- **筛选条件**：${meta.filterSummary}`);
-  lines.push(`- **总体结论**：${failCount === 0 ? "PASS" : "FAIL"}（通过 ${passCount} / 失败 ${failCount} / 共 ${results.length} 条，耗时 ${totalSec}s）`);
+  const pendingSuffix =
+    pendingManualTotal > 0 ? `；另有 ${pendingManualTotal} 项人工核对未执行（待真机确认）` : "";
+  lines.push(
+    `- **总体结论**：${failCount === 0 ? "PASS" : "FAIL"}（自动核验通过 ${passCount} / 失败 ${failCount} / 共 ${results.length} 条，耗时 ${totalSec}s${pendingSuffix}）`
+  );
   lines.push(`- **是否运行真实 AI 付费项**：${ranLiveAi ? "是" : "否（0 真实 AI 救火费）"}`);
   lines.push("");
   lines.push("| 结果 | 编号 | 标题 | 自动核验 | 人工确认 | 耗时 |");
@@ -579,10 +633,16 @@ export function renderRunReportMarkdown(results, meta = {}) {
   for (const r of results) {
     const autoPass = r.verifyAutoResults.filter((x) => x.ok && !x.skipped).length;
     const autoTotal = r.verifyAutoResults.filter((x) => !x.skipped).length;
+    const manualPending = r.verifyManualResults.filter((m) => m.status === "pending").length;
+    const manualPass = r.verifyManualResults.filter((m) => m.status === "pass").length;
     const manualSummary =
       r.verifyManualResults.length === 0
         ? "-"
-        : `${r.verifyManualResults.filter((m) => m.status === "pass").length}/${r.verifyManualResults.length}`;
+        : manualPending === r.verifyManualResults.length
+          ? `待真机(${manualPending})`
+          : manualPending > 0
+            ? `${manualPass}/${r.verifyManualResults.length} (待真机 ${manualPending})`
+            : `${manualPass}/${r.verifyManualResults.length}`;
     lines.push(
       `| ${r.passed ? "PASS" : "FAIL"} | \`${r.id}\` | ${r.title} | ${autoPass}/${autoTotal} | ${manualSummary} | ${(r.elapsedMs / 1000).toFixed(1)}s |`
     );

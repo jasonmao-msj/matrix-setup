@@ -58,6 +58,13 @@
     },
     { "block": "file_exists", "path": "~/.codex/token-matrix-model-catalog.json" },
     { "block": "cli_version_ok", "binary": "codex" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready"
+      }
+    },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [
