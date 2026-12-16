@@ -11,6 +11,57 @@ const UNIX_SHELL_PROFILE_PATHS = [
   "~/.profile",
 ];
 
+const RETRYABLE_RM_CODES = new Set([
+  "EBUSY",
+  "EPERM",
+  "EACCES",
+  "ENOTEMPTY",
+  "EMFILE",
+  "ENFILE",
+]);
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Remove a file or directory tree with progressive async backoff.
+ * On Windows, freshly terminated CLI processes and Defender scans often keep a file
+ * in DELETE_PENDING state for several seconds, causing `rmdir` to fail with ENOTEMPTY/EBUSY
+ * past Node's default sync retry budget.
+ */
+export async function removePathWithRetry(
+  targetPath,
+  isWindows,
+  {
+    delaysMs = [150, 250, 400, 600, 800, 1000, 1200, 1500, 1500, 2000, 2000, 2000, 2000],
+    rmImpl = (p) => fs.promises.rm(p, { recursive: true, force: true }),
+    skipClearReadonly = false,
+  } = {}
+) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt += 1) {
+    try {
+      if (!skipClearReadonly) {
+        clearReadonlyRecursive(targetPath, isWindows);
+      }
+      await rmImpl(targetPath);
+      return;
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        return;
+      }
+      lastErr = err;
+      const code = err && typeof err.code === "string" ? err.code : "";
+      if (!RETRYABLE_RM_CODES.has(code) || attempt === delaysMs.length) {
+        throw lastErr;
+      }
+      await sleepMs(delaysMs[attempt]);
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
 function sanitizeTag(raw) {
   return String(raw || "adhoc").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 48);
 }
@@ -380,13 +431,7 @@ export const restoreHomeSnapshotBlock = {
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const entry = entries[i];
         try {
-          clearReadonlyRecursive(entry.targetPath, ctx.isWindows);
-          fs.rmSync(entry.targetPath, {
-            recursive: true,
-            force: true,
-            maxRetries: 10,
-            retryDelay: 250,
-          });
+          await removePathWithRetry(entry.targetPath, ctx.isWindows);
 
           if (!entry.existed) {
             continue;
@@ -448,13 +493,7 @@ export const restoreHomeSnapshotBlock = {
       // 5. Clean backup directory
       if (snap.backupDir) {
         try {
-          clearReadonlyRecursive(snap.backupDir, ctx.isWindows);
-          fs.rmSync(snap.backupDir, {
-            recursive: true,
-            force: true,
-            maxRetries: 10,
-            retryDelay: 250,
-          });
+          await removePathWithRetry(snap.backupDir, ctx.isWindows);
         } catch (err) {
           errors.push(`清理快照临时目录失败: ${err?.message || String(err)}`);
         }
@@ -466,13 +505,7 @@ export const restoreHomeSnapshotBlock = {
     // 6. Clean temp dirs created by setup-env blocks
     for (const dirPath of tempDirsToClean) {
       try {
-        clearReadonlyRecursive(dirPath, ctx.isWindows);
-        fs.rmSync(dirPath, {
-          recursive: true,
-          force: true,
-          maxRetries: 10,
-          retryDelay: 250,
-        });
+        await removePathWithRetry(dirPath, ctx.isWindows);
       } catch (err) {
         errors.push(`清理临时目录 ${dirPath} 失败: ${err?.message || String(err)}`);
       }

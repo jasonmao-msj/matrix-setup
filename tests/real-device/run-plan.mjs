@@ -15,7 +15,7 @@
 
 import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { createReadStream, existsSync, readFileSync, rmSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, statSync } from "node:fs";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -30,6 +30,7 @@ import {
   resolvePathTemplate,
 } from "./blocks/paths.mjs";
 import { runBlock } from "./blocks/registry.mjs";
+import { removePathWithRetry } from "./blocks/snapshot.mjs";
 import { PRESETS, loadAllCases, selectCases } from "./lib/case-loader.mjs";
 
 export function parseCliArgs(argv) {
@@ -450,12 +451,7 @@ export async function executeSingleCase(
         if (runIndex > 1 && repeatResetPaths.length > 0) {
           for (const rawResetPath of repeatResetPaths) {
             const resolvedResetPath = resolvePathTemplate(rawResetPath, ctx);
-            rmSync(resolvedResetPath, {
-              recursive: true,
-              force: true,
-              maxRetries: 10,
-              retryDelay: 250,
-            });
+            await removePathWithRetry(resolvedResetPath, ctx.isWindows);
           }
         }
         if (typeof actionRunner === "function") {

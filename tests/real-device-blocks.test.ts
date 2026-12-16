@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import { createBlockContext, resolvePathTemplate } from "./real-device/blocks/paths.mjs";
 import { runBlock } from "./real-device/blocks/registry.mjs";
+import { removePathWithRetry } from "./real-device/blocks/snapshot.mjs";
 import { parseWindowsRegPathQuery } from "./real-device/blocks/verify-auto.mjs";
 import { executeSingleCase, renderRunReportMarkdown } from "./real-device/run-plan.mjs";
 
@@ -1154,6 +1155,27 @@ test("云端挤水分加固：真实损坏缓存替换、二次重装零流量�
     }, ctx);
     assert.equal(actionMismatch.ok, false);
     assert.match(actionMismatch.detail, /repair:claude/);
+
+    // 6. removePathWithRetry recovers from transient Windows ENOTEMPTY/EBUSY
+    let rmAttempts = 0;
+    await removePathWithRetry(path.join(root, "transient-lock"), true, {
+      delaysMs: [5, 5, 5],
+      skipClearReadonly: true,
+      rmImpl: async () => {
+        rmAttempts += 1;
+        if (rmAttempts === 1) {
+          const e = new Error("ENOTEMPTY: directory not empty") as NodeJS.ErrnoException;
+          e.code = "ENOTEMPTY";
+          throw e;
+        }
+        if (rmAttempts === 2) {
+          const e = new Error("EBUSY: resource busy") as NodeJS.ErrnoException;
+          e.code = "EBUSY";
+          throw e;
+        }
+      },
+    });
+    assert.equal(rmAttempts, 3);
 
     await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
   } finally {
