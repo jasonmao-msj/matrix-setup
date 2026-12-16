@@ -3154,67 +3154,7 @@ impl SetupCoordinator {
             None
         };
 
-        // 前置联动预检：检查 CC Switch 运行态、旧版升级冲突与 PROXY_MANAGED 本地代理占位符
-        let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
-        if self
-            .bundle
-            .manifest
-            .components
-            .contains_key(&ComponentId::Ccswitch)
-        {
-            let cc_floor = self.effective_desktop_floor(ComponentId::Ccswitch);
-            if ccswitch_running
-                && matches!(
-                    desktop::inspect_installed_desktop(ComponentId::Ccswitch, &cc_floor),
-                    DesktopInspection::NeedsUpgrade { .. }
-                )
-            {
-                let err_msg = format!(
-                    "检测到本机已安装的旧版 CC Switch 正在后台运行，低于最低要求 v{cc_floor}，需退出后才能覆盖升级"
-                );
-                if has_doctor {
-                    let fault = self
-                        .build_fault_context(
-                            ComponentId::Ccswitch,
-                            "preflight_ccswitch",
-                            "安全关闭正在后台运行的旧版 CC Switch 进程以便完成无损覆盖升级".into(),
-                            vec!["CC Switch 后台进程已退出且无残留进程锁".into()],
-                            err_msg.clone(),
-                            None,
-                            None,
-                            &bin_dir,
-                            &home,
-                        )
-                        .await;
-                    doctor::repair_with_ai_loop(
-                        &self.bundle,
-                        fault,
-                        api_key,
-                        &doctor_candidates,
-                        None,
-                        &self.log,
-                        || self.progress_briefs(),
-                        |r, max| {
-                            self.update_row(
-                                ComponentId::Ccswitch,
-                                StepStatus::Healing,
-                                format!("正在处理旧版进程冲突 ({r}/{max})..."),
-                            );
-                        },
-                        |_| async {
-                            if desktop::is_desktop_process_running(ComponentId::Ccswitch) {
-                                Err("旧版 CC Switch 进程仍在后台运行".into())
-                            } else {
-                                Ok(())
-                            }
-                        },
-                    )
-                    .await?;
-                } else {
-                    return Err(err_msg);
-                }
-            }
-        }
+        // 前置联动预检：先校验运行中的 PROXY_MANAGED 本地代理接管冲突，再在非代理模式下确定性温和退出需升级的旧版 CC Switch
         let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
         let proxy_state = match ccswitch::ensure_ccswitch_safe_for_sync(&home, ccswitch_running) {
             Ok(st) => st,
@@ -3264,6 +3204,7 @@ impl SetupCoordinator {
                 }
             }
         };
+        let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
         if !ccswitch_running && proxy_state.is_active_or_residual() {
             self.log.record(
                 format!(
@@ -3272,6 +3213,89 @@ impl SetupCoordinator {
                 ),
                 Some(api_key),
             );
+        }
+
+        if self
+            .bundle
+            .manifest
+            .components
+            .contains_key(&ComponentId::Ccswitch)
+        {
+            let cc_floor = self.effective_desktop_floor(ComponentId::Ccswitch);
+            let needs_upgrade = matches!(
+                desktop::inspect_installed_desktop(ComponentId::Ccswitch, &cc_floor),
+                DesktopInspection::NeedsUpgrade { .. }
+            );
+            let proxy_busy =
+                ccswitch_running && ccswitch::inspect_proxy_managed_state(&home).is_active_or_residual();
+            if plan_running_ccswitch_upgrade_action(ccswitch_running, needs_upgrade, proxy_busy)
+                == RunningCcswitchUpgradeAction::GracefulStopFirst
+            {
+                self.update_row(
+                    ComponentId::Ccswitch,
+                    StepStatus::Installing,
+                    "正在退出旧版以准备升级...",
+                );
+                self.log.record(
+                    format!(
+                        "检测到旧版 CC Switch 正在后台运行（非代理模式，低于最低要求 v{cc_floor}），正在温和退出以准备覆盖升级"
+                    ),
+                    Some(api_key),
+                );
+                let stopped = desktop::stop_desktop_process_gracefully(ComponentId::Ccswitch).await
+                    || !desktop::is_desktop_process_running(ComponentId::Ccswitch);
+                if stopped {
+                    self.log.record(
+                        "已温和退出旧版 CC Switch，继续执行覆盖升级",
+                        Some(api_key),
+                    );
+                } else {
+                    let err_msg = format!(
+                        "检测到本机已安装的旧版 CC Switch 正在后台运行，低于最低要求 v{cc_floor}，温和退出未成功，需退出后才能覆盖升级"
+                    );
+                    if has_doctor {
+                        let fault = self
+                            .build_fault_context(
+                                ComponentId::Ccswitch,
+                                "preflight_ccswitch",
+                                "安全关闭正在后台运行的旧版 CC Switch 进程以便完成无损覆盖升级".into(),
+                                vec!["CC Switch 后台进程已退出且无残留进程锁".into()],
+                                err_msg.clone(),
+                                None,
+                                None,
+                                &bin_dir,
+                                &home,
+                            )
+                            .await;
+                        doctor::repair_with_ai_loop(
+                            &self.bundle,
+                            fault,
+                            api_key,
+                            &doctor_candidates,
+                            None,
+                            &self.log,
+                            || self.progress_briefs(),
+                            |r, max| {
+                                self.update_row(
+                                    ComponentId::Ccswitch,
+                                    StepStatus::Healing,
+                                    format!("旧版进程退出受阻，正在自动处理 ({r}/{max})..."),
+                                );
+                            },
+                            |_| async {
+                                if desktop::is_desktop_process_running(ComponentId::Ccswitch) {
+                                    Err("旧版 CC Switch 进程仍在后台运行".into())
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .await?;
+                    } else {
+                        return Err(err_msg);
+                    }
+                }
+            }
         }
 
         // 阶段 0B：并行预下载其余组件（Claude Code + Antigravity CLI + CC Switch + 必装 Orca）
@@ -5070,6 +5094,16 @@ impl SetupCoordinator {
                 minimum,
                 reason,
             } => {
+                {
+                    let mut guard = self.state.lock().unwrap();
+                    if let Some(row) = guard.rows.get_mut(&id) {
+                        row.installed = false;
+                        row.needs_upgrade = true;
+                        row.installed_version = app.raw_version.clone();
+                        row.upgrade_reason = Some(reason.clone());
+                        row.version = Some(effective_meta.version.clone());
+                    }
+                }
                 self.log.record(
                     format!(
                         "[版本升级] {} ({}) 不满足目标版本 v{minimum} ({reason})，开始准备升级至 v{}",
@@ -5499,8 +5533,14 @@ impl SetupCoordinator {
         api_key: &str,
         doctor_candidates: &[doctor::DoctorCandidate],
     ) -> Result<PathBuf, String> {
-        // 升级旧版 Orca 前温和退出运行中的旧进程，防止 Windows NSIS / macOS DMG 覆写被锁
-        if id == ComponentId::Orca && upgrading && desktop::is_desktop_process_running(id) {
+        // 升级旧版桌面应用前温和退出运行中的旧进程（CC Switch 需确认未开启代理接管），防止覆写被锁
+        if matches!(id, ComponentId::Orca | ComponentId::Ccswitch)
+            && upgrading
+            && desktop::is_desktop_process_running(id)
+            && (id != ComponentId::Ccswitch
+                || !ccswitch::inspect_proxy_managed_state(home).is_active_or_residual())
+        {
+            self.update_row(id, StepStatus::Installing, "正在退出旧版以准备升级...");
             self.log.record(
                 format!("检测到旧版 {} 正在运行，温和退出后升级至 v{}", id.title(), meta.version),
                 Some(api_key),
@@ -5652,6 +5692,28 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RunningCcswitchUpgradeAction {
+    None,
+    GracefulStopFirst,
+    BlockedByActiveProxy,
+}
+
+fn plan_running_ccswitch_upgrade_action(
+    ccswitch_running: bool,
+    needs_upgrade: bool,
+    proxy_active_or_residual: bool,
+) -> RunningCcswitchUpgradeAction {
+    if !ccswitch_running || !needs_upgrade {
+        return RunningCcswitchUpgradeAction::None;
+    }
+    if proxy_active_or_residual {
+        RunningCcswitchUpgradeAction::BlockedByActiveProxy
+    } else {
+        RunningCcswitchUpgradeAction::GracefulStopFirst
+    }
 }
 
 #[cfg(test)]
@@ -6141,6 +6203,62 @@ mod tests {
                 &installed,
             ),
             ComponentId::Agy
+        );
+    }
+
+    #[test]
+    fn running_old_ccswitch_without_proxy_uses_deterministic_graceful_stop_first() {
+        assert_eq!(
+            plan_running_ccswitch_upgrade_action(true, true, false),
+            RunningCcswitchUpgradeAction::GracefulStopFirst
+        );
+        assert_eq!(
+            plan_running_ccswitch_upgrade_action(true, true, true),
+            RunningCcswitchUpgradeAction::BlockedByActiveProxy
+        );
+        assert_eq!(
+            plan_running_ccswitch_upgrade_action(false, true, false),
+            RunningCcswitchUpgradeAction::None
+        );
+        assert_eq!(
+            plan_running_ccswitch_upgrade_action(true, false, false),
+            RunningCcswitchUpgradeAction::None
+        );
+        assert_eq!(
+            plan_running_ccswitch_upgrade_action(false, true, true),
+            RunningCcswitchUpgradeAction::None
+        );
+    }
+
+    #[test]
+    fn preflight_proxy_allows_running_non_proxy_ccswitch_and_blocks_proxy_managed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_dir = tmp.path().join(".claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"sk-placeholder-normal"}}"#,
+        )
+        .unwrap();
+
+        let state = ccswitch::ensure_ccswitch_safe_for_sync(tmp.path(), true).unwrap();
+        assert!(!state.is_active_or_residual());
+        assert_eq!(
+            plan_running_ccswitch_upgrade_action(true, true, state.is_active_or_residual()),
+            RunningCcswitchUpgradeAction::GracefulStopFirst
+        );
+
+        std::fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"ANTHROPIC_AUTH_TOKEN":"PROXY_MANAGED"}}"#,
+        )
+        .unwrap();
+        let err = ccswitch::ensure_ccswitch_safe_for_sync(tmp.path(), true).unwrap_err();
+        assert!(err.contains("PROXY_MANAGED"));
+        let residual = ccswitch::inspect_proxy_managed_state(tmp.path());
+        assert_eq!(
+            plan_running_ccswitch_upgrade_action(true, true, residual.is_active_or_residual()),
+            RunningCcswitchUpgradeAction::BlockedByActiveProxy
         );
     }
 }

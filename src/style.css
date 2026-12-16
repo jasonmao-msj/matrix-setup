@@ -1546,6 +1546,14 @@ body {
   word-break: break-word;
 }
 
+.sheet-sub {
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--ink-500);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
 .probe-pills {
   margin-top: 4px;
   display: flex;

@@ -1000,3 +1000,172 @@ test("真机体验打磨：顶栏用户名(邮箱)无冗余图标、旧版明确
   await expect(page.locator(".log-ts").first()).toHaveText(/^\d{2}:\d{2}:\d{2}$/);
   await expect(page.locator(".log-stream-box")).toContainText("Token Matrix Setup v0.5.1 启动");
 });
+
+test("按场景展示升级/复用/修复文案：旧版 CC Switch 温和退出显示升级中，兜底修复透出具体阻塞原因", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.5.6",
+      updateInfo: {
+        currentVersion: "0.5.6",
+        latestVersion: "0.5.6",
+        hasUpdate: false,
+        publishedAt: null,
+        fileSize: null,
+        installNote: null,
+        source: "website",
+      },
+      connected: true,
+      accountEmail: "demo@example.com",
+      accountNickname: "Demo",
+      maskedKey: "sk-t••••9999",
+      planReady: true,
+      authorizedAgentCount: 3,
+      target: "macos-arm64",
+      bundleMode: "thin",
+      installOrca: true,
+      hasInstalled: true,
+      installDir: "~/.local/bin",
+      stubBundle: false,
+      running: true,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: Date.now() - 5000,
+      elapsedMs: 5000,
+      rows: [
+        {
+          id: "codex",
+          title: "Codex CLI",
+          kind: "cli",
+          status: "installing",
+          installed: true,
+          installedVersion: "0.159.3",
+          needsUpgrade: false,
+          upgradeReason: null,
+          version: "0.159.3",
+          selectedModel: "gpt-6.3-astra",
+          installPath: "~/.local/bin",
+          detail: "本机已安装 v0.159.3（直接复用）",
+        },
+        {
+          id: "claude",
+          title: "Claude Code",
+          kind: "cli",
+          status: "pending",
+          installed: true,
+          installedVersion: "2.1.310",
+          needsUpgrade: false,
+          upgradeReason: null,
+          version: "2.1.310",
+          selectedModel: "claude-sonnet-5-5",
+          installPath: "~/.local/bin",
+          detail: "已安装",
+        },
+        {
+          id: "agy",
+          title: "Antigravity CLI",
+          kind: "cli",
+          status: "pending",
+          installed: true,
+          installedVersion: "1.5.30",
+          needsUpgrade: false,
+          upgradeReason: null,
+          version: "1.5.30",
+          selectedModel: "gemini-4-carbon",
+          installPath: "~/.local/bin",
+          detail: "已安装",
+        },
+        {
+          id: "ccswitch",
+          title: "CC Switch",
+          kind: "desktop",
+          status: "installing",
+          installed: false,
+          installedVersion: "3.20.0",
+          needsUpgrade: true,
+          upgradeReason: "已装版本 v3.20.0 低于最低要求 v4.0.45",
+          version: "4.0.51",
+          selectedModel: null,
+          installPath: "/Applications/CC Switch.app",
+          detail: "正在退出旧版以准备升级...",
+        },
+        {
+          id: "orca",
+          title: "Orca",
+          kind: "desktop",
+          status: "pending",
+          installed: true,
+          installedVersion: "1.4.310",
+          needsUpgrade: false,
+          upgradeReason: null,
+          version: "1.4.310",
+          selectedModel: null,
+          installPath: "/Applications/Orca.app",
+          detail: "本机已安装 v1.4.310",
+        },
+      ],
+      events: [],
+    };
+    Reflect.set(window, "__SET_CCSWITCH_STAGE__", (stage: "upgrade-heal" | "proxy-heal") => {
+      const cc = mockState.rows[3];
+      if (stage === "upgrade-heal") {
+        cc.status = "healing";
+        cc.needsUpgrade = true;
+        cc.detail = "旧版进程退出受阻，正在自动处理 (1/3)...";
+      } else {
+        cc.status = "healing";
+        cc.needsUpgrade = false;
+        cc.upgradeReason = null;
+        cc.detail = "正在自动处理代理冲突 (1/3)...";
+      }
+    });
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        throw new Error(`Unexpected Tauri command: ${cmd}`);
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 1. 正常旧版 CC Switch 温和退出准备升级：播报优先展示退出旧版升级而非异常修复
+  await expect(page.locator(".status-line-btn")).toContainText("正在退出旧版 CC Switch，准备升级…");
+  await page.locator(".status-line-btn").click();
+  await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
+
+  const codexRow = page.locator(".sheet-row", { hasText: "Codex CLI" });
+  await expect(codexRow.locator(".sheet-status")).toHaveText("已复用");
+
+  const ccRow = page.locator(".sheet-row", { hasText: "CC Switch" });
+  await expect(ccRow).toContainText("v3.20.0 → v4.0.51");
+  await expect(ccRow.locator(".sheet-status")).toHaveText("升级中");
+  await expect(ccRow.locator(".sheet-sub")).toHaveText("正在退出旧版以准备升级...");
+
+  // 2. 极端情况下进程退出受阻转入升级兜底修复：明确标示升级处理中并展示具体阻塞细节
+  await page.evaluate(() => {
+    const fn: unknown = Reflect.get(window, "__SET_CCSWITCH_STAGE__");
+    if (typeof fn === "function") fn("upgrade-heal");
+  });
+  await expect(page.locator(".status-line-btn")).toContainText(
+    "正在关闭旧版 CC Switch 进程以完成升级…"
+  );
+  await expect(ccRow.locator(".sheet-status")).toHaveText("升级处理中");
+  await expect(ccRow.locator(".sheet-status")).toHaveAttribute(
+    "title",
+    "旧版进程退出受阻，正在自动处理 (1/3)..."
+  );
+  await expect(ccRow.locator(".sheet-sub")).toHaveText("旧版进程退出受阻，正在自动处理 (1/3)...");
+
+  // 3. 非升级态本地代理冲突：明确显示修复中与本地代理冲突播报
+  await page.evaluate(() => {
+    const fn: unknown = Reflect.get(window, "__SET_CCSWITCH_STAGE__");
+    if (typeof fn === "function") fn("proxy-heal");
+  });
+  await expect(page.locator(".status-line-btn")).toContainText("正在处理 CC Switch 本地代理冲突…");
+  await expect(ccRow.locator(".sheet-status")).toHaveText("修复中");
+  await expect(ccRow.locator(".sheet-sub")).toHaveText("正在自动处理代理冲突 (1/3)...");
+});

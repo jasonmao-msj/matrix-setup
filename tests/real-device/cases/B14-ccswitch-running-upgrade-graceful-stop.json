@@ -1,0 +1,52 @@
+{
+  "schemaVersion": 1,
+  "id": "B14-ccswitch-running-upgrade-graceful-stop",
+  "title": "旧版 CC Switch 非代理态后台运行时覆盖升级：确定性温和退出零 AI 自愈且状态文案准确展示升级中",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "watchPaths": [
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/desktop.rs",
+    "src/App.vue",
+    "src/statusCopy.ts"
+  ],
+  "tags": ["desktop", "upgrade", "ccswitch"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-15",
+    "os": "macos",
+    "appVersion": "0.5.5",
+    "symptom": "本机旧版 CC Switch（非代理模式）在后台运行时执行一键升级，界面长时间显示「自动修复 CC Switch 异常 / 修复中」且耗时约 38 秒",
+    "rootCause": "preflight_ccswitch 检测到旧版运行后未先调用确定性 stop_desktop_process_gracefully 温和退出而是直接触发 AI 自愈，且前端对 healing 态写死文案未按场景透出 detail",
+    "fixedIn": "v0.5.6"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.cc-switch", "~/.claude", "~/.codex", "~/.gemini"]
+    }
+  ],
+  "action": {
+    "mode": "manual",
+    "steps": [
+      "在测试机安装并启动低于最低版本基线的旧版 CC Switch，确认其处于非 PROXY_MANAGED 代理接管态并保持后台/托盘运行",
+      "打开 Token Matrix 安装助手并点击「一键升级」，观察顶部播报条、组件列表状态标签及运行日志",
+      "等待安装完成并核对升级后 CC Switch 实际版本号与日志中是否触发 AI 自愈"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认安装器在非代理模式下通过确定性温和退出关闭旧版 CC Switch（日志出现「已温和退出旧版 CC Switch，继续执行覆盖升级」，未触发 preflight_ccswitch AI 自愈）",
+    "确认界面播报显示「正在退出旧版 CC Switch，准备升级…」、列表状态显示「升级中」而非「修复中」，且已复用 CLI 显示「已复用」",
+    "确认覆盖升级完成后 CC Switch 版本号达到目标版本且原有供应商配置保留完整"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

@@ -4,6 +4,12 @@ import { writeText } from "@tauri-apps/plugin-clipboard-manager";
 import BrandLogo from "./BrandLogo.vue";
 import PlatformMark from "./PlatformMark.vue";
 import {
+  buildRunningTickerMessages,
+  formatRowStatusText,
+  formatRowStatusTooltip,
+  formatRowSubDetail,
+} from "./statusCopy";
+import {
   api,
   formatError,
   parseLoginError,
@@ -128,16 +134,6 @@ const totpInputRef = ref<HTMLInputElement | null>(null);
 
 let pollTimer: ReturnType<typeof setTimeout> | undefined;
 
-const statusLabels: Record<StepStatus, string> = {
-  pending: "待安装",
-  downloading: "下载中",
-  installing: "安装中",
-  healing: "修复中",
-  verifying: "检查中",
-  ready: "已就绪",
-  skipped: "未开通",
-  failed: "异常",
-};
 
 const categoryOptions = [
   { id: "下载与安装", label: "下载与安装" },
@@ -335,45 +331,9 @@ const runningStepCount = computed(() => {
   return `${Math.min(total, done + (working ? 1 : 0))} / ${total}`;
 });
 
-const runningTickerMessages = computed<string[]>(() => {
-  const rows = activeRows.value;
-  const list: string[] = [];
-
-  for (const r of rows) {
-    if (r.status === "downloading") {
-      const pct = r.progressPercent != null ? ` ${r.progressPercent}%` : "";
-      if (r.needsUpgrade) {
-        list.push(`正在拉取 ${r.title} 新版${pct}…`);
-        list.push(`正在下载 ${r.title} 升级包…`);
-      } else {
-        list.push(`正在拉取 ${r.title}${pct}…`);
-        list.push(`努力下载 ${r.title} 中…`);
-      }
-    } else if (r.status === "installing") {
-      if (r.needsUpgrade) {
-        list.push(`正在升级 ${r.title}…`);
-      } else {
-        list.push(`正在安装 ${r.title}…`);
-      }
-      list.push(`努力配置 ${r.title}…`);
-    } else if (r.status === "healing") {
-      list.push(`自动修复 ${r.title} 异常…`);
-    } else if (r.status === "verifying") {
-      list.push(`正在检查 ${r.title} 连通性…`);
-    }
-  }
-
-  const readyRows = rows.filter((r) => r.status === "ready");
-  if (readyRows.length > 0) {
-    const latestReady = readyRows[readyRows.length - 1];
-    list.push(`${latestReady.title} 已就绪！`);
-  }
-
-  if (list.length === 0) {
-    list.push("正在准备安装环境…");
-  }
-  return list;
-});
+const runningTickerMessages = computed<string[]>(() =>
+  buildRunningTickerMessages(activeRows.value)
+);
 
 const currentTickerMessage = computed(() => {
   const pool = runningTickerMessages.value;
@@ -763,22 +723,15 @@ function onDockOrbClick(row: ComponentRow) {
 }
 
 function rowStatusText(row: ComponentRow): string {
-  if (row.status === "downloading" && row.progressPercent != null) {
-    return `${row.progressPercent}%`;
-  }
-  if (row.status === "installing" && row.needsUpgrade) {
-    return "升级中";
-  }
-  if (row.installed && row.status === "pending") {
-    return "已安装";
-  }
-  if (row.needsUpgrade && row.status === "pending") {
-    return "需升级";
-  }
-  if (row.status === "skipped" && row.kind === "cli") {
-    return "未开通";
-  }
-  return statusLabels[row.status];
+  return formatRowStatusText(row);
+}
+
+function rowSubDetail(row: ComponentRow): string | null {
+  return formatRowSubDetail(row);
+}
+
+function rowStatusTooltip(row: ComponentRow): string {
+  return formatRowStatusTooltip(row, isRowActive(row));
 }
 
 
@@ -2419,6 +2372,9 @@ async function copyText(text: string, label: string) {
                     <div v-if="row.status === 'failed' && row.detail" class="sheet-err">
                       {{ row.detail }}
                     </div>
+                    <div v-else-if="rowSubDetail(row)" class="sheet-sub">
+                      {{ rowSubDetail(row) }}
+                    </div>
                     <div v-else-if="row.modelProbes && row.modelProbes.length > 0" class="probe-pills">
                       <span
                         v-for="probe in row.modelProbes"
@@ -2444,7 +2400,7 @@ async function copyText(text: string, label: string) {
                         'is-warn': Boolean(row.needsUpgrade) && !isRowReady(row) && !isRowActive(row) && row.status !== 'failed',
                         'is-fail': row.status === 'failed',
                       }"
-                      :title="row.upgradeReason || row.detail"
+                      :title="rowStatusTooltip(row)"
                     >
                       {{ rowStatusText(row) }}
                     </span>
