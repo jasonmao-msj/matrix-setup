@@ -27,8 +27,10 @@ import {
   REPO_ROOT,
   createBlockContext,
   normalizePlatformName,
+  resolveFixturePath,
   resolvePathTemplate,
 } from "./blocks/paths.mjs";
+import { resetMockGatewayTelemetry } from "./blocks/mock-server.mjs";
 import { runBlock } from "./blocks/registry.mjs";
 import { removePathWithRetry } from "./blocks/snapshot.mjs";
 import { PRESETS, loadAllCases, selectCases } from "./lib/case-loader.mjs";
@@ -192,7 +194,17 @@ async function sha256FileShort(filePath) {
 function runAutorunExecutable(
   executablePath,
   ctx,
-  { apiKey, testFeedback, autorunAction, repairIssueIds, repairDescription, timeoutMs }
+  {
+    apiKey,
+    testFeedback,
+    checkUpdate,
+    autorunAction,
+    repairIssueIds,
+    repairDescription,
+    repairImages,
+    hasExplicitAutorunAssert,
+    timeoutMs,
+  }
 ) {
   return new Promise((resolve) => {
     const resultPath = path.join(ctx.tmpDir, `tm-rd-autorun-${ctx.caseId}-${Date.now()}.json`);
@@ -207,6 +219,9 @@ function runAutorunExecutable(
     if (testFeedback) {
       env.MATRIX_SETUP_AUTORUN_TEST_FEEDBACK = "1";
     }
+    if (checkUpdate) {
+      env.MATRIX_SETUP_AUTORUN_CHECK_UPDATE = "1";
+    }
     if (autorunAction) {
       env.MATRIX_SETUP_AUTORUN_ACTION = autorunAction;
     }
@@ -215,6 +230,10 @@ function runAutorunExecutable(
     }
     if (repairDescription) {
       env.MATRIX_SETUP_AUTORUN_REPAIR_DESC = repairDescription;
+    }
+    if (Array.isArray(repairImages) && repairImages.length > 0) {
+      const resolvedImgs = repairImages.map((img) => resolveFixturePath(img, ctx));
+      env.MATRIX_SETUP_AUTORUN_REPAIR_IMAGES = resolvedImgs.join(path.delimiter);
     }
     if (ctx.prependPathDirs.length > 0) {
       const sep = ctx.isWindows ? ";" : ":";
@@ -276,28 +295,49 @@ function runAutorunExecutable(
       settled = true;
       clearTimeout(timer);
       let autorunError = "";
-      if (existsSync(resultPath)) {
+      let parsedDoc = null;
+      let parseFailed = "";
+      const hasResultFile = existsSync(resultPath);
+      if (hasResultFile) {
         try {
-          const parsed = JSON.parse(readFileSync(resultPath, "utf8"));
-          if (typeof parsed.logFilePath === "string" && parsed.logFilePath.trim()) {
-            ctx.appLogFile = parsed.logFilePath.trim();
+          parsedDoc = JSON.parse(readFileSync(resultPath, "utf8"));
+          if (typeof parsedDoc?.logFilePath === "string" && parsedDoc.logFilePath.trim()) {
+            ctx.appLogFile = parsedDoc.logFilePath.trim();
           }
-          if (typeof parsed.error === "string" && parsed.error.trim()) {
-            autorunError = parsed.error.trim();
+          if (typeof parsedDoc?.error === "string" && parsedDoc.error.trim()) {
+            autorunError = parsedDoc.error.trim();
           }
-        } catch {
-          // ignore parse error; autorun_result_assert will validate details
+        } catch (err) {
+          parseFailed = err instanceof Error ? err.message : String(err);
         }
       }
+
+      let implicitOutcomeFailure = "";
+      if (code === 0 && hasResultFile) {
+        if (parseFailed) {
+          implicitOutcomeFailure = `解析 autorun 结果 JSON 失败: ${parseFailed}`;
+        } else if (!hasExplicitAutorunAssert) {
+          // 框架级防假阳性兜底：未配置 autorun_result_assert 时默认要求 ready=true 且无 error
+          if (parsedDoc?.ready !== true || parsedDoc?.actionOk === false || autorunError) {
+            implicitOutcomeFailure = `autorun 内部未就绪 (ready=${Boolean(parsedDoc?.ready)}, actionOk=${parsedDoc?.actionOk ?? "n/a"}${autorunError ? `, err=${autorunError.slice(0, 180)}` : ""})`;
+          }
+        }
+      }
+
+      const ok = code === 0 && hasResultFile && !implicitOutcomeFailure;
       resolve({
-        ok: code === 0 && existsSync(resultPath),
+        ok,
         timedOut: false,
         exitCode: code,
         resultPath,
         detail:
-          code === 0
-            ? `autorun 退出 0 (result=${existsSync(resultPath) ? "ok" : "missing"}${autorunError ? `, err=${autorunError.slice(0, 180)}` : ""})`
-            : `autorun 退出码 ${code}${stderr.trim() ? ` (${stderr.trim().slice(-200)})` : ""}`,
+          code !== 0
+            ? `autorun 退出码 ${code}${stderr.trim() ? ` (${stderr.trim().slice(-200)})` : ""}`
+            : !hasResultFile
+              ? "autorun 退出 0 但未生成结果 JSON 文件"
+              : implicitOutcomeFailure
+                ? implicitOutcomeFailure
+                : `autorun 退出 0 (result=ok${autorunError ? `, err=${autorunError.slice(0, 180)}` : ""})`,
         stdoutTail: stdout.slice(-800),
         stderrTail: stderr.slice(-800),
       });
@@ -375,7 +415,17 @@ export async function executeSingleCase(
     if (setupList.length > 0 && !hasExplicitSnapshot) {
       const snapRes = await runBlock(
         "setup",
-        { block: "snapshot_home_paths", paths: ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"] },
+        {
+          block: "snapshot_home_paths",
+          paths: [
+            "~/.claude",
+            "~/.codex",
+            "~/.gemini",
+            "~/.cc-switch",
+            "$MANAGED_BIN_DIR",
+            "$CODEX_BIN_DIR",
+          ],
+        },
         ctx
       );
       setupResults.push({ block: "snapshot_home_paths (implicit)", ...snapRes });
@@ -442,47 +492,108 @@ export async function executeSingleCase(
     const repeatResetPaths = Array.isArray(caseData.action.repeatResetPaths)
       ? caseData.action.repeatResetPaths
       : [];
-    const shouldAutorun =
-      Boolean(executable) &&
-      (caseData.action.mode === "autorun" || (cloudMode && caseData.cloudAuto === true));
+    const verifyListForAction = Array.isArray(caseData.verifyAuto) ? caseData.verifyAuto : [];
+    const hasExplicitAutorunAssert = verifyListForAction.some(
+      (v) => v && typeof v === "object" && v.block === "autorun_result_assert"
+    );
+    const requiresAutorun =
+      caseData.action.mode === "autorun" ||
+      Boolean(caseData.action.autorunAction) ||
+      (cloudMode && caseData.cloudAuto === true);
 
-    if (typeof actionRunner === "function" || shouldAutorun) {
-      for (let runIndex = 1; runIndex <= totalRuns; runIndex += 1) {
-        if (runIndex > 1 && repeatResetPaths.length > 0) {
-          for (const rawResetPath of repeatResetPaths) {
-            const resolvedResetPath = resolvePathTemplate(rawResetPath, ctx);
-            await removePathWithRetry(resolvedResetPath, ctx.isWindows);
-          }
-        }
-        if (typeof actionRunner === "function") {
-          actionResult = await actionRunner(caseData, ctx, runIndex);
-        } else {
-          actionResult = await runAutorunExecutable(executable, ctx, {
+    if (typeof actionRunner === "function" || (requiresAutorun && Boolean(executable))) {
+      if (typeof actionRunner !== "function" && !existsSync(executable)) {
+        actionResult = {
+          ok: false,
+          detail: `指定的 --executable 不存在: ${executable}`,
+        };
+      } else {
+        // Optional preInstall bootstrap: provision real managed CLIs cleanly first,
+        // then reset mock gateway counters and inject post-install fault before testing standalone actions (e.g. repair:claude).
+        if (caseData.action.preInstall === true && typeof actionRunner !== "function") {
+          const preRes = await runAutorunExecutable(executable, ctx, {
             apiKey,
-            testFeedback: Boolean(caseData.action.testFeedback),
-            autorunAction: caseData.action.autorunAction || "",
-            repairIssueIds: caseData.action.repairIssueIds || [],
-            repairDescription: caseData.action.repairDescription || "",
+            testFeedback: false,
+            checkUpdate: false,
+            autorunAction: "install",
+            repairIssueIds: [],
+            repairDescription: "",
+            repairImages: [],
+            hasExplicitAutorunAssert: false,
             timeoutMs,
           });
-        }
-        if (ctx.mockDownloadOrigin?.state) {
-          ctx.mockDownloadOrigin.state.completedRuns = runIndex;
-          if (runIndex === 1) {
-            ctx.mockDownloadOrigin.state.assetHitsAfterFirstRun =
-              ctx.mockDownloadOrigin.state.assetDownloadHits;
+          if (!preRes.ok) {
+            throw new Error(`前置基线安装 (action.preInstall) 失败: ${preRes.detail}`);
+          }
+          if (ctx.mockGateway) {
+            resetMockGatewayTelemetry(ctx.mockGateway);
+          }
+          const postPreSetup = Array.isArray(caseData.action.postPreInstallSetup)
+            ? caseData.action.postPreInstallSetup
+            : [];
+          for (const call of postPreSetup) {
+            const res = await runBlock("setup", call, ctx);
+            setupResults.push({ block: `${call.block} (postPreInstall)`, ...res });
+            if (!res.ok) {
+              throw new Error(`postPreInstallSetup 积木 ${call.block} 失败: ${res.detail}`);
+            }
+          }
+          const curLogPath = resolvePathTemplate("$APP_LOG_FILE", ctx);
+          if (existsSync(curLogPath)) {
+            try {
+              ctx.logStartOffset = statSync(curLogPath).size;
+            } catch {
+              // keep previous offset
+            }
           }
         }
-        if (!actionResult.ok) {
-          if (totalRuns > 1) {
-            actionResult = {
-              ...actionResult,
-              detail: `[第 ${runIndex}/${totalRuns} 轮] ${actionResult.detail}`,
-            };
+
+        for (let runIndex = 1; runIndex <= totalRuns; runIndex += 1) {
+          if (runIndex > 1 && repeatResetPaths.length > 0) {
+            for (const rawResetPath of repeatResetPaths) {
+              const resolvedResetPath = resolvePathTemplate(rawResetPath, ctx);
+              await removePathWithRetry(resolvedResetPath, ctx.isWindows);
+            }
           }
-          break;
+          if (typeof actionRunner === "function") {
+            actionResult = await actionRunner(caseData, ctx, runIndex);
+          } else {
+            actionResult = await runAutorunExecutable(executable, ctx, {
+              apiKey,
+              testFeedback: Boolean(caseData.action.testFeedback),
+              checkUpdate: Boolean(caseData.action.checkUpdate),
+              autorunAction: caseData.action.autorunAction || "",
+              repairIssueIds: caseData.action.repairIssueIds || [],
+              repairDescription: caseData.action.repairDescription || "",
+              repairImages: caseData.action.repairImages || [],
+              hasExplicitAutorunAssert,
+              timeoutMs,
+            });
+          }
+          if (ctx.mockDownloadOrigin?.state) {
+            ctx.mockDownloadOrigin.state.completedRuns = runIndex;
+            if (runIndex === 1) {
+              ctx.mockDownloadOrigin.state.assetHitsAfterFirstRun =
+                ctx.mockDownloadOrigin.state.assetDownloadHits;
+            }
+          }
+          if (!actionResult.ok) {
+            if (totalRuns > 1) {
+              actionResult = {
+                ...actionResult,
+                detail: `[第 ${runIndex}/${totalRuns} 轮] ${actionResult.detail}`,
+              };
+            }
+            break;
+          }
         }
       }
+    } else if (requiresAutorun) {
+      actionResult = {
+        ok: false,
+        detail:
+          "自动执行/云端用例未提供 --executable（或 DESKTOP_EXECUTABLE），已拒绝静默跳过以避免假阳性",
+      };
     } else {
       logger(`\n--- [${caseData.id}] ${caseData.title} ---`);
       if (Object.keys(ctx.childEnv).length > 0) {
@@ -503,11 +614,8 @@ export async function executeSingleCase(
         actionResult = { ok: true, detail: "人工操作已确认完成" };
       } else {
         actionResult = {
-          ok: true,
-          detail:
-            caseData.action.mode === "autorun"
-              ? "未提供 --executable，跳过自动拉起"
-              : "非交互模式跳过人工等待",
+          ok: false,
+          detail: "manual 用例在 --non-interactive 模式下未执行动作，不能在无 actionRunner 时判通过",
         };
       }
     }

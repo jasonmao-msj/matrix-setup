@@ -390,25 +390,50 @@ function findFirstExecutableInDirs(dirs, binaryName, isWindows) {
   return null;
 }
 
-function shellProfilePrependsDir(ctx, targetDir) {
-  const profiles = ["~/.zshrc", "~/.zprofile", "~/.bashrc", "~/.profile"];
-  const normalizedTarget = path.resolve(targetDir);
-  for (const rawProfile of profiles) {
-    const profilePath = resolvePathTemplate(rawProfile, ctx);
-    let text;
-    try {
-      text = fs.readFileSync(profilePath, "utf8");
-    } catch {
-      continue;
-    }
-    if (
-      text.includes("# >>> token-matrix setup >>>") &&
-      (text.includes(normalizedTarget) || text.includes(".local/bin"))
-    ) {
-      return true;
-    }
+function evaluateUnixShellPathDirs(ctx) {
+  const profiles = [".zprofile", ".zshrc", ".bashrc", ".profile"]
+    .map((rel) => path.join(ctx.homeDir, rel))
+    .filter((p) => fs.existsSync(p));
+  if (profiles.length === 0) {
+    return [];
   }
-  return false;
+
+  // Prefer real shell evaluation in isolated HOME so precedence between shadow export lines
+  // and `# >>> token-matrix setup >>>` blocks is tested authentically rather than assumed.
+  const shellBin = fs.existsSync("/bin/zsh")
+    ? "/bin/zsh"
+    : fs.existsSync("/bin/bash")
+      ? "/bin/bash"
+      : "/bin/sh";
+  const script =
+    shellBin.endsWith("zsh")
+      ? '[ -f "$HOME/.zprofile" ] && . "$HOME/.zprofile" >/dev/null 2>&1; [ -f "$HOME/.zshrc" ] && . "$HOME/.zshrc" >/dev/null 2>&1; printf "%s" "$PATH"'
+      : '[ -f "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1; [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" >/dev/null 2>&1; printf "%s" "$PATH"';
+
+  const res = spawnSync(shellBin, ["-c", script], {
+    encoding: "utf8",
+    timeout: 5000,
+    env: {
+      HOME: ctx.homeDir,
+      PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
+    },
+  });
+  if (!res.error && res.status === 0 && typeof res.stdout === "string" && res.stdout.trim()) {
+    return res.stdout
+      .trim()
+      .split(":")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+function escapeGlobToRegex(globPattern) {
+  const escaped = globPattern
+    .replace(/[.+^${}()|[\]\\]/g, "\\$&")
+    .replace(/\*/g, ".*")
+    .replace(/\?/g, ".");
+  return new RegExp(`^${escaped}$`, "i");
 }
 
 function readWindowsRegistryPathDirs(ctx) {
@@ -443,13 +468,42 @@ export const fileExistsBlock = {
   name: "file_exists",
   phases: ["verifyAuto"],
   validate(params = {}) {
+    const errors = [];
     if (typeof params.path !== "string" || !params.path.trim()) {
-      return ["path 必须为非空字符串"];
+      errors.push("path 必须为非空字符串");
     }
-    return [];
+    if (
+      params.glob !== undefined &&
+      (typeof params.glob !== "string" || !params.glob.trim())
+    ) {
+      errors.push("glob 必须为非空字符串");
+    }
+    return errors;
   },
   async run(ctx, params) {
     const targetPath = resolvePathTemplate(params.path, ctx);
+    if (typeof params.glob === "string" && params.glob.trim()) {
+      try {
+        const entries = fs.readdirSync(targetPath);
+        const re = escapeGlobToRegex(params.glob.trim());
+        const matched = entries.filter((name) => re.test(name));
+        if (matched.length === 0) {
+          return {
+            ok: false,
+            detail: `目录 ${targetPath} 下未找到匹配 ${params.glob} 的文件`,
+          };
+        }
+        return {
+          ok: true,
+          detail: `目录 ${targetPath} 命中 ${matched.length} 个匹配文件: ${matched[0]}`,
+        };
+      } catch (err) {
+        return {
+          ok: false,
+          detail: `扫描目录 ${targetPath} 失败: ${err?.message || String(err)}`,
+        };
+      }
+    }
     try {
       fs.statSync(targetPath);
       return { ok: true, detail: `路径存在: ${targetPath}` };
@@ -1001,13 +1055,24 @@ export const pathPrecedenceOkBlock = {
       for (const d of childPathDirs) pushUnique(d);
       for (const d of ctx.prependPathDirs || []) pushUnique(d);
     } else {
-      // Check persisted host PATH updates written by external installer runs
+      // Evaluate persisted host PATH order written by the installer (HKCU\Environment\Path on Windows,
+      // login shell profiles on Unix) without artificially prepending managedBinDir ahead of shadow dirs.
       if (ctx.isWindows) {
         for (const d of readWindowsRegistryPathDirs(ctx)) pushUnique(d);
-      } else if (shellProfilePrependsDir(ctx, ctx.managedBinDir)) {
-        pushUnique(ctx.managedBinDir);
+      } else {
+        for (const d of evaluateUnixShellPathDirs(ctx)) pushUnique(d);
       }
-      for (const d of ctx.prependPathDirs || []) pushUnique(d);
+      const persistedShadows = new Set(
+        (ctx.persistedShadowDirs || []).map((d) =>
+          ctx.isWindows ? path.resolve(d).toLowerCase() : path.resolve(d)
+        )
+      );
+      for (const d of ctx.prependPathDirs || []) {
+        const norm = ctx.isWindows ? path.resolve(d).toLowerCase() : path.resolve(d);
+        if (!persistedShadows.has(norm)) {
+          pushUnique(d);
+        }
+      }
       for (const d of childPathDirs) pushUnique(d);
       const procPath = process.env.PATH || process.env.Path || "";
       for (const d of procPath.split(delimiter).map((s) => s.trim()).filter(Boolean)) {
@@ -1277,6 +1342,31 @@ export const autorunResultAssertBlock = {
     ) {
       errors.push("expectMaxProbes 必须为非负整数");
     }
+    if (
+      params.expectRepairOk !== undefined &&
+      typeof params.expectRepairOk !== "boolean"
+    ) {
+      errors.push("expectRepairOk 必须为布尔值");
+    }
+    if (
+      params.expectHasUpdate !== undefined &&
+      typeof params.expectHasUpdate !== "boolean"
+    ) {
+      errors.push("expectHasUpdate 必须为布尔值");
+    }
+    if (
+      params.expectLatestVersion !== undefined &&
+      (typeof params.expectLatestVersion !== "string" ||
+        !params.expectLatestVersion.trim())
+    ) {
+      errors.push("expectLatestVersion 必须为非空字符串");
+    }
+    if (
+      params.expectFeedbackReceiptUuid !== undefined &&
+      typeof params.expectFeedbackReceiptUuid !== "boolean"
+    ) {
+      errors.push("expectFeedbackReceiptUuid 必须为布尔值");
+    }
     return errors;
   },
   async run(ctx, params = {}) {
@@ -1398,6 +1488,42 @@ export const autorunResultAssertBlock = {
       if (params.expectMaxProbes !== undefined && totalProbes > params.expectMaxProbes) {
         failures.push(
           `模型探针数量 ${totalProbes} 高于预期上限 ${params.expectMaxProbes}`
+        );
+      }
+    }
+
+    if (params.expectRepairOk !== undefined) {
+      const actualRepairOk = doc.repairResult?.ok;
+      if (actualRepairOk !== params.expectRepairOk) {
+        failures.push(
+          `repairResult.ok 应为 ${params.expectRepairOk}，实际为 ${JSON.stringify(actualRepairOk)}${doc.repairResult?.error ? ` (${String(doc.repairResult.error).slice(0, 160)})` : ""}`
+        );
+      }
+    }
+
+    if (params.expectHasUpdate !== undefined) {
+      const actualHasUpdate = doc.updateInfo?.hasUpdate;
+      if (actualHasUpdate !== params.expectHasUpdate) {
+        failures.push(
+          `updateInfo.hasUpdate 应为 ${params.expectHasUpdate}，实际为 ${JSON.stringify(actualHasUpdate)}`
+        );
+      }
+    }
+
+    if (params.expectLatestVersion !== undefined) {
+      const actualLatest = doc.updateInfo?.latestVersion;
+      if (actualLatest !== params.expectLatestVersion) {
+        failures.push(
+          `updateInfo.latestVersion 应为 "${params.expectLatestVersion}"，实际为 ${JSON.stringify(actualLatest)}`
+        );
+      }
+    }
+
+    if (params.expectFeedbackReceiptUuid === true) {
+      const receipt = typeof doc.feedbackReceiptId === "string" ? doc.feedbackReceiptId : "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(receipt)) {
+        failures.push(
+          `feedbackReceiptId 应为 36 位 UUID，实际为 ${JSON.stringify(doc.feedbackReceiptId ?? null)}`
         );
       }
     }

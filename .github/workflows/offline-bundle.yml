@@ -123,7 +123,9 @@ jobs:
           BUNDLE_MODE: ${{ needs.plan_matrix.outputs.bundle_mode }}
         run: |
           if [[ "$BUNDLE_MODE" == "thin" ]]; then
-            npm run bundle:prepare -- --mode thin --target ${{ matrix.bundle_target }} --export-components "${{ runner.temp }}/thin-components"
+            export_dir="${{ runner.temp }}/thin-components"
+            npm run bundle:prepare -- --mode thin --target ${{ matrix.bundle_target }} --export-components "$export_dir"
+            echo "TM_THIN_COMPONENTS_DIR=$export_dir" >> "$GITHUB_ENV"
           else
             npm run bundle:prepare -- --mode offline --target ${{ matrix.bundle_target }}
           fi
@@ -276,9 +278,23 @@ jobs:
           exe_name=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app_dest/Contents/Info.plist")
           echo "DESKTOP_EXECUTABLE=$app_dest/Contents/MacOS/$exe_name" >> "$GITHUB_ENV"
 
-      - name: 核验已安装单文件包内嵌的 5 大真实原生制品摘要与原生 CLI 启动
+      - name: 核验已安装包内嵌清单、5 大真实原生制品摘要与原生 CLI 启动
         if: matrix.native_e2e
         run: npm run e2e:verify -- --mode offline-bundle-check
+
+      - name: 发版强门禁：执行 0 元 Mock 网关端到端核心回归套件 (smoke)
+        if: matrix.native_e2e
+        timeout-minutes: 15
+        shell: bash
+        run: |
+          plat="${{ runner.os == 'Windows' && 'windows' || 'macos' }}"
+          extra=()
+          if [[ -n "${TM_THIN_COMPONENTS_DIR:-}" ]]; then
+            extra+=(--components-dir "$TM_THIN_COMPONENTS_DIR")
+          fi
+          report_path="${{ runner.temp }}/release-smoke-e2e-${{ matrix.bundle_target }}.md"
+          node tests/real-device/run-plan.mjs run --cloud --preset smoke --platform "$plat" --executable "$DESKTOP_EXECUTABLE" "${extra[@]}" --report "$report_path"
+          cat "$report_path" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 端到端真实 Key 验收：5 大组件离线安装 + CC Switch 零弹窗落盘 + 三路并发探针 (< 5 分钟)
         if: matrix.native_e2e && inputs.live

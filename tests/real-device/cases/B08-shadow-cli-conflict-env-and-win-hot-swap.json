@@ -18,13 +18,14 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex"],
+      "paths": ["$MANAGED_BIN_DIR", "$CODEX_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"],
       "includeUserPath": true
     },
     {
       "block": "place_shadow_cli_on_path",
       "binaryName": "claude",
-      "fakeVersion": "0.0.1-shadow-legacy"
+      "fakeVersion": "0.0.1-shadow-legacy",
+      "persistInUserShell": true
     },
     {
       "block": "set_conflict_env",
@@ -37,18 +38,24 @@
     {
       "block": "lock_running_exe",
       "platforms": ["windows"],
-      "path": "$MANAGED_BIN_DIR/codex$EXE"
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
     }
   ],
   "action": {
     "mode": "autorun",
     "steps": [
-      "在 PATH 注入假旧版 claude、注入冲突环境变量（并在 Windows 锁定受管 codex.exe 进程）",
-      "自动运行安装流，验证受管目录置顶覆盖旧版、冲突环境变量不误导探针且 Windows 占用二进制热替换成功"
+      "向持久用户 PATH（Windows HKCU\\Environment\\Path / Unix Shell Profile）注入假旧版 claude、注入冲突环境变量，并在 Windows 锁定受管 claude.exe 文件句柄",
+      "自动运行安装流，验证持久用户 PATH 中受管目录置顶覆盖旧版、冲突环境变量不误导探针且 Windows 占用 claude.exe 通过 claude.old.<ts>.exe 热替换成功"
     ]
   },
   "verifyAuto": [
     { "block": "path_precedence_ok", "binaryName": "claude" },
+    {
+      "block": "file_exists",
+      "platforms": ["windows"],
+      "path": "$MANAGED_BIN_DIR",
+      "glob": "claude.old.*.exe"
+    },
     { "block": "cli_version_ok", "binary": "claude" },
     { "block": "cli_version_ok", "binary": "codex" },
     {
@@ -62,7 +69,7 @@
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [
-    "新开终端与 Orca 验证 claude --version 命中受管目录而非 0.0.1-shadow-legacy；Windows 端确认占用中的 codex.exe 通过 .old.<ts>.exe 完成热替换无报错"
+    "新开终端与 Orca 验证 claude --version 命中受管目录而非 0.0.1-shadow-legacy；Windows 端确认占用中的 claude.exe 通过 claude.old.<ts>.exe 完成热替换无报错"
   ],
   "cleanup": [
     { "block": "restore_home_snapshot" }

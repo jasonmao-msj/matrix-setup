@@ -1,12 +1,13 @@
 {
   "schemaVersion": 1,
   "id": "D05-update-prompt-and-cli-uninstall-heal",
-  "title": "低版本启动弹出更新提醒，安装遇坏软链触发 AI 兜底与多引擎顺位切换（0 元）",
+  "title": "低版本启动检出官网更新提醒，安装遇占坑触发 Codex 401 顺位切换 Claude 自愈（0 元）",
   "scene": "D-AI救火与维护",
   "tier": "ai-repair",
   "status": "active",
   "platforms": ["windows", "macos"],
   "alwaysRunOnRelease": false,
+  "cloudAuto": true,
   "watchPaths": [
     "src-tauri/src/update.rs",
     "src-tauri/src/installer/cli.rs",
@@ -21,31 +22,44 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["$MANAGED_BIN_DIR", "~/.claude"]
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
     },
     {
       "block": "start_mock_gateway",
       "behavior": "codex_401_fallback_claude",
-      "mockSite": true
+      "mockSite": true,
+      "mockUpdateVersion": "9.9.9"
     },
     {
-      "block": "place_broken_symlink",
-      "path": "$MANAGED_BIN_DIR/claude$EXE",
-      "target": "~/.nonexistent-broken-target/claude"
+      "block": "place_dir_collision",
+      "path": "~/.claude/settings.json"
     }
   ],
   "action": {
-    "mode": "manual",
+    "mode": "autorun",
+    "checkUpdate": true,
     "steps": [
-      "注入本地 0 元 Mock 网关与模拟官网（返回更高版本号），启动低版本安装助手并确认弹出更新推荐提醒",
-      "在标准工具目录存在失效软链的前提下，触发 AI 修复或一键安装自愈",
-      "观察遇阻触发 AI 兜底，且 Mock 网关对 Codex 返回 401 后顺位切换至 Claude Code 引擎"
+      "注入本地 0 元 Mock 网关与模拟官网（GET /api/downloads 返回更高版本 9.9.9），启动安装助手核验检出可用更新",
+      "在 ~/.claude/settings.json 被同名目录占坑的前提下执行自动安装，触发阶段 2 配置落盘异常与 AI 兜底自愈",
+      "验证首选 Codex 引擎遭遇 401 后顺位切换至 Claude Code 引擎清理占坑目录、写入合规配置并通过独立确定性复验"
     ]
   },
   "verifyAuto": [
     {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectHasUpdate": true,
+      "expectLatestVersion": "9.9.9",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    {
       "block": "mock_gateway_assert",
-      "minDoctorCalls": 1,
+      "minDownloadsChecks": 1,
+      "minDoctorCalls": 2,
       "expectEngines": ["codex", "claude"],
       "zeroUpstreamLeak": true
     },

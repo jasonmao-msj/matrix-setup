@@ -26,7 +26,7 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.claude", "~/.cc-switch"]
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
     },
     {
       "block": "write_file",
@@ -44,13 +44,22 @@
     }
   ],
   "action": {
-    "mode": "manual",
+    "mode": "autorun",
     "steps": [
       "打开 Token Matrix 安装助手并登录全权限测试账号",
       "点击「一键安装」，等待全部完成且不触发 AI 救火"
     ]
   },
   "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
     {
       "block": "json_keys_absent",
       "path": "~/.claude/settings.json",

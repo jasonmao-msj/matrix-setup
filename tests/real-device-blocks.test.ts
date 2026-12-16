@@ -448,15 +448,22 @@ test("进阶积木边界：corrupt_file、place_shadow_cli_on_path、isolate_com
     assert.equal(cacheRes.ok, true, cacheRes.detail);
     assert.ok(existsSync(ctx.childEnv.TOKEN_MATRIX_COMPONENT_CACHE_DIR));
 
-    // 3. place_shadow_cli_on_path + managed bin precedence
+    // 3. place_shadow_cli_on_path (persistInUserShell=true) + authentic persisted PATH precedence check
+    await runBlock("setup", {
+      block: "snapshot_home_paths",
+      paths: ["$MANAGED_BIN_DIR"],
+      includeUserPath: true,
+    }, ctx);
     const shadowRes = await runBlock("setup", {
       block: "place_shadow_cli_on_path",
       binaryName: "codex",
       fakeVersion: "codex 0.0.1-shadow",
+      persistInUserShell: true,
     }, ctx);
     assert.equal(shadowRes.ok, true, shadowRes.detail);
-    // Create a valid executable inside $MANAGED_BIN_DIR so managed bin wins once prepended ahead of shadow
-    const managedCodex = resolvePathTemplate("$MANAGED_BIN_DIR/codex$EXE", ctx);
+    const managedCodex = ctx.isWindows
+      ? path.join(ctx.managedBinDir, "codex.cmd")
+      : resolvePathTemplate("$MANAGED_BIN_DIR/codex", ctx);
     await fs.writeFile(
       managedCodex,
       ctx.isWindows ? "@echo off\r\necho codex 0.178.0\r\n" : "#!/bin/sh\necho codex 0.178.0\n",
@@ -465,8 +472,31 @@ test("进阶积木边界：corrupt_file、place_shadow_cli_on_path、isolate_com
     if (!ctx.isWindows) {
       await fs.chmod(managedCodex, 0o755);
     }
-    // Simulate installer prepending managedBinDir to PATH ahead of shadow dir
-    ctx.prependPathDirs.unshift(ctx.managedBinDir);
+    const shadowDir = ctx.persistedShadowDirs[0];
+    if (ctx.isWindows) {
+      ctx.mockRegQueryOutput = `HKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    ${shadowDir};${ctx.managedBinDir}\r\n`;
+    }
+    // Before installer prepends managedBinDir in persisted user profile/registry, shadow MUST win -> path_precedence_ok FAILS
+    const precBefore = await runBlock("verifyAuto", {
+      block: "path_precedence_ok",
+      binaryName: "codex",
+    }, ctx);
+    assert.equal(precBefore.ok, false, "持久 PATH 尚未将受管目录置顶于 shadow 之前时绝不能假阳性通过");
+
+    // Simulate installer appending `# >>> token-matrix setup >>>` block (Unix) or prepending HKCU Path (Windows)
+    if (ctx.isWindows) {
+      ctx.mockRegQueryOutput = `HKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    ${ctx.managedBinDir};${shadowDir}\r\n`;
+    } else {
+      for (const rel of [".zprofile", ".zshrc"]) {
+        const profPath = path.join(ctx.homeDir, rel);
+        const prev = existsSync(profPath) ? await fs.readFile(profPath, "utf8") : "";
+        await fs.writeFile(
+          profPath,
+          `${prev}\n# >>> token-matrix setup >>>\nexport PATH="${ctx.managedBinDir}:$PATH"\n# <<< token-matrix setup <<<\n`,
+          "utf8"
+        );
+      }
+    }
     const precRes = await runBlock("verifyAuto", {
       block: "path_precedence_ok",
       binaryName: "codex",
@@ -1211,6 +1241,200 @@ test("云端挤水分加固：真实损坏缓存替换、二次重装零流量�
       },
     });
     assert.equal(cpAttempts, 2);
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("执行器防假阳性与新积木能力：无 executable 拒跑判败、exit(0)+ready=false 必拦截、目录软链还原及更新/AI 修复路由", async () => {
+  const { root, ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    // 1. autorun 用例未传 --executable 且无 actionRunner 时必须直接判失败（严禁静默跳过判绿）
+    const autoCase = {
+      schemaVersion: 1,
+      id: "A98-no-exe-must-fail",
+      title: "未提供 executable 时必须拒绝静默判绿",
+      scene: "A-新用户",
+      tier: "device-core",
+      status: "active",
+      platforms: ["windows", "macos", "linux"],
+      alwaysRunOnRelease: false,
+      cloudAuto: true,
+      watchPaths: ["src-tauri/src/lib.rs"],
+      setup: [{ block: "snapshot_home_paths", paths: ["~/.claude"] }],
+      action: { mode: "autorun", steps: ["自动拉起"] },
+      verifyAuto: [],
+      cleanup: [{ block: "restore_home_snapshot" }],
+    };
+    const noExeRes = await executeSingleCase(autoCase, {
+      cloudMode: true,
+      nonInteractive: true,
+      executable: "",
+      contextOptions: {
+        homeDir: path.join(root, "home-noexe"),
+        managedBinDir: path.join(root, "bin-noexe"),
+        appLogFile: path.join(root, "logs-noexe", "setup.log"),
+        tmpDir: root,
+      },
+      logger: () => {},
+    });
+    assert.equal(noExeRes.passed, false, "未传 --executable 时绝不能假阳性 PASS");
+    assert.match(noExeRes.actionResult.detail, /未提供 --executable/);
+
+    // 2. 真实子进程 exit(0) 但输出 ready=false 时，即便未写 autorun_result_assert 也必须被框架级兜底判败
+    if (!ctx.isWindows) {
+      const fakeExe = path.join(root, "fake-installer-fail-exit0.sh");
+      await fs.writeFile(
+        fakeExe,
+        '#!/bin/sh\ncat > "$MATRIX_SETUP_AUTORUN_RESULT" <<\'EOF\'\n{"ready":false,"action":"install","actionOk":false,"error":"probe failed"}\nEOF\nexit 0\n',
+        "utf8"
+      );
+      await fs.chmod(fakeExe, 0o755);
+      const exit0FailRes = await executeSingleCase(autoCase, {
+        cloudMode: true,
+        nonInteractive: true,
+        executable: fakeExe,
+        contextOptions: {
+          homeDir: path.join(root, "home-exit0"),
+          managedBinDir: path.join(root, "bin-exit0"),
+          appLogFile: path.join(root, "logs-exit0", "setup.log"),
+          tmpDir: root,
+        },
+        logger: () => {},
+      });
+      assert.equal(exit0FailRes.passed, false, "exit(0) 但 ready=false 时框架必须拦截判败");
+      assert.match(exit0FailRes.actionResult.detail, /autorun 内部未就绪/);
+    }
+
+    // 3. 目录软链 / Windows Junction 快照与还原 + file_exists glob 通配匹配
+    const targetReleaseDir = path.join(ctx.homeDir, ".codex", "packages", "standalone", "releases", "0.177.4");
+    const currentLinkDir = path.join(ctx.homeDir, ".codex", "packages", "standalone", "current");
+    await fs.mkdir(targetReleaseDir, { recursive: true });
+    await fs.writeFile(path.join(targetReleaseDir, "codex-package.json"), '{"version":"0.177.4"}\n', "utf8");
+    await fs.symlink(
+      targetReleaseDir,
+      currentLinkDir,
+      ctx.isWindows ? "junction" : "dir"
+    );
+
+    const snapDirLink = await runBlock("setup", {
+      block: "snapshot_home_paths",
+      paths: [currentLinkDir],
+    }, ctx);
+    assert.equal(snapDirLink.ok, true, snapDirLink.detail);
+    await fs.rm(currentLinkDir, { recursive: true, force: true });
+    assert.equal(existsSync(currentLinkDir), false);
+
+    const restoreDirLink = await runBlock("cleanup", {
+      block: "restore_home_snapshot",
+    }, ctx);
+    assert.equal(restoreDirLink.ok, true, restoreDirLink.detail);
+    assert.equal((await fs.lstat(currentLinkDir)).isSymbolicLink(), true);
+    assert.equal((await fs.stat(currentLinkDir)).isDirectory(), true, "还原后的目录联接必须仍可作为目录正常访问");
+
+    await fs.writeFile(path.join(ctx.managedBinDir, "claude.old.1700000001.exe"), "retired", "utf8");
+    const globHit = await runBlock("verifyAuto", {
+      block: "file_exists",
+      path: "$MANAGED_BIN_DIR",
+      glob: "claude.old.*.exe",
+    }, ctx);
+    assert.equal(globHit.ok, true, globHit.detail);
+    const globMiss = await runBlock("verifyAuto", {
+      block: "file_exists",
+      path: "$MANAGED_BIN_DIR",
+      glob: "nonexistent.old.*.exe",
+    }, ctx);
+    assert.equal(globMiss.ok, false);
+
+    // 4. Mock 官网 GET /api/downloads + doctor_heal_claude_config 磁盘修复 + 截图多模态计数 + 反馈断言
+    await runBlock("setup", {
+      block: "write_file",
+      path: "~/.claude/settings.json",
+      fixture: "claude-litellm-dirty.json",
+    }, ctx);
+    await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "doctor_heal_claude_config",
+      mockSite: true,
+      mockUpdateVersion: "9.8.7",
+    }, ctx);
+    const gwBase = ctx.mockGateway.url;
+
+    const dlResp = await (await fetch(`${gwBase}/api/downloads`)).json();
+    assert.equal(dlResp.clients[0].id, "matrix-setup");
+    assert.equal(dlResp.clients[0].version, "9.8.7");
+
+    await fetch(`${gwBase}/v1/feedback`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ description: "E2E sanitized feedback check" }),
+    });
+
+    const healResp = await fetch(`${gwBase}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        authorization: "Bearer sk-tm-mock-test-key-clean",
+      },
+      body: JSON.stringify({
+        model: "gpt-6.3-astra",
+        input: [
+          { type: "input_text", text: "REPAIR_SKILL: fix ~/.claude/settings.json" },
+          { type: "input_image", image_url: "data:image/png;base64,iVBORw0KGgo=" },
+        ],
+      }),
+    });
+    assert.equal(healResp.status, 200);
+
+    const cleanClaudeCheck = await runBlock("verifyAuto", {
+      block: "json_keys_absent",
+      path: "~/.claude/settings.json",
+      keys: ["model", "env.ANTHROPIC_MODEL"],
+    }, ctx);
+    assert.equal(cleanClaudeCheck.ok, true, cleanClaudeCheck.detail);
+
+    const tiersClaudeCheck = await runBlock("verifyAuto", {
+      block: "json_keys_present",
+      path: "~/.claude/settings.json",
+      keys: ["theme", "env.ANTHROPIC_DEFAULT_OPUS_MODEL", "env.ANTHROPIC_DEFAULT_SONNET_MODEL"],
+    }, ctx);
+    assert.equal(tiersClaudeCheck.ok, true, tiersClaudeCheck.detail);
+
+    const gwExtAssert = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      minDownloadsChecks: 1,
+      minFeedbacks: 1,
+      minDoctorCalls: 1,
+      minDoctorImageRequests: 1,
+      forbidProbeWindow: true,
+    }, ctx);
+    assert.equal(gwExtAssert.ok, true, gwExtAssert.detail);
+
+    const receiptAll = path.join(root, "autorun-ext.json");
+    await fs.writeFile(
+      receiptAll,
+      JSON.stringify({
+        ready: true,
+        action: "repair:claude",
+        repairResult: { ok: true },
+        updateInfo: { hasUpdate: true, latestVersion: "9.8.7" },
+        feedbackReceiptId: "550e8400-e29b-41d4-a716-446655440000",
+        rows: [],
+      }),
+      "utf8"
+    );
+    ctx.autorunResultPath = receiptAll;
+    const arExtOk = await runBlock("verifyAuto", {
+      block: "autorun_result_assert",
+      expectReady: true,
+      expectRepairOk: true,
+      expectHasUpdate: true,
+      expectLatestVersion: "9.8.7",
+      expectFeedbackReceiptUuid: true,
+    }, ctx);
+    assert.equal(arExtOk.ok, true, arExtOk.detail);
 
     await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
   } finally {

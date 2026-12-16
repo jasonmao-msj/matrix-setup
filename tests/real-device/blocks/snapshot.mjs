@@ -302,6 +302,15 @@ export const snapshotHomePathsBlock = {
   async run(ctx, params) {
     const snap = ensureSnapshotState(ctx);
     const rawTargets = [...params.paths];
+    // Windows 下 Codex Standalone 二进制位于独立的 $CODEX_BIN_DIR（NTFS Junction 指向 ~/.codex/packages/...），
+    // 若仅快照 ~/.codex 而不快照 $CODEX_BIN_DIR，还原后会留下悬空目录联接污染后续 Case。
+    if (
+      ctx.isWindows &&
+      ctx.codexBinDir &&
+      rawTargets.some((p) => p === "~/.codex" || p.startsWith("~/.codex/") || p === "$MANAGED_BIN_DIR")
+    ) {
+      rawTargets.push("$CODEX_BIN_DIR");
+    }
     let windowsPathNote = "";
 
     if (params.includeUserPath) {
@@ -356,10 +365,22 @@ export const snapshotHomePathsBlock = {
 
       if (stat.isSymbolicLink()) {
         const symlinkTarget = fs.readlinkSync(targetPath);
+        let symlinkType = "file";
+        try {
+          if (fs.statSync(targetPath).isDirectory()) {
+            symlinkType = "junction";
+          }
+        } catch {
+          // 悬空链接：若目标或自身无文件扩展名（例如 Codex .../current 或 .../Codex/bin 目录联接），在 Windows 按 junction 还原
+          if (path.extname(targetPath) === "" && path.extname(symlinkTarget.replace(/[\\/]+$/, "")) === "") {
+            symlinkType = "junction";
+          }
+        }
         snap.entries.push({
           targetPath,
           existed: true,
           kind: "symlink",
+          symlinkType,
           mode: stat.mode,
           symlinkTarget,
           backupPath: null,
@@ -481,10 +502,18 @@ export const restoreHomeSnapshotBlock = {
           fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
 
           if (entry.kind === "symlink") {
+            const winType =
+              entry.symlinkType === "junction" || path.extname(entry.targetPath) === ""
+                ? "junction"
+                : "file";
+            const linkTarget =
+              ctx.isWindows && winType === "junction"
+                ? path.resolve(path.dirname(entry.targetPath), entry.symlinkTarget)
+                : entry.symlinkTarget;
             fs.symlinkSync(
-              entry.symlinkTarget,
+              linkTarget,
               entry.targetPath,
-              ctx.isWindows ? "file" : undefined
+              ctx.isWindows ? winType : undefined
             );
           } else if (entry.kind === "dir") {
             await copyDirWithRetry(entry.backupPath, entry.targetPath, ctx.isWindows);

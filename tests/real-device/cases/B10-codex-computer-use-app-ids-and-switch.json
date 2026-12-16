@@ -27,7 +27,7 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.codex", "~/.cc-switch"]
+      "paths": ["~/.codex", "~/.claude", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
     },
     {
       "block": "write_file",
@@ -42,9 +42,11 @@
   ],
   "action": {
     "mode": "autorun",
+    "autorunAction": "install_then_switch_roundtrip:codex",
     "steps": [
       "在 ~/.codex/config.toml 预置含 Windows 桌面端 [computer_use.windows.always_allowed_app_ids] 及合法 aumids 的旧配置并执行自动安装",
-      "确认安装器将完整原配置备份至 codex-config.toml.orig，同时在 Live config.toml 中精准剥离 always_allowed_app_ids 并保留合法 aumids"
+      "确认安装器将完整原配置备份至 codex-config.toml.orig，同时在 Live config.toml 中精准剥离 always_allowed_app_ids 并保留合法 aumids",
+      "自动触发 Codex 配置双向往返切换（Token Matrix -> 原配置 -> Token Matrix），验证切换快照落盘与原 auth.json 零破坏"
     ]
   },
   "verifyAuto": [
@@ -75,6 +77,14 @@
     {
       "block": "file_exists",
       "path": "~/.cc-switch/matrix-setup-backups/codex-config.toml.orig"
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.cc-switch/matrix-setup-backups/codex-config.toml.tm"
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["已将 Codex CLI 切换为"]
     },
     { "block": "cli_version_ok", "binary": "codex" },
     {

@@ -268,11 +268,9 @@ export const lockRunningExeBlock = {
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
 
     if (!fs.existsSync(targetPath)) {
-      try {
-        fs.copyFileSync(process.execPath, targetPath);
-      } catch {
-        fs.writeFileSync(targetPath, "TM_REAL_DEVICE_EXE_LOCK_PLACEHOLDER\n", "utf8");
-      }
+      // 严禁复制 node.exe：node.exe --version 输出 v22.x.x 会被 evaluate_cli_reuse 误判为已满足最低版本而跳过覆盖安装。
+      // 写入非 PE 占位字节并用系统文件句柄锁定：既确保版本探测判定 NeedsInstall，又在原子落盘时真实触发 Windows .old.<ts>.exe 热替换。
+      fs.writeFileSync(targetPath, "TM_REAL_DEVICE_LOCKED_STALE_EXE_PLACEHOLDER\n", "utf8");
     }
 
     const psScript = [

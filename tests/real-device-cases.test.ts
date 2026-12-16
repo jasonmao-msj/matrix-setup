@@ -163,6 +163,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(cloudIds.has("C05-thin-cos-fallback-and-cache-integrity"));
   assert.ok(cloudIds.has("D01-ai-heal-zero-trust-mock"));
   assert.ok(cloudIds.has("D04-manual-ai-repair-panel-and-billing"));
+  assert.ok(cloudIds.has("D05-update-prompt-and-cli-uninstall-heal"));
   assert.ok(cloudIds.has("E02-install-metrics-report-pipeline"));
   assert.ok(deviceIds.has("A02-os-security-gatekeeper-smartscreen"));
   assert.ok(deviceIds.has("A03-deeplink-cold-and-warm"));
@@ -177,4 +178,82 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
     assert.ok(deviceIds.has(deviceOnlyId), `${deviceOnlyId} 应归入 device-only 真机清单`);
   }
   assert.ok(root.length > 0);
+});
+
+test("防假阳性契约门禁：拒绝 cloudAuto+manual、缺失 autorun_result_assert、空洞断言与 manual+testFeedback 死配置", async () => {
+  const baseValid = {
+    schemaVersion: 1,
+    id: "A99-anti-false-positive",
+    title: "防假阳性静态契约门禁校验样本",
+    scene: "A-新用户",
+    tier: "device-core",
+    status: "active",
+    platforms: ["windows", "macos"],
+    alwaysRunOnRelease: false,
+    cloudAuto: true,
+    watchPaths: ["src-tauri/src/lib.rs"],
+    action: {
+      mode: "autorun",
+      steps: ["自动执行安装"],
+    },
+    verifyAuto: [
+      {
+        block: "autorun_result_assert",
+        expectOutcome: "ready",
+      },
+    ],
+  };
+
+  assert.deepEqual(
+    await validateCaseObject(baseValid, { checkWatchPathsExist: false, checkFixturesExist: false }),
+    []
+  );
+
+  // 1. cloudAuto=true 但 mode="manual" -> 必须报错拦截
+  const errManualCloud = await validateCaseObject(
+    { ...baseValid, action: { mode: "manual", steps: ["手点安装"] } },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errManualCloud.some((e) => e.includes('action.mode="autorun"')),
+    `应拦截 cloudAuto+manual: ${errManualCloud.join("; ")}`
+  );
+
+  // 2. autorun 用例缺少 autorun_result_assert -> 必须报错拦截
+  const errMissingAssert = await validateCaseObject(
+    { ...baseValid, verifyAuto: [{ block: "log_no_secret_leak" }] },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errMissingAssert.some((e) => e.includes("autorun_result_assert")),
+    `应拦截缺失 autorun_result_assert: ${errMissingAssert.join("; ")}`
+  );
+
+  // 3. autorun_result_assert 仅写 expectAction 未写 expectOutcome/expectReady -> 必须报错拦截
+  const errHollowAssert = await validateCaseObject(
+    {
+      ...baseValid,
+      verifyAuto: [{ block: "autorun_result_assert", expectAction: "repair:claude" }],
+    },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errHollowAssert.some((e) => e.includes("expectOutcome 或 expectReady")),
+    `应拦截无结果校验的空洞断言: ${errHollowAssert.join("; ")}`
+  );
+
+  // 4. manual 用例挂载 testFeedback=true 死配置 -> 必须报错拦截
+  const errDeadFeedback = await validateCaseObject(
+    {
+      ...baseValid,
+      cloudAuto: false,
+      action: { mode: "manual", testFeedback: true, steps: ["手点反馈"] },
+      verifyAuto: [{ block: "log_no_secret_leak" }],
+    },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errDeadFeedback.some((e) => e.includes("action.testFeedback=true")),
+    `应拦截 manual+testFeedback 死配置: ${errDeadFeedback.join("; ")}`
+  );
 });

@@ -19,26 +19,29 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
     }
   ],
   "action": {
     "mode": "autorun",
+    "testFeedback": true,
     "steps": [
-      "自动运行一次完整安装流并等待安装结束自动触发量化指标上报",
-      "使用后台查询接口检索本次安装报告详情并核对结构字段"
+      "自动运行一次完整安装流，等待安装结束自动完成结构化量化报告上报并同步提交脱敏诊断反馈烟雾请求",
+      "核验量化安装报告结构、探针计数、36 位 UUID 反馈回执单号及全载荷零密钥泄露"
     ]
   },
   "verifyAuto": [
     {
       "block": "autorun_result_assert",
       "expectOutcome": "ready",
-      "expectMinProbes": 3
+      "expectMinProbes": 3,
+      "expectFeedbackReceiptUuid": true
     },
     {
       "block": "mock_gateway_assert",
       "whenMockActive": true,
       "minReports": 1,
+      "minFeedbacks": 1,
       "expectReportOutcome": "success",
       "expectReportMinProbes": 3,
       "zeroUpstreamLeak": true

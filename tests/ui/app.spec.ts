@@ -59,7 +59,7 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
           touchedFiles?: string[];
         },
       },
-      installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
+      installDir: "C:\\Users\\demo\\.local\\bin",
       stubBundle: false,
       running: false,
       hasFailure: false,
@@ -235,18 +235,6 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
                 ],
               },
             ],
-          };
-        }
-        if (cmd === "setup_run_ai_repair") {
-          return {
-            ok: true,
-            component: "claude",
-            engine: "Codex CLI",
-            rounds: 1,
-            elapsedMs: 3200,
-            summary: "Claude Code 配置清洁度检查及 3/3 个主模型验收全部通过",
-            error: null,
-            touchedFiles: ["~/.claude/settings.json"],
           };
         }
         if (cmd === "setup_start_ai_repair") {
@@ -451,11 +439,35 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
   await expect(page.locator(".status-line-btn")).toContainText("4 / 4");
   await openOrcaBtn.click();
 
-  // 6. 底栏 AI 修复图标进入无框原位变形交互（报错浮舱 -> 实时审计 -> 插话纠偏 -> 问询浮岛 -> 完成）
+  // 6. 底栏 AI 修复图标进入无框原位变形交互（截图 >2MB 与 >3 张上限拦截 -> 报错浮舱 -> 实时审计 -> 插话纠偏 -> 问询浮岛 -> 完成）
   await page.getByRole("button", { name: "AI 修复" }).click();
   await expect(page.locator(".paste-composer")).toBeVisible();
   await expect(page.getByRole("dialog")).toHaveCount(0);
   await expect(page.getByPlaceholder("粘贴报错信息，可粘贴截图")).toBeVisible();
+
+  const fileInput = page.locator('.paste-composer input[type="file"]');
+  await fileInput.setInputFiles([
+    {
+      name: "oversize-shot.png",
+      mimeType: "image/png",
+      buffer: Buffer.alloc(2 * 1024 * 1024 + 64, 0x41),
+    },
+  ]);
+  await expect(page.locator(".repair-inline-err")).toContainText("超过 2 MB 上限");
+
+  const tinyPng = Buffer.from(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=",
+    "base64"
+  );
+  await fileInput.setInputFiles([
+    { name: "s1.png", mimeType: "image/png", buffer: tinyPng },
+    { name: "s2.png", mimeType: "image/png", buffer: tinyPng },
+    { name: "s3.png", mimeType: "image/png", buffer: tinyPng },
+    { name: "s4.png", mimeType: "image/png", buffer: tinyPng },
+  ]);
+  await expect(page.locator(".repair-inline-err")).toContainText("最多支持 3 张截图");
+  await expect(page.getByRole("button", { name: "添加截图" })).toBeDisabled();
+
   await page.locator(".soft-chip", { hasText: "模型列表不对" }).click();
   await page.getByRole("button", { name: /开始修复/ }).click();
 
@@ -488,7 +500,7 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
   await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
   await expect(page.locator(".glass-sheet")).toContainText("gpt-6.3-astra");
   await expect(page.locator(".glass-sheet")).toContainText("claude-opus-5-5");
-  await expect(page.locator(".glass-sheet")).toContainText("C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin");
+  await expect(page.locator(".glass-sheet")).toContainText("C:\\Users\\demo\\.local\\bin");
 
   await page.getByRole("button", { name: "恢复原配置" }).click();
   await page.getByRole("button", { name: "确认恢复" }).click();
@@ -564,7 +576,7 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
       bundleMode: "thin",
       installOrca: true,
       hasInstalled: false,
-      installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
+      installDir: "C:\\Users\\demo\\.local\\bin",
       stubBundle: false,
       running: false,
       hasFailure: false,
@@ -668,7 +680,7 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
       bundleMode: "thin",
       installOrca: true,
       hasInstalled: true,
-      installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
+      installDir: "C:\\Users\\demo\\.local\\bin",
       stubBundle: false,
       running: false,
       hasFailure: false,
@@ -692,7 +704,7 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
           ],
           version: "0.177.3",
           selectedModel: "gpt-6.3-astra",
-          installPath: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin\\codex.exe",
+          installPath: "C:\\Users\\demo\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin\\codex.exe",
           detail: "已安装",
         },
         {
@@ -712,7 +724,7 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
           ],
           version: "2.1.334",
           selectedModel: "claude-sonnet-5-5",
-          installPath: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin\\claude.exe",
+          installPath: "C:\\Users\\demo\\.local\\bin\\claude.exe",
           detail: "已安装",
         },
         {
@@ -730,7 +742,7 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
           ],
           version: "1.5.30",
           selectedModel: "gemini-4-carbon",
-          installPath: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin\\agy.exe",
+          installPath: "C:\\Users\\demo\\.local\\bin\\agy.exe",
           detail: "已安装",
         },
         {

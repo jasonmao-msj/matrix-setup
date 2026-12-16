@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 
 const VALID_GATEWAY_BEHAVIORS = new Set([
   "doctor_noop_lie_success",
+  "doctor_heal_claude_config",
   "codex_401_fallback_claude",
   "hang_timeout",
   "probe_ok",
@@ -14,6 +15,7 @@ const VALID_GATEWAY_BEHAVIORS = new Set([
 
 const DOCTOR_FORCE_BEHAVIORS = new Set([
   "doctor_noop_lie_success",
+  "doctor_heal_claude_config",
   "codex_401_fallback_claude",
   "hang_timeout",
 ]);
@@ -63,6 +65,85 @@ function selectModelsForAccountProfile(accountProfile = "full") {
     return MOCK_MODELS_CATALOG.filter((m) => m.family !== "gpt");
   }
   return MOCK_MODELS_CATALOG;
+}
+
+function extractBearerOrMockKey(headers) {
+  const auth = headers?.authorization || headers?.["x-api-key"] || "";
+  const raw = Array.isArray(auth) ? auth[0] || "" : String(auth || "");
+  const m = raw.match(/^Bearer\s+(.+)$/i);
+  const token = (m ? m[1] : raw).trim();
+  return token || "sk-tm-mock-local-gateway-000000";
+}
+
+function healClaudeSettingsOnDisk(ctx, gatewayUrl, activeModels, headers) {
+  const claudeDir = path.join(ctx.homeDir, ".claude");
+  const settingsPath = path.join(claudeDir, "settings.json");
+  fs.mkdirSync(claudeDir, { recursive: true });
+
+  let preservedTheme = undefined;
+  try {
+    const st = fs.lstatSync(settingsPath);
+    if (st.isDirectory() || st.isSymbolicLink()) {
+      fs.rmSync(settingsPath, { recursive: true, force: true });
+    } else if (st.isFile()) {
+      try {
+        fs.chmodSync(settingsPath, 0o644);
+      } catch {
+        // ignore
+      }
+      const prev = JSON.parse(fs.readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, ""));
+      if (typeof prev?.theme === "string") {
+        preservedTheme = prev.theme;
+      }
+    }
+  } catch {
+    // target absent or unreadable; recreate cleanly
+  }
+
+  const claudeIds = new Set(
+    (activeModels || []).filter((m) => m.family === "claude").map((m) => m.id)
+  );
+  const env = {
+    ANTHROPIC_AUTH_TOKEN: extractBearerOrMockKey(headers),
+    ANTHROPIC_BASE_URL: gatewayUrl,
+  };
+  if (claudeIds.has("claude-fable-5-2")) {
+    env.ANTHROPIC_DEFAULT_FABLE_MODEL = "claude-fable-5-2";
+  }
+  if (claudeIds.has("claude-opus-5-5")) {
+    env.ANTHROPIC_DEFAULT_OPUS_MODEL = "claude-opus-5-5";
+  }
+  if (claudeIds.has("claude-sonnet-5-5")) {
+    env.ANTHROPIC_DEFAULT_SONNET_MODEL = "claude-sonnet-5-5";
+  }
+  if (claudeIds.has("claude-haiku-5-5")) {
+    env.ANTHROPIC_DEFAULT_HAIKU_MODEL = "claude-haiku-5-5";
+  }
+
+  const cleanDoc = {
+    ...(preservedTheme ? { theme: preservedTheme } : {}),
+    env,
+  };
+  fs.writeFileSync(settingsPath, `${JSON.stringify(cleanDoc, null, 2)}\n`, "utf8");
+}
+
+export function resetMockGatewayTelemetry(mockGateway) {
+  const st = mockGateway?.state;
+  if (!st) return;
+  st.requests = [];
+  st.probeRequests = [];
+  st.probeWindowOpened = false;
+  st.probeWindowClosed = false;
+  st.probeWindowStartCount = 0;
+  st.probeWindowExtendCount = 0;
+  st.probeWindowFinishCount = 0;
+  st.lastProbeNonce = null;
+  st.doctorCalls = 0;
+  st.doctorImageHits = 0;
+  st.engineSequence = [];
+  st.reports = [];
+  st.feedbacks = [];
+  st.downloadsCheckCount = 0;
 }
 
 function appendLoopbackNoProxy(existingValue) {
@@ -596,6 +677,12 @@ export const startMockGatewayBlock = {
     if (params.probeEligible !== undefined && typeof params.probeEligible !== "boolean") {
       errors.push("probeEligible 必须为布尔值");
     }
+    if (
+      params.mockUpdateVersion !== undefined &&
+      (typeof params.mockUpdateVersion !== "string" || !params.mockUpdateVersion.trim())
+    ) {
+      errors.push("mockUpdateVersion 必须为非空字符串");
+    }
     if (params.clientConstraints !== undefined) {
       if (!isPlainObject(params.clientConstraints)) {
         errors.push("clientConstraints 必须为组件版本约束映射对象");
@@ -627,16 +714,19 @@ export const startMockGatewayBlock = {
     const hangMs = params.hangMs ?? 150_000;
     const accountProfile = params.accountProfile || "full";
     const probeEligible = params.probeEligible;
+    const mockUpdateVersion = (params.mockUpdateVersion || "9.9.9").trim();
     const clientConstraints = isPlainObject(params.clientConstraints)
       ? params.clientConstraints
       : null;
     const activeModels = selectModelsForAccountProfile(accountProfile);
+    let gatewayBaseUrl = "";
 
     const state = {
       behavior,
       mockSite,
       accountProfile,
       probeEligible,
+      mockUpdateVersion,
       clientConstraints,
       requests: [],
       probeRequests: [],
@@ -647,9 +737,11 @@ export const startMockGatewayBlock = {
       probeWindowFinishCount: 0,
       lastProbeNonce: null,
       doctorCalls: 0,
+      doctorImageHits: 0,
       engineSequence: [],
       reports: [],
       feedbacks: [],
+      downloadsCheckCount: 0,
     };
 
     const { server, close } = createClosableServer(
@@ -733,6 +825,47 @@ export const startMockGatewayBlock = {
 
         // 2. Optional mock site routes
         if (mockSite) {
+          if (method === "GET" && pathname === "/api/downloads") {
+            state.downloadsCheckCount += 1;
+            sendJson(res, 200, {
+              clients: [
+                {
+                  id: "matrix-setup",
+                  version: mockUpdateVersion,
+                  publishedAt: "2026-12-15T00:00:00Z",
+                  files: [
+                    {
+                      os: "windows",
+                      arch: "x64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/windows/x64`,
+                      size: 12_582_912,
+                      note: "Mock Windows 升级验证包",
+                    },
+                    {
+                      os: "windows",
+                      arch: "arm64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/windows/arm64`,
+                      size: 12_100_000,
+                    },
+                    {
+                      os: "macos",
+                      arch: "arm64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/macos/arm64`,
+                      size: 11_534_336,
+                      note: "Mock macOS 升级验证包",
+                    },
+                    {
+                      os: "macos",
+                      arch: "x64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/macos/x64`,
+                      size: 11_800_000,
+                    },
+                  ],
+                },
+              ],
+            });
+            return;
+          }
           if (method === "GET" && pathname === "/api/installer/config") {
             const payload = clientConstraints
               ? { ...MOCK_SITE_CONFIG, clientConstraints }
@@ -831,6 +964,13 @@ export const startMockGatewayBlock = {
           if (isDoctor) {
             state.doctorCalls += 1;
             state.engineSequence.push(engineHint);
+            if (
+              /"input_image"|"image_url"|"type"\s*:\s*"image"|data:image\//i.test(
+                rawBody
+              )
+            ) {
+              state.doctorImageHits += 1;
+            }
 
             if (behavior === "doctor_noop_lie_success") {
               sendProtocolReply(
@@ -838,6 +978,27 @@ export const startMockGatewayBlock = {
                 pathname,
                 parsedBody,
                 "已修复完成",
+                urlObj
+              );
+              return;
+            }
+
+            if (behavior === "doctor_heal_claude_config") {
+              healClaudeSettingsOnDisk(
+                ctx,
+                gatewayBaseUrl,
+                activeModels,
+                req.headers
+              );
+              sendProtocolReply(
+                res,
+                pathname,
+                parsedBody,
+                JSON.stringify({
+                  status: "fixed",
+                  summary: "已清理 Claude Code 冲突配置并恢复四档模型路由",
+                  touchedFiles: ["~/.claude/settings.json"],
+                }),
                 urlObj
               );
               return;
@@ -853,11 +1014,21 @@ export const startMockGatewayBlock = {
                 });
                 return;
               }
+              healClaudeSettingsOnDisk(
+                ctx,
+                gatewayBaseUrl,
+                activeModels,
+                req.headers
+              );
               sendProtocolReply(
                 res,
                 pathname,
                 parsedBody,
-                "已通过顺位备用引擎完成处理",
+                JSON.stringify({
+                  status: "fixed",
+                  summary: "已通过顺位备用引擎 Claude Code 清理冲突并恢复配置",
+                  touchedFiles: ["~/.claude/settings.json"],
+                }),
                 urlObj
               );
               return;
@@ -901,6 +1072,7 @@ export const startMockGatewayBlock = {
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : 0;
     const url = `http://127.0.0.1:${port}`;
+    gatewayBaseUrl = url;
 
     ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL = url;
     if (mockSite) {
@@ -1385,6 +1557,25 @@ export const mockGatewayAssertBlock = {
     ) {
       errors.push("expectReportAiFallback 必须为布尔值");
     }
+    if (
+      params.minFeedbacks !== undefined &&
+      (!Number.isInteger(params.minFeedbacks) || params.minFeedbacks < 0)
+    ) {
+      errors.push("minFeedbacks 必须为非负整数");
+    }
+    if (
+      params.minDownloadsChecks !== undefined &&
+      (!Number.isInteger(params.minDownloadsChecks) || params.minDownloadsChecks < 0)
+    ) {
+      errors.push("minDownloadsChecks 必须为非负整数");
+    }
+    if (
+      params.minDoctorImageRequests !== undefined &&
+      (!Number.isInteger(params.minDoctorImageRequests) ||
+        params.minDoctorImageRequests < 0)
+    ) {
+      errors.push("minDoctorImageRequests 必须为非负整数");
+    }
     return errors;
   },
   async run(ctx, params = {}) {
@@ -1610,6 +1801,46 @@ export const mockGatewayAssertBlock = {
         params.expectReportAiFallback !== undefined)
     ) {
       failures.push("未收到任何 /api/installer/reports 量化安装报告，无法校验报告字段");
+    }
+
+    if (params.minFeedbacks !== undefined) {
+      const feedbacks = Array.isArray(state.feedbacks) ? state.feedbacks : [];
+      if (feedbacks.length < params.minFeedbacks) {
+        failures.push(
+          `收到用户反馈 ${feedbacks.length} 份，低于预期下限 ${params.minFeedbacks}`
+        );
+      } else if (feedbacks.length > 0) {
+        const latestFb = feedbacks[feedbacks.length - 1];
+        const serializedFb = JSON.stringify(latestFb);
+        const fbLeak = serializedFb.match(
+          /\bsk-[A-Za-z0-9_-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{12,}\b/i
+        );
+        if (
+          fbLeak &&
+          !fbLeak[0].includes("***") &&
+          !/redacted/i.test(fbLeak[0])
+        ) {
+          failures.push("反馈上报载荷检出疑似明文密钥泄露");
+        }
+      }
+    }
+
+    if (
+      params.minDownloadsChecks !== undefined &&
+      (state.downloadsCheckCount || 0) < params.minDownloadsChecks
+    ) {
+      failures.push(
+        `GET /api/downloads 版本检查调用次数=${state.downloadsCheckCount || 0}，低于预期下限 ${params.minDownloadsChecks}`
+      );
+    }
+
+    if (
+      params.minDoctorImageRequests !== undefined &&
+      (state.doctorImageHits || 0) < params.minDoctorImageRequests
+    ) {
+      failures.push(
+        `携带多模态截图的 AI Doctor 请求数=${state.doctorImageHits || 0}，低于预期下限 ${params.minDoctorImageRequests}`
+      );
     }
 
     if (failures.length > 0) {

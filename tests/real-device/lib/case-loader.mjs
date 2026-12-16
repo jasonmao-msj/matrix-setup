@@ -312,6 +312,67 @@ export async function validateCaseObject(
     ) {
       errors.push("action.repairDescription 必须为字符串");
     }
+    if (doc.action.repairImages !== undefined) {
+      if (
+        !Array.isArray(doc.action.repairImages) ||
+        doc.action.repairImages.length === 0 ||
+        doc.action.repairImages.some((s) => typeof s !== "string" || !s.trim())
+      ) {
+        errors.push("action.repairImages 必须为非空字符串数组");
+      } else if (checkFixturesExist) {
+        for (const imgName of doc.action.repairImages) {
+          if (imgName.includes("..") || path.isAbsolute(imgName)) {
+            errors.push(`action.repairImages 包含非法相对路径: ${imgName}`);
+            continue;
+          }
+          try {
+            await fs.access(path.join(fixturesDir, imgName));
+          } catch {
+            errors.push(`action.repairImages 引用的夹具图片不存在: ${imgName}`);
+          }
+        }
+      }
+    }
+    if (
+      doc.action.checkUpdate !== undefined &&
+      typeof doc.action.checkUpdate !== "boolean"
+    ) {
+      errors.push("action.checkUpdate 必须为布尔值");
+    }
+    if (
+      doc.action.preInstall !== undefined &&
+      typeof doc.action.preInstall !== "boolean"
+    ) {
+      errors.push("action.preInstall 必须为布尔值");
+    }
+    if (doc.action.postPreInstallSetup !== undefined) {
+      if (!Array.isArray(doc.action.postPreInstallSetup) || doc.action.postPreInstallSetup.length === 0) {
+        errors.push("action.postPreInstallSetup 必须为非空积木数组");
+      } else {
+        for (let i = 0; i < doc.action.postPreInstallSetup.length; i += 1) {
+          const call = doc.action.postPreInstallSetup[i];
+          for (const e of validateBlockCall("setup", call)) {
+            errors.push(`action.postPreInstallSetup[${i}]: ${e}`);
+          }
+          if (checkFixturesExist && call && typeof call.fixture === "string") {
+            try {
+              await fs.access(path.join(fixturesDir, call.fixture));
+            } catch {
+              errors.push(`action.postPreInstallSetup[${i}]: 引用的 fixture 文件不存在: ${call.fixture}`);
+            }
+          }
+        }
+      }
+    }
+    if (
+      doc.action.testFeedback !== undefined &&
+      typeof doc.action.testFeedback !== "boolean"
+    ) {
+      errors.push("action.testFeedback 必须为布尔值");
+    }
+    if (doc.action.testFeedback === true && doc.action.mode !== "autorun") {
+      errors.push('action.testFeedback=true 仅对 action.mode="autorun" 生效，禁止挂在 manual 用例上形成死配置');
+    }
     if (
       doc.action.repeatRuns !== undefined &&
       (!Number.isInteger(doc.action.repeatRuns) ||
@@ -370,6 +431,44 @@ export async function validateCaseObject(
   if (doc.verifyManual !== undefined) {
     if (!Array.isArray(doc.verifyManual) || doc.verifyManual.some((s) => typeof s !== "string" || s.trim().length < 2)) {
       errors.push("verifyManual 必须为非空字符串数组");
+    }
+  }
+
+  // Anti-false-positive contract gate for active automated / cloud cases
+  if (
+    doc.status === "active" &&
+    doc.action &&
+    typeof doc.action === "object" &&
+    !Array.isArray(doc.action)
+  ) {
+    const isAutoCase =
+      doc.cloudAuto === true ||
+      doc.action.mode === "autorun" ||
+      Boolean(doc.action.autorunAction);
+    if (doc.cloudAuto === true && doc.action.mode !== "autorun") {
+      errors.push('cloudAuto=true 的启用用例必须声明 action.mode="autorun"，禁止保留 manual 导致假绿');
+    }
+    if (doc.action.autorunAction && doc.action.mode !== "autorun") {
+      errors.push('声明了 action.autorunAction 的用例必须声明 action.mode="autorun"');
+    }
+    if (isAutoCase) {
+      const verifyList = Array.isArray(doc.verifyAuto) ? doc.verifyAuto : [];
+      const arBlocks = verifyList.filter(
+        (v) => v && typeof v === "object" && v.block === "autorun_result_assert"
+      );
+      if (arBlocks.length === 0) {
+        errors.push(
+          "自动执行/cloudAuto 用例必须在 verifyAuto 中包含 autorun_result_assert，防止进程 exit(0) 掩盖内部失败"
+        );
+      } else if (
+        !arBlocks.some(
+          (b) => b.expectOutcome !== undefined || b.expectReady !== undefined
+        )
+      ) {
+        errors.push(
+          "autorun_result_assert 必须显式指定 expectOutcome 或 expectReady，防止仅校验 action 标签而放过失败结果"
+        );
+      }
     }
   }
 
