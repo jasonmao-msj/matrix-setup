@@ -1,16 +1,40 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 96 96" role="img" aria-label="Token Matrix logo">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="Token Matrix logo">
   <title>Token Matrix</title>
   <defs>
-    <mask id="tm-rk03-hole">
-      <rect width="96" height="96" fill="#fff" />
-      <circle cx="48" cy="48" r="14" fill="#000" />
-    </mask>
-    <path id="tm-rk03-seg" d="M48 16 A32 32 0 0 1 76 41" />
+    <clipPath id="tm-squircle">
+      <rect width="1024" height="1024" rx="228" ry="228" />
+    </clipPath>
+    <linearGradient id="tm-bg" x1="22%" y1="4%" x2="78%" y2="96%">
+      <stop offset="0%" stop-color="#0b3d27" />
+      <stop offset="56%" stop-color="#052216" />
+      <stop offset="100%" stop-color="#03150d" />
+    </linearGradient>
+    <radialGradient id="tm-glow-primary" cx="85%" cy="15%" r="68%" fx="85%" fy="15%">
+      <stop offset="0%" stop-color="#4ac984" stop-opacity="0.52" />
+      <stop offset="44%" stop-color="#07c160" stop-opacity="0.20" />
+      <stop offset="100%" stop-color="#07c160" stop-opacity="0" />
+    </radialGradient>
+    <radialGradient id="tm-glow-corner" cx="92%" cy="8%" r="42%" fx="92%" fy="8%">
+      <stop offset="0%" stop-color="#4ac984" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#07c160" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="tm-bezel" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.24" />
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.06" />
+      <stop offset="100%" stop-color="#000000" stop-opacity="0.18" />
+    </linearGradient>
   </defs>
-  <g fill="none" stroke="currentColor" stroke-linecap="round" stroke-width="15" mask="url(#tm-rk03-hole)">
-    <use href="#tm-rk03-seg" />
-    <use href="#tm-rk03-seg" transform="rotate(120 48 48)" />
-    <use href="#tm-rk03-seg" transform="rotate(240 48 48)" />
+
+  <g clip-path="url(#tm-squircle)">
+    <rect width="1024" height="1024" fill="url(#tm-bg)" />
+    <rect width="1024" height="1024" fill="url(#tm-glow-primary)" />
+    <rect width="1024" height="1024" fill="url(#tm-glow-corner)" />
+    <rect x="6" y="6" width="1012" height="1012" rx="222" ry="222" fill="none" stroke="url(#tm-bezel)" stroke-width="12" />
+
+    <!-- 2x2 Matrix emblem matching BrandMark / BrandLogo -->
+    <circle cx="394" cy="394" r="74" fill="#4ac984" />
+    <circle cx="630" cy="394" r="74" fill="#e7f8ee" fill-opacity="0.94" />
+    <circle cx="394" cy="630" r="74" fill="#e7f8ee" fill-opacity="0.94" />
+    <circle cx="630" cy="630" r="74" fill="#07c160" />
   </g>
 </svg>
-
