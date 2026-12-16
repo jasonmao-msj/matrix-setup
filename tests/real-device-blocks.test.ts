@@ -1145,16 +1145,37 @@ test("云端挤水分加固：真实损坏缓存替换、二次重装零流量�
     }, ctx);
     assert.equal(reportOk.ok, true, reportOk.detail);
 
-    // 5. autorun_result_assert expectAction mismatch must fail
+    // 5. autorun_result_assert expectAction mismatch & failed component diagnostic detail
     const badActionJson = path.join(root, "bad-action.json");
-    await fs.writeFile(badActionJson, JSON.stringify({ ready: true, action: "install", rows: [] }), "utf8");
+    await fs.writeFile(
+      badActionJson,
+      JSON.stringify({
+        ready: false,
+        action: "install",
+        error: "agy probe failed",
+        rows: [
+          {
+            id: "agy",
+            status: "failed",
+            detail: "Antigravity 模型连接验证超时",
+            gates: [{ gate: "probe", ok: false, code: "probe_timeout", message: "timeout 75s" }],
+            modelProbes: [{ model: "gemini-4-neon", ok: false, error: "timeout" }],
+          },
+        ],
+      }),
+      "utf8"
+    );
     ctx.autorunResultPath = badActionJson;
     const actionMismatch = await runBlock("verifyAuto", {
       block: "autorun_result_assert",
       expectAction: "repair:claude",
+      expectComponents: { agy: "ready" },
     }, ctx);
     assert.equal(actionMismatch.ok, false);
     assert.match(actionMismatch.detail, /repair:claude/);
+    assert.match(actionMismatch.detail, /probe_timeout/);
+    assert.match(actionMismatch.detail, /gemini-4-neon:timeout/);
+    assert.match(actionMismatch.detail, /autorunError=agy probe failed/);
 
     // 6. removePathWithRetry recovers from transient Windows ENOTEMPTY/EBUSY
     let rmAttempts = 0;
