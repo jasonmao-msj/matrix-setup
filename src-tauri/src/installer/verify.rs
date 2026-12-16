@@ -55,7 +55,8 @@ pub async fn verify_cli_version(id: ComponentId, binary: &Path) -> Result<String
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
 
-    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+    // Windows Defender 首次冷扫描 ~400MB 单文件 CLI（如 claude.exe）冷启动可达 25~45s，留足 60s 避免误判超时
+    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
         .map_err(|_| format!("{} --version 执行超时", id.title()))?
         .map_err(|e| format!("无法启动 {}: {e}", id.title()))?;

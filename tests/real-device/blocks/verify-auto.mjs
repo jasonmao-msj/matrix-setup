@@ -976,7 +976,7 @@ export const cliVersionOkBlock = {
     const useShell = ctx.isWindows && /\.(cmd|bat)$/i.test(binaryPath);
     const res = spawnSync(binaryPath, ["--version"], {
       encoding: "utf8",
-      timeout: 15_000,
+      timeout: 60_000,
       env: {
         ...process.env,
         ...ctx.childEnv,

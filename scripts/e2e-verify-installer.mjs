@@ -83,7 +83,7 @@ async function verifyCliArtifactRunnable(id, comp, rawArtifactPath, scratchDir) 
       }
       const verRun = spawnSync(codexExe, ["--version"], {
         encoding: "utf8",
-        timeout: 20_000,
+        timeout: 60_000,
         env: cliEnv,
         stdio: ["ignore", "pipe", "pipe"],
       });
@@ -107,7 +107,7 @@ async function verifyCliArtifactRunnable(id, comp, rawArtifactPath, scratchDir) 
   }
   const verRun = spawnSync(rawArtifactPath, ["--version"], {
     encoding: "utf8",
-    timeout: 20_000,
+    timeout: 60_000,
     env: cliEnv,
     stdio: ["ignore", "pipe", "pipe"],
   });
