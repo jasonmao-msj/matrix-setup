@@ -19,11 +19,31 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["$MANAGED_BIN_DIR"]
+      "paths": [
+        "$MANAGED_BIN_DIR",
+        "$CODEX_BIN_DIR",
+        "~/.codex",
+        "~/.claude",
+        "~/.gemini",
+        "~/.cc-switch"
+      ]
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    },
+    {
+      "block": "delete_file",
+      "path": "$CODEX_BIN_DIR/codex$EXE"
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.codex/packages/standalone/current/codex-package.json"
     },
     {
       "block": "isolate_component_cache",
-      "preloadCorrupt": true
+      "preloadCorrupt": true,
+      "components": ["claude", "codex"]
     },
     {
       "block": "start_mock_download_origin",
@@ -32,18 +52,32 @@
   ],
   "action": {
     "mode": "autorun",
+    "repeatRuns": 2,
+    "repeatResetPaths": ["$MANAGED_BIN_DIR/claude$EXE"],
     "steps": [
-      "在隔离缓存目录预埋损坏组件包，并启动本地模拟下载源模拟 COS 超时回退上游与 Range 分片",
-      "自动运行首次安装，确认损坏缓存被 SHA-256 拦截重下且自动回退至备用源成功",
-      "再次执行安装确认命中已校验本地缓存，零重复下载流量"
+      "清理已有受管 claude/codex 并在隔离缓存目录按真实 <sha256>/<filename> 预埋损坏组件包，同时启动本地模拟下载源模拟主 COS 504 回退上游",
+      "第 1 轮自动安装：损坏缓存必须被 SHA-256 校验拒绝并触发主源 504 回退备用源重下，完成后损坏缓存文件被合法制品替换",
+      "删除已装 claude 二进制但保留缓存并自动执行第 2 轮安装：必须 100% 命中已校验本地缓存，对 /assets/ 产生 0 次下载流量"
     ]
   },
   "verifyAuto": [
     {
       "block": "autorun_result_assert",
-      "expectOutcome": "ready"
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
     },
+    { "block": "cli_version_ok", "binary": "claude" },
     { "block": "cli_version_ok", "binary": "codex" },
+    {
+      "block": "mock_download_assert",
+      "minFallbackHits": 1,
+      "expectCorruptCacheReplaced": true,
+      "expectZeroAssetDownloadsOnRepeat": true
+    },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [
@@ -52,5 +86,5 @@
   "cleanup": [
     { "block": "restore_home_snapshot" }
   ],
-  "timeoutSeconds": 300
+  "timeoutSeconds": 480
 }

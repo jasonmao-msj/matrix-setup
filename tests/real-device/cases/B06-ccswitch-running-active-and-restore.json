@@ -44,22 +44,39 @@
     }
   ],
   "action": {
-    "mode": "manual",
+    "mode": "autorun",
+    "autorunAction": "install_then_restore",
     "steps": [
       "启动 CC Switch 并保持其在托盘运行（确认未开启本地代理接管）",
-      "运行 Token Matrix 安装助手并完成「一键安装」",
-      "先检查自动断言与 CC Switch 界面选中状态，随后在安装助手内点击「恢复原配置」验证一键回退"
+      "运行 Token Matrix 安装助手并完成「一键安装」，随后立即执行「恢复原配置」验证一键回退",
+      "核验原 ~/.claude/settings.json 备份落盘并完整还原，且 CC Switch 数据库与 settings.json.currentProviderAgy 同步切回 legacy-agy"
     ]
   },
   "verifyAuto": [
     {
-      "block": "ccswitch_db_assert",
-      "appType": "agy",
-      "expectCurrentId": "token-matrix",
-      "expectPreservedIds": ["legacy-agy"],
-      "checkSettingsJsonPointer": true
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready"
     },
     { "block": "file_exists", "path": "~/.cc-switch/matrix-setup-backups/claude-settings.json.orig" },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["theme", "model", "env.ANTHROPIC_BASE_URL"],
+      "equals": {
+        "model": "litellm/claude-sonnet-legacy",
+        "env.ANTHROPIC_BASE_URL": "https://litellm.example.invalid"
+      }
+    },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "agy",
+      "expectCurrentId": "legacy-agy",
+      "checkSettingsJsonPointer": true
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["已恢复客户端原始配置备份"]
+    },
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [

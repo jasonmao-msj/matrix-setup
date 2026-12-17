@@ -18,7 +18,7 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
     },
     {
       "block": "seed_ccswitch_db",
@@ -33,14 +33,23 @@
     }
   ],
   "action": {
-    "mode": "manual",
+    "mode": "autorun",
     "steps": [
-      "阶段一：保持 CC Switch 开启本地代理运行态并点击安装，确认预检明确提示并拦截 PROXY_MANAGED 代理冲突",
-      "阶段二：关闭 CC Switch 保留孤儿 PROXY_MANAGED 占位配置，再次点击「一键安装」",
+      "阶段一（真机交互验证）：保持 CC Switch 开启本地代理运行态并点击安装，确认预检明确提示并拦截 PROXY_MANAGED 代理冲突",
+      "阶段二（云端与真机自动执行）：在 CC Switch 未运行且残留孤儿 PROXY_MANAGED 占位配置与 proxy_config.enabled=1 时运行自动安装",
       "观察安装器将代理占位隔离备份至 .proxy-managed.bak，复位代理开关并写入直连配置"
     ]
   },
   "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
     {
       "block": "ccswitch_db_assert",
       "appType": "claude",

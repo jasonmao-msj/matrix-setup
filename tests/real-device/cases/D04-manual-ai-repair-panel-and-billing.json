@@ -21,30 +21,65 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.claude", "~/.codex"]
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
     },
     {
       "block": "start_mock_gateway",
-      "behavior": "probe_ok",
+      "behavior": "doctor_heal_claude_config",
       "mockSite": true
     }
   ],
   "action": {
-    "mode": "manual",
+    "mode": "autorun",
+    "preInstall": true,
+    "postPreInstallSetup": [
+      {
+        "block": "write_file",
+        "path": "~/.claude/settings.json",
+        "fixture": "claude-litellm-dirty.json"
+      }
+    ],
     "autorunAction": "repair:claude",
     "repairIssueIds": ["claude-model-list"],
     "repairDescription": "云端 0 元 Mock 验证常驻 AI 修复与计费隔离",
+    "repairImages": ["repair-sample-screenshot.png"],
     "steps": [
-      "注入本地 0 元 Mock 网关后打开安装助手，确认底栏常驻「AI 修复」胶囊入口可见并展开原位流式修复浮舱，核对标题栏明确标注「按实际模型用量计费」",
-      "点选一个常见症状，使用 fixtures/repair-sample-screenshot.png 依次测试上传超过 3 张与超过 2 MiB 图片的前端拦截提示",
-      "保留 1 张合规截图提交手动「AI 修复」，观察流式心电字幕与改动审计抽屉并等待本地 Mock 网关完成响应"
+      "注入本地 0 元 Mock 网关并预置已安装 CLI 与含冲突键的脏 ~/.claude/settings.json，打开安装助手展开常驻「AI 修复」流式浮舱，核对标题栏明确标注「按实际模型用量计费」",
+      "点选「模型列表异常」症状，使用 fixtures/repair-sample-screenshot.png 验证前端超过 3 张与超过 2 MiB 图片拦截后，附带 1 张合规截图启动交互式 start_ai_repair_session",
+      "验证优先调度非故障组件健康引擎（Codex）携带多模态截图请求网关、清理冲突键并恢复四档模型配置、通过独立确定性复验与模型探针且全程 0 次开启免费探针窗口"
     ]
   },
   "verifyAuto": [
     {
+      "block": "autorun_result_assert",
+      "expectReady": true,
+      "expectRepairOk": true,
+      "expectAction": "repair:claude"
+    },
+    {
+      "block": "json_keys_absent",
+      "path": "~/.claude/settings.json",
+      "keys": ["model", "env.ANTHROPIC_MODEL"]
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": [
+        "theme",
+        "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
+        "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "env.ANTHROPIC_DEFAULT_HAIKU_MODEL"
+      ]
+    },
+    {
       "block": "mock_gateway_assert",
       "minDoctorCalls": 1,
+      "minDoctorImageRequests": 1,
       "forbidProbeWindow": true,
+      "minReports": 1,
+      "expectReportOutcome": "success",
+      "expectReportAiFallback": true,
       "zeroUpstreamLeak": true
     },
     { "block": "log_no_secret_leak" }

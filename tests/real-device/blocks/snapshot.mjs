@@ -11,6 +11,102 @@ const UNIX_SHELL_PROFILE_PATHS = [
   "~/.profile",
 ];
 
+const RETRYABLE_RM_CODES = new Set([
+  "EBUSY",
+  "EPERM",
+  "EACCES",
+  "ENOTEMPTY",
+  "EMFILE",
+  "ENFILE",
+]);
+
+function sleepMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Remove a file or directory tree with progressive async backoff.
+ * On Windows, freshly terminated CLI processes and Defender scans often keep a file
+ * in DELETE_PENDING state for several seconds, causing `rmdir` to fail with ENOTEMPTY/EBUSY
+ * past Node's default sync retry budget.
+ */
+export async function removePathWithRetry(
+  targetPath,
+  isWindows,
+  {
+    delaysMs = [150, 250, 400, 600, 800, 1000, 1200, 1500, 1500, 2000, 2000, 2000, 2000],
+    rmImpl = (p) => fs.promises.rm(p, { recursive: true, force: true }),
+    skipClearReadonly = false,
+  } = {}
+) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt += 1) {
+    try {
+      if (!skipClearReadonly) {
+        clearReadonlyRecursive(targetPath, isWindows);
+      }
+      await rmImpl(targetPath);
+      return;
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        return;
+      }
+      lastErr = err;
+      const code = err && typeof err.code === "string" ? err.code : "";
+      if (!RETRYABLE_RM_CODES.has(code) || attempt === delaysMs.length) {
+        throw lastErr;
+      }
+      await sleepMs(delaysMs[attempt]);
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
+const RETRYABLE_CP_CODES = new Set([
+  "ENOENT",
+  "EBUSY",
+  "EPERM",
+  "EACCES",
+  "EMFILE",
+  "ENFILE",
+]);
+
+export async function copyDirWithRetry(
+  srcPath,
+  destPath,
+  isWindows,
+  {
+    delaysMs = [200, 400, 800, 1200, 1500],
+    cpImpl = (src, dest) =>
+      fs.cpSync(src, dest, {
+        recursive: true,
+        verbatimSymlinks: true,
+        force: true,
+      }),
+  } = {}
+) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= delaysMs.length; attempt += 1) {
+    try {
+      cpImpl(srcPath, destPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      const code = err && typeof err.code === "string" ? err.code : "";
+      if (!RETRYABLE_CP_CODES.has(code) || attempt === delaysMs.length) {
+        throw lastErr;
+      }
+      try {
+        await removePathWithRetry(destPath, isWindows, { delaysMs: [100, 200] });
+      } catch {
+        // Best-effort cleanup of partial copy before retry
+      }
+      await sleepMs(delaysMs[attempt]);
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
 function sanitizeTag(raw) {
   return String(raw || "adhoc").replace(/[^A-Za-z0-9._-]+/g, "-").slice(0, 48);
 }
@@ -206,6 +302,15 @@ export const snapshotHomePathsBlock = {
   async run(ctx, params) {
     const snap = ensureSnapshotState(ctx);
     const rawTargets = [...params.paths];
+    // Windows 下 Codex Standalone 二进制位于独立的 $CODEX_BIN_DIR（NTFS Junction 指向 ~/.codex/packages/...），
+    // 若仅快照 ~/.codex 而不快照 $CODEX_BIN_DIR，还原后会留下悬空目录联接污染后续 Case。
+    if (
+      ctx.isWindows &&
+      ctx.codexBinDir &&
+      rawTargets.some((p) => p === "~/.codex" || p.startsWith("~/.codex/") || p === "$MANAGED_BIN_DIR")
+    ) {
+      rawTargets.push("$CODEX_BIN_DIR");
+    }
     let windowsPathNote = "";
 
     if (params.includeUserPath) {
@@ -260,10 +365,22 @@ export const snapshotHomePathsBlock = {
 
       if (stat.isSymbolicLink()) {
         const symlinkTarget = fs.readlinkSync(targetPath);
+        let symlinkType = "file";
+        try {
+          if (fs.statSync(targetPath).isDirectory()) {
+            symlinkType = "junction";
+          }
+        } catch {
+          // 悬空链接：若目标或自身无文件扩展名（例如 Codex .../current 或 .../Codex/bin 目录联接），在 Windows 按 junction 还原
+          if (path.extname(targetPath) === "" && path.extname(symlinkTarget.replace(/[\\/]+$/, "")) === "") {
+            symlinkType = "junction";
+          }
+        }
         snap.entries.push({
           targetPath,
           existed: true,
           kind: "symlink",
+          symlinkType,
           mode: stat.mode,
           symlinkTarget,
           backupPath: null,
@@ -274,11 +391,7 @@ export const snapshotHomePathsBlock = {
 
       const backupPath = path.join(snap.backupDir, `entry-${snap.entries.length}`);
       if (stat.isDirectory()) {
-        fs.cpSync(targetPath, backupPath, {
-          recursive: true,
-          verbatimSymlinks: true,
-          force: true,
-        });
+        await copyDirWithRetry(targetPath, backupPath, ctx.isWindows);
         snap.entries.push({
           targetPath,
           existed: true,
@@ -380,13 +493,7 @@ export const restoreHomeSnapshotBlock = {
       for (let i = entries.length - 1; i >= 0; i -= 1) {
         const entry = entries[i];
         try {
-          clearReadonlyRecursive(entry.targetPath, ctx.isWindows);
-          fs.rmSync(entry.targetPath, {
-            recursive: true,
-            force: true,
-            maxRetries: 10,
-            retryDelay: 250,
-          });
+          await removePathWithRetry(entry.targetPath, ctx.isWindows);
 
           if (!entry.existed) {
             continue;
@@ -395,17 +502,21 @@ export const restoreHomeSnapshotBlock = {
           fs.mkdirSync(path.dirname(entry.targetPath), { recursive: true });
 
           if (entry.kind === "symlink") {
+            const winType =
+              entry.symlinkType === "junction" || path.extname(entry.targetPath) === ""
+                ? "junction"
+                : "file";
+            const linkTarget =
+              ctx.isWindows && winType === "junction"
+                ? path.resolve(path.dirname(entry.targetPath), entry.symlinkTarget)
+                : entry.symlinkTarget;
             fs.symlinkSync(
-              entry.symlinkTarget,
+              linkTarget,
               entry.targetPath,
-              ctx.isWindows ? "file" : undefined
+              ctx.isWindows ? winType : undefined
             );
           } else if (entry.kind === "dir") {
-            fs.cpSync(entry.backupPath, entry.targetPath, {
-              recursive: true,
-              verbatimSymlinks: true,
-              force: true,
-            });
+            await copyDirWithRetry(entry.backupPath, entry.targetPath, ctx.isWindows);
             if (typeof entry.mode === "number") {
               try {
                 fs.chmodSync(entry.targetPath, entry.mode & 0o777);
@@ -448,13 +559,7 @@ export const restoreHomeSnapshotBlock = {
       // 5. Clean backup directory
       if (snap.backupDir) {
         try {
-          clearReadonlyRecursive(snap.backupDir, ctx.isWindows);
-          fs.rmSync(snap.backupDir, {
-            recursive: true,
-            force: true,
-            maxRetries: 10,
-            retryDelay: 250,
-          });
+          await removePathWithRetry(snap.backupDir, ctx.isWindows);
         } catch (err) {
           errors.push(`清理快照临时目录失败: ${err?.message || String(err)}`);
         }
@@ -466,13 +571,7 @@ export const restoreHomeSnapshotBlock = {
     // 6. Clean temp dirs created by setup-env blocks
     for (const dirPath of tempDirsToClean) {
       try {
-        clearReadonlyRecursive(dirPath, ctx.isWindows);
-        fs.rmSync(dirPath, {
-          recursive: true,
-          force: true,
-          maxRetries: 10,
-          retryDelay: 250,
-        });
+        await removePathWithRetry(dirPath, ctx.isWindows);
       } catch (err) {
         errors.push(`清理临时目录 ${dirPath} 失败: ${err?.message || String(err)}`);
       }

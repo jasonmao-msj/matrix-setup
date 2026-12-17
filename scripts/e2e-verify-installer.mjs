@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { createReadStream, existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat } from "node:fs/promises";
+import { createReadStream, createWriteStream, existsSync } from "node:fs";
+import { chmod, copyFile, mkdtemp, readFile, rm, stat } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import { pipeline } from "node:stream/promises";
+import { createGunzip } from "node:zlib";
 
 const FIVE_MINUTES_MS = 5 * 60 * 1000;
 
@@ -12,14 +14,109 @@ function parseArgs(argv) {
   const opts = {
     mode: "offline-bundle-check",
     executable: process.env.DESKTOP_EXECUTABLE || "",
+    componentsDir: process.env.TM_THIN_COMPONENTS_DIR || "",
     requireAllAgents: process.env.REQUIRE_ALL_AGENTS === "true",
   };
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--mode" && argv[i + 1]) opts.mode = argv[++i];
     else if (argv[i] === "--executable" && argv[i + 1]) opts.executable = argv[++i];
+    else if (argv[i] === "--components-dir" && argv[i + 1]) opts.componentsDir = argv[++i];
     else if (argv[i] === "--require-all-agents") opts.requireAllAgents = true;
   }
   return opts;
+}
+
+function hostMatchesBundleTarget(bundleTarget) {
+  const hostOs =
+    process.platform === "win32"
+      ? "windows"
+      : process.platform === "darwin"
+        ? "macos"
+        : "linux";
+  const hostArch = process.arch === "arm64" ? "arm64" : "x64";
+  return bundleTarget === `${hostOs}-${hostArch}`;
+}
+
+function resolveThinTargetDir(componentsDir, bundleTarget) {
+  if (!componentsDir) return null;
+  const sub = join(componentsDir, bundleTarget);
+  if (existsSync(join(sub, "target-components.json"))) return sub;
+  if (existsSync(join(componentsDir, "target-components.json"))) return componentsDir;
+  return null;
+}
+
+async function verifyCliArtifactRunnable(id, comp, rawArtifactPath, scratchDir) {
+  const cliEnv = {
+    ...process.env,
+    DISABLE_AUTOUPDATER: "1",
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
+    AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+  };
+  if (comp.format === "codex_package") {
+    const extractDir = join(scratchDir, "codex-pkg");
+    await rm(extractDir, { recursive: true, force: true });
+    const { mkdir } = await import("node:fs/promises");
+    await mkdir(extractDir, { recursive: true });
+    const tarExtract = spawnSync("tar", ["-xzf", rawArtifactPath, "-C", extractDir], {
+      encoding: "utf8",
+      timeout: 30_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(
+      tarExtract.status,
+      0,
+      `Codex 官方完整包解压失败 (exit=${tarExtract.status}): ${tarExtract.stderr}`
+    );
+    assert.ok(
+      existsSync(join(extractDir, "codex-package.json")),
+      "Codex 官方完整包缺少 codex-package.json"
+    );
+    if (hostMatchesBundleTarget(comp._target || "")) {
+      const codexExe = join(
+        extractDir,
+        "bin",
+        process.platform === "win32" ? "codex.exe" : "codex"
+      );
+      assert.ok(existsSync(codexExe), `Codex 官方完整包缺少可执行文件: ${codexExe}`);
+      if (process.platform !== "win32") {
+        await chmod(codexExe, 0o755);
+      }
+      const verRun = spawnSync(codexExe, ["--version"], {
+        encoding: "utf8",
+        timeout: 60_000,
+        env: cliEnv,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      assert.equal(
+        verRun.status,
+        0,
+        `Codex 原生二进制无法在当前运行机启动 (--version exit=${verRun.status}): ${verRun.stderr}`
+      );
+      console.log(`[e2e] Codex 官方完整包结构与原生启动核验通过: ${(verRun.stdout || "").trim()}`);
+    } else {
+      console.log("[e2e] Codex 官方完整包结构核验通过（跨架构目标跳过本机执行）");
+    }
+    return;
+  }
+
+  if (!hostMatchesBundleTarget(comp._target || "")) {
+    return;
+  }
+  if (process.platform !== "win32") {
+    await chmod(rawArtifactPath, 0o755);
+  }
+  const verRun = spawnSync(rawArtifactPath, ["--version"], {
+    encoding: "utf8",
+    timeout: 60_000,
+    env: cliEnv,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  assert.equal(
+    verRun.status,
+    0,
+    `原生 CLI ${id} 无法在当前运行机启动 (--version exit=${verRun.status}): ${verRun.stderr}`
+  );
+  console.log(`[e2e] CLI 原生可执行性核验通过: ${id} -> ${(verRun.stdout || "").trim()}`);
 }
 
 async function sha256File(filePath) {
@@ -52,7 +149,7 @@ function resolveInstalledBundleDir(executablePath) {
   return candidates[0];
 }
 
-async function verifyEmbeddedOfflineBundle(executablePath) {
+async function verifyEmbeddedOfflineBundle(executablePath, componentsDir = "") {
   assert.ok(executablePath && existsSync(executablePath), `未找到已安装的桌面可执行文件: ${executablePath}`);
   const bundleDir = resolveInstalledBundleDir(executablePath);
   const manifestPath = join(bundleDir, "bundle-manifest.json");
@@ -66,15 +163,94 @@ async function verifyEmbeddedOfflineBundle(executablePath) {
       !existsSync(join(bundleDir, "payload")),
       "瘦安装器 (mode=thin) 不应内嵌 payload 大体积二进制目录"
     );
-    for (const id of ["ccswitch", "orca", "codex", "claude", "agy"]) {
-      const comp = manifest.components[id];
-      assert.ok(comp, `瘦安装器清单缺少核心组件: ${id}`);
-      assert.match(comp.sha256, /^[0-9a-f]{64}$/, `${id} 缺少有效 SHA-256 校验值`);
-      assert.ok(comp.size > 1024 * 1024, `${id} 清单原始体积异常 (${comp.size} bytes)`);
-      assert.ok(comp.filename && comp.filename.length > 0, `${id} 缺少目标文件名`);
-      console.log(
-        `[e2e] 已核验瘦安装器组件清单 ${id.padEnd(9)} v${comp.version} (raw=${(comp.size / 1048576).toFixed(1)} MB, wire=${((comp.compressedSize || comp.size) / 1048576).toFixed(1)} MB, compression=${comp.compression || "none"})`
+    const thinTargetDir = resolveThinTargetDir(componentsDir, manifest.target);
+    if (!thinTargetDir && process.env.CI === "true") {
+      assert.fail(
+        `CI 验收瘦安装器 (target=${manifest.target}) 时必须通过 --components-dir 或 TM_THIN_COMPONENTS_DIR 提供导出的预压缩组件目录，禁止仅检查 JSON 清单即放行`
       );
+    }
+
+    let targetCatalog = null;
+    if (thinTargetDir) {
+      targetCatalog = JSON.parse(
+        await readFile(join(thinTargetDir, "target-components.json"), "utf8")
+      );
+      assert.equal(
+        targetCatalog.target,
+        manifest.target,
+        "导出组件清单 target 与安装包内嵌 bundle-manifest.json 不一致"
+      );
+    }
+
+    const scratchDir = thinTargetDir
+      ? await mkdtemp(join(tmpdir(), "tm-e2e-thin-verify-"))
+      : "";
+    try {
+      for (const id of ["ccswitch", "orca", "codex", "claude", "agy"]) {
+        const comp = manifest.components[id];
+        assert.ok(comp, `瘦安装器清单缺少核心组件: ${id}`);
+        assert.match(comp.sha256, /^[0-9a-f]{64}$/, `${id} 缺少有效 SHA-256 校验值`);
+        assert.ok(comp.size > 1024 * 1024, `${id} 清单原始体积异常 (${comp.size} bytes)`);
+        assert.ok(comp.filename && comp.filename.length > 0, `${id} 缺少目标文件名`);
+        console.log(
+          `[e2e] 已核验瘦安装器组件清单 ${id.padEnd(9)} v${comp.version} (raw=${(comp.size / 1048576).toFixed(1)} MB, wire=${((comp.compressedSize || comp.size) / 1048576).toFixed(1)} MB, compression=${comp.compression || "none"})`
+        );
+
+        if (thinTargetDir && targetCatalog) {
+          const exported = targetCatalog.components?.[id];
+          assert.ok(exported, `target-components.json 缺少导出组件: ${id}`);
+          assert.equal(exported.sha256, comp.sha256, `${id} 导出清单原始 SHA-256 与内嵌清单不一致`);
+          const assetPath = join(thinTargetDir, exported.assetName);
+          assert.ok(existsSync(assetPath), `缺少导出的预压缩制品文件: ${assetPath}`);
+
+          const wireSha = await sha256File(assetPath);
+          assert.equal(
+            wireSha,
+            exported.compressedSha256,
+            `${id} 预压缩包磁盘 SHA-256 与 target-components.json 不一致`
+          );
+
+          const rawOutPath = join(scratchDir, comp.filename);
+          if ((exported.compression || "none") === "gzip") {
+            await pipeline(
+              createReadStream(assetPath),
+              createGunzip(),
+              createWriteStream(rawOutPath)
+            );
+          } else {
+            await copyFile(assetPath, rawOutPath);
+          }
+
+          const rawInfo = await stat(rawOutPath);
+          assert.equal(
+            rawInfo.size,
+            comp.size,
+            `${id} 解压后原始字节大小 (${rawInfo.size}) 与内嵌清单 (${comp.size}) 不一致`
+          );
+          const rawSha = await sha256File(rawOutPath);
+          assert.equal(
+            rawSha,
+            comp.sha256,
+            `${id} 解压后原始二进制 SHA-256 与内嵌清单不一致`
+          );
+          console.log(
+            `[e2e] 已核验导出预压缩制品 ${id.padEnd(9)} wireSha=${wireSha.slice(0, 12)}... -> rawSha=${rawSha.slice(0, 12)}...`
+          );
+
+          if (comp.kind === "cli") {
+            await verifyCliArtifactRunnable(
+              id,
+              { ...comp, _target: manifest.target },
+              rawOutPath,
+              scratchDir
+            );
+          }
+        }
+      }
+    } finally {
+      if (scratchDir) {
+        await rm(scratchDir, { recursive: true, force: true });
+      }
     }
     return;
   }
@@ -102,35 +278,16 @@ async function verifyEmbeddedOfflineBundle(executablePath) {
     );
 
     if (comp.kind === "cli") {
-      if (comp.format === "codex_package") {
-        const tarList = spawnSync("tar", ["-tzf", artifactPath], {
-          encoding: "utf8",
-          timeout: 20_000,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        assert.equal(
-          tarList.status,
-          0,
-          `内嵌 Codex 官方完整包解压列举失败 (exit=${tarList.status}): ${tarList.stderr}`
+      const scratchDir = await mkdtemp(join(tmpdir(), "tm-e2e-offline-cli-"));
+      try {
+        await verifyCliArtifactRunnable(
+          id,
+          { ...comp, _target: manifest.target },
+          artifactPath,
+          scratchDir
         );
-        const members = (tarList.stdout || "").split(/\r?\n/);
-        assert.ok(
-          members.some((m) => m === "codex-package.json" || m.endsWith("/codex-package.json")),
-          "内嵌 Codex 官方完整包缺少 codex-package.json"
-        );
-        console.log(`[e2e] 内嵌 Codex 官方完整包结构核验通过 (${members.length} 个条目)`);
-      } else {
-        const verRun = spawnSync(artifactPath, ["--version"], {
-          encoding: "utf8",
-          timeout: 20_000,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
-        assert.equal(
-          verRun.status,
-          0,
-          `内嵌原生 CLI ${id} 无法在当前运行机启动 (--version exit=${verRun.status}): ${verRun.stderr}`
-        );
-        console.log(`[e2e] 内嵌 CLI 原生可执行性核验通过: ${id} -> ${(verRun.stdout || "").trim()}`);
+      } finally {
+        await rm(scratchDir, { recursive: true, force: true });
       }
     }
   }
@@ -242,7 +399,7 @@ async function runLiveAcceptance(opts) {
   delete process.env.TOKEN_MATRIX_E2E_KEY;
   assert.ok(apiKey.length >= 8, "缺少 TOKEN_MATRIX_E2E_KEY 测试密钥");
 
-  await verifyEmbeddedOfflineBundle(opts.executable);
+  await verifyEmbeddedOfflineBundle(opts.executable, opts.componentsDir);
   const expectedAgents = await queryExpectedAuthorizedAgents(apiKey);
   if (opts.requireAllAgents) {
     assert.deepEqual(
@@ -361,5 +518,5 @@ const opts = parseArgs(process.argv.slice(2));
 if (opts.mode === "live") {
   await runLiveAcceptance(opts);
 } else {
-  await verifyEmbeddedOfflineBundle(opts.executable);
+  await verifyEmbeddedOfflineBundle(opts.executable, opts.componentsDir);
 }

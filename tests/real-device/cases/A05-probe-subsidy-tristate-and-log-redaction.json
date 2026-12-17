@@ -7,7 +7,7 @@
   "status": "active",
   "platforms": ["windows", "macos"],
   "alwaysRunOnRelease": true,
-  "cloudAuto": true,
+  "cloudAuto": false,
   "watchPaths": [
     "src-tauri/src/site_config.rs",
     "src-tauri/src/installer/mod.rs",

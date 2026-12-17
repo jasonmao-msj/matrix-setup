@@ -97,6 +97,8 @@ export function createBlockContext(options = {}) {
     repoRoot: options.repoRoot || REPO_ROOT,
     caseId: options.caseId || "adhoc",
     allowHostMutation: Boolean(options.allowHostMutation),
+    cloudMode: Boolean(options.cloudMode),
+    componentsDir: options.componentsDir || "",
     // Populated by snapshot_home_paths and consumed by restore_home_snapshot
     snapshot: null,
     // Environment variables to inject into the launched installer process
@@ -108,6 +110,8 @@ export function createBlockContext(options = {}) {
     // Started mock servers (gateway / download origin)
     mockGateway: null,
     mockDownloadOrigin: null,
+    // Preloaded corrupt component cache entries tracked for post-install replacement assertions
+    preloadedCorruptFiles: [],
     // Optional path to MATRIX_SETUP_AUTORUN_RESULT JSON
     autorunResultPath: options.autorunResultPath || null,
     // Byte offset of setup.log captured before this case started (prevents cross-case log bleed)

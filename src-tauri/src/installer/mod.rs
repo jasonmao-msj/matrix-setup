@@ -2321,7 +2321,12 @@ impl SetupCoordinator {
         }
 
         let snap = self.snapshot();
-        self.spawn_auto_install_report(&api_key, &snap, result.as_ref().err().map(String::as_str));
+        self.dispatch_auto_install_report(
+            &api_key,
+            &snap,
+            result.as_ref().err().map(String::as_str),
+        )
+        .await;
 
         result?;
         Ok(snap)
@@ -2609,7 +2614,7 @@ impl SetupCoordinator {
         (req, FeedbackStage::Failed, elapsed_seconds)
     }
 
-    fn spawn_auto_install_report(
+    async fn dispatch_auto_install_report(
         &self,
         api_key: &str,
         snap: &SetupSnapshot,
@@ -2622,7 +2627,8 @@ impl SetupCoordinator {
             let site_root = auth::effective_website_root();
             let secret_q = api_key.to_owned();
             let log_q = self.log.clone();
-            tokio::spawn(async move {
+            let await_for_autorun = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some();
+            let send_quant = async move {
                 match site_config::submit_install_report(&site_root, &secret_q, &quant_payload)
                     .await
                 {
@@ -2643,7 +2649,12 @@ impl SetupCoordinator {
                         );
                     }
                 }
-            });
+            };
+            if await_for_autorun {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(5), send_quant).await;
+            } else {
+                tokio::spawn(send_quant);
+            }
         }
 
         if self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_none() {
@@ -2653,7 +2664,8 @@ impl SetupCoordinator {
         req.api_key_override = Some(api_key.to_owned());
         let log = self.log.clone();
         let secret = api_key.to_owned();
-        tokio::spawn(async move {
+        let await_feedback_for_autorun = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some();
+        let send_feedback = async move {
             match feedback::submit_feedback(req, stage, elapsed_seconds, &log).await {
                 Ok(receipt) => {
                     log.write_stage(
@@ -2672,7 +2684,12 @@ impl SetupCoordinator {
                     );
                 }
             }
-        });
+        };
+        if await_feedback_for_autorun {
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(5), send_feedback).await;
+        } else {
+            tokio::spawn(send_feedback);
+        }
     }
 
     /// 安装后常驻「AI 修复」入口：
@@ -2914,7 +2931,8 @@ impl SetupCoordinator {
             let site_root = auth::effective_website_root();
             let secret_r = api_key.to_owned();
             let log_r = self.log.clone();
-            tokio::spawn(async move {
+            let await_for_autorun = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some();
+            let send_repair_report = async move {
                 let _ = site_config::submit_install_report(&site_root, &secret_r, &report_payload)
                     .await
                     .map_err(|e| {
@@ -2925,7 +2943,14 @@ impl SetupCoordinator {
                             Some(&secret_r),
                         );
                     });
-            });
+            };
+            if await_for_autorun {
+                let _ =
+                    tokio::time::timeout(std::time::Duration::from_secs(5), send_repair_report)
+                        .await;
+            } else {
+                tokio::spawn(send_repair_report);
+            }
         }
 
         Ok(final_res)
@@ -2998,62 +3023,80 @@ impl SetupCoordinator {
             let _attachments_tmp = attachments_tmp;
             let started = Instant::now();
 
+            let coord_fin = Arc::clone(&coord);
+            let key_fin = api_key.clone();
             let finalize = |phase: AiRepairPhase, res: AiRepairResult, msg: String| {
-                {
-                    let mut sess_guard = coord.repair_session.lock().unwrap();
-                    *sess_guard = None;
-                }
-                {
-                    let mut s = coord.state.lock().unwrap();
-                    s.ai_repair.running = false;
-                    s.ai_repair.phase = phase;
-                    s.ai_repair.engine = res.engine.clone();
-                    s.ai_repair.round = res.rounds;
-                    s.ai_repair.elapsed_ms = res.elapsed_ms;
-                    s.ai_repair.pending_question = None;
-                    s.ai_repair.has_pending_note = false;
-                    Self::merge_repair_touched_files(
-                        &mut s.ai_repair,
-                        res.touched_files.clone(),
-                    );
-                    s.ai_repair.message = msg;
-                    s.ai_repair.last_result = Some(res.clone());
-                }
+                let coord = Arc::clone(&coord_fin);
+                let api_key = key_fin.clone();
+                async move {
+                    // 仅在自然终态（Succeeded / Failed）上报量化报告，用户主动取消不误报失败。
+                    // 在 autorun E2E 模式下先 await 发送完成再置 running=false，防止进程立刻 exit(0) 截断上报请求。
+                    if phase != AiRepairPhase::Cancelled
+                        && !(coord.bundle.manifest.stub
+                            && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none())
+                    {
+                        let report_snap = coord.snapshot();
+                        let report_payload = coord.build_quantitative_report(
+                            &api_key,
+                            &report_snap,
+                            res.error.as_deref(),
+                            true,
+                            Some(res.elapsed_ms),
+                            Some(if res.ok { "success" } else { "failed" }),
+                            Some(format!("[手动 AI 修复:{}] {}", comp_label, res.summary)),
+                        );
+                        let site_root = auth::effective_website_root();
+                        let secret_r = api_key.clone();
+                        let log_r = coord.log.clone();
+                        let await_for_autorun =
+                            std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some();
+                        let send_fut = async move {
+                            let _ = site_config::submit_install_report(
+                                &site_root,
+                                &secret_r,
+                                &report_payload,
+                            )
+                            .await
+                            .map_err(|e| {
+                                log_r.write_stage(
+                                    "WARN",
+                                    "report.repair",
+                                    format!("AI 修复报告未送达（不影响修复结果）: {e}"),
+                                    Some(&secret_r),
+                                );
+                            });
+                        };
+                        if await_for_autorun {
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                send_fut,
+                            )
+                            .await;
+                        } else {
+                            tokio::spawn(send_fut);
+                        }
+                    }
 
-                // 仅在自然终态（Succeeded / Failed）上报量化报告，用户主动取消不误报失败
-                if phase != AiRepairPhase::Cancelled
-                    && !(coord.bundle.manifest.stub
-                        && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none())
-                {
-                    let report_snap = coord.snapshot();
-                    let report_payload = coord.build_quantitative_report(
-                        &api_key,
-                        &report_snap,
-                        res.error.as_deref(),
-                        true,
-                        Some(res.elapsed_ms),
-                        Some(if res.ok { "success" } else { "failed" }),
-                        Some(format!(
-                            "[手动 AI 修复:{}] {}",
-                            comp_label, res.summary
-                        )),
-                    );
-                    let site_root = auth::effective_website_root();
-                    let secret_r = api_key.clone();
-                    let log_r = coord.log.clone();
-                    tokio::spawn(async move {
-                        let _ =
-                            site_config::submit_install_report(&site_root, &secret_r, &report_payload)
-                                .await
-                                .map_err(|e| {
-                                    log_r.write_stage(
-                                        "WARN",
-                                        "report.repair",
-                                        format!("AI 修复报告未送达（不影响修复结果）: {e}"),
-                                        Some(&secret_r),
-                                    );
-                                });
-                    });
+                    {
+                        let mut sess_guard = coord.repair_session.lock().unwrap();
+                        *sess_guard = None;
+                    }
+                    {
+                        let mut s = coord.state.lock().unwrap();
+                        s.ai_repair.running = false;
+                        s.ai_repair.phase = phase;
+                        s.ai_repair.engine = res.engine.clone();
+                        s.ai_repair.round = res.rounds;
+                        s.ai_repair.elapsed_ms = res.elapsed_ms;
+                        s.ai_repair.pending_question = None;
+                        s.ai_repair.has_pending_note = false;
+                        Self::merge_repair_touched_files(
+                            &mut s.ai_repair,
+                            res.touched_files.clone(),
+                        );
+                        s.ai_repair.message = msg;
+                        s.ai_repair.last_result = Some(res);
+                    }
                 }
             };
 
@@ -3068,7 +3111,7 @@ impl SetupCoordinator {
                     error: Some("已停止修复".into()),
                     touched_files: Vec::new(),
                 };
-                finalize(AiRepairPhase::Cancelled, res, "已停止修复".into());
+                finalize(AiRepairPhase::Cancelled, res, "已停止修复".into()).await;
                 return;
             }
 
@@ -3099,7 +3142,7 @@ impl SetupCoordinator {
                         error: Some("已停止修复".into()),
                         touched_files: Vec::new(),
                     };
-                    finalize(AiRepairPhase::Cancelled, res, "已停止修复".into());
+                    finalize(AiRepairPhase::Cancelled, res, "已停止修复".into()).await;
                     return;
                 }
                 let res = AiRepairResult {
@@ -3112,7 +3155,7 @@ impl SetupCoordinator {
                     error: None,
                     touched_files: Vec::new(),
                 };
-                finalize(AiRepairPhase::Succeeded, res, "测试模式模拟 AI 修复完成".into());
+                finalize(AiRepairPhase::Succeeded, res, "测试模式模拟 AI 修复完成".into()).await;
                 return;
             }
 
@@ -3174,7 +3217,7 @@ impl SetupCoordinator {
                         error: Some(err.clone()),
                         touched_files: Vec::new(),
                     };
-                    finalize(AiRepairPhase::Failed, res, err);
+                    finalize(AiRepairPhase::Failed, res, err).await;
                     return;
                 }
             };
@@ -3322,7 +3365,8 @@ impl SetupCoordinator {
                         AiRepairPhase::Succeeded,
                         res,
                         format!("{comp_label} 已修复并通过验证"),
-                    );
+                    )
+                    .await;
                 }
                 Err(doctor::RepairLoopError::Cancelled) => {
                     let res = AiRepairResult {
@@ -3335,7 +3379,7 @@ impl SetupCoordinator {
                         error: Some("已停止修复".into()),
                         touched_files: Vec::new(),
                     };
-                    finalize(AiRepairPhase::Cancelled, res, "已停止修复".into());
+                    finalize(AiRepairPhase::Cancelled, res, "已停止修复".into()).await;
                 }
                 Err(doctor::RepairLoopError::Failed {
                     message,
@@ -3354,7 +3398,7 @@ impl SetupCoordinator {
                         error: Some(message.clone()),
                         touched_files,
                     };
-                    finalize(AiRepairPhase::Failed, res, message);
+                    finalize(AiRepairPhase::Failed, res, message).await;
                 }
             }
         });
@@ -4343,6 +4387,21 @@ impl SetupCoordinator {
 
         let config_seeded = match seed_res {
             Ok(seed_summary) => {
+                // 若 seed_config 阶段曾触发 AI 自愈将 CC Switch 置为 Healing，自愈通过后恢复其就绪状态
+                let cc_was_healing = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .rows
+                    .get(&ComponentId::Ccswitch)
+                    .is_some_and(|r| r.status == StepStatus::Healing);
+                if cc_was_healing {
+                    self.update_row(
+                        ComponentId::Ccswitch,
+                        StepStatus::Ready,
+                        "已完成配置修复与同步，可直接使用",
+                    );
+                }
                 if seed_summary.cleaned_orphan_proxy {
                     self.log.record(
                         "[CC Switch 自愈] 已隔离备份并清理残留的本地代理占位符 (PROXY_MANAGED)，恢复直连配置",

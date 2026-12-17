@@ -546,7 +546,9 @@ fn build_engine_command(
             for img in &all_images {
                 c.arg("--image").arg(img);
             }
-            c.arg(prompt);
+            // Codex CLI 的 `--image <FILE>...` 为多值贪婪参数，必须用 `--` 分隔位置参数 prompt，
+            // 否则 prompt 会被吞入 `--image` 导致 Codex 尝试读空 stdin 秒退报错。
+            c.arg("--").arg(prompt);
             c
         }
         ComponentId::Claude => {
@@ -574,6 +576,7 @@ fn build_engine_command(
             c.env("CLAUDE_CONFIG_DIR", &claude_home)
                 .env("ANTHROPIC_AUTH_TOKEN", api_key)
                 .env("ANTHROPIC_BASE_URL", &gateway_root)
+                .env("DISABLE_AUTOUPDATER", "1")
                 .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
                 .args([
                     "-p",
@@ -621,7 +624,7 @@ fn build_engine_command(
             c.env("HOME", &agy_home)
                 .env("USERPROFILE", &agy_home)
                 .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
-                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1")
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
                 .args([
                     "-p",
                     prompt,
@@ -3776,5 +3779,76 @@ exit 0
         let prompt = build_round_prompt(&make_base_fault(tmp.path(), false), ComponentId::Codex);
         assert!(prompt.contains("X-TM-Install-Probe"));
         assert!(prompt.contains("agent executor error"));
+    }
+
+    #[test]
+    fn codex_image_command_separates_prompt_with_double_dash_and_agy_disables_autoupdate() {
+        let tmp = tempfile::tempdir().unwrap();
+        let img = tmp.path().join("shot.png");
+        fs::write(&img, b"fake-png").unwrap();
+
+        let mut fault = make_base_fault(tmp.path(), true);
+        fault.image_paths = vec![img.clone()];
+
+        let codex_eng = ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: tmp.path().join("codex"),
+            model: "gpt-6.3-astra".into(),
+            candidate_models: vec!["gpt-6.3-astra".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        };
+        let codex_cmd = build_engine_command(
+            &codex_eng,
+            tmp.path(),
+            &fault,
+            "sk-tm-test",
+            "FIX_PROMPT_PAYLOAD",
+            &tmp.path().join("summary.txt"),
+        )
+        .unwrap();
+        let args: Vec<String> = codex_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let img_pos = args.iter().position(|a| a == "--image").expect("missing --image");
+        let sep_pos = args.iter().position(|a| a == "--").expect("missing -- separator before prompt");
+        let prompt_pos = args
+            .iter()
+            .position(|a| a == "FIX_PROMPT_PAYLOAD")
+            .expect("missing prompt");
+        assert!(
+            img_pos < sep_pos && sep_pos + 1 == prompt_pos,
+            "Codex `--image <FILE>...` 后必须紧跟 `--` 再接 prompt，实际参数: {args:?}"
+        );
+
+        let agy_eng = ResolvedDoctorEngine {
+            engine: ComponentId::Agy,
+            binary: tmp.path().join("agy"),
+            model: "gemini-4-carbon".into(),
+            candidate_models: vec!["gemini-4-carbon".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        };
+        let agy_cmd = build_engine_command(
+            &agy_eng,
+            tmp.path(),
+            &fault,
+            "sk-tm-test",
+            "FIX_PROMPT_PAYLOAD",
+            &tmp.path().join("summary.txt"),
+        )
+        .unwrap();
+        let agy_env_val = agy_cmd
+            .as_std()
+            .get_envs()
+            .find(|(k, _)| *k == "AGY_CLI_DISABLE_AUTO_UPDATE")
+            .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()));
+        assert_eq!(
+            agy_env_val.as_deref(),
+            Some("true"),
+            "Antigravity CLI 自更新禁用变量必须严格为 \"true\""
+        );
     }
 }

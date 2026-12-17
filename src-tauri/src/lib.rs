@@ -15,8 +15,12 @@ use auth::{EmailLoginRequest, LoginErrorPayload};
 use bundle::{ComponentId, OfflineBundle};
 use diagnostics::Diagnostics;
 use feedback::{FeedbackReceipt, FeedbackRequest};
+use installer::ccswitch::CliConfigMode;
 use installer::{SetupCoordinator, SetupSnapshot, StepStatus};
-use repair::{AiRepairRequest, AiRepairResult, RepairNoteRequest, RepairReplyRequest};
+use repair::{
+    AiRepairPhase, AiRepairRequest, AiRepairResult, RepairImageAttachment, RepairNoteRequest,
+    RepairReplyRequest,
+};
 use serde::Serialize;
 use site_config::InstallerRepairConfig;
 use update::{ApplyUpdateOutcome, UpdateInfo};
@@ -282,6 +286,7 @@ enum AutorunAction {
     ConnectOnly,
     InstallThenRestore,
     InstallThenSwitch(ComponentId),
+    InstallThenSwitchRoundtrip(ComponentId),
     InstallThenRepair(String),
     Repair(String),
 }
@@ -306,6 +311,11 @@ fn parse_autorun_action(raw: &str) -> Result<AutorunAction, String> {
     if trimmed.eq_ignore_ascii_case("install_then_restore") {
         return Ok(AutorunAction::InstallThenRestore);
     }
+    if let Some(rest) = trimmed.strip_prefix("install_then_switch_roundtrip:") {
+        return Ok(AutorunAction::InstallThenSwitchRoundtrip(
+            parse_cli_component_arg(rest)?,
+        ));
+    }
     if let Some(rest) = trimmed.strip_prefix("install_then_switch:") {
         return Ok(AutorunAction::InstallThenSwitch(
             parse_cli_component_arg(rest)?,
@@ -327,6 +337,108 @@ fn parse_autorun_action(raw: &str) -> Result<AutorunAction, String> {
 /// 从标准输入管道安全读取测试密钥，按 `MATRIX_SETUP_AUTORUN_ACTION`（默认 `install`）
 /// 完整执行对应动作（安装、配置恢复、单项卸载或手动 AI 修复），
 /// 并将脱敏验收回执原子写入结果文件后退出进程。
+fn encode_base64_standard(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+fn load_autorun_repair_images() -> Result<Vec<RepairImageAttachment>, String> {
+    let Some(raw) = std::env::var_os("MATRIX_SETUP_AUTORUN_REPAIR_IMAGES") else {
+        return Ok(Vec::new());
+    };
+    if raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut attachments = Vec::new();
+    for path in std::env::split_paths(&raw) {
+        if path.as_os_str().is_empty() {
+            continue;
+        }
+        let bytes = std::fs::read(&path)
+            .map_err(|e| format!("读取 E2E 修复截图 {} 失败: {e}", path.display()))?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let mime_type = match ext.as_str() {
+            "png" => "image/png",
+            "jpg" | "jpeg" => "image/jpeg",
+            "webp" => "image/webp",
+            other => return Err(format!("不支持的 E2E 修复截图扩展名: .{other}")),
+        }
+        .to_owned();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("screenshot.png")
+            .to_owned();
+        attachments.push(RepairImageAttachment {
+            name,
+            mime_type,
+            data_base64: encode_base64_standard(&bytes),
+        });
+    }
+    Ok(attachments)
+}
+
+/// 通过生产前端一致的 `start_ai_repair_session` 异步交互式通道执行 AI 修复并等待终态。
+async fn run_autorun_ai_repair_session(
+    coord: &Arc<SetupCoordinator>,
+    req: AiRepairRequest,
+) -> Result<AiRepairResult, String> {
+    coord.start_ai_repair_session(req)?;
+    loop {
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let snap = coord.snapshot();
+        let state = snap.ai_repair;
+        if state.phase == AiRepairPhase::WaitingUser {
+            if let Some(q) = state.pending_question {
+                let chosen = q
+                    .options
+                    .iter()
+                    .find(|o| o.recommended)
+                    .or_else(|| q.options.first());
+                let reply_req = RepairReplyRequest {
+                    option_id: chosen.map(|o| o.id.clone()),
+                    option_label: chosen.map(|o| o.label.clone()),
+                    text: if chosen.is_none() {
+                        "请自动按最稳妥方案修复并验证".into()
+                    } else {
+                        String::new()
+                    },
+                    images: Vec::new(),
+                };
+                let _ = coord.reply_ai_repair(reply_req);
+                continue;
+            }
+        }
+        if !state.running {
+            return state
+                .last_result
+                .ok_or_else(|| "AI 修复会话已结束但未返回 lastResult".to_string());
+        }
+    }
+}
+
 fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoordinator>) -> bool {
     let Some(result_path_os) = std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT") else {
         return false;
@@ -339,6 +451,8 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
     let read_from_stdin = std::env::var("MATRIX_SETUP_E2E_KEY_STDIN").as_deref() == Ok("1");
     let test_feedback =
         std::env::var("MATRIX_SETUP_AUTORUN_TEST_FEEDBACK").as_deref() == Ok("1");
+    let check_update =
+        std::env::var("MATRIX_SETUP_AUTORUN_CHECK_UPDATE").as_deref() == Ok("1");
     let raw_action = std::env::var("MATRIX_SETUP_AUTORUN_ACTION").unwrap_or_default();
     let repair_issues: Vec<String> = std::env::var("MATRIX_SETUP_AUTORUN_REPAIR_ISSUE")
         .unwrap_or_default()
@@ -365,6 +479,11 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
         let mut error_msg: Option<String> = None;
         let mut feedback_id: Option<String> = None;
         let mut repair_result: Option<AiRepairResult> = None;
+        let update_info: Option<UpdateInfo> = if check_update {
+            coord.check_for_updates(true).await
+        } else {
+            None
+        };
         let action_label = if raw_action.trim().is_empty() {
             "install".to_owned()
         } else {
@@ -401,34 +520,94 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                         error_msg = Some(format!("switch_cli_config failed: {e}"));
                     }
                 }
+                AutorunAction::InstallThenSwitchRoundtrip(comp) => {
+                    if let Err(e) = coord.run_full_install().await {
+                        error_msg = Some(format!("run_full_install failed: {e}"));
+                    } else {
+                        match coord.switch_cli_config(*comp, None).await {
+                            Err(e) => {
+                                error_msg = Some(format!("switch_cli_config to original failed: {e}"));
+                            }
+                            Ok(snap_orig) => {
+                                let orig_ok = snap_orig
+                                    .rows
+                                    .iter()
+                                    .find(|r| r.id == *comp)
+                                    .is_some_and(|r| r.config_mode == Some(CliConfigMode::Original));
+                                if !orig_ok {
+                                    error_msg = Some(format!(
+                                        "首次切换后 {} configMode 未进入 original",
+                                        comp.title()
+                                    ));
+                                } else {
+                                    match coord.switch_cli_config(*comp, None).await {
+                                        Err(e) => {
+                                            error_msg = Some(format!(
+                                                "switch_cli_config back to tokenMatrix failed: {e}"
+                                            ));
+                                        }
+                                        Ok(snap_tm) => {
+                                            let tm_ok = snap_tm
+                                                .rows
+                                                .iter()
+                                                .find(|r| r.id == *comp)
+                                                .is_some_and(|r| {
+                                                    r.config_mode == Some(CliConfigMode::TokenMatrix)
+                                                });
+                                            if !tm_ok {
+                                                error_msg = Some(format!(
+                                                    "二次切回后 {} configMode 未恢复为 tokenMatrix",
+                                                    comp.title()
+                                                ));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 AutorunAction::InstallThenRepair(comp) => {
                     if let Err(e) = coord.run_full_install().await {
                         error_msg = Some(format!("run_full_install failed: {e}"));
                     } else {
+                        match load_autorun_repair_images() {
+                            Ok(images) => {
+                                let req = AiRepairRequest {
+                                    component: comp.clone(),
+                                    issue_ids: repair_issues.clone(),
+                                    custom_description: repair_desc.clone(),
+                                    images,
+                                };
+                                match run_autorun_ai_repair_session(&coord, req).await {
+                                    Ok(res) => repair_result = Some(res),
+                                    Err(e) => {
+                                        error_msg =
+                                            Some(format!("start_ai_repair_session failed: {e}"))
+                                    }
+                                }
+                            }
+                            Err(e) => error_msg = Some(e),
+                        }
+                    }
+                }
+                AutorunAction::Repair(comp) => match load_autorun_repair_images() {
+                    Ok(images) => {
                         let req = AiRepairRequest {
                             component: comp.clone(),
                             issue_ids: repair_issues.clone(),
                             custom_description: repair_desc.clone(),
-                            images: Vec::new(),
+                            images,
                         };
-                        match coord.run_ai_repair(req).await {
+                        match run_autorun_ai_repair_session(&coord, req).await {
                             Ok(res) => repair_result = Some(res),
-                            Err(e) => error_msg = Some(format!("run_ai_repair failed: {e}")),
+                            Err(e) => {
+                                error_msg = Some(format!("start_ai_repair_session failed: {e}"))
+                            }
                         }
                     }
-                }
-                AutorunAction::Repair(comp) => {
-                    let req = AiRepairRequest {
-                        component: comp.clone(),
-                        issue_ids: repair_issues.clone(),
-                        custom_description: repair_desc.clone(),
-                        images: Vec::new(),
-                    };
-                    match coord.run_ai_repair(req).await {
-                        Ok(res) => repair_result = Some(res),
-                        Err(e) => error_msg = Some(format!("run_ai_repair failed: {e}")),
-                    }
-                }
+                    Err(e) => error_msg = Some(e),
+                },
             }
         }
 
@@ -461,7 +640,9 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
         let action_ok = match parsed_action.as_ref() {
             Ok(AutorunAction::Install) => error_msg.is_none() && rows_all_ready,
             Ok(AutorunAction::ConnectOnly) => error_msg.is_none() && snap.plan_ready,
-            Ok(AutorunAction::InstallThenRestore) | Ok(AutorunAction::InstallThenSwitch(_)) => {
+            Ok(AutorunAction::InstallThenRestore)
+            | Ok(AutorunAction::InstallThenSwitch(_))
+            | Ok(AutorunAction::InstallThenSwitchRoundtrip(_)) => {
                 error_msg.is_none() && rows_all_ready
             }
             Ok(AutorunAction::InstallThenRepair(_)) | Ok(AutorunAction::Repair(_)) => {
@@ -508,6 +689,7 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
             "rows": snap.rows,
             "aiTasks": ai_tasks,
             "repairResult": repair_result,
+            "updateInfo": update_info,
             "logFilePath": disk_log_path,
             "feedbackReceiptId": feedback_id,
             "error": error_msg.map(|e| Diagnostics::redact(&e, Some(&raw_key))),
@@ -784,6 +966,10 @@ mod acl_consistency_tests {
             AutorunAction::InstallThenSwitch(ComponentId::Codex)
         );
         assert_eq!(
+            parse_autorun_action("install_then_switch_roundtrip:codex").unwrap(),
+            AutorunAction::InstallThenSwitchRoundtrip(ComponentId::Codex)
+        );
+        assert_eq!(
             parse_autorun_action("repair:claude").unwrap(),
             AutorunAction::Repair("claude".into())
         );
@@ -793,6 +979,233 @@ mod acl_consistency_tests {
         );
         assert!(parse_autorun_action("uninstall:codex").is_err());
         assert!(parse_autorun_action("unknown_action").is_err());
+    }
+
+    fn parse_ts_interface_fields(ts_source: &str, interface_name: &str) -> std::collections::BTreeSet<String> {
+        let marker = format!("export interface {interface_name} {{");
+        let start = ts_source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("未在 src/setup.ts 找到 {marker}"));
+        let after_open = &ts_source[start + marker.len()..];
+        let mut depth = 1i32;
+        let mut body_end = after_open.len();
+        for (idx, ch) in after_open.char_indices() {
+            if ch == '{' {
+                depth += 1;
+            } else if ch == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    body_end = idx;
+                    break;
+                }
+            }
+        }
+        let body = &after_open[..body_end];
+        let mut fields = std::collections::BTreeSet::new();
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some((raw_name, _)) = trimmed.split_once(':') {
+                let clean = raw_name.trim().trim_end_matches('?').trim();
+                if !clean.is_empty() && clean.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                    fields.insert(clean.to_owned());
+                }
+            }
+        }
+        fields
+    }
+
+    fn json_object_keys(val: &serde_json::Value) -> std::collections::BTreeSet<String> {
+        val.as_object()
+            .expect("expected JSON object")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn frontend_typescript_contract_matches_rust_serialized_snapshot() {
+        use super::*;
+        use crate::bundle::BundleMode;
+        use crate::installer::ccswitch::CliProviderOption;
+        use crate::installer::ComponentRow;
+        use crate::repair::{
+            AiRepairState, RepairPendingQuestion, RepairQuestionOption, RepairStep, RepairStepKind,
+        };
+        use crate::site_config::ModelProbeResult;
+        use crate::update::{PostUpgradeNotice, ReconcileStatus, UpdateDownloadState, UpdatePhase};
+        use std::collections::BTreeSet;
+
+        let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/setup.ts");
+        let ts_src = std::fs::read_to_string(&ts_path)
+            .unwrap_or_else(|e| panic!("读取 {} 失败: {e}", ts_path.display()));
+
+        let sample_probe = ModelProbeResult {
+            model: "gpt-6.3-astra".into(),
+            tier: "flagship".into(),
+            ok: true,
+            elapsed_ms: 420,
+            error: None,
+        };
+        let sample_provider = CliProviderOption {
+            id: "token-matrix".into(),
+            name: "Token Matrix".into(),
+            is_current: true,
+            is_token_matrix: true,
+            is_original: false,
+        };
+        let sample_row = ComponentRow {
+            id: ComponentId::Codex,
+            title: "Codex CLI".into(),
+            kind: "cli".into(),
+            status: StepStatus::Ready,
+            installed: true,
+            installed_version: Some("0.177.4".into()),
+            needs_upgrade: false,
+            upgrade_reason: None,
+            has_original_config: true,
+            config_mode: Some(CliConfigMode::TokenMatrix),
+            active_provider_id: Some("token-matrix".into()),
+            active_provider_name: Some("Token Matrix".into()),
+            providers: vec![sample_provider.clone()],
+            version: Some("0.177.4".into()),
+            selected_model: Some("gpt-6.3-astra".into()),
+            progress_percent: Some(100),
+            install_path: Some("~/.local/bin/codex".into()),
+            detail: "已就绪".into(),
+            model_probes: vec![sample_probe.clone()],
+        };
+        let sample_update = UpdateInfo {
+            current_version: "0.5.8".into(),
+            latest_version: "0.5.9".into(),
+            has_update: true,
+            published_at: Some("2026-12-16T00:00:00Z".into()),
+            file_size: Some(10_485_760),
+            install_note: Some("直接覆盖安装".into()),
+            source: "website".into(),
+            sha256: Some("a".repeat(64)),
+        };
+        let sample_update_state = UpdateDownloadState {
+            phase: UpdatePhase::Downloading,
+            target_version: Some("0.5.9".into()),
+            downloaded_bytes: 5_242_880,
+            total_bytes: Some(10_485_760),
+            percent: Some(50),
+            speed_bytes_per_sec: Some(1_048_576),
+            source_label: Some("国内加速通道".into()),
+            can_apply_in_place: true,
+            in_place_block_reason: None,
+            error: None,
+        };
+        let sample_post_upgrade = PostUpgradeNotice {
+            from_version: "0.5.8".into(),
+            to_version: "0.5.9".into(),
+            summary: "已完成平滑升级".into(),
+            reconcile_status: ReconcileStatus::Completed,
+            deferred_reason: None,
+            pending_components: vec!["codex".into()],
+        };
+        let sample_apply_resp = ApplyUpdateResponse {
+            exiting: true,
+            message: None,
+        };
+        let sample_step = RepairStep {
+            id: 1,
+            kind: RepairStepKind::Write,
+            text: "修改 ~/.claude/settings.json".into(),
+            detail: Some("清理冲突键".into()),
+            timestamp_ms: 1700000000000,
+        };
+        let sample_opt = RepairQuestionOption {
+            id: "opt-1".into(),
+            label: "推荐方案".into(),
+            recommended: true,
+            danger: false,
+        };
+        let sample_question = RepairPendingQuestion {
+            id: "q-1".into(),
+            question: "确认覆盖冲突配置？".into(),
+            options: vec![sample_opt.clone()],
+            allow_free_text: true,
+        };
+        let sample_repair_result = AiRepairResult {
+            ok: true,
+            component: "claude".into(),
+            engine: Some("Codex CLI".into()),
+            rounds: 1,
+            elapsed_ms: 2100,
+            summary: "修复完成".into(),
+            error: None,
+            touched_files: vec!["~/.claude/settings.json".into()],
+        };
+        let sample_repair_state = AiRepairState {
+            running: false,
+            phase: AiRepairPhase::Succeeded,
+            component: Some("claude".into()),
+            engine: Some("Codex CLI".into()),
+            round: 1,
+            max_rounds: 3,
+            started_at: 1700000000000,
+            elapsed_ms: 2100,
+            message: "已完成".into(),
+            steps: vec![sample_step.clone()],
+            touched_files: vec!["~/.claude/settings.json".into()],
+            pending_question: Some(sample_question.clone()),
+            has_pending_note: false,
+            last_result: Some(sample_repair_result.clone()),
+        };
+        let sample_snapshot = SetupSnapshot {
+            app_version: "0.5.9".into(),
+            update_info: Some(sample_update.clone()),
+            update_state: sample_update_state.clone(),
+            post_upgrade_notice: Some(sample_post_upgrade.clone()),
+            connected: true,
+            account_email: Some("demo@example.com".into()),
+            account_nickname: Some("Demo".into()),
+            masked_key: Some("sk-t****1234".into()),
+            plan_ready: true,
+            authorized_agent_count: 3,
+            target: "windows-x64".into(),
+            bundle_mode: BundleMode::Thin,
+            install_orca: true,
+            has_installed: true,
+            ai_repair: sample_repair_state.clone(),
+            install_dir: Some("~/.local/bin".into()),
+            stub_bundle: false,
+            running: false,
+            has_failure: false,
+            log_file_path: Some("~/setup.log".into()),
+            started_at: 1700000000000,
+            elapsed_ms: 35000,
+            rows: vec![sample_row.clone()],
+            events: vec!["ok".into()],
+        };
+
+        let pairs: Vec<(&str, BTreeSet<String>)> = vec![
+            ("SetupSnapshot", json_object_keys(&serde_json::to_value(&sample_snapshot).unwrap())),
+            ("ComponentRow", json_object_keys(&serde_json::to_value(&sample_row).unwrap())),
+            ("CliProviderOption", json_object_keys(&serde_json::to_value(&sample_provider).unwrap())),
+            ("ModelProbeResult", json_object_keys(&serde_json::to_value(&sample_probe).unwrap())),
+            ("UpdateInfo", json_object_keys(&serde_json::to_value(&sample_update).unwrap())),
+            ("UpdateDownloadState", json_object_keys(&serde_json::to_value(&sample_update_state).unwrap())),
+            ("PostUpgradeNotice", json_object_keys(&serde_json::to_value(&sample_post_upgrade).unwrap())),
+            ("ApplyUpdateResponse", json_object_keys(&serde_json::to_value(&sample_apply_resp).unwrap())),
+            ("AiRepairState", json_object_keys(&serde_json::to_value(&sample_repair_state).unwrap())),
+            ("AiRepairResult", json_object_keys(&serde_json::to_value(&sample_repair_result).unwrap())),
+            ("RepairStep", json_object_keys(&serde_json::to_value(&sample_step).unwrap())),
+            ("RepairPendingQuestion", json_object_keys(&serde_json::to_value(&sample_question).unwrap())),
+            ("RepairQuestionOption", json_object_keys(&serde_json::to_value(&sample_opt).unwrap())),
+        ];
+
+        for (iface, rust_keys) in pairs {
+            let ts_keys = parse_ts_interface_fields(&ts_src, iface);
+            assert_eq!(
+                rust_keys, ts_keys,
+                "Rust 序列化结构与前端 src/setup.ts interface {iface} 字段集合不一致（请同步更新前后端类型与 Playwright Mock）"
+            );
+        }
     }
 }
 

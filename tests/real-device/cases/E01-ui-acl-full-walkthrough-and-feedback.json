@@ -32,7 +32,6 @@
   ],
   "action": {
     "mode": "manual",
-    "testFeedback": true,
     "steps": [
       "打开 Token Matrix 安装助手并登录测试账号，依次点击界面上所有可见按钮、外链、复制操作、打开日志目录、打开 Orca 与打开 CC Switch",
       "打开问题反馈入口，填写测试描述并勾选附带脱敏诊断日志后点击提交"

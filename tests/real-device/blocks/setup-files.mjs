@@ -24,6 +24,7 @@ export const writeFileBlock = {
     const errors = validatePathParam(params);
     const hasFixture = typeof params.fixture === "string" && params.fixture.trim().length > 0;
     const hasContent = typeof params.content === "string";
+    const hasCopyNode = params.copyNodeExecutable === true;
 
     if (params.fixture !== undefined && typeof params.fixture !== "string") {
       errors.push("fixture 必须为字符串");
@@ -31,19 +32,44 @@ export const writeFileBlock = {
     if (params.content !== undefined && typeof params.content !== "string") {
       errors.push("content 必须为字符串");
     }
-    if (hasFixture === hasContent) {
-      errors.push("fixture 与 content 必须且只能提供其一");
+    if (
+      params.copyNodeExecutable !== undefined &&
+      typeof params.copyNodeExecutable !== "boolean"
+    ) {
+      errors.push("copyNodeExecutable 必须为布尔值");
+    }
+    if (params.executable !== undefined && typeof params.executable !== "boolean") {
+      errors.push("executable 必须为布尔值");
+    }
+    const sourceCount = Number(hasFixture) + Number(hasContent) + Number(hasCopyNode);
+    if (sourceCount !== 1) {
+      errors.push("fixture、content 与 copyNodeExecutable 必须且只能提供其一");
     }
     return errors;
   },
   async run(ctx, params) {
     const targetPath = resolvePathTemplate(params.path, ctx);
+    fs.rmSync(targetPath, { recursive: true, force: true });
     fs.mkdirSync(path.dirname(targetPath), { recursive: true });
+
+    if (params.copyNodeExecutable) {
+      fs.copyFileSync(process.execPath, targetPath);
+      if (!ctx.isWindows) {
+        fs.chmodSync(targetPath, 0o755);
+      }
+      return {
+        ok: true,
+        detail: `已写入原生单文件可执行占位程序 (无伴随包元数据): ${targetPath}`,
+      };
+    }
 
     if (params.fixture) {
       const fixturePath = resolveFixturePath(params.fixture, ctx);
       const bytes = fs.readFileSync(fixturePath);
       fs.writeFileSync(targetPath, bytes);
+      if (params.executable && !ctx.isWindows) {
+        fs.chmodSync(targetPath, 0o755);
+      }
       return {
         ok: true,
         detail: `已将夹具 ${params.fixture} (${bytes.length}B) 写入 ${targetPath}`,
@@ -51,6 +77,9 @@ export const writeFileBlock = {
     }
 
     fs.writeFileSync(targetPath, params.content, "utf8");
+    if (params.executable && !ctx.isWindows) {
+      fs.chmodSync(targetPath, 0o755);
+    }
     return {
       ok: true,
       detail: `已写入文件 ${targetPath} (${Buffer.byteLength(params.content, "utf8")}B)`,

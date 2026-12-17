@@ -6,6 +6,7 @@ import zlib from "node:zlib";
 
 const VALID_GATEWAY_BEHAVIORS = new Set([
   "doctor_noop_lie_success",
+  "doctor_heal_claude_config",
   "codex_401_fallback_claude",
   "hang_timeout",
   "probe_ok",
@@ -14,6 +15,7 @@ const VALID_GATEWAY_BEHAVIORS = new Set([
 
 const DOCTOR_FORCE_BEHAVIORS = new Set([
   "doctor_noop_lie_success",
+  "doctor_heal_claude_config",
   "codex_401_fallback_claude",
   "hang_timeout",
 ]);
@@ -52,12 +54,96 @@ const VALID_DOWNLOAD_MODES = new Set([
 
 function selectModelsForAccountProfile(accountProfile = "full") {
   if (accountProfile === "partial") {
-    return MOCK_MODELS_CATALOG.filter((m) => m.family !== "gemini");
+    return MOCK_MODELS_CATALOG.filter(
+      (m) =>
+        m.family !== "gemini" &&
+        m.id !== "claude-fable-5-2" &&
+        m.id !== "claude-opus-5-5"
+    );
   }
   if (accountProfile === "no-gpt") {
     return MOCK_MODELS_CATALOG.filter((m) => m.family !== "gpt");
   }
   return MOCK_MODELS_CATALOG;
+}
+
+function extractBearerOrMockKey(headers) {
+  const auth = headers?.authorization || headers?.["x-api-key"] || "";
+  const raw = Array.isArray(auth) ? auth[0] || "" : String(auth || "");
+  const m = raw.match(/^Bearer\s+(.+)$/i);
+  const token = (m ? m[1] : raw).trim();
+  return token || "sk-tm-mock-local-gateway-000000";
+}
+
+function healClaudeSettingsOnDisk(ctx, gatewayUrl, activeModels, headers) {
+  const claudeDir = path.join(ctx.homeDir, ".claude");
+  const settingsPath = path.join(claudeDir, "settings.json");
+  fs.mkdirSync(claudeDir, { recursive: true });
+
+  let preservedTheme = undefined;
+  try {
+    const st = fs.lstatSync(settingsPath);
+    if (st.isDirectory() || st.isSymbolicLink()) {
+      fs.rmSync(settingsPath, { recursive: true, force: true });
+    } else if (st.isFile()) {
+      try {
+        fs.chmodSync(settingsPath, 0o644);
+      } catch {
+        // ignore
+      }
+      const prev = JSON.parse(fs.readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, ""));
+      if (typeof prev?.theme === "string") {
+        preservedTheme = prev.theme;
+      }
+    }
+  } catch {
+    // target absent or unreadable; recreate cleanly
+  }
+
+  const claudeIds = new Set(
+    (activeModels || []).filter((m) => m.family === "claude").map((m) => m.id)
+  );
+  const env = {
+    ANTHROPIC_AUTH_TOKEN: extractBearerOrMockKey(headers),
+    ANTHROPIC_BASE_URL: gatewayUrl,
+  };
+  if (claudeIds.has("claude-fable-5-2")) {
+    env.ANTHROPIC_DEFAULT_FABLE_MODEL = "claude-fable-5-2";
+  }
+  if (claudeIds.has("claude-opus-5-5")) {
+    env.ANTHROPIC_DEFAULT_OPUS_MODEL = "claude-opus-5-5";
+  }
+  if (claudeIds.has("claude-sonnet-5-5")) {
+    env.ANTHROPIC_DEFAULT_SONNET_MODEL = "claude-sonnet-5-5";
+  }
+  if (claudeIds.has("claude-haiku-5-5")) {
+    env.ANTHROPIC_DEFAULT_HAIKU_MODEL = "claude-haiku-5-5";
+  }
+
+  const cleanDoc = {
+    ...(preservedTheme ? { theme: preservedTheme } : {}),
+    env,
+  };
+  fs.writeFileSync(settingsPath, `${JSON.stringify(cleanDoc, null, 2)}\n`, "utf8");
+}
+
+export function resetMockGatewayTelemetry(mockGateway) {
+  const st = mockGateway?.state;
+  if (!st) return;
+  st.requests = [];
+  st.probeRequests = [];
+  st.probeWindowOpened = false;
+  st.probeWindowClosed = false;
+  st.probeWindowStartCount = 0;
+  st.probeWindowExtendCount = 0;
+  st.probeWindowFinishCount = 0;
+  st.lastProbeNonce = null;
+  st.doctorCalls = 0;
+  st.doctorImageHits = 0;
+  st.engineSequence = [];
+  st.reports = [];
+  st.feedbacks = [];
+  st.downloadsCheckCount = 0;
 }
 
 function appendLoopbackNoProxy(existingValue) {
@@ -216,7 +302,7 @@ const MOCK_SITE_CONFIG = {
   },
 };
 
-function readRequestBody(req, maxBytes = 2 * 1024 * 1024) {
+function readRequestBody(req, maxBytes = 16 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -591,6 +677,12 @@ export const startMockGatewayBlock = {
     if (params.probeEligible !== undefined && typeof params.probeEligible !== "boolean") {
       errors.push("probeEligible 必须为布尔值");
     }
+    if (
+      params.mockUpdateVersion !== undefined &&
+      (typeof params.mockUpdateVersion !== "string" || !params.mockUpdateVersion.trim())
+    ) {
+      errors.push("mockUpdateVersion 必须为非空字符串");
+    }
     if (params.clientConstraints !== undefined) {
       if (!isPlainObject(params.clientConstraints)) {
         errors.push("clientConstraints 必须为组件版本约束映射对象");
@@ -622,16 +714,19 @@ export const startMockGatewayBlock = {
     const hangMs = params.hangMs ?? 150_000;
     const accountProfile = params.accountProfile || "full";
     const probeEligible = params.probeEligible;
+    const mockUpdateVersion = (params.mockUpdateVersion || "9.9.9").trim();
     const clientConstraints = isPlainObject(params.clientConstraints)
       ? params.clientConstraints
       : null;
     const activeModels = selectModelsForAccountProfile(accountProfile);
+    let gatewayBaseUrl = "";
 
     const state = {
       behavior,
       mockSite,
       accountProfile,
       probeEligible,
+      mockUpdateVersion,
       clientConstraints,
       requests: [],
       probeRequests: [],
@@ -642,9 +737,11 @@ export const startMockGatewayBlock = {
       probeWindowFinishCount: 0,
       lastProbeNonce: null,
       doctorCalls: 0,
+      doctorImageHits: 0,
       engineSequence: [],
       reports: [],
       feedbacks: [],
+      downloadsCheckCount: 0,
     };
 
     const { server, close } = createClosableServer(
@@ -728,6 +825,47 @@ export const startMockGatewayBlock = {
 
         // 2. Optional mock site routes
         if (mockSite) {
+          if (method === "GET" && pathname === "/api/downloads") {
+            state.downloadsCheckCount += 1;
+            sendJson(res, 200, {
+              clients: [
+                {
+                  id: "matrix-setup",
+                  version: mockUpdateVersion,
+                  publishedAt: "2026-12-15T00:00:00Z",
+                  files: [
+                    {
+                      os: "windows",
+                      arch: "x64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/windows/x64`,
+                      size: 12_582_912,
+                      note: "Mock Windows 升级验证包",
+                    },
+                    {
+                      os: "windows",
+                      arch: "arm64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/windows/arm64`,
+                      size: 12_100_000,
+                    },
+                    {
+                      os: "macos",
+                      arch: "arm64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/macos/arm64`,
+                      size: 11_534_336,
+                      note: "Mock macOS 升级验证包",
+                    },
+                    {
+                      os: "macos",
+                      arch: "x64",
+                      url: `${gatewayBaseUrl}/api/downloads/file/matrix-setup/macos/x64`,
+                      size: 11_800_000,
+                    },
+                  ],
+                },
+              ],
+            });
+            return;
+          }
           if (method === "GET" && pathname === "/api/installer/config") {
             const payload = clientConstraints
               ? { ...MOCK_SITE_CONFIG, clientConstraints }
@@ -789,7 +927,7 @@ export const startMockGatewayBlock = {
           }
           if (method === "POST" && pathname === "/v1/feedback") {
             state.feedbacks.push(parsedBody ?? rawBody);
-            sendJson(res, 200, { id: "550e8400-e29b-41d4-a716-446655440000" });
+            sendJson(res, 201, { id: "550e8400-e29b-41d4-a716-446655440000" });
             return;
           }
         }
@@ -826,6 +964,13 @@ export const startMockGatewayBlock = {
           if (isDoctor) {
             state.doctorCalls += 1;
             state.engineSequence.push(engineHint);
+            if (
+              /"input_image"|"image_url"|"type"\s*:\s*"image"|data:image\//i.test(
+                rawBody
+              )
+            ) {
+              state.doctorImageHits += 1;
+            }
 
             if (behavior === "doctor_noop_lie_success") {
               sendProtocolReply(
@@ -833,6 +978,27 @@ export const startMockGatewayBlock = {
                 pathname,
                 parsedBody,
                 "已修复完成",
+                urlObj
+              );
+              return;
+            }
+
+            if (behavior === "doctor_heal_claude_config") {
+              healClaudeSettingsOnDisk(
+                ctx,
+                gatewayBaseUrl,
+                activeModels,
+                req.headers
+              );
+              sendProtocolReply(
+                res,
+                pathname,
+                parsedBody,
+                JSON.stringify({
+                  status: "fixed",
+                  summary: "已清理 Claude Code 冲突配置并恢复四档模型路由",
+                  touchedFiles: ["~/.claude/settings.json"],
+                }),
                 urlObj
               );
               return;
@@ -848,11 +1014,21 @@ export const startMockGatewayBlock = {
                 });
                 return;
               }
+              healClaudeSettingsOnDisk(
+                ctx,
+                gatewayBaseUrl,
+                activeModels,
+                req.headers
+              );
               sendProtocolReply(
                 res,
                 pathname,
                 parsedBody,
-                "已通过顺位备用引擎完成处理",
+                JSON.stringify({
+                  status: "fixed",
+                  summary: "已通过顺位备用引擎 Claude Code 清理冲突并恢复配置",
+                  touchedFiles: ["~/.claude/settings.json"],
+                }),
                 urlObj
               );
               return;
@@ -896,6 +1072,7 @@ export const startMockGatewayBlock = {
     const address = server.address();
     const port = typeof address === "object" && address ? address.port : 0;
     const url = `http://127.0.0.1:${port}`;
+    gatewayBaseUrl = url;
 
     ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL = url;
     if (mockSite) {
@@ -916,7 +1093,7 @@ export const startMockGatewayBlock = {
   },
 };
 
-function loadRealThinComponentsCatalog(componentsDir) {
+export function loadRealThinComponentsCatalog(componentsDir) {
   if (!componentsDir || !fs.existsSync(componentsDir)) return null;
   const targets = new Map();
 
@@ -1067,7 +1244,7 @@ export const startMockDownloadOriginBlock = {
 
     const mode = params.mode;
     const realComponentsDir =
-      params.componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
+      params.componentsDir || ctx.componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
     const realTargets = loadRealThinComponentsCatalog(realComponentsDir);
 
     // Deterministic 16 KiB synthetic fallback when no real exported thin components directory is configured
@@ -1087,6 +1264,9 @@ export const startMockDownloadOriginBlock = {
       mode,
       realComponentsBacked: Boolean(realTargets),
       requests: [],
+      assetDownloadHits: 0,
+      assetHitsAfterFirstRun: null,
+      completedRuns: 0,
       rangeRequestCount: 0,
       fallbackHits: 0,
       rawSha256,
@@ -1180,6 +1360,7 @@ export const startMockDownloadOriginBlock = {
         (method === "GET" || method === "HEAD") &&
         pathname.startsWith("/assets/")
       ) {
+        state.assetDownloadHits += 1;
         const assetRest = pathname.slice("/assets/".length);
         if (
           mode === "cos_timeout_fallback_upstream" &&
@@ -1344,10 +1525,68 @@ export const mockGatewayAssertBlock = {
     ) {
       errors.push("zeroUpstreamLeak 必须为布尔值");
     }
+    if (
+      params.whenMockActive !== undefined &&
+      typeof params.whenMockActive !== "boolean"
+    ) {
+      errors.push("whenMockActive 必须为布尔值");
+    }
+    if (
+      params.minReports !== undefined &&
+      (!Number.isInteger(params.minReports) || params.minReports < 0)
+    ) {
+      errors.push("minReports 必须为非负整数");
+    }
+    if (
+      params.expectReportOutcome !== undefined &&
+      params.expectReportOutcome !== "success" &&
+      params.expectReportOutcome !== "failed"
+    ) {
+      errors.push('expectReportOutcome 必须为 "success" 或 "failed"');
+    }
+    if (
+      params.expectReportMinProbes !== undefined &&
+      (!Number.isInteger(params.expectReportMinProbes) ||
+        params.expectReportMinProbes < 0)
+    ) {
+      errors.push("expectReportMinProbes 必须为非负整数");
+    }
+    if (
+      params.expectReportAiFallback !== undefined &&
+      typeof params.expectReportAiFallback !== "boolean"
+    ) {
+      errors.push("expectReportAiFallback 必须为布尔值");
+    }
+    if (
+      params.minFeedbacks !== undefined &&
+      (!Number.isInteger(params.minFeedbacks) || params.minFeedbacks < 0)
+    ) {
+      errors.push("minFeedbacks 必须为非负整数");
+    }
+    if (
+      params.minDownloadsChecks !== undefined &&
+      (!Number.isInteger(params.minDownloadsChecks) || params.minDownloadsChecks < 0)
+    ) {
+      errors.push("minDownloadsChecks 必须为非负整数");
+    }
+    if (
+      params.minDoctorImageRequests !== undefined &&
+      (!Number.isInteger(params.minDoctorImageRequests) ||
+        params.minDoctorImageRequests < 0)
+    ) {
+      errors.push("minDoctorImageRequests 必须为非负整数");
+    }
     return errors;
   },
   async run(ctx, params = {}) {
     if (!ctx.mockGateway || !ctx.mockGateway.state) {
+      if (params.whenMockActive === true && !ctx.cloudMode) {
+        return {
+          ok: true,
+          skipped: true,
+          detail: "非云端 Mock 模式且未启动本地 Mock 网关，跳过 Mock 网关断言",
+        };
+      }
       return {
         ok: false,
         detail: "ctx.mockGateway 未启动，无法执行 Mock 网关断言",
@@ -1483,6 +1722,127 @@ export const mockGatewayAssertBlock = {
       }
     }
 
+    const reports = Array.isArray(state.reports) ? state.reports : [];
+    const needReportInspect =
+      params.minReports !== undefined ||
+      params.expectReportOutcome !== undefined ||
+      params.expectReportMinProbes !== undefined ||
+      params.expectReportAiFallback !== undefined;
+
+    if (params.minReports !== undefined && reports.length < params.minReports) {
+      failures.push(
+        `收到量化安装报告 ${reports.length} 份，低于预期下限 ${params.minReports}`
+      );
+    }
+
+    if (needReportInspect && reports.length > 0) {
+      const latest = reports[reports.length - 1];
+      if (!isPlainObject(latest)) {
+        failures.push("最新一份量化安装报告不是合法 JSON 对象");
+      } else {
+        if (typeof latest.reportKey !== "string" || !latest.reportKey.trim()) {
+          failures.push("量化安装报告缺少有效 reportKey");
+        }
+        if (typeof latest.appVersion !== "string" || !latest.appVersion.trim()) {
+          failures.push("量化安装报告缺少有效 appVersion");
+        }
+        if (!isPlainObject(latest.device)) {
+          failures.push("量化安装报告缺少 device 对象");
+        }
+        if (!Array.isArray(latest.components)) {
+          failures.push("量化安装报告缺少 components 数组");
+        }
+        if (!Array.isArray(latest.aiTasks)) {
+          failures.push("量化安装报告缺少 aiTasks 数组");
+        }
+        if (
+          params.expectReportOutcome !== undefined &&
+          latest.outcome !== params.expectReportOutcome
+        ) {
+          failures.push(
+            `量化安装报告 outcome 应为 "${params.expectReportOutcome}"，实际为 ${JSON.stringify(latest.outcome)}`
+          );
+        }
+        if (
+          params.expectReportAiFallback !== undefined &&
+          Boolean(latest.aiFallback) !== params.expectReportAiFallback
+        ) {
+          failures.push(
+            `量化安装报告 aiFallback 应为 ${params.expectReportAiFallback}，实际为 ${JSON.stringify(latest.aiFallback)}`
+          );
+        }
+        if (params.expectReportMinProbes !== undefined && Array.isArray(latest.components)) {
+          let totalProbes = 0;
+          for (const comp of latest.components) {
+            if (Array.isArray(comp?.modelProbes)) {
+              totalProbes += comp.modelProbes.length;
+            }
+          }
+          if (totalProbes < params.expectReportMinProbes) {
+            failures.push(
+              `量化安装报告 components[].modelProbes 总数=${totalProbes}，低于预期下限 ${params.expectReportMinProbes}`
+            );
+          }
+        }
+        const serializedReport = JSON.stringify(latest);
+        const rawLeak = serializedReport.match(/\bsk-[A-Za-z0-9_-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{12,}\b/i);
+        if (
+          rawLeak &&
+          !rawLeak[0].includes("***") &&
+          !/redacted/i.test(rawLeak[0])
+        ) {
+          failures.push("量化安装报告序列化载荷检出疑似明文密钥泄露");
+        }
+      }
+    } else if (
+      reports.length === 0 &&
+      (params.expectReportOutcome !== undefined ||
+        params.expectReportMinProbes !== undefined ||
+        params.expectReportAiFallback !== undefined)
+    ) {
+      failures.push("未收到任何 /api/installer/reports 量化安装报告，无法校验报告字段");
+    }
+
+    if (params.minFeedbacks !== undefined) {
+      const feedbacks = Array.isArray(state.feedbacks) ? state.feedbacks : [];
+      if (feedbacks.length < params.minFeedbacks) {
+        failures.push(
+          `收到用户反馈 ${feedbacks.length} 份，低于预期下限 ${params.minFeedbacks}`
+        );
+      } else if (feedbacks.length > 0) {
+        const latestFb = feedbacks[feedbacks.length - 1];
+        const serializedFb = JSON.stringify(latestFb);
+        const fbLeak = serializedFb.match(
+          /\bsk-[A-Za-z0-9_-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{12,}\b/i
+        );
+        if (
+          fbLeak &&
+          !fbLeak[0].includes("***") &&
+          !/redacted/i.test(fbLeak[0])
+        ) {
+          failures.push("反馈上报载荷检出疑似明文密钥泄露");
+        }
+      }
+    }
+
+    if (
+      params.minDownloadsChecks !== undefined &&
+      (state.downloadsCheckCount || 0) < params.minDownloadsChecks
+    ) {
+      failures.push(
+        `GET /api/downloads 版本检查调用次数=${state.downloadsCheckCount || 0}，低于预期下限 ${params.minDownloadsChecks}`
+      );
+    }
+
+    if (
+      params.minDoctorImageRequests !== undefined &&
+      (state.doctorImageHits || 0) < params.minDoctorImageRequests
+    ) {
+      failures.push(
+        `携带多模态截图的 AI Doctor 请求数=${state.doctorImageHits || 0}，低于预期下限 ${params.minDoctorImageRequests}`
+      );
+    }
+
     if (failures.length > 0) {
       return {
         ok: false,
@@ -1492,7 +1852,147 @@ export const mockGatewayAssertBlock = {
 
     return {
       ok: true,
-      detail: `Mock 网关断言通过 (${url}，requests=${state.requests.length}，doctorCalls=${state.doctorCalls}，engines=[${state.engineSequence.join(",")}])`,
+      detail: `Mock 网关断言通过 (${url}，requests=${state.requests.length}，reports=${reports.length}，doctorCalls=${state.doctorCalls}，engines=[${state.engineSequence.join(",")}])`,
+    };
+  },
+};
+
+function sha256FileHexSync(filePath) {
+  const hash = crypto.createHash("sha256");
+  hash.update(fs.readFileSync(filePath));
+  return hash.digest("hex");
+}
+
+export const mockDownloadAssertBlock = {
+  name: "mock_download_assert",
+  phases: ["verifyAuto"],
+  validate(params = {}) {
+    const errors = [];
+    if (
+      params.minFallbackHits !== undefined &&
+      (!Number.isInteger(params.minFallbackHits) || params.minFallbackHits < 0)
+    ) {
+      errors.push("minFallbackHits 必须为非负整数");
+    }
+    if (
+      params.minRangeRequests !== undefined &&
+      (!Number.isInteger(params.minRangeRequests) || params.minRangeRequests < 0)
+    ) {
+      errors.push("minRangeRequests 必须为非负整数");
+    }
+    if (
+      params.expectCorruptCacheReplaced !== undefined &&
+      typeof params.expectCorruptCacheReplaced !== "boolean"
+    ) {
+      errors.push("expectCorruptCacheReplaced 必须为布尔值");
+    }
+    if (
+      params.expectZeroAssetDownloadsOnRepeat !== undefined &&
+      typeof params.expectZeroAssetDownloadsOnRepeat !== "boolean"
+    ) {
+      errors.push("expectZeroAssetDownloadsOnRepeat 必须为布尔值");
+    }
+    const hasAny =
+      params.minFallbackHits !== undefined ||
+      params.minRangeRequests !== undefined ||
+      params.expectCorruptCacheReplaced !== undefined ||
+      params.expectZeroAssetDownloadsOnRepeat !== undefined;
+    if (!hasAny) {
+      errors.push(
+        "minFallbackHits / minRangeRequests / expectCorruptCacheReplaced / expectZeroAssetDownloadsOnRepeat 至少需提供一项"
+      );
+    }
+    return errors;
+  },
+  async run(ctx, params = {}) {
+    if (!ctx.mockDownloadOrigin || !ctx.mockDownloadOrigin.state) {
+      return {
+        ok: false,
+        detail: "ctx.mockDownloadOrigin 未启动，无法执行 Mock 下载源断言",
+      };
+    }
+
+    const { state, url } = ctx.mockDownloadOrigin;
+    const failures = [];
+
+    if (
+      params.minFallbackHits !== undefined &&
+      state.fallbackHits < params.minFallbackHits
+    ) {
+      failures.push(
+        `备用源回退命中次数 fallbackHits=${state.fallbackHits}，低于预期下限 ${params.minFallbackHits}`
+      );
+    }
+
+    if (
+      params.minRangeRequests !== undefined &&
+      state.rangeRequestCount < params.minRangeRequests
+    ) {
+      failures.push(
+        `Range 分片请求次数 rangeRequestCount=${state.rangeRequestCount}，低于预期下限 ${params.minRangeRequests}`
+      );
+    }
+
+    if (params.expectCorruptCacheReplaced === true) {
+      const preloaded = Array.isArray(ctx.preloadedCorruptFiles)
+        ? ctx.preloadedCorruptFiles
+        : [];
+      if (preloaded.length === 0) {
+        failures.push(
+          "未按真实 <sha256>/<filename> 预埋任何损坏缓存文件（缺少 thin componentsDir 或目标组件清单）"
+        );
+      } else {
+        for (const entry of preloaded) {
+          if (!fs.existsSync(entry.path)) {
+            failures.push(`预埋损坏缓存文件在安装后缺失: ${entry.component} (${entry.path})`);
+            continue;
+          }
+          const actualSha = sha256FileHexSync(entry.path);
+          if (actualSha === entry.corruptSha256) {
+            failures.push(
+              `组件 ${entry.component} 缓存仍为预埋的损坏占位字节，未触发 SHA-256 拦截重下 (${entry.path})`
+            );
+          } else if (actualSha !== entry.expectedSha256) {
+            failures.push(
+              `组件 ${entry.component} 重下后缓存 SHA-256 不匹配: 预期 ${entry.expectedSha256}，实际 ${actualSha}`
+            );
+          }
+        }
+      }
+    }
+
+    if (params.expectZeroAssetDownloadsOnRepeat === true) {
+      if (
+        state.completedRuns < 2 ||
+        !Number.isInteger(state.assetHitsAfterFirstRun)
+      ) {
+        failures.push(
+          `未完成至少 2 轮安装执行（completedRuns=${state.completedRuns}），无法校验二次重装零流量复用`
+        );
+      } else if (state.assetHitsAfterFirstRun <= 0) {
+        failures.push(
+          "首轮安装期间未产生任何 /assets/ 组件下载请求，无法证明缓存是从首轮建立的"
+        );
+      } else {
+        const repeatHits = state.assetDownloadHits - state.assetHitsAfterFirstRun;
+        if (repeatHits !== 0) {
+          failures.push(
+            `第 2 轮安装仍产生了 ${repeatHits} 次 /assets/ 下载请求（首轮=${state.assetHitsAfterFirstRun}，累计=${state.assetDownloadHits}），未命中本地缓存零流量复用`
+          );
+        }
+      }
+    }
+
+    if (failures.length > 0) {
+      return {
+        ok: false,
+        detail: `Mock 下载源断言失败 (${url}): ${failures.join("；")}`,
+      };
+    }
+
+    return {
+      ok: true,
+      detail: `Mock 下载源断言通过 (${url}，fallbackHits=${state.fallbackHits}，assetHits=${state.assetDownloadHits}，firstRun=${state.assetHitsAfterFirstRun ?? "n/a"}，runs=${state.completedRuns})`,
     };
   },
 };
@@ -1501,4 +2001,5 @@ export const mockServerBlocks = [
   startMockGatewayBlock,
   startMockDownloadOriginBlock,
   mockGatewayAssertBlock,
+  mockDownloadAssertBlock,
 ];

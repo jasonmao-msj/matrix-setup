@@ -49,7 +49,6 @@ jobs:
         run: npm run build
 
       - name: Run Playwright UI regression tests
-        if: runner.os == 'macOS'
         run: |
           npx playwright install chromium
           npm run test:ui

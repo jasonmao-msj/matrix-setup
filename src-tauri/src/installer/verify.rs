@@ -41,10 +41,22 @@ pub async fn verify_cli_version(id: ComponentId, binary: &Path) -> Result<String
     let mut cmd = Command::new(binary);
     cmd.arg("--version")
         .stdin(std::process::Stdio::null());
+    match id {
+        ComponentId::Claude => {
+            cmd.env("DISABLE_AUTOUPDATER", "1")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
+        ComponentId::Agy => {
+            // Antigravity CLI (Go) 内部严格校验 `os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"`
+            cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
+        }
+        _ => {}
+    }
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
 
-    let out = tokio::time::timeout(Duration::from_secs(15), cmd.output())
+    // Windows Defender 首次冷扫描 ~400MB 单文件 CLI（如 claude.exe）冷启动可达 25~45s，留足 60s 避免误判超时
+    let out = tokio::time::timeout(Duration::from_secs(60), cmd.output())
         .await
         .map_err(|_| format!("{} --version 执行超时", id.title()))?
         .map_err(|e| format!("无法启动 {}: {e}", id.title()))?;
@@ -928,6 +940,9 @@ pub async fn probe_agent_connection(
                     format!("X-TM-Install-Probe: {nonce}"),
                 );
             }
+            // 禁止探针期拉起 Claude Code 后台自动更新器（否则会在 ~/.local/bin 写入 .new 临时文件并与安装器/快照竞争）
+            cmd.env("DISABLE_AUTOUPDATER", "1")
+                .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
             cmd.args([
                 "-p",
                 &prompt,
@@ -959,7 +974,7 @@ pub async fn probe_agent_connection(
             cmd.env("HOME", &isolated_home)
                 .env("USERPROFILE", &isolated_home)
                 .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
-                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "1");
+                .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
             cmd.args([
                 "-p",
                 &prompt,

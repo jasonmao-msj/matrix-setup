@@ -60,7 +60,7 @@ test("真机案例库：发版必跑数量与真实 AI 精选数量严格满足�
 
   // Ensure every registered block has required shape
   const blocks = listBlocks();
-  assert.equal(blocks.length, 30, `预期注册 30 块标准积木，实际 ${blocks.length} 块`);
+  assert.equal(blocks.length, 31, `预期注册 31 块标准积木，实际 ${blocks.length} 块`);
 });
 
 test("公开仓防泄露门禁：fixtures/ 文本夹具绝不含真实密钥、邮箱或个人本机路径", async () => {
@@ -157,10 +157,103 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   for (const id of cloudIds) {
     assert.ok(!deviceIds.has(id), `cloud 与 device-only 不应重叠: ${id}`);
   }
+  assert.ok(cloudIds.has("A04-partial-auth-and-invalid-accounts"));
   assert.ok(cloudIds.has("B01-claude-legacy-litellm"));
+  assert.ok(cloudIds.has("B06-ccswitch-running-active-and-restore"));
+  assert.ok(cloudIds.has("C05-thin-cos-fallback-and-cache-integrity"));
   assert.ok(cloudIds.has("D01-ai-heal-zero-trust-mock"));
   assert.ok(cloudIds.has("D04-manual-ai-repair-panel-and-billing"));
+  assert.ok(cloudIds.has("D05-update-prompt-and-cli-uninstall-heal"));
+  assert.ok(cloudIds.has("E02-install-metrics-report-pipeline"));
   assert.ok(deviceIds.has("A02-os-security-gatekeeper-smartscreen"));
   assert.ok(deviceIds.has("A03-deeplink-cold-and-warm"));
+  // 云端 VM 无法真测的账本/非回环坏代理/中文空格非管理员/线上 UA 必须保留在真机清单
+  for (const deviceOnlyId of [
+    "A05-probe-subsidy-tristate-and-log-redaction",
+    "C01-broken-local-proxy-direct-fallback",
+    "C02-windows-cjk-space-path-and-reg-expand-sz",
+    "E03-upstream-ua-gateway-compat",
+  ]) {
+    assert.ok(!cloudIds.has(deviceOnlyId), `${deviceOnlyId} 不应列入云端自动套餐以免虚绿`);
+    assert.ok(deviceIds.has(deviceOnlyId), `${deviceOnlyId} 应归入 device-only 真机清单`);
+  }
   assert.ok(root.length > 0);
+});
+
+test("防假阳性契约门禁：拒绝 cloudAuto+manual、缺失 autorun_result_assert、空洞断言与 manual+testFeedback 死配置", async () => {
+  const baseValid = {
+    schemaVersion: 1,
+    id: "A99-anti-false-positive",
+    title: "防假阳性静态契约门禁校验样本",
+    scene: "A-新用户",
+    tier: "device-core",
+    status: "active",
+    platforms: ["windows", "macos"],
+    alwaysRunOnRelease: false,
+    cloudAuto: true,
+    watchPaths: ["src-tauri/src/lib.rs"],
+    action: {
+      mode: "autorun",
+      steps: ["自动执行安装"],
+    },
+    verifyAuto: [
+      {
+        block: "autorun_result_assert",
+        expectOutcome: "ready",
+      },
+    ],
+  };
+
+  assert.deepEqual(
+    await validateCaseObject(baseValid, { checkWatchPathsExist: false, checkFixturesExist: false }),
+    []
+  );
+
+  // 1. cloudAuto=true 但 mode="manual" -> 必须报错拦截
+  const errManualCloud = await validateCaseObject(
+    { ...baseValid, action: { mode: "manual", steps: ["手点安装"] } },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errManualCloud.some((e) => e.includes('action.mode="autorun"')),
+    `应拦截 cloudAuto+manual: ${errManualCloud.join("; ")}`
+  );
+
+  // 2. autorun 用例缺少 autorun_result_assert -> 必须报错拦截
+  const errMissingAssert = await validateCaseObject(
+    { ...baseValid, verifyAuto: [{ block: "log_no_secret_leak" }] },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errMissingAssert.some((e) => e.includes("autorun_result_assert")),
+    `应拦截缺失 autorun_result_assert: ${errMissingAssert.join("; ")}`
+  );
+
+  // 3. autorun_result_assert 仅写 expectAction 未写 expectOutcome/expectReady -> 必须报错拦截
+  const errHollowAssert = await validateCaseObject(
+    {
+      ...baseValid,
+      verifyAuto: [{ block: "autorun_result_assert", expectAction: "repair:claude" }],
+    },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errHollowAssert.some((e) => e.includes("expectOutcome 或 expectReady")),
+    `应拦截无结果校验的空洞断言: ${errHollowAssert.join("; ")}`
+  );
+
+  // 4. manual 用例挂载 testFeedback=true 死配置 -> 必须报错拦截
+  const errDeadFeedback = await validateCaseObject(
+    {
+      ...baseValid,
+      cloudAuto: false,
+      action: { mode: "manual", testFeedback: true, steps: ["手点反馈"] },
+      verifyAuto: [{ block: "log_no_secret_leak" }],
+    },
+    { checkWatchPathsExist: false, checkFixturesExist: false }
+  );
+  assert.ok(
+    errDeadFeedback.some((e) => e.includes("action.testFeedback=true")),
+    `应拦截 manual+testFeedback 死配置: ${errDeadFeedback.join("; ")}`
+  );
 });

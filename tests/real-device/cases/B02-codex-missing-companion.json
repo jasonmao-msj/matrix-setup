@@ -28,24 +28,29 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["$MANAGED_BIN_DIR", "$CODEX_BIN_DIR", "~/.codex"]
+      "paths": ["$MANAGED_BIN_DIR", "$CODEX_BIN_DIR", "~/.codex", "~/.claude", "~/.gemini", "~/.cc-switch"]
     },
     {
       "block": "delete_file",
-      "path": "~/.codex/packages/standalone/current/codex-package.json"
+      "path": "~/.codex/packages"
+    },
+    {
+      "block": "write_file",
+      "path": "$CODEX_BIN_DIR/codex$EXE",
+      "copyNodeExecutable": true
     }
   ],
   "action": {
     "mode": "autorun",
     "steps": [
-      "在缺失 codex-package.json 完整包元数据的前提下自动运行完整安装流",
-      "确认安装器拒绝复用残缺单文件并自动部署官方 Standalone 完整包，随后 Codex 四关与模型探针全部通过"
+      "在 $CODEX_BIN_DIR 预置版本号达标但缺失 codex-package.json 伴随包元数据的原生单文件可执行程序，并自动运行完整安装流",
+      "确认安装器因缺少完整本地包拒绝复用残缺单文件，自动替换为官方 Standalone 完整包，随后 Codex 四关与模型探针全部通过"
     ]
   },
   "verifyAuto": [
     { "block": "file_exists", "path": "$CODEX_BIN_DIR/codex$EXE" },
     { "block": "file_exists", "path": "~/.codex/packages/standalone/current/codex-package.json" },
-    { "block": "cli_version_ok", "binary": "codex" },
+    { "block": "cli_version_ok", "binary": "codex", "expectContains": "codex-cli" },
     {
       "block": "autorun_result_assert",
       "expectOutcome": "ready",
