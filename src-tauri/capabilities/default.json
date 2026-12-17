@@ -26,6 +26,11 @@
     "allow-setup-cancel-ai-repair",
     "allow-setup-check-update",
     "allow-setup-open-update-download",
+    "allow-setup-start-update-download",
+    "allow-setup-cancel-update-download",
+    "allow-setup-apply-update-and-restart",
+    "allow-setup-apply-deferred-reconcile",
+    "allow-setup-dismiss-post-upgrade-notice",
     "allow-setup-switch-cli-config"
   ]
 }

@@ -7,6 +7,11 @@ import path from "node:path";
 import test from "node:test";
 import { buildReleaseArtifacts } from "../scripts/generate-release-manifest.mjs";
 import {
+  normalizeVersionArg,
+  replaceCargoTomlPackageVersion,
+  syncProjectVersion,
+} from "../scripts/sync-version.mjs";
+import {
   applyDirectCosProxyEnv,
   installerObjectKey,
   isTencentCosEndpoint,
@@ -392,6 +397,51 @@ test("sync-release-to-cos.mjs 在 uploadEndpoint 返回 BucketAccelerateNotEnabl
   } finally {
     accelServer.close();
     primaryServer.close();
+    await fs.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("sync-version.mjs 原子同步五处锁步版本号并拒绝非法版本", async () => {
+  assert.equal(normalizeVersionArg("v0.5.7"), "0.5.7");
+  assert.throws(() => normalizeVersionArg("not-a-semver"));
+
+  const sampleToml = `[package]\nname = "matrix-setup"\nversion = "0.5.6"\n\n[dependencies]\nserde = { version = "1" }\n`;
+  const replaced = replaceCargoTomlPackageVersion(sampleToml, "0.5.7");
+  assert.match(replaced, /\[package\]\nname = "matrix-setup"\nversion = "0\.5\.7"/);
+  assert.match(replaced, /serde = \{ version = "1" \}/, "不应改动依赖段版本号");
+
+  const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-sync-ver-"));
+  try {
+    await fs.mkdir(path.join(tmpRoot, "src-tauri"), { recursive: true });
+    await fs.writeFile(path.join(tmpRoot, "package.json"), JSON.stringify({ name: "matrix-setup", version: "0.5.6" }));
+    await fs.writeFile(
+      path.join(tmpRoot, "package-lock.json"),
+      JSON.stringify({ name: "matrix-setup", version: "0.5.6", packages: { "": { name: "matrix-setup", version: "0.5.6" } } }),
+    );
+    await fs.writeFile(
+      path.join(tmpRoot, "src-tauri", "tauri.conf.json"),
+      JSON.stringify({ productName: "Token Matrix", version: "0.5.6" }),
+    );
+    await fs.writeFile(path.join(tmpRoot, "src-tauri", "Cargo.toml"), sampleToml);
+
+    const { version } = await syncProjectVersion("v0.6.0", {
+      repoRoot: tmpRoot,
+      refreshCargoLock: false,
+    });
+    assert.equal(version, "0.6.0");
+    assert.equal(JSON.parse(await fs.readFile(path.join(tmpRoot, "package.json"), "utf8")).version, "0.6.0");
+    const lock = JSON.parse(await fs.readFile(path.join(tmpRoot, "package-lock.json"), "utf8"));
+    assert.equal(lock.version, "0.6.0");
+    assert.equal(lock.packages[""].version, "0.6.0");
+    assert.equal(
+      JSON.parse(await fs.readFile(path.join(tmpRoot, "src-tauri", "tauri.conf.json"), "utf8")).version,
+      "0.6.0",
+    );
+    assert.match(
+      await fs.readFile(path.join(tmpRoot, "src-tauri", "Cargo.toml"), "utf8"),
+      /version = "0\.6\.0"/,
+    );
+  } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
 });

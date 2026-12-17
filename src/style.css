@@ -548,8 +548,65 @@ body {
   transition: background 0.16s ease;
 }
 
-.btn-glass-accent:hover {
+.btn-glass-accent:hover:not(:disabled) {
   background: var(--brand-600);
+}
+
+.btn-glass-accent:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.btn-glass-subtle {
+  appearance: none;
+  border: 1px solid rgba(15, 23, 42, 0.14);
+  height: 28px;
+  padding: 0 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.55);
+  color: var(--ink-700);
+  font: 500 11.5px/1 var(--font-sans);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.16s ease, border-color 0.16s ease;
+}
+
+.btn-glass-subtle:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.85);
+  border-color: rgba(15, 23, 42, 0.24);
+}
+
+.btn-glass-subtle:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.update-progress-track {
+  margin-top: 6px;
+  height: 4px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.update-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, rgba(7, 193, 96, 0.85), rgba(16, 185, 129, 0.95));
+  transition: width 0.2s ease;
+}
+
+.update-banner.is-ready {
+  border-color: rgba(7, 193, 96, 0.35);
+}
+
+.update-banner.is-warn {
+  border-color: rgba(245, 158, 11, 0.4);
+}
+
+.update-banner.is-error {
+  border-color: rgba(239, 68, 68, 0.35);
 }
 
 .icon-close {

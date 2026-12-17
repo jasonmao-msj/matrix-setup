@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-apply-update-and-restart"
+description = "Enables the setup_apply_update_and_restart command without any pre-configured scope."
+commands.allow = ["setup_apply_update_and_restart"]
+
+[[permission]]
+identifier = "deny-setup-apply-update-and-restart"
+description = "Denies the setup_apply_update_and_restart command without any pre-configured scope."
+commands.deny = ["setup_apply_update_and_restart"]

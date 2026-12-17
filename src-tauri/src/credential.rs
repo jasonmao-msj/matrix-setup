@@ -10,7 +10,22 @@ const NICKNAME_ACCOUNT: &str = "account-nickname";
 static SESSION_KEY: LazyLock<Mutex<Option<Zeroizing<String>>>> =
     LazyLock::new(|| Mutex::new(None));
 static SESSION_EMAIL: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
-static SESSION_NICKNAME: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mutex::new(None));
+static SESSION_NICKNAME: LazyLock<Mutex<Option<String>>> =
+    LazyLock::new(|| Mutex::new(None));
+static LAST_KEYRING_ERROR: LazyLock<Mutex<Option<String>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+#[derive(Debug, Clone)]
+pub enum CredentialLoadOutcome {
+    Found(Zeroizing<String>),
+    NotFound,
+    AccessError(String),
+}
+
+/// 读取并清空最近一次系统钥匙串读取异常摘要（已脱敏，不含任何密钥）。
+pub fn take_last_keyring_error() -> Option<String> {
+    LAST_KEYRING_ERROR.lock().unwrap().take()
+}
 
 fn ephemeral_only() -> bool {
     cfg!(test) || std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some()
@@ -44,29 +59,48 @@ pub fn save_api_key(key: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub fn load_api_key() -> Result<Option<Zeroizing<String>>, String> {
+pub fn load_api_key_with_status() -> CredentialLoadOutcome {
     {
         let guard = SESSION_KEY.lock().unwrap();
         if let Some(existing) = guard.as_ref() {
-            return Ok(Some(existing.clone()));
+            return CredentialLoadOutcome::Found(existing.clone());
         }
     }
     if ephemeral_only() {
-        return Ok(None);
+        return CredentialLoadOutcome::NotFound;
     }
     let entry = match keyring::Entry::new(SERVICE, ACCOUNT) {
         Ok(entry) => entry,
-        Err(_) => return Ok(None),
+        Err(e) => {
+            let msg = format!("初始化系统密钥环入口失败: {e}");
+            *LAST_KEYRING_ERROR.lock().unwrap() = Some(msg.clone());
+            return CredentialLoadOutcome::AccessError(msg);
+        }
     };
     match entry.get_password() {
         Ok(secret) if !secret.trim().is_empty() => {
             let z = Zeroizing::new(secret);
             let mut guard = SESSION_KEY.lock().unwrap();
             *guard = Some(z.clone());
-            Ok(Some(z))
+            *LAST_KEYRING_ERROR.lock().unwrap() = None;
+            CredentialLoadOutcome::Found(z)
         }
-        Ok(_) | Err(keyring::Error::NoEntry) => Ok(None),
-        Err(_) => Ok(None),
+        Ok(_) | Err(keyring::Error::NoEntry) => {
+            *LAST_KEYRING_ERROR.lock().unwrap() = None;
+            CredentialLoadOutcome::NotFound
+        }
+        Err(e) => {
+            let msg = format!("读取系统密钥环凭据受阻（可能是升级后系统钥匙串授权变更）: {e}");
+            *LAST_KEYRING_ERROR.lock().unwrap() = Some(msg.clone());
+            CredentialLoadOutcome::AccessError(msg)
+        }
+    }
+}
+
+pub fn load_api_key() -> Result<Option<Zeroizing<String>>, String> {
+    match load_api_key_with_status() {
+        CredentialLoadOutcome::Found(z) => Ok(Some(z)),
+        CredentialLoadOutcome::NotFound | CredentialLoadOutcome::AccessError(_) => Ok(None),
     }
 }
 

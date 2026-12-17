@@ -555,6 +555,26 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
     const mockState = {
       appVersion: "0.4.1",
       updateInfo: null as typeof updatePayload | null,
+      updateState: {
+        phase: "idle",
+        targetVersion: null as string | null,
+        downloadedBytes: 0,
+        totalBytes: null as number | null,
+        percent: null as number | null,
+        speedBytesPerSec: null as number | null,
+        sourceLabel: null as string | null,
+        canApplyInPlace: true,
+        inPlaceBlockReason: null as string | null,
+        error: null as string | null,
+      },
+      postUpgradeNotice: null as {
+        fromVersion: string;
+        toVersion: string;
+        summary: string;
+        reconcileStatus: "running" | "completed" | "deferred" | "needsAttention";
+        deferredReason: string | null;
+        pendingComponents: string[];
+      } | null,
       connected: true,
       accountEmail: "demo@example.com",
       maskedKey: "sk-t••••3456",
@@ -597,11 +617,63 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
           mockState.updateInfo = updatePayload;
           return structuredClone(updatePayload);
         }
+        if (cmd === "setup_start_update_download") {
+          if (mockState.updateState.phase === "failed") {
+            mockState.updateState = {
+              phase: "readyToRestart",
+              targetVersion: "0.4.2",
+              downloadedBytes: 4561058,
+              totalBytes: 4561058,
+              percent: 100,
+              speedBytesPerSec: null,
+              sourceLabel: "国内加速通道",
+              canApplyInPlace: true,
+              inPlaceBlockReason: null,
+              error: null,
+            };
+          } else {
+            mockState.updateState = {
+              phase: "downloading",
+              targetVersion: "0.4.2",
+              downloadedBytes: 2280529,
+              totalBytes: 4561058,
+              percent: 50,
+              speedBytesPerSec: 1500000,
+              sourceLabel: "国内加速通道",
+              canApplyInPlace: true,
+              inPlaceBlockReason: null,
+              error: null,
+            };
+          }
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_cancel_update_download") {
+          mockState.updateState = {
+            phase: "idle",
+            targetVersion: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            percent: null,
+            speedBytesPerSec: null,
+            sourceLabel: null,
+            canApplyInPlace: true,
+            inPlaceBlockReason: null,
+            error: null,
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_apply_update_and_restart") {
+          mockState.updateState.phase = "applying";
+          return { exiting: true, message: null };
+        }
         if (cmd === "setup_open_update_download") return null;
         if (cmd === "setup_start_install") {
           mockState.hasFailure = true;
           mockState.rows[0].status = "failed";
           mockState.rows[0].detail = "缺少伴随文件";
+          mockState.updateState.phase = "failed";
+          mockState.updateState.targetVersion = "0.4.2";
+          mockState.updateState.error = "网络波动导致下载中断";
           return structuredClone(mockState);
         }
         throw new Error(`Unexpected Tauri command: ${cmd}`);
@@ -615,33 +687,159 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
   await expect(banner).toBeVisible();
   await expect(banner).toContainText("发现新版本 v0.4.2");
 
-  await banner.getByRole("button", { name: "下载新版 ↗" }).click();
-  await expect(banner).toContainText("已在浏览器开始下载；运行新版安装器前请先退出当前窗口");
-  await expect(banner).toContainText("Windows 已保护你的电脑");
-  await expect(banner).toContainText("直接覆盖安装（不卸载旧版本）");
+  // 1. 点击在线升级：进入后台静默下载（不阻塞界面）
+  await banner.getByRole("button", { name: "在线升级" }).click();
+  await expect(banner).toContainText("正在后台下载 v0.4.2");
+  await expect(banner).toContainText("50%");
+  await expect(banner).toContainText("不影响当前操作");
 
+  // 2. 取消后可暂不升级隐藏横幅
+  await banner.getByRole("button", { name: "取消" }).click();
   await page.getByRole("button", { name: "暂不升级" }).click();
   await expect(banner).toHaveCount(0);
 
+  // 3. 安装失败后展示推荐在线升级提示与浏览器兜底
   await page.getByRole("button", { name: "一键安装" }).click();
-  const failTip = page.locator(".failed-upgrade-tip");
-  await expect(failTip).toBeVisible();
-  await expect(failTip).toContainText("推荐下载 v0.4.2 重新安装以修复问题");
-  await failTip.getByRole("button", { name: "下载新版 ↗" }).click();
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText("网络波动导致下载中断");
+  await banner.getByRole("button", { name: "浏览器下载 ↗" }).click();
+
+  // 4. 重试升级后进入 readyToRestart，点「立即重启升级」触发原地重启交接
+  await banner.getByRole("button", { name: "重试升级" }).click();
+  await expect(banner).toContainText("v0.4.2 已准备就绪");
+  await banner.getByRole("button", { name: "立即重启升级" }).click();
 
   const footer = page.locator(".shell-footer");
   await expect(footer).toContainText("v0.4.1");
-  await expect(footer).toContainText("有新版 v0.4.2");
 
-  const downloadCalls = await page.evaluate(() => {
+  const invoked = await page.evaluate(() => {
     const raw = Reflect.get(window, "__MOCK_CALLS__");
-    if (!Array.isArray(raw)) return 0;
-    return raw.filter(
-      (c): c is { cmd: string } =>
-        Boolean(c && typeof c === "object" && "cmd" in c && c.cmd === "setup_open_update_download"),
-    ).length;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((c) => (c && typeof c === "object" && "cmd" in c ? String(c.cmd) : ""))
+      .filter(Boolean);
   });
-  expect(downloadCalls).toBe(2);
+  expect(invoked).toContain("setup_start_update_download");
+  expect(invoked).toContain("setup_cancel_update_download");
+  expect(invoked).toContain("setup_open_update_download");
+  expect(invoked).toContain("setup_apply_update_and_restart");
+});
+
+test("安装进行中禁止立即重启升级 + 升级重启后展示挂起环境同步并支持一键应用与关闭", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.5.7",
+      updateInfo: {
+        currentVersion: "0.5.7",
+        latestVersion: "0.5.8",
+        hasUpdate: true,
+        publishedAt: "2026-12-16T08:00:00Z",
+        fileSize: 4561058,
+        installNote: null,
+        source: "website",
+      },
+      updateState: {
+        phase: "readyToRestart",
+        targetVersion: "0.5.8",
+        downloadedBytes: 4561058,
+        totalBytes: 4561058,
+        percent: 100,
+        speedBytesPerSec: null,
+        sourceLabel: "国内加速通道",
+        canApplyInPlace: true,
+        inPlaceBlockReason: null,
+        error: null,
+      },
+      postUpgradeNotice: {
+        fromVersion: "0.5.6",
+        toVersion: "0.5.7",
+        summary: "已升级至 v0.5.7，有 1 项环境同步待应用",
+        reconcileStatus: "deferred",
+        deferredReason: "检测到 CC Switch 本地代理正在运行，请先退出 CC Switch 后一键同步新版配置",
+        pendingComponents: ["CC Switch 配置"],
+      } as null | {
+        fromVersion: string;
+        toVersion: string;
+        summary: string;
+        reconcileStatus: string;
+        deferredReason: string | null;
+        pendingComponents: string[];
+      },
+      connected: true,
+      accountEmail: "demo@example.com",
+      maskedKey: "sk-t••••3456",
+      planReady: true,
+      authorizedAgentCount: 1,
+      target: "windows-x64",
+      bundleMode: "thin",
+      installOrca: true,
+      hasInstalled: true,
+      installDir: "C:\\Users\\demo\\.local\\bin",
+      stubBundle: false,
+      running: true,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: Date.now() - 2000,
+      elapsedMs: 2000,
+      rows: [
+        {
+          id: "codex",
+          title: "Codex CLI",
+          kind: "cli",
+          status: "installing",
+          installed: false,
+          version: "0.177.3",
+          selectedModel: "gpt-6.3-astra",
+          installPath: null,
+          detail: "正在安装...",
+        },
+      ],
+      events: [],
+    };
+    const calls: string[] = [];
+    Reflect.set(window, "__MOCK_CMDS__", calls);
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        calls.push(cmd);
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        if (cmd === "setup_apply_deferred_reconcile") {
+          mockState.postUpgradeNotice = {
+            fromVersion: "0.5.6",
+            toVersion: "0.5.7",
+            summary: "已升级至 v0.5.7：已无感同步最新配置规则",
+            reconcileStatus: "completed",
+            deferredReason: null,
+            pendingComponents: [],
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_dismiss_post_upgrade_notice") {
+          mockState.postUpgradeNotice = null;
+          return structuredClone(mockState);
+        }
+        throw new Error(`Unexpected Tauri command: ${cmd}`);
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 安装进行中，「立即重启升级」必须被禁用防止中途强杀
+  const updateBanner = page.locator(".update-banner").first();
+  await expect(updateBanner).toContainText("当前安装/修复正在进行，完成后即可一键重启升级");
+  await expect(updateBanner.getByRole("button", { name: "立即重启升级" })).toBeDisabled();
+
+  // 挂起的升级后收敛条可见且同样在 running 期间防误触，确认提示文案完整
+  const postBanner = page.locator(".post-upgrade-banner");
+  await expect(postBanner).toBeVisible();
+  await expect(postBanner).toContainText("检测到 CC Switch 本地代理正在运行");
+  await expect(postBanner.getByRole("button", { name: "一键应用" })).toBeDisabled();
+  await postBanner.getByRole("button", { name: "关闭升级提示" }).click();
+  await expect(postBanner).toHaveCount(0);
 });
 
 test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应商两段开关 & 3+ 供应商下拉，且统一官方标准 CLI 后不提供破坏性卸载按钮）", async ({

@@ -177,10 +177,28 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the setup_apply_deferred_reconcile command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-apply-deferred-reconcile",
+          "markdownDescription": "Enables the setup_apply_deferred_reconcile command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the setup_apply_update_and_restart command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-apply-update-and-restart",
+          "markdownDescription": "Enables the setup_apply_update_and_restart command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_cancel_ai_repair command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-cancel-ai-repair",
           "markdownDescription": "Enables the setup_cancel_ai_repair command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the setup_cancel_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-cancel-update-download",
+          "markdownDescription": "Enables the setup_cancel_update_download command without any pre-configured scope."
         },
         {
           "description": "Enables the setup_check_update command without any pre-configured scope.",
@@ -199,6 +217,12 @@
           "type": "string",
           "const": "allow-setup-disconnect-key",
           "markdownDescription": "Enables the setup_disconnect_key command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the setup_dismiss_post_upgrade_notice command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-dismiss-post-upgrade-notice",
+          "markdownDescription": "Enables the setup_dismiss_post_upgrade_notice command without any pre-configured scope."
         },
         {
           "description": "Enables the setup_get_repair_config command without any pre-configured scope.",
@@ -279,6 +303,12 @@
           "markdownDescription": "Enables the setup_start_install command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_start_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-start-update-download",
+          "markdownDescription": "Enables the setup_start_update_download command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_submit_feedback command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-submit-feedback",
@@ -297,10 +327,28 @@
           "markdownDescription": "Enables the setup_uninstall_cli command without any pre-configured scope."
         },
         {
+          "description": "Denies the setup_apply_deferred_reconcile command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-apply-deferred-reconcile",
+          "markdownDescription": "Denies the setup_apply_deferred_reconcile command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_apply_update_and_restart command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-apply-update-and-restart",
+          "markdownDescription": "Denies the setup_apply_update_and_restart command without any pre-configured scope."
+        },
+        {
           "description": "Denies the setup_cancel_ai_repair command without any pre-configured scope.",
           "type": "string",
           "const": "deny-setup-cancel-ai-repair",
           "markdownDescription": "Denies the setup_cancel_ai_repair command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_cancel_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-cancel-update-download",
+          "markdownDescription": "Denies the setup_cancel_update_download command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_check_update command without any pre-configured scope.",
@@ -319,6 +367,12 @@
           "type": "string",
           "const": "deny-setup-disconnect-key",
           "markdownDescription": "Denies the setup_disconnect_key command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_dismiss_post_upgrade_notice command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-dismiss-post-upgrade-notice",
+          "markdownDescription": "Denies the setup_dismiss_post_upgrade_notice command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_get_repair_config command without any pre-configured scope.",
@@ -397,6 +451,12 @@
           "type": "string",
           "const": "deny-setup-start-install",
           "markdownDescription": "Denies the setup_start_install command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_start_update_download command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-start-update-download",
+          "markdownDescription": "Denies the setup_start_update_download command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_submit_feedback command without any pre-configured scope.",

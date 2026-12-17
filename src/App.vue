@@ -21,10 +21,13 @@ import {
   type InstallerRepairConfig,
   type RepairImageAttachment,
   type RepairQuestionOption,
+  type PostUpgradeNotice,
   type RepairStepKind,
   type SetupSnapshot,
   type StepStatus,
+  type UpdateDownloadState,
   type UpdateInfo,
+  type UpdatePhase,
   type WebsitePath,
 } from "./setup";
 
@@ -47,7 +50,9 @@ const updateInfo = ref<UpdateInfo | null>(null);
 const updateDismissed = ref(false);
 const updateChecking = ref(false);
 const updateCheckFailed = ref(false);
-const updateDownloadStarted = ref(false);
+const updateBrowserFallbackOpened = ref(false);
+const updateActionBusy = ref(false);
+const reconcileBusy = ref(false);
 
 const showDetails = ref(false);
 const showAccountMenu = ref(false);
@@ -151,24 +156,85 @@ const currentAppVersion = computed(
 
 const updateAvailable = computed(() => Boolean(updateInfo.value?.hasUpdate));
 
-const showUpdateBanner = computed(
-  () => updateAvailable.value && !updateDismissed.value
+const updateState = computed<UpdateDownloadState | null>(
+  () => state.value?.updateState ?? null
+);
+
+const updatePhase = computed<UpdatePhase>(
+  () => updateState.value?.phase ?? "idle"
+);
+
+const updateTargetVersion = computed(
+  () => updateState.value?.targetVersion || updateInfo.value?.latestVersion || ""
+);
+
+const postUpgradeNotice = computed<PostUpgradeNotice | null>(
+  () => state.value?.postUpgradeNotice ?? null
+);
+
+const showUpdateBanner = computed(() => {
+  if (!updateAvailable.value) return false;
+  if (updatePhase.value !== "idle") return true;
+  return !updateDismissed.value;
+});
+
+const isTaskBusyForRestart = computed(
+  () => Boolean(state.value?.running) || repairIsActive.value
 );
 
 const isWindowsTarget = computed(() =>
   (state.value?.target ?? "").startsWith("windows-")
 );
 
-const updateDownloadDesc = computed(() =>
+function formatBytesMb(bytes: number | null | undefined): string {
+  if (!bytes || bytes <= 0) return "";
+  if (bytes < 1024 * 1024) {
+    return `${Math.max(1, Math.round(bytes / 1024))} KB`;
+  }
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+const updateSizeLabel = computed(() =>
+  formatBytesMb(updateState.value?.totalBytes ?? updateInfo.value?.fileSize)
+);
+
+const updatePercentValue = computed(() => {
+  const p = updateState.value?.percent;
+  if (typeof p === "number" && Number.isFinite(p)) {
+    return Math.max(0, Math.min(100, Math.round(p)));
+  }
+  return 0;
+});
+
+const updateProgressMeta = computed(() => {
+  const st = updateState.value;
+  if (!st) return "";
+  const parts: string[] = [];
+  if (st.downloadedBytes > 0 && st.totalBytes && st.totalBytes > 0) {
+    parts.push(`${formatBytesMb(st.downloadedBytes)} / ${formatBytesMb(st.totalBytes)}`);
+  } else if (st.downloadedBytes > 0) {
+    parts.push(formatBytesMb(st.downloadedBytes));
+  }
+  if (st.speedBytesPerSec && st.speedBytesPerSec > 0) {
+    parts.push(`${formatBytesMb(st.speedBytesPerSec)}/s`);
+  }
+  if (st.sourceLabel) {
+    parts.push(st.sourceLabel);
+  }
+  return parts.join(" · ");
+});
+
+const updateBrowserFallbackDesc = computed(() =>
   isWindowsTarget.value
     ? "已在浏览器开始下载；运行新版安装器前请先退出当前窗口"
     : "已在浏览器开始下载；安装替换新版前请先退出当前窗口"
 );
 
-const updateDownloadNote = computed(() => {
+const updateBrowserFallbackNote = computed(() => {
   const rawNote = updateInfo.value?.installNote?.trim() ?? "";
   if (isWindowsTarget.value) {
-    const fallbackTip = "若安装向导提示无法卸载，先退出本窗口再改选“直接覆盖安装（不卸载旧版本）”即可。";
+    const fallbackTip =
+      "若安装向导提示无法卸载，先退出本窗口再改选“直接覆盖安装（不卸载旧版本）”即可。";
     return rawNote ? `${rawNote} ${fallbackTip}` : fallbackTip;
   }
   return rawNote;
@@ -896,6 +962,10 @@ function observeRowTransitions(snap: SetupSnapshot) {
 
 function nextPollDelayMs(): number {
   if (state.value?.running) return 350;
+  const updPhase = state.value?.updateState?.phase;
+  if (updPhase === "downloading" || updPhase === "verifying" || updPhase === "applying") {
+    return 350;
+  }
   const phase = state.value?.aiRepair?.phase;
   if (phase === "preparing" || phase === "running" || phase === "verifying") return 350;
   if (phase === "waitingUser") return 1500;
@@ -944,13 +1014,85 @@ async function checkForUpdate(force = false) {
   }
 }
 
-async function downloadUpdate() {
+async function startOnlineUpdate() {
+  if (updateActionBusy.value) return;
+  updateActionBusy.value = true;
+  updateDismissed.value = false;
+  updateBrowserFallbackOpened.value = false;
+  errorText.value = "";
+  try {
+    state.value = await api.startUpdateDownload();
+    reschedulePoll(250);
+  } catch (err) {
+    errorText.value = formatError(err);
+  } finally {
+    updateActionBusy.value = false;
+  }
+}
+
+async function cancelOnlineUpdate() {
+  if (updateActionBusy.value) return;
+  updateActionBusy.value = true;
+  errorText.value = "";
+  try {
+    state.value = await api.cancelUpdateDownload();
+  } catch (err) {
+    errorText.value = formatError(err);
+  } finally {
+    updateActionBusy.value = false;
+  }
+}
+
+async function applyOnlineUpdate() {
+  if (updateActionBusy.value || isTaskBusyForRestart.value) return;
+  updateActionBusy.value = true;
+  errorText.value = "";
+  try {
+    const res = await api.applyUpdateAndRestart();
+    if (res.exiting) {
+      showToast(`正在重启切换至 v${updateTargetVersion.value}…`);
+    } else if (res.message) {
+      showToast(res.message);
+    }
+    reschedulePoll(300);
+  } catch (err) {
+    errorText.value = formatError(err);
+  } finally {
+    updateActionBusy.value = false;
+  }
+}
+
+async function downloadUpdateFallback() {
   errorText.value = "";
   try {
     await api.openUpdateDownload();
-    updateDownloadStarted.value = true;
+    updateBrowserFallbackOpened.value = true;
   } catch (err) {
     errorText.value = formatError(err);
+  }
+}
+
+async function applyDeferredReconcileAction() {
+  if (reconcileBusy.value) return;
+  reconcileBusy.value = true;
+  errorText.value = "";
+  try {
+    state.value = await api.applyDeferredReconcile();
+    if (state.value.postUpgradeNotice?.reconcileStatus === "completed") {
+      showToast(state.value.postUpgradeNotice.summary);
+    }
+  } catch (err) {
+    errorText.value = formatError(err);
+  } finally {
+    reconcileBusy.value = false;
+  }
+}
+
+async function dismissPostUpgradeNoticeAction() {
+  try {
+    state.value = await api.dismissPostUpgradeNotice();
+  } catch {
+    // 忽略关闭通知条异常
   }
 }
 
@@ -1653,39 +1795,201 @@ async function copyText(text: string, label: string) {
         </div>
       </header>
 
-      <!-- 新版本提示横幅（液态玻璃薄条，有更新时出现） -->
+      <!-- 新版本在线升级横幅（后台静默下载不打断使用，下好一键重启即切新版） -->
       <section
         v-if="showUpdateBanner && updateInfo"
         class="glass-surface update-banner"
+        :class="{ 'is-ready': updatePhase === 'readyToRestart', 'is-error': updatePhase === 'failed' }"
         role="status"
         aria-live="polite"
       >
         <div class="update-banner-main">
           <div class="update-banner-title">
-            <span>发现新版本 v{{ updateInfo.latestVersion }}</span>
-            <span class="update-cur-tag">v{{ updateInfo.currentVersion }}</span>
+            <template v-if="updatePhase === 'downloading'">
+              <span>正在后台下载 v{{ updateTargetVersion }}</span>
+              <span class="update-cur-tag">{{ updatePercentValue }}%</span>
+            </template>
+            <template v-else-if="updatePhase === 'verifying'">
+              <span>正在安全校验 v{{ updateTargetVersion }}</span>
+            </template>
+            <template v-else-if="updatePhase === 'readyToRestart'">
+              <span>v{{ updateTargetVersion }} 已准备就绪</span>
+              <span class="update-cur-tag">已验签</span>
+            </template>
+            <template v-else-if="updatePhase === 'applying'">
+              <span>正在切换至 v{{ updateTargetVersion }}…</span>
+            </template>
+            <template v-else-if="updatePhase === 'failed'">
+              <span>在线升级未完成</span>
+              <span class="update-cur-tag">v{{ updateTargetVersion }}</span>
+            </template>
+            <template v-else>
+              <span>发现新版本 v{{ updateInfo.latestVersion }}</span>
+              <span class="update-cur-tag">v{{ updateInfo.currentVersion }}</span>
+              <span v-if="updateSizeLabel" class="update-cur-tag">{{ updateSizeLabel }}</span>
+            </template>
           </div>
+
+          <div v-if="updatePhase === 'downloading'" class="update-progress-track" aria-hidden="true">
+            <div class="update-progress-fill" :style="{ width: `${updatePercentValue}%` }" />
+          </div>
+
           <div class="update-banner-desc">
-            {{
-              updateDownloadStarted
-                ? updateDownloadDesc
-                : "下载新版重新安装可自动修复旧版本问题"
-            }}
+            <template v-if="updatePhase === 'downloading'">
+              不影响当前操作<template v-if="updateProgressMeta"> · {{ updateProgressMeta }}</template>
+            </template>
+            <template v-else-if="updatePhase === 'verifying'">
+              正在校验安装包完整性与系统数字签名…
+            </template>
+            <template v-else-if="updatePhase === 'readyToRestart'">
+              <template v-if="updateState?.canApplyInPlace === false">
+                {{ updateState?.inPlaceBlockReason || "安装包已校验完成，点击直接打开安装包完成替换" }}
+              </template>
+              <template v-else-if="isTaskBusyForRestart">
+                当前安装/修复正在进行，完成后即可一键重启升级
+              </template>
+              <template v-else>
+                点击立即重启自动替换并打开新版，全程无需手动安装
+              </template>
+            </template>
+            <template v-else-if="updatePhase === 'applying'">
+              即将自动关闭并拉起新版本窗口，请稍候…
+            </template>
+            <template v-else-if="updatePhase === 'failed'">
+              {{ updateState?.error || "下载或校验中断，可重试在线升级或改用浏览器下载" }}
+            </template>
+            <template v-else-if="updateBrowserFallbackOpened">
+              {{ updateBrowserFallbackDesc }}
+            </template>
+            <template v-else>
+              后台静默下载不影响使用，下好后一键重启即可完成升级
+            </template>
           </div>
-          <div v-if="updateDownloadStarted && updateDownloadNote" class="update-banner-note">
-            {{ updateDownloadNote }}
+
+          <div
+            v-if="updateBrowserFallbackOpened && updateBrowserFallbackNote"
+            class="update-banner-note"
+          >
+            {{ updateBrowserFallbackNote }}
+          </div>
+        </div>
+
+        <div class="update-banner-actions">
+          <template v-if="updatePhase === 'downloading'">
+            <button
+              type="button"
+              class="btn-glass-subtle"
+              :disabled="updateActionBusy"
+              @click="cancelOnlineUpdate"
+            >
+              取消
+            </button>
+          </template>
+          <template v-else-if="updatePhase === 'verifying' || updatePhase === 'applying'">
+            <span class="update-cur-tag">处理中…</span>
+          </template>
+          <template v-else-if="updatePhase === 'readyToRestart'">
+            <button
+              type="button"
+              class="btn-glass-accent"
+              :disabled="updateActionBusy || isTaskBusyForRestart"
+              @click="applyOnlineUpdate"
+            >
+              {{ updateState?.canApplyInPlace === false ? "打开安装包" : "立即重启升级" }}
+            </button>
+            <button
+              type="button"
+              class="icon-close"
+              aria-label="稍后重启"
+              title="稍后重启"
+              @click="updateDismissed = true"
+            >
+              ×
+            </button>
+          </template>
+          <template v-else-if="updatePhase === 'failed'">
+            <button
+              type="button"
+              class="btn-glass-accent"
+              :disabled="updateActionBusy"
+              @click="startOnlineUpdate"
+            >
+              重试升级
+            </button>
+            <button
+              type="button"
+              class="btn-glass-subtle"
+              @click="downloadUpdateFallback"
+            >
+              浏览器下载 ↗
+            </button>
+            <button
+              type="button"
+              class="icon-close"
+              aria-label="关闭提示"
+              title="关闭提示"
+              @click="cancelOnlineUpdate"
+            >
+              ×
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="btn-glass-accent"
+              :disabled="updateActionBusy"
+              @click="startOnlineUpdate"
+            >
+              在线升级
+            </button>
+            <button
+              type="button"
+              class="icon-close"
+              aria-label="暂不升级"
+              title="暂不升级"
+              @click="updateDismissed = true"
+            >
+              ×
+            </button>
+          </template>
+        </div>
+      </section>
+
+      <!-- 升级重启后的环境无感收敛状态条 -->
+      <section
+        v-if="postUpgradeNotice"
+        class="glass-surface update-banner post-upgrade-banner"
+        :class="{
+          'is-ready': postUpgradeNotice.reconcileStatus === 'completed',
+          'is-warn': postUpgradeNotice.reconcileStatus === 'deferred' || postUpgradeNotice.reconcileStatus === 'needsAttention',
+        }"
+        role="status"
+        aria-live="polite"
+      >
+        <div class="update-banner-main">
+          <div class="update-banner-title">
+            <span>{{ postUpgradeNotice.summary }}</span>
+          </div>
+          <div v-if="postUpgradeNotice.deferredReason" class="update-banner-desc">
+            {{ postUpgradeNotice.deferredReason }}
           </div>
         </div>
         <div class="update-banner-actions">
-          <button type="button" class="btn-glass-accent" @click="downloadUpdate">
-            {{ updateDownloadStarted ? "重新下载 ↗" : "下载新版 ↗" }}
+          <button
+            v-if="postUpgradeNotice.reconcileStatus === 'deferred' || postUpgradeNotice.reconcileStatus === 'needsAttention'"
+            type="button"
+            class="btn-glass-accent"
+            :disabled="reconcileBusy || state?.running"
+            @click="applyDeferredReconcileAction"
+          >
+            {{ reconcileBusy ? "应用中…" : "一键应用" }}
           </button>
           <button
             type="button"
             class="icon-close"
-            aria-label="暂不升级"
-            title="暂不升级"
-            @click="updateDismissed = true"
+            aria-label="关闭升级提示"
+            title="关闭升级提示"
+            @click="dismissPostUpgradeNoticeAction"
           >
             ×
           </button>
@@ -2249,8 +2553,25 @@ async function copyText(text: string, label: string) {
             <!-- 非安装态：唯一清晰主动作 + 轻触展开行 -->
             <template v-else>
               <div v-if="visualStage === 'failed' && updateAvailable && updateInfo" class="failed-upgrade-tip glass-surface">
-                <span>推荐下载 v{{ updateInfo.latestVersion }} 重新安装以修复问题</span>
-                <button type="button" class="msg-action" @click="downloadUpdate">下载新版 ↗</button>
+                <span>推荐在线升级至 v{{ updateInfo.latestVersion }} 以修复旧版本问题</span>
+                <button
+                  v-if="updatePhase === 'readyToRestart'"
+                  type="button"
+                  class="msg-action"
+                  :disabled="updateActionBusy || isTaskBusyForRestart"
+                  @click="applyOnlineUpdate"
+                >
+                  立即重启升级
+                </button>
+                <button
+                  v-else
+                  type="button"
+                  class="msg-action"
+                  :disabled="updateActionBusy || updatePhase === 'downloading'"
+                  @click="startOnlineUpdate"
+                >
+                  {{ updatePhase === "downloading" ? `下载中 ${updatePercentValue}%` : "在线升级" }}
+                </button>
               </div>
 
               <div class="cta-wrap">
@@ -2589,8 +2910,31 @@ async function copyText(text: string, label: string) {
           </template>
           <template v-else-if="updateAvailable && updateInfo">
             <span class="footer-sep" aria-hidden="true">·</span>
-            <button type="button" class="footer-action is-warn" @click="downloadUpdate">
-              有新版 v{{ updateInfo.latestVersion }} ↗
+            <button
+              v-if="updatePhase === 'readyToRestart'"
+              type="button"
+              class="footer-action is-warn"
+              :disabled="updateActionBusy || isTaskBusyForRestart"
+              @click="applyOnlineUpdate"
+            >
+              重启升级 v{{ updateTargetVersion }}
+            </button>
+            <button
+              v-else-if="updatePhase === 'downloading'"
+              type="button"
+              class="footer-action is-warn"
+              @click="updateDismissed = false"
+            >
+              下载新版 {{ updatePercentValue }}%
+            </button>
+            <button
+              v-else
+              type="button"
+              class="footer-action is-warn"
+              :disabled="updateActionBusy"
+              @click="startOnlineUpdate"
+            >
+              有新版 v{{ updateInfo.latestVersion }}
             </button>
           </template>
           <template v-else-if="currentAppVersion">
