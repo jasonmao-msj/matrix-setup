@@ -2532,6 +2532,7 @@ impl SetupCoordinator {
                 platform: None,
                 categories: Vec::new(),
                 description: format!("[自动上报:安装成功] 全部完成 | {status_summary}"),
+                images: Vec::new(),
                 api_key_override: None,
             };
             return (req, FeedbackStage::Ready, elapsed_seconds);
@@ -2602,6 +2603,7 @@ impl SetupCoordinator {
             platform,
             categories,
             description,
+            images: Vec::new(),
             api_key_override: None,
         };
         (req, FeedbackStage::Failed, elapsed_seconds)

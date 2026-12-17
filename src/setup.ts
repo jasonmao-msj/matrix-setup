@@ -380,10 +380,17 @@ export type WebsitePath =
   | "/console/center"
   | "/console/wallet";
 
+export interface FeedbackImageAttachment {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface FeedbackInput {
   platform: string | null;
   categories: string[];
   description: string;
+  images?: FeedbackImageAttachment[];
   apiKeyOverride?: string | null;
 }
 

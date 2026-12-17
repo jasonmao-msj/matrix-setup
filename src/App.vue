@@ -18,6 +18,7 @@ import {
   type CliProviderOption,
   type ComponentId,
   type ComponentRow,
+  type FeedbackImageAttachment,
   type InstallerRepairConfig,
   type RepairImageAttachment,
   type RepairQuestionOption,
@@ -30,6 +31,15 @@ import {
   type UpdatePhase,
   type WebsitePath,
 } from "./setup";
+import {
+  MAX_FEEDBACK_IMAGES,
+  MAX_FEEDBACK_TOTAL_IMAGE_BYTES,
+  blobToBase64,
+  extractClipboardImageFiles,
+  planFeedbackImageSlots,
+  prepareFeedbackImage,
+  reorderItems,
+} from "./feedback-images";
 
 const DOCK_ORDER: ComponentId[] = ["codex", "claude", "agy", "ccswitch", "orca"];
 
@@ -57,13 +67,36 @@ const reconcileBusy = ref(false);
 const showDetails = ref(false);
 const showAccountMenu = ref(false);
 const showLogs = ref(false);
+interface LocalFeedbackImage {
+  id: string;
+  name: string;
+  mimeType: "image/png" | "image/jpeg" | "image/webp";
+  size: number;
+  blob: Blob;
+  previewUrl: string;
+}
+
 const showFeedback = ref(false);
 const feedbackPlatform = ref("");
 const feedbackCategories = ref<string[]>([]);
 const feedbackDesc = ref("");
+const feedbackImages = ref<LocalFeedbackImage[]>([]);
+const feedbackImageNotice = ref("");
+const feedbackDragOver = ref(false);
+const draggingFeedbackImgIdx = ref<number | null>(null);
+const dragOverFeedbackImgIdx = ref<number | null>(null);
+const feedbackPreviewIndex = ref<number | null>(null);
 const feedbackBusy = ref(false);
 const feedbackReceiptId = ref("");
 const feedbackError = ref("");
+let feedbackImageSeq = 0;
+const handledPasteEvents = new WeakSet<ClipboardEvent>();
+
+const activeFeedbackPreviewImage = computed<LocalFeedbackImage | null>(() => {
+  const idx = feedbackPreviewIndex.value;
+  if (idx === null || idx < 0 || idx >= feedbackImages.value.length) return null;
+  return feedbackImages.value[idx];
+});
 const copiedHint = ref("");
 const confirmingRestore = ref(false);
 const switchingCli = ref<CliComponentId | null>(null);
@@ -890,6 +923,23 @@ function onProviderSelectChange(row: ComponentRow, ev: Event) {
 }
 
 function handleKeydown(ev: KeyboardEvent) {
+  if (feedbackPreviewIndex.value !== null) {
+    if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeFeedbackPreview();
+      return;
+    }
+    if (ev.key === "ArrowLeft" && feedbackImages.value.length > 1) {
+      ev.preventDefault();
+      stepFeedbackPreview(-1);
+      return;
+    }
+    if (ev.key === "ArrowRight" && feedbackImages.value.length > 1) {
+      ev.preventDefault();
+      stepFeedbackPreview(1);
+      return;
+    }
+  }
   if (ev.key === "Escape") {
     showAccountMenu.value = false;
     if (showLogs.value) {
@@ -915,19 +965,16 @@ function handleWindowClick() {
 }
 
 function handlePaste(ev: ClipboardEvent) {
+  if (showFeedback.value) {
+    if (!feedbackBusy.value && feedbackPreviewIndex.value === null) {
+      onFeedbackPaste(ev);
+    }
+    return;
+  }
   const inPick = repairView.value === "pick";
   const inLive = repairView.value === "live" && !repairMinimized.value;
   if (!inPick && !inLive) return;
-  const items = ev.clipboardData?.items;
-  if (!items) return;
-  const files: File[] = [];
-  for (let i = 0; i < items.length; i += 1) {
-    const item = items[i];
-    if (item.kind === "file" && item.type.startsWith("image/")) {
-      const f = item.getAsFile();
-      if (f) files.push(f);
-    }
-  }
+  const files = extractClipboardImageFiles(ev.clipboardData);
   if (files.length > 0) {
     ev.preventDefault();
     void appendImageFilesTo(files, inPick ? repairImages.value : liveImages.value);
@@ -1210,6 +1257,7 @@ onUnmounted(() => {
   if (repairClockTimer) clearInterval(repairClockTimer);
   if (repairPulseTimer) clearTimeout(repairPulseTimer);
   for (const t of bounceTimers.values()) clearTimeout(t);
+  clearFeedbackImages();
 });
 
 async function openWebsite(path: WebsitePath | string = "home") {
@@ -1628,9 +1676,199 @@ function toggleCategory(id: string) {
   }
 }
 
+function revokeFeedbackImageUrl(url: string) {
+  if (url.startsWith("blob:")) {
+    URL.revokeObjectURL(url);
+  }
+}
+
+function clearFeedbackImages() {
+  for (const img of feedbackImages.value) {
+    revokeFeedbackImageUrl(img.previewUrl);
+  }
+  feedbackImages.value = [];
+  feedbackPreviewIndex.value = null;
+  draggingFeedbackImgIdx.value = null;
+  dragOverFeedbackImgIdx.value = null;
+  feedbackImageNotice.value = "";
+}
+
+function onFeedbackPaste(ev: ClipboardEvent) {
+  if (feedbackBusy.value || handledPasteEvents.has(ev)) return;
+  const files = extractClipboardImageFiles(ev.clipboardData);
+  if (files.length === 0) return;
+  handledPasteEvents.add(ev);
+  ev.preventDefault();
+  void appendFeedbackImageFiles(files);
+}
+
+function onFeedbackComposerDragOver(ev: DragEvent) {
+  if (feedbackBusy.value || draggingFeedbackImgIdx.value !== null) return;
+  const types = ev.dataTransfer?.types;
+  if (types && Array.from(types).includes("Files")) {
+    feedbackDragOver.value = true;
+  }
+}
+
+function onFeedbackComposerDragLeave(ev: DragEvent) {
+  const current = ev.currentTarget as HTMLElement | null;
+  const related = ev.relatedTarget as Node | null;
+  if (current && related && current.contains(related)) return;
+  feedbackDragOver.value = false;
+}
+
+function onFeedbackComposerDrop(ev: DragEvent) {
+  feedbackDragOver.value = false;
+  if (feedbackBusy.value || draggingFeedbackImgIdx.value !== null) return;
+  const files = ev.dataTransfer?.files ? Array.from(ev.dataTransfer.files) : [];
+  const imageFiles = files.filter(
+    (f) => f.type.toLowerCase().startsWith("image/") || /\.(png|jpe?g|webp|bmp|gif|tiff?)$/i.test(f.name)
+  );
+  if (imageFiles.length > 0) {
+    void appendFeedbackImageFiles(imageFiles);
+  }
+}
+
+async function appendFeedbackImageFiles(files: File[]) {
+  if (files.length === 0) return;
+  feedbackImageNotice.value = "";
+  const plan = planFeedbackImageSlots(feedbackImages.value.length, files.length, MAX_FEEDBACK_IMAGES);
+  const toProcess = files.slice(0, plan.acceptedCount);
+
+  for (const file of toProcess) {
+    if (feedbackImages.value.length >= MAX_FEEDBACK_IMAGES) {
+      feedbackImageNotice.value = `最多只能添加 ${MAX_FEEDBACK_IMAGES} 张图片，可先删除不需要的图片后再粘贴`;
+      return;
+    }
+    try {
+      const prepared = await prepareFeedbackImage(file, feedbackImages.value.length + 1);
+      if (feedbackImages.value.length >= MAX_FEEDBACK_IMAGES) {
+        feedbackImageNotice.value = `最多只能添加 ${MAX_FEEDBACK_IMAGES} 张图片，可先删除不需要的图片后再粘贴`;
+        return;
+      }
+      const currentTotalBytes = feedbackImages.value.reduce((acc, item) => acc + item.size, 0);
+      if (currentTotalBytes + prepared.size > MAX_FEEDBACK_TOTAL_IMAGE_BYTES) {
+        feedbackImageNotice.value = "附带图片总大小超过 4 MB 上限，可先删除部分图片后再粘贴";
+        return;
+      }
+      const previewUrl = URL.createObjectURL(prepared.blob);
+      feedbackImageSeq += 1;
+      feedbackImages.value.push({
+        id: `fb-img-${feedbackImageSeq}`,
+        name: prepared.name,
+        mimeType: prepared.mimeType,
+        size: prepared.size,
+        blob: prepared.blob,
+        previewUrl,
+      });
+    } catch (err) {
+      feedbackImageNotice.value = formatError(err);
+    }
+  }
+
+  if (plan.overflowed) {
+    feedbackImageNotice.value = `最多只能添加 ${MAX_FEEDBACK_IMAGES} 张图片，可先删除不需要的图片后再粘贴`;
+  }
+}
+
+function removeFeedbackImage(index: number) {
+  if (feedbackBusy.value || index < 0 || index >= feedbackImages.value.length) return;
+  const [removed] = feedbackImages.value.splice(index, 1);
+  if (removed) {
+    revokeFeedbackImageUrl(removed.previewUrl);
+  }
+  feedbackImageNotice.value = "";
+  if (feedbackPreviewIndex.value !== null) {
+    if (feedbackImages.value.length === 0) {
+      feedbackPreviewIndex.value = null;
+    } else if (feedbackPreviewIndex.value >= feedbackImages.value.length) {
+      feedbackPreviewIndex.value = feedbackImages.value.length - 1;
+    }
+  }
+}
+
+function moveFeedbackImage(fromIndex: number, toIndex: number) {
+  if (feedbackBusy.value) return;
+  if (
+    fromIndex === toIndex ||
+    fromIndex < 0 ||
+    toIndex < 0 ||
+    fromIndex >= feedbackImages.value.length ||
+    toIndex >= feedbackImages.value.length
+  ) {
+    return;
+  }
+  const activeId = activeFeedbackPreviewImage.value?.id ?? null;
+  feedbackImages.value = reorderItems(feedbackImages.value, fromIndex, toIndex);
+  if (activeId) {
+    const nextIdx = feedbackImages.value.findIndex((item) => item.id === activeId);
+    feedbackPreviewIndex.value = nextIdx >= 0 ? nextIdx : null;
+  }
+}
+
+function onFeedbackThumbDragStart(index: number, ev: DragEvent) {
+  if (feedbackBusy.value) return;
+  draggingFeedbackImgIdx.value = index;
+  dragOverFeedbackImgIdx.value = index;
+  if (ev.dataTransfer) {
+    ev.dataTransfer.effectAllowed = "move";
+    try {
+      ev.dataTransfer.setData("text/plain", String(index));
+    } catch {
+      // 某些 WebView 禁止写入自定义拖拽数据
+    }
+  }
+}
+
+function onFeedbackThumbDragOver(index: number, ev: DragEvent) {
+  if (draggingFeedbackImgIdx.value === null) return;
+  ev.preventDefault();
+  if (ev.dataTransfer) {
+    ev.dataTransfer.dropEffect = "move";
+  }
+  dragOverFeedbackImgIdx.value = index;
+}
+
+function onFeedbackThumbDragLeave(index: number) {
+  if (dragOverFeedbackImgIdx.value === index) {
+    dragOverFeedbackImgIdx.value = null;
+  }
+}
+
+function onFeedbackThumbDrop(targetIndex: number, ev: DragEvent) {
+  const sourceIndex = draggingFeedbackImgIdx.value;
+  if (sourceIndex === null) return;
+  ev.preventDefault();
+  ev.stopPropagation();
+  moveFeedbackImage(sourceIndex, targetIndex);
+  draggingFeedbackImgIdx.value = null;
+  dragOverFeedbackImgIdx.value = null;
+}
+
+function onFeedbackThumbDragEnd() {
+  draggingFeedbackImgIdx.value = null;
+  dragOverFeedbackImgIdx.value = null;
+}
+
+function openFeedbackPreview(index: number) {
+  if (index < 0 || index >= feedbackImages.value.length) return;
+  feedbackPreviewIndex.value = index;
+}
+
+function closeFeedbackPreview() {
+  feedbackPreviewIndex.value = null;
+}
+
+function stepFeedbackPreview(delta: number) {
+  const total = feedbackImages.value.length;
+  if (total <= 1 || feedbackPreviewIndex.value === null) return;
+  feedbackPreviewIndex.value = (feedbackPreviewIndex.value + delta + total) % total;
+}
+
 function openFeedbackModal() {
   showFeedback.value = true;
   feedbackError.value = "";
+  feedbackImageNotice.value = "";
   const failedRow = state.value?.rows.find((r) => r.status === "failed");
   if (!feedbackPlatform.value && failedRow) {
     feedbackPlatform.value = failedRow.id;
@@ -1649,13 +1887,25 @@ async function sendFeedback() {
   feedbackError.value = "";
   feedbackReceiptId.value = "";
   try {
+    let encodedImages: FeedbackImageAttachment[] | undefined;
+    if (feedbackImages.value.length > 0) {
+      encodedImages = await Promise.all(
+        feedbackImages.value.map(async (img) => ({
+          name: img.name,
+          mimeType: img.mimeType,
+          dataBase64: await blobToBase64(img.blob),
+        }))
+      );
+    }
     const receipt = await api.submitFeedback({
       platform: feedbackPlatform.value || null,
       categories: feedbackCategories.value,
       description: feedbackDesc.value.trim(),
+      ...(encodedImages ? { images: encodedImages } : {}),
     });
     feedbackReceiptId.value = receipt.id;
     feedbackDesc.value = "";
+    clearFeedbackImages();
   } catch (err) {
     feedbackError.value = formatError(err);
   } finally {
@@ -3033,13 +3283,97 @@ async function copyText(text: string, label: string) {
           </div>
         </div>
 
-        <textarea
-          v-model="feedbackDesc"
-          class="glass-textarea"
-          maxlength="1000"
-          rows="3"
-          placeholder="选填：简述遇到的现象"
-        />
+        <div
+          class="feedback-composer"
+          :class="{ 'is-drag': feedbackDragOver }"
+          @dragover.prevent="onFeedbackComposerDragOver"
+          @dragleave="onFeedbackComposerDragLeave"
+          @drop.prevent="onFeedbackComposerDrop"
+        >
+          <textarea
+            v-model="feedbackDesc"
+            class="glass-textarea feedback-textarea"
+            maxlength="1000"
+            rows="3"
+            placeholder="选填：简述遇到的现象，支持直接粘贴截图"
+            @paste="onFeedbackPaste"
+          />
+
+          <div
+            v-if="feedbackImages.length > 0"
+            class="feedback-thumb-strip"
+            role="list"
+            aria-label="已附加截图"
+          >
+            <div
+              v-for="(img, idx) in feedbackImages"
+              :key="img.id"
+              class="feedback-thumb-item"
+              :class="{
+                'is-dragging': draggingFeedbackImgIdx === idx,
+                'is-drop-target':
+                  dragOverFeedbackImgIdx === idx &&
+                  draggingFeedbackImgIdx !== null &&
+                  draggingFeedbackImgIdx !== idx,
+              }"
+              role="listitem"
+              :draggable="!feedbackBusy"
+              @dragstart="onFeedbackThumbDragStart(idx, $event)"
+              @dragover="onFeedbackThumbDragOver(idx, $event)"
+              @dragleave="onFeedbackThumbDragLeave(idx)"
+              @drop="onFeedbackThumbDrop(idx, $event)"
+              @dragend="onFeedbackThumbDragEnd"
+            >
+              <button
+                type="button"
+                class="feedback-thumb-btn"
+                :title="`查看原图：${img.name}`"
+                :aria-label="`查看第 ${idx + 1} 张原图`"
+                @click="openFeedbackPreview(idx)"
+              >
+                <img :src="img.previewUrl" :alt="img.name" class="feedback-thumb-img" draggable="false" />
+              </button>
+
+              <button
+                type="button"
+                class="feedback-thumb-rm"
+                :disabled="feedbackBusy"
+                :aria-label="`删除第 ${idx + 1} 张图片`"
+                title="删除图片"
+                @click.stop="removeFeedbackImage(idx)"
+              >
+                ×
+              </button>
+
+              <div v-if="feedbackImages.length > 1" class="feedback-thumb-order">
+                <button
+                  type="button"
+                  class="feedback-thumb-move"
+                  :disabled="feedbackBusy || idx === 0"
+                  :aria-label="`向左移动第 ${idx + 1} 张图片`"
+                  title="前移"
+                  @click.stop="moveFeedbackImage(idx, idx - 1)"
+                >
+                  ‹
+                </button>
+                <button
+                  type="button"
+                  class="feedback-thumb-move"
+                  :disabled="feedbackBusy || idx === feedbackImages.length - 1"
+                  :aria-label="`向右移动第 ${idx + 1} 张图片`"
+                  title="后移"
+                  @click.stop="moveFeedbackImage(idx, idx + 1)"
+                >
+                  ›
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="feedbackImageNotice" class="msg-banner is-error feedback-image-notice" role="alert">
+          <span>{{ feedbackImageNotice }}</span>
+        </div>
 
         <div v-if="feedbackError" class="msg-banner is-error">
           <span>{{ feedbackError }}</span>
@@ -3058,6 +3392,57 @@ async function copyText(text: string, label: string) {
             {{ feedbackBusy ? "提交中..." : "提交反馈" }}
           </button>
         </div>
+      </div>
+    </div>
+
+    <!-- 反馈截图原图预览灯箱（点击图片及控件之外任意区域即可关闭） -->
+    <div
+      v-if="activeFeedbackPreviewImage"
+      class="image-lightbox-backdrop"
+      role="dialog"
+      aria-modal="true"
+      aria-label="原图预览"
+      @click="closeFeedbackPreview"
+    >
+      <button
+        type="button"
+        class="image-lightbox-close"
+        aria-label="关闭原图预览"
+        @click.stop="closeFeedbackPreview"
+      >
+        ×
+      </button>
+
+      <button
+        v-if="feedbackImages.length > 1"
+        type="button"
+        class="image-lightbox-nav is-prev"
+        aria-label="上一张原图"
+        @click.stop="stepFeedbackPreview(-1)"
+      >
+        ‹
+      </button>
+
+      <img
+        :src="activeFeedbackPreviewImage.previewUrl"
+        :alt="activeFeedbackPreviewImage.name"
+        class="image-lightbox-img"
+        @click.stop
+      />
+
+      <button
+        v-if="feedbackImages.length > 1"
+        type="button"
+        class="image-lightbox-nav is-next"
+        aria-label="下一张原图"
+        @click.stop="stepFeedbackPreview(1)"
+      >
+        ›
+      </button>
+
+      <div class="image-lightbox-meta" @click.stop>
+        <span>{{ (feedbackPreviewIndex ?? 0) + 1 }} / {{ feedbackImages.length }}</span>
+        <span class="image-lightbox-name">{{ activeFeedbackPreviewImage.name }}</span>
       </div>
     </div>
 
