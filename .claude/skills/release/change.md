@@ -25,7 +25,7 @@
 - **上线验证**：发版后在 Windows / macOS 真机上怎么确认生效（看哪个步骤/页面、测哪个场景、看后台安装量化哪项指标）；是否依赖服务端（`matrix` / `token2api`）先上线也写这里。
 - **风险与防回归**：
   - 修复真实用户线上异常/反馈的，按 `AGENTS.md` 在**同一个 PR** 中新增或加强 `tests/real-device/cases/` 的防回归 Case（可用 `npm run test:draft-case` 起草后完善），并补齐 `watchPaths` 与 `fromFeedback`。
-  - 标明是否涉及：5 大上游制品升级（`scripts/bundle-catalog.json`）、Tauri 命令与 ACL（`src-tauri/capabilities/`）、Windows NSIS/签名（`src-tauri/nsis/`、`scripts/windows-sign.mjs`）、安装落盘/存量迁移/卸载逻辑、跨仓协议联动。
+  - 标明是否涉及：5 大上游制品升级（`scripts/bundle-catalog.json`）、Tauri 命令与 ACL（`src-tauri/capabilities/`）、Windows NSIS/签名与在线升级（`src-tauri/nsis/`、`scripts/windows-sign.mjs`、`src-tauri/src/update.rs`）、安装落盘/存量迁移、跨仓协议联动。
 
 ## 什么时候合并、什么时候发
 

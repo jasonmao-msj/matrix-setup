@@ -6,7 +6,7 @@
 - 核心架构原则：
   1. **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：面向 5 大官方原生制品（`CC Switch`、强制必装 `Orca`、`Codex CLI`、`Claude Code`、`Antigravity CLI`），默认以约 10MB 瘦安装器按需拉取预压缩组件并做双重 SHA-256 校验与本地缓存，同时保留全量离线单文件打包模式。
   2. **确定性引擎优先**：常规安装、环境变量与 PATH 注入、CC Switch 供应商静默落盘（SQLite `cc-switch.db` + Live 配置同步 + 自定义目录覆写）及 6 档多模型并发探针验证（含首次免用量探针补贴窗口），全部由 Rust 确定性状态机完成，全程无需用户点击导入确认弹窗。
-  3. **多 CLI 顺位 AI 兜底与常驻「AI 修复」**：仅在确定性引擎遭遇异常、单项卸载受阻或用户主动点击常驻「AI 修复」时，按 `Codex → Claude Code → Antigravity` 顺位在隔离沙箱中结合服务端 SKILL 靶向排障（最多 3 轮），结束后必须由确定性验证器独立复验，绝不采信模型口头成功。
+  3. **多 CLI 顺位 AI 兜底与常驻「AI 修复」**：仅在确定性引擎遭遇环境异常或用户主动发起常驻「AI 修复」时，按 `Codex → Claude Code → Antigravity` 顺位在隔离沙箱中结合服务端 SKILL 靶向排障（最多 3 轮），结束后必须由确定性验证器独立复验，绝不采信模型口头成功。
 - 优先使用 Tauri 官方 API 和插件；系统权限按实际功能最小化配置。
 - 前端修改运行 `npm run build`；Rust 修改运行 `cargo check --manifest-path src-tauri/Cargo.toml`。
 - 按改动的影响范围选择测试，具体遵循 [测试规则](./TESTING.md)。
@@ -17,7 +17,7 @@
 
 完整机制见 [真机测试集 Spec](./docs/real-device-test-suite-spec.md) 与 [快速上手指南](./tests/real-device/README.md)：
 
-- **修复真实用户线上异常必须沉淀 Case**：每次修复来自用户反馈、`/api/admin/downloads/metrics` 或 `/v1/feedback` 的真实线上问题时，应在**同一个 PR** 中新增或加强 `tests/real-device/cases/` 下的对应 Case JSON（优先用 `npm run test:draft-case` 起草脱敏草稿后人工完善转正），并补齐精准的 `watchPaths` 与 `fromFeedback` 溯源。若现有 30 块积木无法表达新环境故障，在 `tests/real-device/blocks/` 新增跨平台积木、注册到 `registry.mjs` 并补隔离单测。
+- **修复真实用户线上异常必须沉淀 Case**：每次修复来自用户反馈、`/api/admin/downloads/metrics` 或 `/v1/feedback` 的真实线上问题时，应在**同一个 PR** 中新增或加强 `tests/real-device/cases/` 下的对应 Case JSON（优先用 `npm run test:draft-case` 起草脱敏草稿后人工完善转正），并补齐精准的 `watchPaths` 与 `fromFeedback` 溯源。若 `tests/real-device/blocks/registry.mjs` 现有积木无法表达新环境故障，在 `tests/real-device/blocks/` 新增跨平台积木、注册到 `registry.mjs` 并补隔离单测。
 - **改源码后必须过静态契约门禁**：重构、重命名或删除被 `watchPaths` 引用的文件后，运行 `npm test` 确保全部 Case Schema、积木参数、夹具与 `watchPaths` 存在性校验通过。
 - **发版前点将与 CI / AI 控费**：
   - 发版前优先按需触发 GitHub Actions 工作流 `.github/workflows/cloud-e2e.yml`（公开仓托管 VM 免费，默认 0 元本地 Mock 网关自动跑完 `preset=cloud` 全部 `cloudAuto: true` 项），随后仅在真机过完 `npm run test:plan -- --preset device-only` 的不可替代项（或按代码变动运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos`）。

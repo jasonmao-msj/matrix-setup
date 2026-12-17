@@ -1,60 +1,64 @@
-# 真机测试集快速上手指南
+# 真机与云端 E2E 测试集快速上手
 
-> 完整设计规范见 `docs/real-device-test-suite-spec.md`（v1.1，基线 `v0.4.0`）。  
+> 完整设计契约见 [docs/real-device-test-suite-spec.md](../../docs/real-device-test-suite-spec.md)。  
 > 目标平台：**Windows（最高优先级）+ macOS**。
 
 ## 1. 发版前 10 秒点将（只读，不修改本机）
 
 ```bash
-# 按上次发版 tag 以来改过哪些文件，自动挑出本次必测真机 Case
-npm run test:plan -- --since v0.4.0 --platform windows
-npm run test:plan -- --since v0.4.0 --platform macos
+# 按上个发版 tag 以来改动的文件自动筛出必测 Case（运行前确认当前 HEAD 已对齐 origin/main）
+npm run test:plan -- --since v0.5.9 --platform windows
+npm run test:plan -- --since v0.5.9 --platform macos
 
-# 按预设套餐挑用例：cloud | device-only | smoke | installer | upgrade | ai-repair | full
+# 按预设套餐筛选：cloud | device-only | smoke | installer | upgrade | ai-repair | full
 npm run test:plan -- --preset cloud --platform windows
 npm run test:plan -- --preset device-only --platform windows --out tests/real-device/reports/device-only.md
 
-# 大版本需要跑精选 2 条真实 AI 救火用例时，显式追加 --include-ai-live（默认关闭防烧钱）
+# 大版本需纳入精选真实 AI 救火用例（liveSelected <= 3）时显式追加 --include-ai-live
 npm run test:plan -- --preset full --platform windows --include-ai-live
 ```
 
-## 2. 在真机上执行用例（80% 机跑 + 20% 人工确认）
+## 2. GitHub 云端 VM 0 元自动验收（推荐优先跑）
 
-执行前必须显式打开主机写入安全锁（`TM_REAL_DEVICE_TEST=1` 或 `--allow-host-mutation`）。所有 Case 均在操作前自动创建快照备份，并在 `finally` 中强制还原。
+在 GitHub Actions 运行 **「云端 VM 自动 E2E 验收（Windows + macOS）」**（`.github/workflows/cloud-e2e.yml`）：
+
+```bash
+gh workflow run cloud-e2e.yml --repo jasonmao-msj/matrix-setup --ref main \
+  -f targets=both -f preset=cloud -f bundle_mode=thin -f include_ai_live=false
+```
+
+- 一次性 `windows-latest` + `macos-latest` VM 会自动构建真实瘦安装包、核验 5 大预压缩组件摘要与 CLI 启动、拉起本地 0 元 Mock 网关与下载源，全自动跑完所有 `cloudAuto: true` 案例（Windows 21 条 / macOS 20 条），并将验收报告与剩余 `device-only` 真机清单输出到 **Job Summary**。
+- 云端全绿后，真机仅需按 `npm run test:plan -- --preset device-only` 过完系统安全弹窗、Deep Link、真实坏代理、非管理员/中文路径、全界面点击与线上网关 UA 兼容等物理不可替代项。
+
+## 3. 在真机上执行用例
+
+执行前必须显式开启主机写入安全锁（`TM_REAL_DEVICE_TEST=1` 或 `--allow-host-mutation`），所有 `autorun` 用例必须传入真实已安装主程序路径 `--executable`（或环境变量 `DESKTOP_EXECUTABLE`）。每个 Case 执行前自动创建快照，并在 `finally` 中强制还原。
 
 ```bash
 # macOS 示例
-TM_REAL_DEVICE_TEST=1 npm run test:real-device -- --id B01-claude-legacy-litellm
+TM_REAL_DEVICE_TEST=1 npm run test:real-device -- \
+  --id B01-claude-legacy-litellm \
+  --executable "/Applications/Token Matrix.app/Contents/MacOS/matrix-setup"
 
 # Windows PowerShell 示例
-$env:TM_REAL_DEVICE_TEST="1"
-npm run test:real-device -- --since v0.4.0 --executable "$env:LOCALAPPDATA\Token Matrix\matrix-setup.exe"
+$env:TM_REAL_DEVICE_TEST = "1"
+npm run test:real-device -- \
+  --preset device-only \
+  --executable "$env:LOCALAPPDATA\Programs\Token Matrix\matrix-setup.exe"
 ```
 
-验收报告自动输出到 `tests/real-device/reports/`（已加入 `.gitignore`，不提交仓库）。
+验收报告自动写入 `tests/real-device/reports/`（已加入 `.gitignore`，不提交仓库）。
 
-## 2.5 GitHub 云端 VM 全自动跑 ~75% Case（公开仓免费 / 0 元 AI 费）
-
-在 GitHub Actions 打开 **「云端 VM 自动 E2E 验收（Windows + macOS）」**（`.github/workflows/cloud-e2e.yml`），点击 **Run workflow**：
-- 默认 `targets=both`、`preset=cloud`、`bundle_mode=thin`、`include_ai_live=false`；
-- 云端一次性 `windows-latest` + `macos-latest` VM 自动构建真安装包、拉起 0 元本地 Mock 网关与本地预压缩组件源、跑完 16~17 条核心/脏电脑/Mock AI 场景，并将验收单与剩余 5 分钟真机手工清单直接输出到 **Job Summary**（同时上传 14 天过期 Markdown 报告 Artifact）。
-- 云端跑绿后，本地只需按 `npm run test:plan -- --preset device-only` 过完剩余不可替代的真机体验项（国内网络/杀软弹窗/Deep Link/打开 Orca 发消息）即可发版。
-
-## 3. 收到新用户反馈后，3 分钟沉淀为永久 Case
+## 4. 从线上异常快速起草脱敏回归 Case
 
 ```bash
-# 方式 A：从管理后台失败安装报告起草（需 downloads.read 权限的 x-api-key）
-TM_ADMIN_API_KEY=<key> npm run test:draft-case -- --list-failed
-TM_ADMIN_API_KEY=<key> npm run test:draft-case -- --from-metrics <report-uuid> --slug claude-proxy-bug --write
+# 方式 A：从官网后台失败/AI 兜底安装报告起草（需具备 downloads.read 权限的 x-api-key）
+TM_ADMIN_API_KEY="$TM_ADMIN_API_KEY" npm run test:draft-case -- --list-failed --range 30d --filter failed
+TM_ADMIN_API_KEY="$TM_ADMIN_API_KEY" npm run test:draft-case -- --from-metrics <report-uuid> --slug claude-proxy-bug --write
 
-# 方式 B：从本地导出的 /v1/feedback JSON 文件起草
+# 方式 B：从本地导出的 metrics 或 /v1/feedback JSON 文件起草
+npm run test:draft-case -- --from-metrics-file /path/to/metrics.json --slug codex-cfg-bug --write
 npm run test:draft-case -- --from-feedback-file /path/to/feedback.json --slug win-path-bug --write
 ```
 
-生成的草稿默认 `status: "draft"`，已自动剥离 `userId` / `userEmail` / `keyFingerprint` 与原始日志。人工补充具体积木并改为 `status: "active"` 后运行：
-
-```bash
-npm test
-```
-
-`npm test` 会在 1 秒内完成 Schema 校验、积木参数校验、夹具与 `watchPaths` 存在性检查、公开仓 PII/密钥防泄露门禁及发版必跑/真实 AI 数量上限检查。
+生成的草稿默认 `status: "draft"` 且已剥离用户 PII 与原始日志。补全积木断言并改为 `status: "active"` 后运行 `npm test`，1 秒内完成 Schema、积木参数、防假阳性契约、`watchPaths` 存在性及公开仓敏感信息扫描校验。

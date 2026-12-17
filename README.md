@@ -1,50 +1,60 @@
-# matrix-setup (Token Matrix 安装助手)
+# matrix-setup（Token Matrix 安装助手）
 
-新一代 Token Matrix 极速全量离线安装助手，基于 Tauri 2、Vue 3、TypeScript 与 Rust 构建。
+基于 Tauri 2、Vue 3、TypeScript 与 Rust 构建的 Token Matrix 桌面安装助手。当前保障目标平台为 **Windows（`x64` / `arm64`，最高优先级）** 与 **macOS（`arm64` / `x64`）**。
 
-目标是在 **5 分钟以内**（正常环境 **40 ~ 90 秒**）为用户一键离线装好并激活 **CC Switch**、**Orca** 以及已授权的三大编程 Agent（**Codex CLI**、**Claude Code**、**Antigravity CLI**）。
+目标是在 **5 分钟以内**（常规环境 **40 ~ 90 秒**）为用户一键装齐并激活 **CC Switch**、必装工作台 **Orca**，以及当前账号已授权的三大编程 Agent（**Codex CLI**、**Claude Code**、**Antigravity CLI**）。
 
-详细架构设计请参阅 [ARCHITECTURE.md](./ARCHITECTURE.md)。
+详细架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)，测试与验收规范见 [TESTING.md](./TESTING.md)，官网与发版对接契约见 [docs/website-release-integration.md](./docs/website-release-integration.md)。
 
-## 核心特性
+## 核心能力
 
-- **选项 A 单文件全量离线包**：构建期按目标 `OS + CPU 架构` 内嵌全部官方原生制品，安装期零公网二进制下载，彻底摆脱跨国网络超时与 Node.js/npm 环境依赖。
-- **纯确定性 Key 鉴权与动态模型规划**：直连 `GET /v1/models` 校验 API Key 并区分无效密钥、权限不足与额度耗尽；按 `(family, tools)` 自动规划本次已授权的编程 Agent 与首选旗舰模型，未授权 Agent 自动标记为 `skipped`。
-- **Windows 优先的 95% 确定性引擎**：纯 Rust 状态机并发落盘，内置 Windows 注册表 `Uninstall` + `version.dll` PE 真实文件版本检测（低于 `minimumVersion` 时自动离线覆盖升级，排除 Windows SDK 同名 MSI `Orca.exe`）、运行中 `.exe` 重命名热替换、MSI `Global\_MSIExecute` 互斥锁等待、`REG_EXPAND_SZ` 注册表 PATH 安全广播，以及启动 Orca 时实时组装最新完整 `PATH`。
-- **CC Switch 零弹窗静默导入与代理保护**：直接完成 `~/.cc-switch/cc-switch.db` 与三大客户端 Live 配置的原子落盘及原配置备份（`.orig`），自动检测 CC Switch 运行态与 `PROXY_MANAGED` 本地代理接管占位符（运行中代理接管安全拦截，异常退出的孤儿占位符自动隔离自愈），无需手动点击导入确认框。
-- **5% Codex CLI 自愈兜底与脱敏反馈闭环**：彻底移除旧版 Pi 运行时；仅当确定性安装遇到极端环境异常时，原地拉起内置 `Codex CLI` 在隔离沙箱内限时排障并回交确定性验证器复验。全程脱敏持久化本地 `<appData>/logs/setup.log`（2 MiB 双文件滚动），支持一键通过 `POST /v1/feedback` 上报含自愈摘要的诊断反馈并获取回执单号。
+- **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：默认分发约 5 ~ 10 MB 瘦安装包，按需从国内 COS 加速源、官网镜像或上游并发分片拉取预压缩原生制品，执行传输流与解压后二进制双重 SHA-256 校验并落盘本地组件缓存（重装零重复流量）；同时保留 `--mode offline` 单文件全量离线封装模式。
+- **账号直登、Deep Link 与动态模型规划**：支持邮箱密码 + 2FA 登录、API Key 粘贴连接及官网 `tokenmatrix://connect?key=...` 单实例唤起；结合 `GET /api/installer/config` 与 `GET /v1/models` 动态规划授权 Agent、6 档精选模型及网关 `clientConstraints` 最低版本要求，未授权组件自动标记 `skipped`。
+- **Windows 优先的确定性安装内核**：
+  - 对齐各 CLI 官方标准落盘目录（`~/.local/bin` 与 Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`，自动迁移清理 `v0.1 ~ v0.4.2` 旧版私有目录），拒绝复用 npm `.cmd`/`.ps1` 脚本包装器或缺失伴随文件的残缺安装。
+  - 内置 Windows 注册表 `Uninstall` + `version.dll` PE 版本识别（排除 Microsoft SDK 同名 `Orca.exe`）、运行中 `.exe` 重命名热替换（`.old.<ts>.exe`）、MSI `Global\_MSIExecute`（1618）互斥锁等待、`REG_EXPAND_SZ` 用户 `Path` 无损广播，以及 macOS `.app.tar.zst` 去隔离落盘与非管理员 `~/Applications` 自动降级。
+- **CC Switch 零弹窗落盘与配置往返切换**：单事务同步写入 `~/.cc-switch/cc-switch.db` 与三大客户端 Live 配置（兼容 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` 自定义目录覆写），自动识别运行中 `PROXY_MANAGED` 本地代理拦截并自愈异常残留的孤儿代理占位符；备份用户原配置，支持在界面内随时切换 `Token Matrix` / 原始供应商配置或一键恢复。
+- **多 CLI 顺位 AI 自愈与原位交互式「AI 修复」**：确定性步骤异常或用户主动发起常驻「AI 修复」时，按 `Codex CLI → Claude Code → Antigravity CLI` 顺位在隔离沙箱内结合服务端 `REPAIR_SKILL.md` 限时排障（支持附带最多 3 张 / 单张 ≤ 2 MiB 截图、中途补充说明与交互确认），排障结束后强制交回确定性四关验证器独立复验。
+- **应用内静默升级与脱敏反馈闭环**：启动后自动检查新版本并在后台静默下载验签，支持一键重启原地替换（Windows 静默 NSIS `/S` + 降权自拉起，macOS 同目录原子交换 + 10 秒健康握手防回滚）；全程脱敏写入 `<appData>/logs/setup.log`，支持附带最多 5 张截图（二进制 `multipart/form-data`）通过 `POST /v1/feedback` 提交诊断反馈并返回 36 位回执单号。
 
-## 本地开发（macOS / Windows / Linux）
+## 本地开发
 
-1. 安装依赖并生成本地开发离线包占位清单（免下载大体积二进制即可联调构建）：
+1. 安装依赖并生成开发占位清单（无需下载大体积原生制品即可联调前后端）：
 
 ```sh
 npm install
 npm run bundle:stub
-```
-
-2. 启动桌面开发窗口：
-
-```sh
 npm run tauri dev
 ```
 
-3. 拉取当前目标平台真实全量离线制品并构建单文件安装包（发布构建用）：
+2. 准备目标平台真实制品并打包：
 
 ```sh
-npm run bundle:prepare -- --target windows-x64
+# 默认极速瘦包（thin，导出预压缩组件并生成精简内嵌清单）
+npm run bundle:prepare:thin -- --target windows-x64 --export-components-dir ./thin-components
+npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
+
+# 可选：单文件全量离线包（offline）
+npm run bundle:prepare -- --mode offline --target windows-x64
 npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
 ```
 
-4. 全量离线打包与端到端验收流水线（GitHub Actions）：
-   - 日常门禁：`.github/workflows/ci.yml`（Windows / macOS / Linux 编译与单元测试）。
-   - 全量离线安装包构建与 `< 5 分钟` 真机三路探针验收：`.github/workflows/offline-bundle.yml`（优先构建 Windows x64 单文件 NSIS `.exe` 与 macOS `.dmg`，通过 `scripts/e2e-verify-installer.mjs` 验证 5 大内嵌制品摘要、静默安装、零弹窗配置落盘、三路并发探针及 `logs/setup.log` 零密钥泄露）。
+3. 发版前锁步同步五处版本号：
 
-## 构建与校验
+```sh
+node scripts/sync-version.mjs --version 0.6.0
+```
+
+## 构建与验证
 
 ```sh
 npm run build
 npm test
-cargo check --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path src-tauri/Cargo.toml
+npm run test:ui
+cargo check --locked --manifest-path src-tauri/Cargo.toml
+cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
+
+- **日常 CI（`.github/workflows/ci.yml`）**：在 `windows-latest` 与 `macos-latest` 双平台执行 Node 单测（含真机案例契约、积木隔离单测与 PII 门禁）、前端构建、Playwright UI 回归及 Rust 编译与单测（含 Rust `serde` 与前端 `src/setup.ts` 双向接口契约校验）。
+- **云端 VM 自动 E2E（`.github/workflows/cloud-e2e.yml`）**：在一次性 Windows + macOS VM 上构建真实瘦安装包，配合本地 0 元 Mock 网关跑完 `preset=cloud` 全套自动验收案例集。
+- **打包与发布流水线（`.github/workflows/offline-bundle.yml`）**：构建四平台安装包（`windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`），执行代码签名、`e2e:verify` 制品完整性核验与 0 元 Mock `smoke` 回归门禁，直推腾讯云 COS 后原子转正 GitHub Release 并通过 Webhook 通知官网同步。

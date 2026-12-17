@@ -16,8 +16,8 @@ description: 桌面安装助手（matrix-setup）生产发版协议。改动合�
 ③  你       发版前盘点与验收（publish.md）：点将 test:plan → 跑 cloud-e2e.yml（公开仓免费，0 元 Mock）→ 按需过真机项
               ← 碰到「先问运维」那几类时，先问运维
 ④  你       同步 5 处版本号（未在功能 PR 升版则开 chore/release-vX.Y.Z PR 合入 main）→ 在 main 上打附注标签并推送 vX.Y.Z
-⑤  流水线   offline-bundle.yml（约 14–22 分钟）：四平台 thin 构建 + 签名 + 原生 E2E
-              → 生成清单 → 草稿 Release 上传 27 个产物 → 直推 COS → 原子转正 Release → Webhook 推送官网后台
+⑤  流水线   offline-bundle.yml（约 14–22 分钟）：四平台 thin 构建 + 签名 + 原生 E2E（制品核验 + 0 元 Mock smoke 门禁）
+              → 生成清单 → 草稿 Release 上传 27 个产物 → 直推 COS → 原子转正 Release → 等待 /releases/latest 刷新 → Webhook 推送官网后台
 ⑥  你       补写中文 Release 说明（notes.md，严守公开仓脱敏）→ 核对 Release/COS/官网同步 → 通知带上的会话 → 汇报运维 → lease.sh give
 ⑦  各会话   在真机（Windows 优先 + macOS）按自己 PR 的「上线验证」验证并盯后台安装量化与反馈；出问题决定修复前进（升补丁号）或请运维在官网后台锁定回上一版本
 ```
@@ -68,7 +68,7 @@ description: 桌面安装助手（matrix-setup）生产发版协议。改动合�
 | 合并常规功能/修复 PR | — | **CI 全绿后合并**；有跨仓未就绪或破坏性风险的先问运维 | 高风险改动批准 |
 | 何时发版、带不带上别人的 PR | **决定** | 提出想一起发 | — |
 | 普通补丁发版（`v0.x.y` 修复、体验优化、常规组件升级，CI 与云端 E2E 全绿）、紧急修复发版 | **决定并执行**，事后汇报 | — | 被告知 |
-| 大版本/破坏性变更（Minor/Major、落盘路径/存量迁移/卸载逻辑变更） | 提建议并准备好验收报告 | — | **批准** |
+| 大版本/破坏性变更（Minor/Major、落盘路径/存量迁移/NSIS 升级卸载逻辑变更） | 提建议并准备好验收报告 | — | **批准** |
 | 跨仓协议联动发版（依赖 `matrix` 或 `token2api` 新接口/字段/约束） | 核实服务端已上线后提建议 | — | **确认顺序或批准** |
 | 切换 `offline` 全量包、改平台矩阵、改签名/COS/Webhook Secrets、开启付费真实大模型验收（`include_ai_live`/`live`） | 提建议 | — | **批准** |
 | 紧急回退（官网后台「安装包」管理页锁定回上一稳定 Tag、下架/标记坏 Release） | 取证并提建议 | 发现问题可取证并拿租约准备修复前进 | **批准并操作后台（或授权接口写入）** |
