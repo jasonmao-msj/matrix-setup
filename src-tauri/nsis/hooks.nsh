@@ -20,3 +20,18 @@
     Pop $R9
   ${EndIf}
 !macroend
+
+; 在线静默升级完成后自动安全拉起新版安装器：
+; 仅在 /S 静默模式且检测到旧进程写入的 relaunch.flag 时触发，绝不影响普通安装向导或 CI E2E 静默释放；
+; 通过 explorer.exe 启动新版主程序，即使本次升级因只读目录触发 UAC 提权也能自动降权回普通桌面用户会话，
+; 避免以高完整性管理员令牌写入 WebView2 EBWebView 缓存导致后续普通双击启动白屏。
+!macro NSIS_HOOK_POSTINSTALL
+  IfSilent 0 _tm_skip_auto_relaunch
+  ${If} ${FileExists} "$LOCALAPPDATA\com.tokenmatrix.setup\updates\relaunch.flag"
+    Delete "$LOCALAPPDATA\com.tokenmatrix.setup\updates\relaunch.flag"
+    ${If} ${FileExists} "$INSTDIR\${MAINBINARYNAME}.exe"
+      Exec '"$WINDIR\explorer.exe" "$INSTDIR\${MAINBINARYNAME}.exe"'
+    ${EndIf}
+  ${EndIf}
+  _tm_skip_auto_relaunch:
+!macroend

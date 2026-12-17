@@ -1,0 +1,309 @@
+//! 安装器本地持久化状态账本（`setup-state.json`）
+//!
+//! 职责：
+//! 1. 记录受管生命周期三态（`Uninitialized` / `Active` / `RestoredByUser`）、最近应用的安装器版本、
+//!    配置规则修订号（`applied_config_revision`）与已授权 Agent 列表（严禁写入任何明文 API Key）。
+//! 2. 为 `v0.5.6` 及更早尚无 `setup-state.json` 的存量用户提供零误判冷启动反推：
+//!    仅以当前生效的 Live 配置 / `cc-switch.db` 是否仍指向 Token Matrix 判定 `Active`；
+//!    若均未命中但存在 `.orig` 备份，则精准判为 `RestoredByUser`，杜绝升级后把已还原用户的配置重新覆写。
+
+use crate::bundle::ComponentId;
+use crate::installer::ccswitch;
+use crate::models::effective_gateway_root;
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+/// 当前安装器二进制内置的受管配置规则修订号。
+/// 每当配置写入结构、环境变量块模板或 CC Switch 供应商落盘规则发生向后兼容升级时递增此常量，
+/// 新版重启后会自动对处于 `Active` 态的机器执行一次非破坏性增量收敛。
+pub const CURRENT_CONFIG_REVISION: u32 = 1;
+
+const STATE_SCHEMA_VERSION: u32 = 1;
+const STATE_FILE_NAME: &str = "setup-state.json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ManagedLifecycle {
+    #[default]
+    Uninitialized,
+    Active,
+    RestoredByUser,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct SetupStateFile {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub managed_lifecycle: ManagedLifecycle,
+    #[serde(default)]
+    pub last_app_version: Option<String>,
+    #[serde(default)]
+    pub applied_config_revision: u32,
+    #[serde(default)]
+    pub key_fingerprint: Option<String>,
+    #[serde(default)]
+    pub last_authorized_agents: Vec<ComponentId>,
+    #[serde(default)]
+    pub pending_reconcile: bool,
+}
+
+fn default_schema_version() -> u32 {
+    STATE_SCHEMA_VERSION
+}
+
+impl Default for SetupStateFile {
+    fn default() -> Self {
+        Self {
+            schema_version: STATE_SCHEMA_VERSION,
+            managed_lifecycle: ManagedLifecycle::Uninitialized,
+            last_app_version: None,
+            applied_config_revision: 0,
+            key_fingerprint: None,
+            last_authorized_agents: Vec::new(),
+            pending_reconcile: false,
+        }
+    }
+}
+
+pub fn state_file_path(app_data_dir: &Path) -> PathBuf {
+    app_data_dir.join(STATE_FILE_NAME)
+}
+
+/// 读取持久化状态账本；文件不存在或损坏时返回 `None`（由调用方执行安全反推或默认初始化）。
+pub fn load_state(app_data_dir: &Path) -> Option<SetupStateFile> {
+    let path = state_file_path(app_data_dir);
+    let raw = fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<SetupStateFile>(&raw).ok()
+}
+
+/// 原子写入持久化状态账本（`NamedTempFile` + `sync_all` + `persist`），防断电写坏。
+pub fn save_state(app_data_dir: &Path, state: &SetupStateFile) -> Result<(), String> {
+    fs::create_dir_all(app_data_dir)
+        .map_err(|e| format!("创建状态目录 {} 失败: {e}", app_data_dir.display()))?;
+    let path = state_file_path(app_data_dir);
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|e| format!("序列化 setup-state.json 失败: {e}"))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(app_data_dir)
+        .map_err(|e| format!("创建 setup-state 临时文件失败: {e}"))?;
+    tmp.write_all(&bytes)
+        .map_err(|e| format!("写入 setup-state 临时文件失败: {e}"))?;
+    tmp.as_file()
+        .sync_all()
+        .map_err(|e| format!("同步 setup-state 磁盘缓存失败: {e}"))?;
+    tmp.persist(&path)
+        .map_err(|e| format!("原子落盘 setup-state.json 失败: {}", e.error))?;
+    Ok(())
+}
+
+/// 检测指定 `home` 下当前是否存在任何仍在活跃使用 Token Matrix 的客户端配置或 DB 供应商卡片，
+/// 以及是否保留有原始备份 `.orig` 文件。
+pub fn infer_initial_lifecycle(
+    home_dir: &Path,
+    has_key: bool,
+) -> (ManagedLifecycle, Vec<ComponentId>) {
+    infer_initial_lifecycle_with_gateway(home_dir, has_key, &effective_gateway_root())
+}
+
+pub fn infer_initial_lifecycle_with_gateway(
+    home_dir: &Path,
+    has_key: bool,
+    gateway_root: &str,
+) -> (ManagedLifecycle, Vec<ComponentId>) {
+    if !has_key {
+        return (ManagedLifecycle::Uninitialized, Vec::new());
+    }
+
+    let gw_lower = gateway_root.trim().trim_end_matches('/').to_ascii_lowercase();
+    let cfg_dirs = ccswitch::resolve_ccswitch_config_dir_overrides(home_dir);
+    let mut active_agents: Vec<ComponentId> = Vec::new();
+    let mut has_any_orig_backup = false;
+
+    // 1. 直接核查三大客户端真实 Live 配置文件（兼容自定义配置目录覆写，避免空目录默认态误判）
+    if let Ok(raw) = fs::read_to_string(cfg_dirs.codex_dir.join("config.toml")) {
+        let lower = raw.to_ascii_lowercase();
+        if !lower.trim().is_empty()
+            && (lower.contains(&gw_lower) || lower.contains("token_matrix"))
+        {
+            active_agents.push(ComponentId::Codex);
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(cfg_dirs.claude_dir.join("settings.json")) {
+        let lower = raw.to_ascii_lowercase();
+        if !lower.trim().is_empty() && lower.contains(&gw_lower) {
+            active_agents.push(ComponentId::Claude);
+        }
+    }
+    if let Ok(raw) = fs::read_to_string(cfg_dirs.agy_config_dir.join("config.json")) {
+        let lower = raw.to_ascii_lowercase();
+        if !lower.trim().is_empty() && lower.contains(&gw_lower) {
+            active_agents.push(ComponentId::Agy);
+        }
+    }
+
+    // 2. 若本机存在真实的 ~/.cc-switch/cc-switch.db，核查是否仍有持久化的 token-matrix 供应商卡片
+    //    （注意：restore_original_configs 会从 DB 删除 id='token-matrix'，但不会删 .orig 文件）
+    let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
+    if db_path.is_file() {
+        if let Ok(conn) =
+            rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT app_type FROM providers WHERE id = 'token-matrix'",
+            ) {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                    for app_type in rows.flatten() {
+                        let cid = match app_type.as_str() {
+                            "codex" => Some(ComponentId::Codex),
+                            "claude" => Some(ComponentId::Claude),
+                            "agy" | "gemini" => Some(ComponentId::Agy),
+                            _ => None,
+                        };
+                        if let Some(id) = cid {
+                            if !active_agents.contains(&id) {
+                                active_agents.push(id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+        let status = ccswitch::inspect_cli_config_state(home_dir, id);
+        if status.has_original_config {
+            has_any_orig_backup = true;
+        }
+    }
+
+    if !active_agents.is_empty() {
+        return (ManagedLifecycle::Active, active_agents);
+    }
+
+    // 未检测到任何活跃的 Token Matrix 配置或供应商卡片；
+    // 若备份目录下残留首次接管前的 `.orig` 备份，说明老用户曾安装过但已主动点击「恢复原配置」。
+    let backup_dir = home_dir.join(".cc-switch").join("matrix-setup-backups");
+    if !has_any_orig_backup && backup_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&backup_dir) {
+            has_any_orig_backup = entries.flatten().any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .ends_with(".orig")
+            });
+        }
+    }
+
+    if has_any_orig_backup {
+        (ManagedLifecycle::RestoredByUser, Vec::new())
+    } else {
+        (ManagedLifecycle::Uninitialized, Vec::new())
+    }
+}
+
+/// 加载现有状态账本；若尚未建立（如 `v0.5.6` 老用户首次升级至此版本），自动执行冷启动无损反推并落盘。
+pub fn load_or_initialize_state(
+    app_data_dir: &Path,
+    home_dir: &Path,
+    key_fingerprint: Option<&str>,
+    current_app_version: &str,
+) -> SetupStateFile {
+    if let Some(existing) = load_state(app_data_dir) {
+        return existing;
+    }
+    let has_key = key_fingerprint.is_some();
+    let (lifecycle, inferred_agents) = infer_initial_lifecycle(home_dir, has_key);
+    let inferred = SetupStateFile {
+        schema_version: STATE_SCHEMA_VERSION,
+        managed_lifecycle: lifecycle,
+        last_app_version: Some(current_app_version.to_owned()),
+        applied_config_revision: if lifecycle == ManagedLifecycle::Active {
+            // 老用户已安装过，记为基线 1（若未来版本将 CURRENT_CONFIG_REVISION 升至 >= 2，则触发增量迁移）
+            1
+        } else {
+            0
+        },
+        key_fingerprint: key_fingerprint.map(str::to_owned),
+        last_authorized_agents: inferred_agents,
+        pending_reconcile: false,
+    };
+    let _ = save_state(app_data_dir, &inferred);
+    inferred
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn saves_and_loads_setup_state_atomically_without_secrets() {
+        let dir = TempDir::new().unwrap();
+        let state = SetupStateFile {
+            schema_version: 1,
+            managed_lifecycle: ManagedLifecycle::Active,
+            last_app_version: Some("0.5.7".into()),
+            applied_config_revision: CURRENT_CONFIG_REVISION,
+            key_fingerprint: Some("deadbeef".into()),
+            last_authorized_agents: vec![ComponentId::Codex, ComponentId::Claude],
+            pending_reconcile: false,
+        };
+        save_state(dir.path(), &state).unwrap();
+        let loaded = load_state(dir.path()).unwrap();
+        assert_eq!(loaded, state);
+    }
+
+    #[test]
+    fn infers_restored_by_user_when_orig_remains_but_live_no_longer_points_to_tm() {
+        let home = TempDir::new().unwrap();
+        // 模拟老用户点击「恢复原配置」后：.orig 仍留存，但 Live 已切回个人配置且无 token-matrix 卡片
+        let backup_dir = home.path().join(".cc-switch/matrix-setup-backups");
+        fs::create_dir_all(&backup_dir).unwrap();
+        fs::write(backup_dir.join("claude-settings.json.orig"), "{}").unwrap();
+        let claude_dir = home.path().join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://api.anthropic.com"}}"#,
+        )
+        .unwrap();
+
+        let (lifecycle, agents) =
+            infer_initial_lifecycle_with_gateway(home.path(), true, "https://token-matrix.com");
+        assert_eq!(lifecycle, ManagedLifecycle::RestoredByUser);
+        assert!(agents.is_empty());
+    }
+
+    #[test]
+    fn infers_active_when_live_config_points_to_token_matrix() {
+        let home = TempDir::new().unwrap();
+        let claude_dir = home.path().join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("settings.json"),
+            r#"{"env":{"ANTHROPIC_BASE_URL":"https://token-matrix.com"}}"#,
+        )
+        .unwrap();
+
+        let (lifecycle, agents) =
+            infer_initial_lifecycle_with_gateway(home.path(), true, "https://token-matrix.com");
+        assert_eq!(lifecycle, ManagedLifecycle::Active);
+        assert_eq!(agents, vec![ComponentId::Claude]);
+    }
+
+    #[test]
+    fn infers_uninitialized_when_no_key_or_clean_machine() {
+        let home = TempDir::new().unwrap();
+        assert_eq!(
+            infer_initial_lifecycle_with_gateway(home.path(), false, "https://token-matrix.com").0,
+            ManagedLifecycle::Uninitialized
+        );
+        assert_eq!(
+            infer_initial_lifecycle_with_gateway(home.path(), true, "https://token-matrix.com").0,
+            ManagedLifecycle::Uninitialized
+        );
+    }
+}

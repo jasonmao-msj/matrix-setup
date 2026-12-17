@@ -1,10 +1,12 @@
 use crate::credential;
 use crate::diagnostics::Diagnostics;
 use crate::models;
+use crate::repair::decode_base64_bounded;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use sha2::{Digest, Sha256};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MAX_PAYLOAD_BYTES: usize = 256 * 1024;
 const MAX_DESCRIPTION_CHARS: usize = 1000;
@@ -16,8 +18,15 @@ const MAX_MODEL_UTF16: usize = 256;
 const MAX_TASK_PHASE_UTF16: usize = 32;
 const MAX_TASK_STATUS_UTF16: usize = 32;
 const MAX_TASK_MESSAGE_UTF16: usize = 1024;
+const MAX_IMAGE_NAME_UTF16: usize = 128;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+const REQUEST_TIMEOUT_WITH_IMAGES: Duration = Duration::from_secs(30);
+
+/// 与服务端 `POST /v1/feedback`（`install_feedback.go`）严格对齐的图片附件上限。
+pub const MAX_FEEDBACK_IMAGES: usize = 5;
+pub const MAX_FEEDBACK_IMAGE_BYTES: usize = 1024 * 1024;
+pub const MAX_FEEDBACK_TOTAL_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// 与网关 `POST /v1/feedback`（`install_feedback.go`）严格对齐的分类白名单
 pub const ALLOWED_CATEGORIES: &[&str] = &[
@@ -27,7 +36,6 @@ pub const ALLOWED_CATEGORIES: &[&str] = &[
     "客户端连接",
     "其他",
 ];
-
 
 /// 与 `server/feedback-api.md` 完全一致的阶段枚举
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -44,12 +52,30 @@ pub enum FeedbackStage {
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FeedbackImageAttachment {
+    #[serde(default)]
+    pub name: String,
+    pub mime_type: String,
+    pub data_base64: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecodedFeedbackImage {
+    pub name: String,
+    pub mime_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FeedbackRequest {
     pub platform: Option<String>,
     #[serde(default)]
     pub categories: Vec<String>,
     #[serde(default)]
     pub description: String,
+    #[serde(default)]
+    pub images: Vec<FeedbackImageAttachment>,
     pub api_key_override: Option<String>,
 }
 
@@ -115,7 +141,6 @@ fn format_task_for_gateway(task: &crate::diagnostics::DoctorTaskRecord, active_k
 }
 
 fn is_valid_uuid(id: &str) -> bool {
-
     id.len() == 36
         && id.bytes().enumerate().all(|(idx, b)| {
             if matches!(idx, 8 | 13 | 18 | 23) {
@@ -124,6 +149,178 @@ fn is_valid_uuid(id: &str) -> bool {
                 b.is_ascii_hexdigit()
             }
         })
+}
+
+fn normalize_image_mime(mime: &str) -> Result<(&'static str, &'static str), String> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Ok(("image/png", "png")),
+        "image/jpeg" | "image/jpg" => Ok(("image/jpeg", "jpg")),
+        "image/webp" => Ok(("image/webp", "webp")),
+        other => Err(format!(
+            "不支持的截图格式 `{other}`，仅支持 PNG / JPEG / WebP"
+        )),
+    }
+}
+
+fn sniff_image_magic(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && bytes.starts_with(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n'])
+    {
+        return Some("image/png");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xff && bytes[1] == 0xd8 && bytes[2] == 0xff {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("image/webp");
+    }
+    None
+}
+
+fn sanitize_image_filename(raw: &str, index: usize, ext: &str) -> String {
+    let trimmed = raw.trim();
+    let base = trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .trim();
+    let cleaned: String = base
+        .chars()
+        .filter(|c| !c.is_control())
+        .map(|c| match c {
+            '"' | '\\' | ';' => '_',
+            other => other,
+        })
+        .collect();
+    let cleaned = truncate_utf16(cleaned.trim(), MAX_IMAGE_NAME_UTF16);
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        format!("screenshot-{index}.{ext}")
+    } else {
+        cleaned
+    }
+}
+
+/// 校验并解码反馈附带截图（最多 5 张，PNG/JPEG/WebP 真实魔数匹配，单张 ≤ 1 MiB，总图 ≤ 4 MiB），
+/// 严格保持用户排列顺序，供二进制 multipart 传输避免 Base64 33% 带宽膨胀。
+pub fn validate_and_decode_feedback_images(
+    images: &[FeedbackImageAttachment],
+) -> Result<Vec<DecodedFeedbackImage>, String> {
+    if images.is_empty() {
+        return Ok(Vec::new());
+    }
+    if images.len() > MAX_FEEDBACK_IMAGES {
+        return Err(format!(
+            "最多只能附带 {MAX_FEEDBACK_IMAGES} 张截图，请删除部分截图后再试"
+        ));
+    }
+
+    let mut total_bytes = 0usize;
+    let mut decoded = Vec::with_capacity(images.len());
+
+    for (idx, img) in images.iter().enumerate() {
+        let (canonical_mime, ext) = normalize_image_mime(&img.mime_type)?;
+        let bytes = decode_base64_bounded(&img.data_base64, MAX_FEEDBACK_IMAGE_BYTES)?;
+        let sniffed = sniff_image_magic(&bytes)
+            .ok_or_else(|| format!("第 {} 张截图内容损坏或不是有效的 PNG/JPEG/WebP 图片", idx + 1))?;
+        if sniffed != canonical_mime {
+            return Err(format!(
+                "第 {} 张截图格式与文件内容不一致（声明 {}，实际 {}）",
+                idx + 1,
+                canonical_mime,
+                sniffed
+            ));
+        }
+
+        total_bytes = total_bytes.saturating_add(bytes.len());
+        if total_bytes > MAX_FEEDBACK_TOTAL_IMAGE_BYTES {
+            return Err(format!(
+                "附带截图总大小超出 {} MiB 上限，请删减部分截图后重试",
+                MAX_FEEDBACK_TOTAL_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
+
+        decoded.push(DecodedFeedbackImage {
+            name: sanitize_image_filename(&img.name, idx + 1, ext),
+            mime_type: canonical_mime,
+            bytes,
+        });
+    }
+
+    Ok(decoded)
+}
+
+fn generate_multipart_boundary(report_json: &[u8], images: &[DecodedFeedbackImage]) -> String {
+    let mut nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    loop {
+        let mut hasher = Sha256::new();
+        hasher.update(report_json);
+        hasher.update(nonce.to_le_bytes());
+        for img in images {
+            hasher.update(img.bytes.len().to_le_bytes());
+            if let Some(prefix) = img.bytes.get(..img.bytes.len().min(64)) {
+                hasher.update(prefix);
+            }
+        }
+        let digest = hasher.finalize();
+        let mut boundary = String::from("----TokenMatrixFeedback");
+        for b in &digest[..12] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut boundary, "{b:02x}");
+        }
+        let needle = boundary.as_bytes();
+        let collides = report_json.windows(needle.len()).any(|w| w == needle)
+            || images
+                .iter()
+                .any(|img| img.bytes.windows(needle.len()).any(|w| w == needle));
+        if !collides {
+            return boundary;
+        }
+        nonce = nonce.wrapping_add(1);
+    }
+}
+
+/// 以零额外依赖构造标准 RFC 7578 `multipart/form-data` 二进制包体，
+/// 一次预分配总容量，避免多图拷贝与 Base64 33% 传输膨胀。
+pub fn build_feedback_multipart_body(
+    report_json: &[u8],
+    images: &[DecodedFeedbackImage],
+) -> (String, Vec<u8>) {
+    let boundary = generate_multipart_boundary(report_json, images);
+    let est_size = report_json.len()
+        + images
+            .iter()
+            .map(|img| img.bytes.len() + img.name.len() + 160)
+            .sum::<usize>()
+        + 256;
+
+    let mut body = Vec::with_capacity(est_size);
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(
+        b"\r\nContent-Disposition: form-data; name=\"report\"\r\nContent-Type: application/json\r\n\r\n",
+    );
+    body.extend_from_slice(report_json);
+    body.extend_from_slice(b"\r\n");
+
+    for img in images {
+        body.extend_from_slice(b"--");
+        body.extend_from_slice(boundary.as_bytes());
+        body.extend_from_slice(b"\r\nContent-Disposition: form-data; name=\"images\"; filename=\"");
+        body.extend_from_slice(img.name.as_bytes());
+        body.extend_from_slice(b"\"\r\nContent-Type: ");
+        body.extend_from_slice(img.mime_type.as_bytes());
+        body.extend_from_slice(b"\r\n\r\n");
+        body.extend_from_slice(&img.bytes);
+        body.extend_from_slice(b"\r\n");
+    }
+
+    body.extend_from_slice(b"--");
+    body.extend_from_slice(boundary.as_bytes());
+    body.extend_from_slice(b"--\r\n");
+
+    (format!("multipart/form-data; boundary={boundary}"), body)
 }
 
 /// 构建符合 `server/feedback-api.md` 契约的脱敏反馈 JSON 包体并校验 256 KiB 体积限制。
@@ -200,7 +397,6 @@ pub fn build_feedback_payload(
         "logs": safe_logs,
     });
 
-
     let encoded = serde_json::to_vec(&payload)
         .map_err(|e| format!("序列化诊断反馈失败: {e}"))?;
     if encoded.len() > MAX_PAYLOAD_BYTES {
@@ -211,6 +407,7 @@ pub fn build_feedback_payload(
 }
 
 /// 提交问题反馈到 `POST /v1/feedback` 并校验 36 位 UUID 回执。
+/// 无截图时走原 `application/json` 通道；附带截图时走二进制 `multipart/form-data` 省去 Base64 膨胀。
 pub async fn submit_feedback(
     req: FeedbackRequest,
     stage: FeedbackStage,
@@ -229,6 +426,7 @@ pub async fn submit_feedback(
     };
 
     let payload = build_feedback_payload(&req, stage, elapsed_seconds, &raw_key, log)?;
+    let decoded_images = validate_and_decode_feedback_images(&req.images)?;
     let endpoint = effective_feedback_endpoint();
 
     let is_loopback = reqwest::Url::parse(&endpoint)
@@ -239,10 +437,16 @@ pub async fn submit_feedback(
         })
         .unwrap_or(false);
 
+    let timeout = if decoded_images.is_empty() {
+        REQUEST_TIMEOUT
+    } else {
+        REQUEST_TIMEOUT_WITH_IMAGES
+    };
+
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT);
+        .timeout(timeout);
     if is_loopback {
         builder = builder.no_proxy();
     }
@@ -250,53 +454,65 @@ pub async fn submit_feedback(
         .build()
         .map_err(|e| format!("初始化反馈客户端失败: {e}"))?;
 
-    let receipt = post_feedback_payload(&client, &endpoint, &raw_key, &payload).await?;
-    log.write_stage(
-        "INFO",
-        "feedback.sent",
-        format!("诊断反馈已提交，回执单号: {}", receipt.id),
-        Some(&raw_key),
-    );
+    let image_count = decoded_images.len();
+    let receipt = if decoded_images.is_empty() {
+        post_feedback_payload(&client, &endpoint, &raw_key, &payload).await?
+    } else {
+        post_feedback_multipart(&client, &endpoint, &raw_key, &payload, &decoded_images).await?
+    };
+
+    let detail = if image_count > 0 {
+        format!(
+            "诊断反馈已提交（含 {image_count} 张截图），回执单号: {}",
+            receipt.id
+        )
+    } else {
+        format!("诊断反馈已提交，回执单号: {}", receipt.id)
+    };
+    log.write_stage("INFO", "feedback.sent", detail, Some(&raw_key));
     Ok(receipt)
 }
 
-pub async fn post_feedback_payload(
-    client: &Client,
-    endpoint: &str,
-    api_key: &str,
-    payload: &Value,
+async fn read_feedback_response(
+    mut resp: reqwest::Response,
+    has_images: bool,
 ) -> Result<FeedbackReceipt, String> {
-    let mut resp = client
-        .post(endpoint)
-        .bearer_auth(api_key)
-        .json(payload)
-        .send()
-        .await
-        .map_err(|e| {
-            let redacted = Diagnostics::redact(&e.to_string(), Some(api_key));
-            format!("无法连接 Token Matrix 反馈服务: {redacted}")
-        })?;
-
     match resp.status().as_u16() {
         201 => {}
         400 => {
-            return Err("诊断反馈格式校验未通过（HTTP 400），请升级安装助手或精简内容后重试".into());
+            return Err(
+                "诊断反馈格式校验未通过（HTTP 400），请升级安装助手或精简内容后重试".into(),
+            );
         }
         401 | 403 => {
             return Err("当前账号登录状态已失效，请重新登录后再试".into());
         }
-
         413 => {
+            if has_images {
+                return Err(
+                    "附带截图体积超出服务端限制（HTTP 413），请删减截图后重试".into(),
+                );
+            }
             return Err("诊断反馈包体超出服务端 256 KiB 限制，请精简补充说明后重试".into());
+        }
+        415 => {
+            if has_images {
+                return Err(
+                    "当前反馈服务端暂未开启截图上传支持（HTTP 415），请先移除截图再提交".into(),
+                );
+            }
+            return Err("反馈服务暂不支持当前请求格式（HTTP 415）".into());
         }
         429 => {
             return Err("反馈提交过于频繁，请稍候片刻再试".into());
+        }
+        503 => {
+            return Err("反馈服务当前较忙，请稍候片刻再试".into());
         }
         code => {
             return Err(format!("反馈服务暂时不可用（HTTP {code}），请稍后重试"));
         }
     }
-
 
     let mut bytes = Vec::new();
     while let Some(chunk) = resp
@@ -321,12 +537,94 @@ pub async fn post_feedback_payload(
     Ok(FeedbackReceipt { id: id.to_owned() })
 }
 
+pub async fn post_feedback_payload(
+    client: &Client,
+    endpoint: &str,
+    api_key: &str,
+    payload: &Value,
+) -> Result<FeedbackReceipt, String> {
+    let resp = client
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .json(payload)
+        .send()
+        .await
+        .map_err(|e| {
+            let redacted = Diagnostics::redact(&e.to_string(), Some(api_key));
+            format!("无法连接 Token Matrix 反馈服务: {redacted}")
+        })?;
+
+    read_feedback_response(resp, false).await
+}
+
+pub async fn post_feedback_multipart(
+    client: &Client,
+    endpoint: &str,
+    api_key: &str,
+    payload: &Value,
+    images: &[DecodedFeedbackImage],
+) -> Result<FeedbackReceipt, String> {
+    let report_json =
+        serde_json::to_vec(payload).map_err(|e| format!("序列化诊断反馈失败: {e}"))?;
+    let (content_type, body) = build_feedback_multipart_body(&report_json, images);
+
+    let resp = client
+        .post(endpoint)
+        .bearer_auth(api_key)
+        .header(reqwest::header::CONTENT_TYPE, content_type)
+        .body(body)
+        .send()
+        .await
+        .map_err(|e| {
+            let redacted = Diagnostics::redact(&e.to_string(), Some(api_key));
+            format!("无法连接 Token Matrix 反馈服务: {redacted}")
+        })?;
+
+    read_feedback_response(resp, true).await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::diagnostics::DoctorTaskRecord;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
+
+    fn b64_encode(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+        for chunk in bytes.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = chunk.get(1).copied().unwrap_or(0);
+            let b2 = chunk.get(2).copied().unwrap_or(0);
+            out.push(TABLE[(b0 >> 2) as usize] as char);
+            out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+            if chunk.len() > 1 {
+                out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+            } else {
+                out.push('=');
+            }
+            if chunk.len() > 2 {
+                out.push(TABLE[(b2 & 0x3f) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+        out
+    }
+
+    fn sample_png(tag: u8) -> Vec<u8> {
+        vec![0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1a, b'\n', 0, 0, 0, 13, b'I', b'H', b'D', b'R', tag]
+    }
+
+    fn sample_jpeg(tag: u8) -> Vec<u8> {
+        vec![0xff, 0xd8, 0xff, 0xe0, 0, 16, b'J', b'F', b'I', b'F', tag, 0xff, 0xd9]
+    }
+
+    fn sample_webp(tag: u8) -> Vec<u8> {
+        vec![b'R', b'I', b'F', b'F', 16, 0, 0, 0, b'W', b'E', b'B', b'P', b'V', b'P', b'8', b' ', tag]
+    }
 
     #[tokio::test]
     async fn builds_redacted_doctor_feedback_and_verifies_uuid_receipt() {
@@ -365,6 +663,7 @@ mod tests {
             platform: None,
             categories: vec!["下载与安装".into(), "客户端连接".into(), "下载与安装".into()],
             description: format!("升级 Orca 时报错，我的密钥是 {secret}"),
+            images: Vec::new(),
             api_key_override: None,
         };
         let payload =
@@ -387,7 +686,6 @@ mod tests {
         assert!(!task_msg.contains(secret));
         assert!(task_msg.encode_utf16().count() <= MAX_TASK_MESSAGE_UTF16);
 
-
         let client = Client::builder().no_proxy().build().unwrap();
         let expected_uuid = "f46ebee7-9be9-49b2-bd70-f92807ac1b5f";
 
@@ -402,7 +700,6 @@ mod tests {
             ("401 Unauthorized", "{}".to_string(), None),
             ("429 Too Many Requests", "{}".to_string(), None),
         ] {
-
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("http://{}/v1/feedback", listener.local_addr().unwrap());
 
@@ -441,6 +738,7 @@ mod tests {
             platform: Some("agy".into()),
             categories: vec!["installFailed".into()],
             description: "old english category should fail locally".into(),
+            images: Vec::new(),
             api_key_override: None,
         };
         assert!(
@@ -472,6 +770,7 @@ mod tests {
             platform: Some("agy".into()),
             categories: vec!["客户端连接".into()],
             description: "probe failed".into(),
+            images: Vec::new(),
             api_key_override: None,
         };
         let payload =
@@ -482,5 +781,142 @@ mod tests {
         assert!(payload["task"]["message"].as_str().unwrap().encode_utf16().count() <= 1024);
         assert!(payload["piModel"].as_str().unwrap().encode_utf16().count() <= 256);
     }
-}
 
+    #[test]
+    fn validates_ordered_feedback_images_and_rejects_overflow_or_spoofing() {
+        let png = sample_png(1);
+        let jpg = sample_jpeg(2);
+        let webp = sample_webp(3);
+
+        let ok = validate_and_decode_feedback_images(&[
+            FeedbackImageAttachment {
+                name: r#"C:\Users\demo\first"shot.png"#.into(),
+                mime_type: "image/png".into(),
+                data_base64: b64_encode(&png),
+            },
+            FeedbackImageAttachment {
+                name: "../../second.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                data_base64: b64_encode(&jpg),
+            },
+            FeedbackImageAttachment {
+                name: "".into(),
+                mime_type: "image/webp".into(),
+                data_base64: b64_encode(&webp),
+            },
+        ])
+        .unwrap();
+        assert_eq!(ok.len(), 3);
+        assert_eq!(ok[0].name, "first_shot.png");
+        assert_eq!(ok[0].bytes, png);
+        assert_eq!(ok[1].name, "second.jpg");
+        assert_eq!(ok[1].bytes, jpg);
+        assert_eq!(ok[2].name, "screenshot-3.webp");
+        assert_eq!(ok[2].bytes, webp);
+
+        // 超过 5 张报错
+        let six: Vec<_> = (0..6)
+            .map(|i| FeedbackImageAttachment {
+                name: format!("img-{i}.png"),
+                mime_type: "image/png".into(),
+                data_base64: b64_encode(&sample_png(i as u8)),
+            })
+            .collect();
+        assert!(validate_and_decode_feedback_images(&six).is_err());
+
+        // 伪造魔数报错
+        assert!(
+            validate_and_decode_feedback_images(&[FeedbackImageAttachment {
+                name: "fake.png".into(),
+                mime_type: "image/png".into(),
+                data_base64: b64_encode(b"plain text disguised as png"),
+            }])
+            .is_err()
+        );
+
+        // MIME 与魔数不匹配报错
+        assert!(
+            validate_and_decode_feedback_images(&[FeedbackImageAttachment {
+                name: "wrong.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                data_base64: b64_encode(&png),
+            }])
+            .is_err()
+        );
+
+        // 5 张单张 900 KiB 触发 4 MiB 总上限
+        let big_five: Vec<_> = (0..5)
+            .map(|i| {
+                let mut raw = sample_png(i as u8);
+                raw.resize(900 * 1024, b'x');
+                FeedbackImageAttachment {
+                    name: format!("big-{i}.png"),
+                    mime_type: "image/png".into(),
+                    data_base64: b64_encode(&raw),
+                }
+            })
+            .collect();
+        assert!(validate_and_decode_feedback_images(&big_five).is_err());
+    }
+
+    #[tokio::test]
+    async fn posts_binary_multipart_feedback_with_ordered_images() {
+        let log = Diagnostics::in_memory();
+        let secret = "sk-tm-multipart-test-990011";
+        let req = FeedbackRequest {
+            platform: Some("claude".into()),
+            categories: vec!["客户端连接".into()],
+            description: "带两张截图反馈".into(),
+            images: vec![
+                FeedbackImageAttachment {
+                    name: "shot-a.png".into(),
+                    mime_type: "image/png".into(),
+                    data_base64: b64_encode(&sample_png(11)),
+                },
+                FeedbackImageAttachment {
+                    name: "shot-b.webp".into(),
+                    mime_type: "image/webp".into(),
+                    data_base64: b64_encode(&sample_webp(22)),
+                },
+            ],
+            api_key_override: None,
+        };
+        let payload =
+            build_feedback_payload(&req, FeedbackStage::Ready, Some(5), secret, &log).unwrap();
+        let decoded = validate_and_decode_feedback_images(&req.images).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/feedback", listener.local_addr().unwrap());
+        let expected_uuid = "a1b2c3d4-e5f6-4789-abcd-ef0123456789";
+
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 65536];
+            let n = socket.read(&mut buf).await.unwrap();
+            let raw = &buf[..n];
+            let text = String::from_utf8_lossy(raw);
+            assert!(text.starts_with("POST /v1/feedback HTTP/1.1"));
+            assert!(text.to_ascii_lowercase().contains("content-type: multipart/form-data; boundary=----tokenmatrixfeedback"));
+            let idx_report = text.find("name=\"report\"").expect("report part");
+            let idx_a = text.find("filename=\"shot-a.png\"").expect("first image");
+            let idx_b = text.find("filename=\"shot-b.webp\"").expect("second image");
+            assert!(idx_report < idx_a && idx_a < idx_b, "parts must preserve exact user order");
+            assert!(raw.windows(sample_png(11).len()).any(|w| w == sample_png(11).as_slice()));
+            assert!(raw.windows(sample_webp(22).len()).any(|w| w == sample_webp(22).as_slice()));
+
+            let body = json!({ "id": expected_uuid }).to_string();
+            let resp = format!(
+                "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            socket.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = Client::builder().no_proxy().build().unwrap();
+        let receipt = post_feedback_multipart(&client, &url, secret, &payload, &decoded)
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(receipt.id, expected_uuid);
+    }
+}

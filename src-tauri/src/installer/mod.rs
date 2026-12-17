@@ -21,8 +21,12 @@ use crate::site_config::{
     self, InstallGateReport, InstallReportAiTask, InstallReportComponent, InstallReportDevice,
     InstallReportPayload, InstallerRepairConfig, InstallerSiteConfig, ModelProbeResult,
 };
+use crate::state::{self, ManagedLifecycle, SetupStateFile, CURRENT_CONFIG_REVISION};
 use preflight::LegacyMigrationReport;
-use crate::update::{self, UpdateCheckResult, UpdateInfo};
+use crate::update::{
+    self, ApplyUpdateOutcome, PostUpgradeNotice, ReconcileStatus, StagedUpdateArtifact,
+    UpdateCheckResult, UpdateDownloadState, UpdateHandoff, UpdateInfo, UpdatePhase,
+};
 use desktop::{DesktopInspection, DetectedDesktopApp};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -104,6 +108,8 @@ pub struct ComponentRow {
 pub struct SetupSnapshot {
     pub app_version: String,
     pub update_info: Option<UpdateInfo>,
+    pub update_state: UpdateDownloadState,
+    pub post_upgrade_notice: Option<PostUpgradeNotice>,
     pub connected: bool,
     pub account_email: Option<String>,
     pub account_nickname: Option<String>,
@@ -144,6 +150,10 @@ struct InnerState {
     site_config: Option<InstallerSiteConfig>,
     ai_repair: AiRepairState,
     update_cache: Option<UpdateCheckResult>,
+    update_state: UpdateDownloadState,
+    staged_update: Option<StagedUpdateArtifact>,
+    update_cancel_tx: Option<tokio::sync::watch::Sender<bool>>,
+    post_upgrade_notice: Option<PostUpgradeNotice>,
     rows: BTreeMap<ComponentId, ComponentRow>,
     installed_paths: BTreeMap<ComponentId, PathBuf>,
     telemetry: BTreeMap<ComponentId, ComponentTelemetry>,
@@ -175,6 +185,7 @@ const PROBE_WINDOW_RENEW_INTERVAL: std::time::Duration = std::time::Duration::fr
 pub struct SetupCoordinator {
     pub bundle: OfflineBundle,
     pub log: Diagnostics,
+    app_data_dir: Option<PathBuf>,
     gate: Arc<tokio::sync::Mutex<()>>,
     update_gate: tokio::sync::Mutex<()>,
     probe_window_mgr: tokio::sync::Mutex<Option<ProbeWindowGuardState>>,
@@ -188,10 +199,19 @@ impl SetupCoordinator {
     }
 
     pub fn with_diagnostics(bundle: OfflineBundle, log: Diagnostics) -> Self {
+        Self::with_diagnostics_and_state_dir(bundle, log, None)
+    }
+
+    pub fn with_diagnostics_and_state_dir(
+        bundle: OfflineBundle,
+        log: Diagnostics,
+        app_data_dir: Option<PathBuf>,
+    ) -> Self {
         let (rows, installed_paths) = Self::initial_rows_and_paths(&bundle);
         Self {
             bundle,
             log,
+            app_data_dir,
             gate: Arc::new(tokio::sync::Mutex::new(())),
             update_gate: tokio::sync::Mutex::new(()),
             probe_window_mgr: tokio::sync::Mutex::new(None),
@@ -204,6 +224,10 @@ impl SetupCoordinator {
                 site_config: None,
                 ai_repair: AiRepairState::default(),
                 update_cache: None,
+                update_state: UpdateDownloadState::default(),
+                staged_update: None,
+                update_cancel_tx: None,
+                post_upgrade_notice: None,
                 rows,
                 installed_paths,
                 telemetry: BTreeMap::new(),
@@ -490,6 +514,8 @@ impl SetupCoordinator {
         SetupSnapshot {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             update_info: guard.update_cache.as_ref().map(|u| u.info.clone()),
+            update_state: guard.update_state.clone(),
+            post_upgrade_notice: guard.post_upgrade_notice.clone(),
             connected: masked_key.is_some(),
             account_email,
             account_nickname,
@@ -571,7 +597,7 @@ impl SetupCoordinator {
         }
     }
 
-    /// 使用系统默认浏览器打开已校验可信的新版安装包下载链接。
+    /// 使用系统默认浏览器打开已校验可信的新版安装包下载链接（降级兜底）。
     pub fn open_update_download(&self) -> Result<(), String> {
         let cached_url = {
             let guard = self.state.lock().unwrap();
@@ -581,6 +607,734 @@ impl SetupCoordinator {
         self.log
             .record("[版本升级] 已在默认浏览器打开新版安装器下载", None);
         Ok(())
+    }
+
+    /// 在后台独立任务启动新版安装器静默下载与验签，完全不占用 `self.gate`、不阻塞当前安装或界面操作。
+    pub async fn start_update_download(self: &Arc<Self>) -> Result<SetupSnapshot, String> {
+        // 若尚未检查过更新，先静默拉取最新清单
+        let check_opt = {
+            let guard = self.state.lock().unwrap();
+            guard.update_cache.clone()
+        };
+        let check = match check_opt {
+            Some(c) if c.info.has_update => c,
+            _ => {
+                let _ = self.check_for_updates(true).await;
+                let guard = self.state.lock().unwrap();
+                match guard.update_cache.clone() {
+                    Some(c) if c.info.has_update => c,
+                    _ => return Err("当前已是最新版本，无需在线升级".into()),
+                }
+            }
+        };
+
+        let target_ver = check.info.latest_version.clone();
+        let cap = update::inspect_in_place_capability();
+        let cancel_rx = {
+            let mut guard = self.state.lock().unwrap();
+            if guard.update_state.phase.is_busy()
+                || (guard.update_state.phase == UpdatePhase::ReadyToRestart
+                    && guard
+                        .staged_update
+                        .as_ref()
+                        .is_some_and(|s| s.version == target_ver && s.installer_path.is_file()))
+            {
+                None
+            } else {
+                let (tx, rx) = tokio::sync::watch::channel(false);
+                guard.update_cancel_tx = Some(tx);
+                guard.staged_update = None;
+                guard.update_state = UpdateDownloadState {
+                    phase: UpdatePhase::Downloading,
+                    target_version: Some(target_ver.clone()),
+                    downloaded_bytes: 0,
+                    total_bytes: check.info.file_size,
+                    percent: Some(0),
+                    speed_bytes_per_sec: None,
+                    source_label: None,
+                    can_apply_in_place: cap.can_apply,
+                    in_place_block_reason: cap.reason.clone(),
+                    error: None,
+                };
+                Some(rx)
+            }
+        };
+        let Some(cancel_rx) = cancel_rx else {
+            return Ok(self.snapshot());
+        };
+
+        self.log.record(
+            format!("[在线升级] 开始后台静默下载新版本 v{target_ver}"),
+            None,
+        );
+
+        let coord = Arc::clone(self);
+        let target = self.bundle.manifest.target.clone();
+        tauri::async_runtime::spawn(async move {
+            let coord_prog = Arc::clone(&coord);
+            let on_progress = Arc::new(move |prog: update::UpdateDownloadProgress| {
+                let mut guard = coord_prog.state.lock().unwrap();
+                if guard.update_state.phase != UpdatePhase::Downloading {
+                    return;
+                }
+                guard.update_state.downloaded_bytes = prog.downloaded_bytes;
+                guard.update_state.total_bytes = prog.total_bytes;
+                guard.update_state.percent = prog.total_bytes.filter(|&t| t > 0).map(|tot| {
+                    ((prog.downloaded_bytes.saturating_mul(100)) / tot).min(100) as u8
+                });
+                guard.update_state.speed_bytes_per_sec = if prog.speed_bytes_per_sec > 0 {
+                    Some(prog.speed_bytes_per_sec)
+                } else {
+                    None
+                };
+                guard.update_state.source_label = Some(prog.source_label);
+            });
+
+            let coord_verify = Arc::clone(&coord);
+            let on_verifying = move || {
+                let mut guard = coord_verify.state.lock().unwrap();
+                if guard.update_state.phase == UpdatePhase::Downloading {
+                    guard.update_state.phase = UpdatePhase::Verifying;
+                    guard.update_state.percent = Some(100);
+                    guard.update_state.speed_bytes_per_sec = None;
+                }
+            };
+
+            match update::download_and_verify_update(
+                &check,
+                &target,
+                None,
+                None,
+                cancel_rx.clone(),
+                on_progress,
+                on_verifying,
+            )
+            .await
+            {
+                Ok(staged) => {
+                    let can_in_place = staged.can_apply_in_place;
+                    let block_reason = staged.in_place_block_reason.clone();
+                    let ver = staged.version.clone();
+                    {
+                        let mut guard = coord.state.lock().unwrap();
+                        guard.update_cancel_tx = None;
+                        guard.staged_update = Some(staged);
+                        guard.update_state.phase = UpdatePhase::ReadyToRestart;
+                        guard.update_state.target_version = Some(ver.clone());
+                        guard.update_state.percent = Some(100);
+                        guard.update_state.speed_bytes_per_sec = None;
+                        guard.update_state.can_apply_in_place = can_in_place;
+                        guard.update_state.in_place_block_reason = block_reason;
+                        guard.update_state.error = None;
+                    }
+                    coord.log.record(
+                        format!("[在线升级] v{ver} 已后台下载并校验通过，等待用户点击立即重启升级"),
+                        None,
+                    );
+                }
+                Err(err) => {
+                    let cancelled = *cancel_rx.borrow();
+                    {
+                        let mut guard = coord.state.lock().unwrap();
+                        guard.update_cancel_tx = None;
+                        guard.staged_update = None;
+                        if cancelled {
+                            guard.update_state = UpdateDownloadState::default();
+                        } else {
+                            guard.update_state.phase = UpdatePhase::Failed;
+                            guard.update_state.speed_bytes_per_sec = None;
+                            guard.update_state.error = Some(err.clone());
+                        }
+                    }
+                    if cancelled {
+                        coord
+                            .log
+                            .record("[在线升级] 用户已取消后台升级下载", None);
+                    } else {
+                        coord
+                            .log
+                            .record(format!("[在线升级] 后台下载/校验未完成: {err}"), None);
+                    }
+                }
+            }
+        });
+
+        Ok(self.snapshot())
+    }
+
+    /// 取消正在进行的后台在线升级下载。
+    pub fn cancel_update_download(&self) -> SetupSnapshot {
+        {
+            let mut guard = self.state.lock().unwrap();
+            if let Some(tx) = guard.update_cancel_tx.take() {
+                let _ = tx.send(true);
+            }
+            if guard.update_state.phase == UpdatePhase::Downloading
+                || guard.update_state.phase == UpdatePhase::Failed
+            {
+                guard.update_state = UpdateDownloadState::default();
+            }
+        }
+        self.snapshot()
+    }
+
+    /// 用户点击「立即重启升级」后，校验无正在进行的安装/AI 修复，再原子交接给新版更新器。
+    pub fn apply_update_and_restart(&self) -> Result<ApplyUpdateOutcome, String> {
+        let staged = {
+            let mut guard = self.state.lock().unwrap();
+            if guard.running {
+                return Err("当前正在执行安装流水线，请等待安装完成后再点击重启升级".into());
+            }
+            if guard.ai_repair.phase.is_active() {
+                return Err("当前正在执行 AI 修复，请等待修复完成后再点击重启升级".into());
+            }
+            let Some(staged) = guard.staged_update.clone() else {
+                return Err("尚未下载好可用的新版安装包，请先点击在线升级".into());
+            };
+            guard.update_state.phase = UpdatePhase::Applying;
+            guard.update_state.error = None;
+            staged
+        };
+
+        let current = env!("CARGO_PKG_VERSION");
+        match update::apply_staged_update_and_prepare_restart(&staged, current, &self.bundle) {
+            Ok(outcome) => {
+                if matches!(outcome, ApplyUpdateOutcome::OpenedInstaller { .. }) {
+                    let mut guard = self.state.lock().unwrap();
+                    guard.update_state.phase = UpdatePhase::ReadyToRestart;
+                }
+                self.log.record(
+                    format!(
+                        "[在线升级] 已移交至新版 v{}（模式={}）",
+                        staged.version,
+                        if matches!(outcome, ApplyUpdateOutcome::ExitNow) {
+                            "原地静默切换重启"
+                        } else {
+                            "打开本地已校验安装包"
+                        }
+                    ),
+                    None,
+                );
+                Ok(outcome)
+            }
+            Err(err) => {
+                {
+                    let mut guard = self.state.lock().unwrap();
+                    guard.update_state.phase = UpdatePhase::Failed;
+                    guard.update_state.error = Some(err.clone());
+                }
+                self.log
+                    .record(format!("[在线升级] 触发重启升级失败: {err}"), None);
+                Err(err)
+            }
+        }
+    }
+
+    fn effective_state_dir(&self) -> Option<PathBuf> {
+        if let Some(dir) = &self.app_data_dir {
+            return Some(dir.clone());
+        }
+        dirs::data_local_dir().map(|d| d.join("com.tokenmatrix.setup"))
+    }
+
+    fn record_lifecycle_state(
+        &self,
+        lifecycle: ManagedLifecycle,
+        config_revision: Option<u32>,
+        authorized_agents: Option<Vec<ComponentId>>,
+        key_fingerprint: Option<String>,
+        pending_reconcile: bool,
+    ) {
+        if cfg!(test) && self.app_data_dir.is_none() {
+            return;
+        }
+        let Some(state_dir) = self.effective_state_dir() else {
+            return;
+        };
+        let mut st = state::load_state(&state_dir).unwrap_or_default();
+        st.managed_lifecycle = lifecycle;
+        st.last_app_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+        if let Some(rev) = config_revision {
+            st.applied_config_revision = rev;
+        }
+        if let Some(agents) = authorized_agents {
+            st.last_authorized_agents = agents;
+        }
+        if let Some(fp) = key_fingerprint {
+            st.key_fingerprint = Some(fp);
+        }
+        st.pending_reconcile = pending_reconcile;
+        let _ = state::save_state(&state_dir, &st);
+    }
+
+    /// 新版启动后执行升级收敛入口：
+    /// 1. 透出可能被系统钥匙串拦截的凭据读取异常至脱敏日志；
+    /// 2. 初始化或反推 `setup-state.json` 三态生命周期；
+    /// 3. 仅在版本发生升级、配置修订号递增或上次收敛挂起时触发无感收敛（绝不篡改未安装/已还原用户）。
+    pub async fn handle_post_upgrade_startup(&self, handoff: Option<UpdateHandoff>) {
+        if let Some(kr_err) = credential::take_last_keyring_error() {
+            self.log
+                .write_stage("WARN", "credential.keyring", kr_err, None);
+        }
+        if self.bundle.manifest.stub {
+            return;
+        }
+        let Some(state_dir) = self.effective_state_dir() else {
+            return;
+        };
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let key_opt = credential::load_api_key().ok().flatten();
+        let key_fp = key_opt.as_deref().map(|k| credential::key_fingerprint(k));
+        let cur_ver = env!("CARGO_PKG_VERSION");
+
+        let mut persisted = state::load_or_initialize_state(
+            &state_dir,
+            &home,
+            key_fp.as_deref(),
+            cur_ver,
+        );
+
+        let upgraded_from = handoff.as_ref().map(|h| h.from_version.clone()).or_else(|| {
+            persisted
+                .last_app_version
+                .clone()
+                .filter(|prev| update::is_newer_version(prev, cur_ver))
+        });
+
+        let needs_config_migration = persisted.managed_lifecycle == ManagedLifecycle::Active
+            && persisted.applied_config_revision < CURRENT_CONFIG_REVISION;
+        let needs_reconcile =
+            upgraded_from.is_some() || needs_config_migration || persisted.pending_reconcile;
+
+        if !needs_reconcile {
+            if persisted.last_app_version.as_deref() != Some(cur_ver) {
+                persisted.last_app_version = Some(cur_ver.to_owned());
+                let _ = state::save_state(&state_dir, &persisted);
+            }
+            return;
+        }
+
+        let from_label = upgraded_from.unwrap_or_else(|| cur_ver.to_owned());
+        self.reconcile_after_upgrade_inner(&state_dir, &home, &from_label, persisted)
+            .await;
+    }
+
+    /// 用户退出阻塞的 CC Switch / Orca 后点击「一键应用」，重新执行之前挂起的升级后收敛。
+    pub async fn apply_deferred_reconcile(&self) -> Result<SetupSnapshot, String> {
+        let Some(state_dir) = self.effective_state_dir() else {
+            return Err("无法定位安装器状态目录".into());
+        };
+        let Some(home) = dirs::home_dir() else {
+            return Err("无法定位用户主目录".into());
+        };
+        let key_fp = credential::load_api_key()
+            .ok()
+            .flatten()
+            .map(|k| credential::key_fingerprint(&k));
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        let persisted = state::load_or_initialize_state(
+            &state_dir,
+            &home,
+            key_fp.as_deref(),
+            cur_ver,
+        );
+        let from_label = {
+            let guard = self.state.lock().unwrap();
+            guard
+                .post_upgrade_notice
+                .as_ref()
+                .map(|n| n.from_version.clone())
+                .unwrap_or_else(|| cur_ver.to_owned())
+        };
+        self.reconcile_after_upgrade_inner(&state_dir, &home, &from_label, persisted)
+            .await;
+        Ok(self.snapshot())
+    }
+
+    pub fn dismiss_post_upgrade_notice(&self) -> SetupSnapshot {
+        {
+            let mut guard = self.state.lock().unwrap();
+            guard.post_upgrade_notice = None;
+        }
+        self.snapshot()
+    }
+
+    async fn reconcile_after_upgrade_inner(
+        &self,
+        state_dir: &PathBuf,
+        home: &PathBuf,
+        from_version: &str,
+        mut persisted: SetupStateFile,
+    ) {
+        let Ok(_gate_guard) = self.gate.try_lock() else {
+            return;
+        };
+
+        let cur_ver = env!("CARGO_PKG_VERSION");
+        let is_version_jump = from_version != cur_ver;
+
+        if is_version_jump {
+            let mut guard = self.state.lock().unwrap();
+            guard.post_upgrade_notice = Some(PostUpgradeNotice {
+                from_version: from_version.to_owned(),
+                to_version: cur_ver.to_owned(),
+                summary: format!("已升级至 v{cur_ver}，正在检查本机环境与配置…"),
+                reconcile_status: ReconcileStatus::Running,
+                deferred_reason: None,
+                pending_components: Vec::new(),
+            });
+        }
+
+        // 未完成首装或用户主动恢复过原配置：绝不擅自写任何配置文件或静默装组件
+        let key_opt = credential::load_api_key().ok().flatten();
+        if persisted.managed_lifecycle != ManagedLifecycle::Active || key_opt.is_none() {
+            persisted.last_app_version = Some(cur_ver.to_owned());
+            persisted.pending_reconcile = false;
+            let _ = state::save_state(state_dir, &persisted);
+            if is_version_jump {
+                let mut guard = self.state.lock().unwrap();
+                guard.post_upgrade_notice = Some(PostUpgradeNotice {
+                    from_version: from_version.to_owned(),
+                    to_version: cur_ver.to_owned(),
+                    summary: format!("已无缝升级至安装器 v{cur_ver}"),
+                    reconcile_status: ReconcileStatus::Completed,
+                    deferred_reason: None,
+                    pending_components: Vec::new(),
+                });
+            }
+            return;
+        }
+
+        let api_key = key_opt.unwrap();
+        let site_cfg = self.fetch_and_cache_site_config().await;
+        self.refresh_local_inspection_with_config(&site_cfg).await;
+
+        let mut actions_done: Vec<String> = Vec::new();
+        let mut deferred_reasons: Vec<String> = Vec::new();
+        let mut pending_components: Vec<String> = Vec::new();
+        let mut has_error = false;
+
+        // 确定本次受管授权 Agent 范围：优先采用在线 active_plan，断网时沿用同 keyFingerprint 的历史授权列表
+        let active_plan_opt = {
+            let guard = self.state.lock().unwrap();
+            guard.active_plan.clone()
+        };
+        let authorized_clis: Vec<ComponentId> = if let Some(plan) = &active_plan_opt {
+            plan.authorized_agents()
+        } else if persisted.key_fingerprint.as_deref()
+            == Some(credential::key_fingerprint(&api_key).as_str())
+            && !persisted.last_authorized_agents.is_empty()
+        {
+            persisted.last_authorized_agents.clone()
+        } else {
+            Vec::new()
+        };
+
+        // 阶段 1：配置规则增量迁移（仅当 revision 递增或上次挂起）
+        if persisted.applied_config_revision < CURRENT_CONFIG_REVISION || persisted.pending_reconcile
+        {
+            let ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
+            let proxy_state = ccswitch::inspect_proxy_managed_state(home);
+
+            if ccswitch_running && proxy_state.is_active_or_residual() {
+                deferred_reasons
+                    .push("检测到 CC Switch 本地代理正在运行，请先退出 CC Switch 后一键同步新版配置".into());
+                pending_components.push("CC Switch 配置".into());
+            } else if !authorized_clis.is_empty() {
+                let base_selection = active_plan_opt
+                    .as_ref()
+                    .map(|p| p.to_agent_selection())
+                    .unwrap_or_default();
+
+                // 严格尊重用户在 CC Switch 中切走的其他供应商：仅对当前仍处于 TokenMatrix 模式的 CLI 做增量同步
+                let mut selective = ccswitch::AgentSelection {
+                    codex_model: None,
+                    codex_models: Vec::new(),
+                    claude_model: None,
+                    claude_tiers: ccswitch::ClaudeTierModels::default(),
+                    agy_model: None,
+                };
+                let mut any_active_tm = false;
+                for &cid in &authorized_clis {
+                    let cfg_state = ccswitch::inspect_cli_config_state(home, cid);
+                    // 仅当真实检测到 Live 指向 Token Matrix（active_provider_id 有值）时才做增量刷新，
+                    // 绝不向用户切走或空目录的 CLI 越权覆写配置。
+                    if cfg_state.mode == ccswitch::CliConfigMode::TokenMatrix
+                        && cfg_state.active_provider_id.is_some()
+                    {
+                        any_active_tm = true;
+                        match cid {
+                            ComponentId::Codex => {
+                                selective.codex_model = base_selection.codex_model.clone();
+                                selective.codex_models = base_selection.codex_models.clone();
+                            }
+                            ComponentId::Claude => {
+                                selective.claude_model = base_selection.claude_model.clone();
+                                selective.claude_tiers = base_selection.claude_tiers.clone();
+                            }
+                            ComponentId::Agy => {
+                                selective.agy_model = base_selection.agy_model.clone();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+
+                if let Ok(bin_dir) = preflight::managed_bin_dir() {
+                    let _ = env::ensure_user_path(&bin_dir);
+                }
+
+                if any_active_tm {
+                    let mut effective_running = ccswitch_running;
+                    if effective_running
+                        && !proxy_state.is_active_or_residual()
+                        && desktop::stop_desktop_process_gracefully(ComponentId::Ccswitch).await
+                    {
+                        effective_running = false;
+                    }
+                    match ccswitch::seed_silent_configuration_with_state(
+                        home,
+                        &api_key,
+                        &selective,
+                        effective_running,
+                    ) {
+                        Ok(_) => {
+                            persisted.applied_config_revision = CURRENT_CONFIG_REVISION;
+                            actions_done.push("已无感同步最新配置规则".into());
+                            self.log.record(
+                                format!(
+                                    "[升级收敛] 已完成配置修订 v{} 非破坏性增量同步",
+                                    CURRENT_CONFIG_REVISION
+                                ),
+                                Some(&api_key),
+                            );
+                        }
+                        Err(e) => {
+                            has_error = true;
+                            deferred_reasons.push(format!("配置自动同步待完成: {e}"));
+                            self.log.write_stage(
+                                "WARN",
+                                "upgrade.reconcile.config",
+                                format!("升级后配置同步未完成: {e}"),
+                                Some(&api_key),
+                            );
+                        }
+                    }
+                } else {
+                    // 用户已将全部 CLI 切至其他供应商，不抢占但推进配置修订号
+                    persisted.applied_config_revision = CURRENT_CONFIG_REVISION;
+                }
+            }
+        }
+
+        // 阶段 2：按最新最低版本要求巡检并按需单组件补齐（达标组件 0 字节下载）
+        let rows_snapshot: Vec<ComponentRow> = {
+            let guard = self.state.lock().unwrap();
+            guard.rows.values().cloned().collect()
+        };
+        let local_app_data = dirs::data_local_dir();
+
+        for row in rows_snapshot {
+            if !row.needs_upgrade {
+                continue;
+            }
+            if row.id.is_cli() && !authorized_clis.is_empty() && !authorized_clis.contains(&row.id) {
+                continue;
+            }
+            let Some(meta) = self.bundle.manifest.components.get(&row.id).cloned() else {
+                continue;
+            };
+
+            if row.id.is_cli() {
+                let artifact_res = if self.bundle.is_thin() {
+                    crate::bundle::downloader::ensure_component(
+                        &self.bundle.manifest,
+                        row.id,
+                        &meta,
+                        None,
+                        Arc::new(|_| {}),
+                    )
+                    .await
+                } else {
+                    self.bundle.verify_artifact(row.id)
+                };
+
+                match artifact_res {
+                    Ok(src_path) => {
+                        match cli::install_cli_official(
+                            row.id,
+                            &src_path,
+                            &meta.format,
+                            &meta.version,
+                            &self.bundle.manifest.target,
+                            home,
+                            local_app_data.as_deref(),
+                        ) {
+                            Ok(installed) => {
+                                if verify::verify_cli_version(row.id, &installed.binary_path)
+                                    .await
+                                    .is_ok()
+                                {
+                                    actions_done.push(format!(
+                                        "已自动升级 {} 至 v{}",
+                                        row.id.title(),
+                                        meta.version
+                                    ));
+                                    self.log.record(
+                                        format!(
+                                            "[升级收敛] 已按新版本要求静默升级 {} 至 v{}",
+                                            row.id.title(),
+                                            meta.version
+                                        ),
+                                        Some(&api_key),
+                                    );
+                                } else {
+                                    has_error = true;
+                                    pending_components.push(row.id.title().to_owned());
+                                }
+                            }
+                            Err(e) => {
+                                has_error = true;
+                                pending_components.push(row.id.title().to_owned());
+                                deferred_reasons
+                                    .push(format!("{} 自动升级未完成: {e}", row.id.title()));
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        // 断网或拉取失败时绝不崩溃，保留旧版可用并挂起待联网重试
+                        pending_components.push(row.id.title().to_owned());
+                        deferred_reasons.push(format!(
+                            "{} 需联网补齐至兼容版本（当前继续使用旧版）: {e}",
+                            row.id.title()
+                        ));
+                    }
+                }
+            } else {
+                // 桌面端组件（CC Switch / Orca）：严禁强杀用户正在使用的桌面窗口
+                let is_running = desktop::is_desktop_process_running(row.id);
+                let mut effective_meta = meta.clone();
+                if row.id == ComponentId::Orca && self.bundle.is_thin() {
+                    if let Some(latest_meta) =
+                        crate::bundle::downloader::resolve_latest_remote_artifact(
+                            &self.bundle.manifest,
+                            row.id,
+                            &meta,
+                        )
+                        .await
+                    {
+                        effective_meta = latest_meta;
+                    }
+                }
+
+                let artifact_res = if self.bundle.is_thin() {
+                    crate::bundle::downloader::ensure_component(
+                        &self.bundle.manifest,
+                        row.id,
+                        &effective_meta,
+                        None,
+                        Arc::new(|_| {}),
+                    )
+                    .await
+                } else {
+                    self.bundle.verify_artifact(row.id)
+                };
+
+                match artifact_res {
+                    Ok(src_path) => {
+                        if is_running {
+                            // 已后台预下载验签入库完毕，温柔提示退出后一键升级
+                            pending_components.push(row.id.title().to_owned());
+                            deferred_reasons.push(format!(
+                                "{} 正在运行（新安装包已在后台就绪），退出后点击「一键应用」即可完成升级",
+                                row.id.title()
+                            ));
+                        } else {
+                            let floor = self.effective_desktop_floor(row.id);
+                            match desktop::install_desktop_artifact(
+                                row.id,
+                                &src_path,
+                                &effective_meta.format,
+                                &effective_meta.version,
+                                &floor,
+                            )
+                            .await
+                            {
+                                Ok(_) => {
+                                    actions_done.push(format!(
+                                        "已自动升级 {} 至 v{}",
+                                        row.id.title(),
+                                        effective_meta.version
+                                    ));
+                                }
+                                Err(e) => {
+                                    has_error = true;
+                                    pending_components.push(row.id.title().to_owned());
+                                    deferred_reasons
+                                        .push(format!("{} 自动升级未完成: {e}", row.id.title()));
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        pending_components.push(row.id.title().to_owned());
+                        deferred_reasons.push(format!(
+                            "{} 需联网补齐新版本安装包: {e}",
+                            row.id.title()
+                        ));
+                    }
+                }
+            }
+        }
+
+        if !actions_done.is_empty() {
+            self.refresh_local_inspection_with_config(&site_cfg).await;
+        }
+
+        let still_pending = !deferred_reasons.is_empty() || !pending_components.is_empty();
+        persisted.last_app_version = Some(cur_ver.to_owned());
+        persisted.pending_reconcile = still_pending;
+        if !authorized_clis.is_empty() {
+            persisted.last_authorized_agents = authorized_clis;
+        }
+        persisted.key_fingerprint = Some(credential::key_fingerprint(&api_key));
+        let _ = state::save_state(state_dir, &persisted);
+
+        let notice = if still_pending {
+            PostUpgradeNotice {
+                from_version: from_version.to_owned(),
+                to_version: cur_ver.to_owned(),
+                summary: format!("已升级至 v{cur_ver}，有 {} 项环境同步待应用", pending_components.len().max(1)),
+                reconcile_status: if has_error {
+                    ReconcileStatus::NeedsAttention
+                } else {
+                    ReconcileStatus::Deferred
+                },
+                deferred_reason: Some(deferred_reasons.join("；")),
+                pending_components,
+            }
+        } else if is_version_jump || !actions_done.is_empty() {
+            let detail = if actions_done.is_empty() {
+                format!("已无缝升级至 v{cur_ver}，本机工具与配置均已兼容就绪")
+            } else {
+                format!("已升级至 v{cur_ver}：{}", actions_done.join("，"))
+            };
+            PostUpgradeNotice {
+                from_version: from_version.to_owned(),
+                to_version: cur_ver.to_owned(),
+                summary: detail,
+                reconcile_status: ReconcileStatus::Completed,
+                deferred_reason: None,
+                pending_components: Vec::new(),
+            }
+        } else {
+            return;
+        };
+
+        let mut guard = self.state.lock().unwrap();
+        guard.post_upgrade_notice = Some(notice);
     }
 
 
@@ -1390,6 +2144,7 @@ impl SetupCoordinator {
         }
         let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
         let count = ccswitch::restore_original_configs(&home)?;
+        self.record_lifecycle_state(ManagedLifecycle::RestoredByUser, None, None, None, false);
         self.log.record(
             format!("已恢复客户端原始配置备份并切回原有 CC Switch 供应商（共还原 {count} 项）"),
             None,
@@ -1545,6 +2300,24 @@ impl SetupCoordinator {
                     Some(&api_key),
                 );
             }
+        }
+
+        if result.is_ok() && !self.bundle.manifest.stub {
+            let auth_agents = {
+                let guard = self.state.lock().unwrap();
+                guard
+                    .active_plan
+                    .as_ref()
+                    .map(|p| p.authorized_agents())
+                    .unwrap_or_default()
+            };
+            self.record_lifecycle_state(
+                ManagedLifecycle::Active,
+                Some(CURRENT_CONFIG_REVISION),
+                Some(auth_agents),
+                Some(credential::key_fingerprint(&api_key)),
+                false,
+            );
         }
 
         let snap = self.snapshot();
@@ -1764,6 +2537,7 @@ impl SetupCoordinator {
                 platform: None,
                 categories: Vec::new(),
                 description: format!("[自动上报:安装成功] 全部完成 | {status_summary}"),
+                images: Vec::new(),
                 api_key_override: None,
             };
             return (req, FeedbackStage::Ready, elapsed_seconds);
@@ -1834,6 +2608,7 @@ impl SetupCoordinator {
             platform,
             categories,
             description,
+            images: Vec::new(),
             api_key_override: None,
         };
         (req, FeedbackStage::Failed, elapsed_seconds)

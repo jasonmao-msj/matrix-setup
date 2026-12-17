@@ -61,6 +61,44 @@ export interface UpdateInfo {
   fileSize: number | null;
   installNote: string | null;
   source: string;
+  sha256?: string | null;
+}
+
+export type UpdatePhase =
+  | "idle"
+  | "downloading"
+  | "verifying"
+  | "readyToRestart"
+  | "applying"
+  | "failed";
+
+export interface UpdateDownloadState {
+  phase: UpdatePhase;
+  targetVersion: string | null;
+  downloadedBytes: number;
+  totalBytes: number | null;
+  percent: number | null;
+  speedBytesPerSec: number | null;
+  sourceLabel: string | null;
+  canApplyInPlace: boolean;
+  inPlaceBlockReason: string | null;
+  error: string | null;
+}
+
+export type ReconcileStatus = "running" | "completed" | "deferred" | "needsAttention";
+
+export interface PostUpgradeNotice {
+  fromVersion: string;
+  toVersion: string;
+  summary: string;
+  reconcileStatus: ReconcileStatus;
+  deferredReason: string | null;
+  pendingComponents: string[];
+}
+
+export interface ApplyUpdateResponse {
+  exiting: boolean;
+  message: string | null;
 }
 
 export interface InstallerRepairOption {
@@ -174,6 +212,8 @@ export interface AiRepairState {
 export interface SetupSnapshot {
   appVersion?: string;
   updateInfo?: UpdateInfo | null;
+  updateState?: UpdateDownloadState | null;
+  postUpgradeNotice?: PostUpgradeNotice | null;
   connected: boolean;
   accountEmail: string | null;
   accountNickname?: string | null;
@@ -340,10 +380,17 @@ export type WebsitePath =
   | "/console/center"
   | "/console/wallet";
 
+export interface FeedbackImageAttachment {
+  name: string;
+  mimeType: string;
+  dataBase64: string;
+}
+
 export interface FeedbackInput {
   platform: string | null;
   categories: string[];
   description: string;
+  images?: FeedbackImageAttachment[];
   apiKeyOverride?: string | null;
 }
 
@@ -378,6 +425,13 @@ export const api = {
   checkUpdate: (force = false) =>
     invoke<UpdateInfo | null>("setup_check_update", { force }),
   openUpdateDownload: () => invoke<void>("setup_open_update_download"),
+  startUpdateDownload: () => invoke<SetupSnapshot>("setup_start_update_download"),
+  cancelUpdateDownload: () => invoke<SetupSnapshot>("setup_cancel_update_download"),
+  applyUpdateAndRestart: () =>
+    invoke<ApplyUpdateResponse>("setup_apply_update_and_restart"),
+  applyDeferredReconcile: () => invoke<SetupSnapshot>("setup_apply_deferred_reconcile"),
+  dismissPostUpgradeNotice: () =>
+    invoke<SetupSnapshot>("setup_dismiss_post_upgrade_notice"),
   switchCliConfig: (component: CliComponentId, providerId?: string | null) =>
     invoke<SetupSnapshot>("setup_switch_cli_config", {
       component,

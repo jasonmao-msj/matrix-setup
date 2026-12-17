@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-apply-deferred-reconcile"
+description = "Enables the setup_apply_deferred_reconcile command without any pre-configured scope."
+commands.allow = ["setup_apply_deferred_reconcile"]
+
+[[permission]]
+identifier = "deny-setup-apply-deferred-reconcile"
+description = "Denies the setup_apply_deferred_reconcile command without any pre-configured scope."
+commands.deny = ["setup_apply_deferred_reconcile"]

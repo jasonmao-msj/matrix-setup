@@ -452,6 +452,20 @@ jobs:
             retry_cmd gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --prerelease
           else
             retry_cmd gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --prerelease=false
+            # GitHub /releases/latest 在草稿转正后偶发存在数秒缓存延迟，等待其刷新到本次标签再推 Webhook
+            latest_tag=""
+            for i in $(seq 1 15); do
+              latest_tag="$(gh api "repos/${GH_REPO}/releases/latest" --jq '.tag_name // ""' 2>/dev/null || true)"
+              if [[ "$latest_tag" == "$RELEASE_TAG" ]]; then
+                echo "GitHub /releases/latest 已刷新为 ${RELEASE_TAG}（第 ${i} 次探测）"
+                break
+              fi
+              echo "等待 GitHub /releases/latest 刷新：当前=${latest_tag:-<empty>} 期望=${RELEASE_TAG}（${i}/15）"
+              sleep 3
+            done
+            if [[ "$latest_tag" != "$RELEASE_TAG" ]]; then
+              echo "::warning::GitHub /releases/latest 在 45s 内仍为 ${latest_tag:-<empty>}（期望 ${RELEASE_TAG}），继续推送 Webhook 由服务端按标签核验同步"
+            fi
           fi
 
       - name: 主动推送 Release 清单至管理后台 Webhook（可选）

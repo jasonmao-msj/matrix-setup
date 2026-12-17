@@ -1,9 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Token Matrix",
-  "version": "0.5.6",
+  "version": "0.5.9",
   "identifier": "com.tokenmatrix.setup",
-
   "build": {
     "beforeDevCommand": "npm run bundle:stub && npm run dev",
     "devUrl": "http://localhost:1420",
@@ -22,13 +21,17 @@
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'",
-      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420 ws://localhost:1421; object-src 'none'; base-uri 'none'; frame-src 'none'"
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' asset: http://asset.localhost data: blob:; connect-src ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'; frame-src 'none'",
+      "devCsp": "default-src 'self'; script-src 'self' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src ipc: http://ipc.localhost http://localhost:1420 ws://localhost:1420 ws://localhost:1421; object-src 'none'; base-uri 'none'; frame-src 'none'"
     }
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "dmg", "deb"],
+    "targets": [
+      "nsis",
+      "dmg",
+      "deb"
+    ],
     "resources": {
       "resources/bundle/": "bundle/"
     },
@@ -43,7 +46,10 @@
       "nsis": {
         "installMode": "currentUser",
         "compression": "zlib",
-        "languages": ["SimpChinese", "English"],
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
         "customLanguageFiles": {
           "SimpChinese": "nsis/languages/SimpChinese.nsh",
           "English": "nsis/languages/English.nsh"
@@ -58,7 +64,9 @@
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["tokenmatrix"]
+        "schemes": [
+          "tokenmatrix"
+        ]
       }
     }
   }

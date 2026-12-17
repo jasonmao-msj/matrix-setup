@@ -8,6 +8,7 @@ pub mod installer;
 pub mod models;
 pub mod repair;
 pub mod site_config;
+pub mod state;
 pub mod update;
 
 use auth::{EmailLoginRequest, LoginErrorPayload};
@@ -20,8 +21,9 @@ use repair::{
     AiRepairPhase, AiRepairRequest, AiRepairResult, RepairImageAttachment, RepairNoteRequest,
     RepairReplyRequest,
 };
+use serde::Serialize;
 use site_config::InstallerRepairConfig;
-use update::UpdateInfo;
+use update::{ApplyUpdateOutcome, UpdateInfo};
 use serde_json::json;
 use std::io::Read;
 use std::path::PathBuf;
@@ -155,9 +157,63 @@ async fn setup_check_update(
     Ok(coord.check_for_updates(force.unwrap_or(false)).await)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyUpdateResponse {
+    exiting: bool,
+    message: Option<String>,
+}
+
 #[tauri::command]
 fn setup_open_update_download(coord: State<'_, Arc<SetupCoordinator>>) -> Result<(), String> {
     coord.open_update_download()
+}
+
+#[tauri::command]
+async fn setup_start_update_download(
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.inner().start_update_download().await
+}
+
+#[tauri::command]
+fn setup_cancel_update_download(coord: State<'_, Arc<SetupCoordinator>>) -> SetupSnapshot {
+    coord.cancel_update_download()
+}
+
+#[tauri::command]
+fn setup_apply_update_and_restart(
+    app: tauri::AppHandle,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<ApplyUpdateResponse, String> {
+    match coord.apply_update_and_restart()? {
+        ApplyUpdateOutcome::ExitNow => {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                app.exit(0);
+            });
+            Ok(ApplyUpdateResponse {
+                exiting: true,
+                message: None,
+            })
+        }
+        ApplyUpdateOutcome::OpenedInstaller { message } => Ok(ApplyUpdateResponse {
+            exiting: false,
+            message: Some(message),
+        }),
+    }
+}
+
+#[tauri::command]
+async fn setup_apply_deferred_reconcile(
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.apply_deferred_reconcile().await
+}
+
+#[tauri::command]
+fn setup_dismiss_post_upgrade_notice(coord: State<'_, Arc<SetupCoordinator>>) -> SetupSnapshot {
+    coord.dismiss_post_upgrade_notice()
 }
 
 #[tauri::command]
@@ -561,6 +617,7 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                     platform: Some("orca".into()),
                     categories: vec!["其他".into()],
                     description: "Automated E2E feedback smoke check".into(),
+                    images: Vec::new(),
                     api_key_override: Some(raw_key.clone()),
                 })
                 .await
@@ -680,11 +737,20 @@ pub fn run() {
             let bundle = OfflineBundle::load(bundle_root)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
 
+            let state_dir = app
+                .path()
+                .app_local_data_dir()
+                .or_else(|_| app.path().app_data_dir())
+                .ok();
             let diagnostics = match app.path().app_data_dir() {
                 Ok(app_data) => Diagnostics::with_app_data(&app_data),
                 Err(_) => Diagnostics::in_memory(),
             };
-            let coordinator = Arc::new(SetupCoordinator::with_diagnostics(bundle, diagnostics));
+            let coordinator = Arc::new(SetupCoordinator::with_diagnostics_and_state_dir(
+                bundle,
+                diagnostics,
+                state_dir,
+            ));
 
             let autorun = spawn_autorun_if_requested(app.handle().clone(), Arc::clone(&coordinator));
             if !autorun {
@@ -710,10 +776,17 @@ pub fn run() {
                     );
                 });
 
+                // 非 autorun 正常启动瞬间立即签收升级健康文件（macOS 10 秒防回滚握手）并读取升级交接信息
+                let upgrade_handoff =
+                    update::acknowledge_post_upgrade_startup(env!("CARGO_PKG_VERSION"));
+
                 let coord_initial_plan = Arc::clone(&coordinator);
                 tauri::async_runtime::spawn(async move {
                     coord_initial_plan.refresh_local_inspection().await;
                     coord_initial_plan.refresh_stored_key_plan().await;
+                    coord_initial_plan
+                        .handle_post_upgrade_startup(upgrade_handoff)
+                        .await;
                 });
 
                 let coord_update_check = Arc::clone(&coordinator);
@@ -744,6 +817,11 @@ pub fn run() {
             setup_cancel_ai_repair,
             setup_check_update,
             setup_open_update_download,
+            setup_start_update_download,
+            setup_cancel_update_download,
+            setup_apply_update_and_restart,
+            setup_apply_deferred_reconcile,
+            setup_dismiss_post_upgrade_notice,
             setup_switch_cli_config,
         ])
         .run(tauri::generate_context!())
@@ -825,6 +903,18 @@ mod acl_consistency_tests {
             commands.contains("setup_open_update_download"),
             "未解析到 setup_open_update_download 命令"
         );
+        for online_update_cmd in [
+            "setup_start_update_download",
+            "setup_cancel_update_download",
+            "setup_apply_update_and_restart",
+            "setup_apply_deferred_reconcile",
+            "setup_dismiss_post_upgrade_notice",
+        ] {
+            assert!(
+                commands.contains(online_update_cmd),
+                "未解析到 {online_update_cmd} 命令"
+            );
+        }
         assert!(
             !commands.contains("setup_uninstall_cli"),
             "v0.5.0 统一官方标准 CLI 后不应再保留 setup_uninstall_cli 命令"
@@ -945,6 +1035,7 @@ mod acl_consistency_tests {
             AiRepairState, RepairPendingQuestion, RepairQuestionOption, RepairStep, RepairStepKind,
         };
         use crate::site_config::ModelProbeResult;
+        use crate::update::{PostUpgradeNotice, ReconcileStatus, UpdateDownloadState, UpdatePhase};
         use std::collections::BTreeSet;
 
         let ts_path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../src/setup.ts");
@@ -987,13 +1078,38 @@ mod acl_consistency_tests {
             model_probes: vec![sample_probe.clone()],
         };
         let sample_update = UpdateInfo {
-            current_version: "0.5.6".into(),
-            latest_version: "0.5.7".into(),
+            current_version: "0.5.8".into(),
+            latest_version: "0.5.9".into(),
             has_update: true,
             published_at: Some("2026-12-16T00:00:00Z".into()),
             file_size: Some(10_485_760),
             install_note: Some("直接覆盖安装".into()),
             source: "website".into(),
+            sha256: Some("a".repeat(64)),
+        };
+        let sample_update_state = UpdateDownloadState {
+            phase: UpdatePhase::Downloading,
+            target_version: Some("0.5.9".into()),
+            downloaded_bytes: 5_242_880,
+            total_bytes: Some(10_485_760),
+            percent: Some(50),
+            speed_bytes_per_sec: Some(1_048_576),
+            source_label: Some("国内加速通道".into()),
+            can_apply_in_place: true,
+            in_place_block_reason: None,
+            error: None,
+        };
+        let sample_post_upgrade = PostUpgradeNotice {
+            from_version: "0.5.8".into(),
+            to_version: "0.5.9".into(),
+            summary: "已完成平滑升级".into(),
+            reconcile_status: ReconcileStatus::Completed,
+            deferred_reason: None,
+            pending_components: vec!["codex".into()],
+        };
+        let sample_apply_resp = ApplyUpdateResponse {
+            exiting: true,
+            message: None,
         };
         let sample_step = RepairStep {
             id: 1,
@@ -1041,8 +1157,10 @@ mod acl_consistency_tests {
             last_result: Some(sample_repair_result.clone()),
         };
         let sample_snapshot = SetupSnapshot {
-            app_version: "0.5.6".into(),
+            app_version: "0.5.9".into(),
             update_info: Some(sample_update.clone()),
+            update_state: sample_update_state.clone(),
+            post_upgrade_notice: Some(sample_post_upgrade.clone()),
             connected: true,
             account_email: Some("demo@example.com".into()),
             account_nickname: Some("Demo".into()),
@@ -1071,6 +1189,9 @@ mod acl_consistency_tests {
             ("CliProviderOption", json_object_keys(&serde_json::to_value(&sample_provider).unwrap())),
             ("ModelProbeResult", json_object_keys(&serde_json::to_value(&sample_probe).unwrap())),
             ("UpdateInfo", json_object_keys(&serde_json::to_value(&sample_update).unwrap())),
+            ("UpdateDownloadState", json_object_keys(&serde_json::to_value(&sample_update_state).unwrap())),
+            ("PostUpgradeNotice", json_object_keys(&serde_json::to_value(&sample_post_upgrade).unwrap())),
+            ("ApplyUpdateResponse", json_object_keys(&serde_json::to_value(&sample_apply_resp).unwrap())),
             ("AiRepairState", json_object_keys(&serde_json::to_value(&sample_repair_state).unwrap())),
             ("AiRepairResult", json_object_keys(&serde_json::to_value(&sample_repair_result).unwrap())),
             ("RepairStep", json_object_keys(&serde_json::to_value(&sample_step).unwrap())),

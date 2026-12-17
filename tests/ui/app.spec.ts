@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
 test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进度轮播 -> 打开 Orca、AI 修复、展开高阶详情与日志反馈", async ({
@@ -567,6 +568,26 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
     const mockState = {
       appVersion: "0.4.1",
       updateInfo: null as typeof updatePayload | null,
+      updateState: {
+        phase: "idle",
+        targetVersion: null as string | null,
+        downloadedBytes: 0,
+        totalBytes: null as number | null,
+        percent: null as number | null,
+        speedBytesPerSec: null as number | null,
+        sourceLabel: null as string | null,
+        canApplyInPlace: true,
+        inPlaceBlockReason: null as string | null,
+        error: null as string | null,
+      },
+      postUpgradeNotice: null as {
+        fromVersion: string;
+        toVersion: string;
+        summary: string;
+        reconcileStatus: "running" | "completed" | "deferred" | "needsAttention";
+        deferredReason: string | null;
+        pendingComponents: string[];
+      } | null,
       connected: true,
       accountEmail: "demo@example.com",
       maskedKey: "sk-t••••3456",
@@ -609,11 +630,63 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
           mockState.updateInfo = updatePayload;
           return structuredClone(updatePayload);
         }
+        if (cmd === "setup_start_update_download") {
+          if (mockState.updateState.phase === "failed") {
+            mockState.updateState = {
+              phase: "readyToRestart",
+              targetVersion: "0.4.2",
+              downloadedBytes: 4561058,
+              totalBytes: 4561058,
+              percent: 100,
+              speedBytesPerSec: null,
+              sourceLabel: "国内加速通道",
+              canApplyInPlace: true,
+              inPlaceBlockReason: null,
+              error: null,
+            };
+          } else {
+            mockState.updateState = {
+              phase: "downloading",
+              targetVersion: "0.4.2",
+              downloadedBytes: 2280529,
+              totalBytes: 4561058,
+              percent: 50,
+              speedBytesPerSec: 1500000,
+              sourceLabel: "国内加速通道",
+              canApplyInPlace: true,
+              inPlaceBlockReason: null,
+              error: null,
+            };
+          }
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_cancel_update_download") {
+          mockState.updateState = {
+            phase: "idle",
+            targetVersion: null,
+            downloadedBytes: 0,
+            totalBytes: null,
+            percent: null,
+            speedBytesPerSec: null,
+            sourceLabel: null,
+            canApplyInPlace: true,
+            inPlaceBlockReason: null,
+            error: null,
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_apply_update_and_restart") {
+          mockState.updateState.phase = "applying";
+          return { exiting: true, message: null };
+        }
         if (cmd === "setup_open_update_download") return null;
         if (cmd === "setup_start_install") {
           mockState.hasFailure = true;
           mockState.rows[0].status = "failed";
           mockState.rows[0].detail = "缺少伴随文件";
+          mockState.updateState.phase = "failed";
+          mockState.updateState.targetVersion = "0.4.2";
+          mockState.updateState.error = "网络波动导致下载中断";
           return structuredClone(mockState);
         }
         throw new Error(`Unexpected Tauri command: ${cmd}`);
@@ -627,33 +700,159 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
   await expect(banner).toBeVisible();
   await expect(banner).toContainText("发现新版本 v0.4.2");
 
-  await banner.getByRole("button", { name: "下载新版 ↗" }).click();
-  await expect(banner).toContainText("已在浏览器开始下载；运行新版安装器前请先退出当前窗口");
-  await expect(banner).toContainText("Windows 已保护你的电脑");
-  await expect(banner).toContainText("直接覆盖安装（不卸载旧版本）");
+  // 1. 点击在线升级：进入后台静默下载（不阻塞界面）
+  await banner.getByRole("button", { name: "在线升级" }).click();
+  await expect(banner).toContainText("正在后台下载 v0.4.2");
+  await expect(banner).toContainText("50%");
+  await expect(banner).toContainText("不影响当前操作");
 
+  // 2. 取消后可暂不升级隐藏横幅
+  await banner.getByRole("button", { name: "取消" }).click();
   await page.getByRole("button", { name: "暂不升级" }).click();
   await expect(banner).toHaveCount(0);
 
+  // 3. 安装失败后展示推荐在线升级提示与浏览器兜底
   await page.getByRole("button", { name: "一键安装" }).click();
-  const failTip = page.locator(".failed-upgrade-tip");
-  await expect(failTip).toBeVisible();
-  await expect(failTip).toContainText("推荐下载 v0.4.2 重新安装以修复问题");
-  await failTip.getByRole("button", { name: "下载新版 ↗" }).click();
+  await expect(banner).toBeVisible();
+  await expect(banner).toContainText("网络波动导致下载中断");
+  await banner.getByRole("button", { name: "浏览器下载 ↗" }).click();
+
+  // 4. 重试升级后进入 readyToRestart，点「立即重启升级」触发原地重启交接
+  await banner.getByRole("button", { name: "重试升级" }).click();
+  await expect(banner).toContainText("v0.4.2 已准备就绪");
+  await banner.getByRole("button", { name: "立即重启升级" }).click();
 
   const footer = page.locator(".shell-footer");
   await expect(footer).toContainText("v0.4.1");
-  await expect(footer).toContainText("有新版 v0.4.2");
 
-  const downloadCalls = await page.evaluate(() => {
+  const invoked = await page.evaluate(() => {
     const raw = Reflect.get(window, "__MOCK_CALLS__");
-    if (!Array.isArray(raw)) return 0;
-    return raw.filter(
-      (c): c is { cmd: string } =>
-        Boolean(c && typeof c === "object" && "cmd" in c && c.cmd === "setup_open_update_download"),
-    ).length;
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .map((c) => (c && typeof c === "object" && "cmd" in c ? String(c.cmd) : ""))
+      .filter(Boolean);
   });
-  expect(downloadCalls).toBe(2);
+  expect(invoked).toContain("setup_start_update_download");
+  expect(invoked).toContain("setup_cancel_update_download");
+  expect(invoked).toContain("setup_open_update_download");
+  expect(invoked).toContain("setup_apply_update_and_restart");
+});
+
+test("安装进行中禁止立即重启升级 + 升级重启后展示挂起环境同步并支持一键应用与关闭", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.5.7",
+      updateInfo: {
+        currentVersion: "0.5.7",
+        latestVersion: "0.5.8",
+        hasUpdate: true,
+        publishedAt: "2026-12-16T08:00:00Z",
+        fileSize: 4561058,
+        installNote: null,
+        source: "website",
+      },
+      updateState: {
+        phase: "readyToRestart",
+        targetVersion: "0.5.8",
+        downloadedBytes: 4561058,
+        totalBytes: 4561058,
+        percent: 100,
+        speedBytesPerSec: null,
+        sourceLabel: "国内加速通道",
+        canApplyInPlace: true,
+        inPlaceBlockReason: null,
+        error: null,
+      },
+      postUpgradeNotice: {
+        fromVersion: "0.5.6",
+        toVersion: "0.5.7",
+        summary: "已升级至 v0.5.7，有 1 项环境同步待应用",
+        reconcileStatus: "deferred",
+        deferredReason: "检测到 CC Switch 本地代理正在运行，请先退出 CC Switch 后一键同步新版配置",
+        pendingComponents: ["CC Switch 配置"],
+      } as null | {
+        fromVersion: string;
+        toVersion: string;
+        summary: string;
+        reconcileStatus: string;
+        deferredReason: string | null;
+        pendingComponents: string[];
+      },
+      connected: true,
+      accountEmail: "demo@example.com",
+      maskedKey: "sk-t••••3456",
+      planReady: true,
+      authorizedAgentCount: 1,
+      target: "windows-x64",
+      bundleMode: "thin",
+      installOrca: true,
+      hasInstalled: true,
+      installDir: "C:\\Users\\demo\\.local\\bin",
+      stubBundle: false,
+      running: true,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: Date.now() - 2000,
+      elapsedMs: 2000,
+      rows: [
+        {
+          id: "codex",
+          title: "Codex CLI",
+          kind: "cli",
+          status: "installing",
+          installed: false,
+          version: "0.177.3",
+          selectedModel: "gpt-6.3-astra",
+          installPath: null,
+          detail: "正在安装...",
+        },
+      ],
+      events: [],
+    };
+    const calls: string[] = [];
+    Reflect.set(window, "__MOCK_CMDS__", calls);
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        calls.push(cmd);
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        if (cmd === "setup_apply_deferred_reconcile") {
+          mockState.postUpgradeNotice = {
+            fromVersion: "0.5.6",
+            toVersion: "0.5.7",
+            summary: "已升级至 v0.5.7：已无感同步最新配置规则",
+            reconcileStatus: "completed",
+            deferredReason: null,
+            pendingComponents: [],
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_dismiss_post_upgrade_notice") {
+          mockState.postUpgradeNotice = null;
+          return structuredClone(mockState);
+        }
+        throw new Error(`Unexpected Tauri command: ${cmd}`);
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 安装进行中，「立即重启升级」必须被禁用防止中途强杀
+  const updateBanner = page.locator(".update-banner").first();
+  await expect(updateBanner).toContainText("当前安装/修复正在进行，完成后即可一键重启升级");
+  await expect(updateBanner.getByRole("button", { name: "立即重启升级" })).toBeDisabled();
+
+  // 挂起的升级后收敛条可见且同样在 running 期间防误触，确认提示文案完整
+  const postBanner = page.locator(".post-upgrade-banner");
+  await expect(postBanner).toBeVisible();
+  await expect(postBanner).toContainText("检测到 CC Switch 本地代理正在运行");
+  await expect(postBanner.getByRole("button", { name: "一键应用" })).toBeDisabled();
+  await postBanner.getByRole("button", { name: "关闭升级提示" }).click();
+  await expect(postBanner).toHaveCount(0);
 });
 
 test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应商两段开关 & 3+ 供应商下拉，且统一官方标准 CLI 后不提供破坏性卸载按钮）", async ({
@@ -1180,4 +1379,268 @@ test("按场景展示升级/复用/修复文案：旧版 CC Switch 温和退出�
   await expect(page.locator(".status-line-btn")).toContainText("正在处理 CC Switch 本地代理冲突…");
   await expect(ccRow.locator(".sheet-status")).toHaveText("修复中");
   await expect(ccRow.locator(".sheet-sub")).toHaveText("正在自动处理代理冲突 (1/3)...");
+});
+
+test("问题反馈弹窗：文本框粘贴图片、缩略图展示、点击看原图/点空白关闭、第 6 张才提示、排序、删除再贴与有序提交", async ({
+  page,
+}) => {
+  // 真实按 tauri.conf.json 的生产 img-src CSP 约束页面，防止 WebView 拦截 blob: 缩略图/原图漏检
+  const tauriConf = JSON.parse(
+    readFileSync(new URL("../../src-tauri/tauri.conf.json", import.meta.url), "utf8")
+  ) as { app?: { security?: { csp?: string } } };
+  const imgSrcDirective = (tauriConf.app?.security?.csp ?? "")
+    .split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith("img-src "));
+  expect(imgSrcDirective).toBeTruthy();
+  await page.route("**/", async (route) => {
+    const req = route.request();
+    if (req.resourceType() !== "document") {
+      await route.continue();
+      return;
+    }
+    const resp = await route.fetch();
+    await route.fulfill({
+      response: resp,
+      headers: {
+        ...resp.headers(),
+        "content-security-policy": imgSrcDirective!,
+      },
+    });
+  });
+
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.5.8",
+      updateInfo: {
+        currentVersion: "0.5.8",
+        latestVersion: "0.5.8",
+        hasUpdate: false,
+        publishedAt: null,
+        fileSize: null,
+        installNote: null,
+        source: "website",
+      },
+      updateState: {
+        phase: "idle",
+        targetVersion: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        percent: null,
+        speedBytesPerSec: null,
+        sourceLabel: null,
+        canApplyInPlace: true,
+        inPlaceBlockReason: null,
+        error: null,
+      },
+      postUpgradeNotice: null,
+      connected: true,
+      accountEmail: "demo@token-matrix.ai",
+      maskedKey: "sk-t****3456",
+      planReady: true,
+      authorizedAgentCount: 3,
+      target: "windows-x64",
+      bundleMode: "thin",
+      installOrca: true,
+      hasInstalled: true,
+      aiRepair: {
+        running: false,
+        phase: "idle",
+        component: null,
+        engine: null,
+        round: 0,
+        maxRounds: 3,
+        startedAt: 0,
+        elapsedMs: 0,
+        message: "",
+        steps: [],
+        touchedFiles: [],
+        pendingQuestion: null,
+        hasPendingNote: false,
+        lastResult: null,
+      },
+      installDir: "C:\\Users\\demo\\AppData\\Local\\TokenMatrix\\bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: "~\\AppData\\Roaming\\com.tokenmatrix.setup\\logs\\setup.log",
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        {
+          id: "codex",
+          title: "Codex CLI",
+          kind: "cli",
+          status: "ready",
+          installed: true,
+          hasOriginalConfig: true,
+          configMode: "tokenMatrix",
+          activeProviderId: "token-matrix",
+          activeProviderName: "Token Matrix",
+          providers: [],
+          version: "0.177.4",
+          selectedModel: "gpt-5.3-codex",
+          installPath: "C:\\Users\\demo\\.local\\bin\\codex.exe",
+          detail: "已就绪",
+        },
+      ],
+      events: [],
+    };
+    const submittedFeedbacks: Array<Record<string, unknown>> = [];
+    Reflect.set(window, "__SUBMITTED_FEEDBACKS__", submittedFeedbacks);
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string, args?: Record<string, unknown>) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        if (cmd === "setup_submit_feedback") {
+          submittedFeedbacks.push((args?.request as Record<string, unknown>) ?? {});
+          return { id: "11223344-5566-4777-8888-99aabbccddee" };
+        }
+        throw new Error(`Unexpected Tauri command: ${cmd}`);
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 1. 打开问题反馈弹窗，页面不得主动暴露“最多 5 张”或“0/5”上限提示文案
+  await page.getByRole("button", { name: "反馈" }).click();
+  const dialog = page.locator(".feedback-dialog");
+  await expect(dialog).toBeVisible();
+  await expect(dialog).not.toContainText("最多");
+  await expect(dialog).not.toContainText("/ 5");
+  await expect(dialog.locator(".feedback-thumb-strip")).toHaveCount(0);
+
+  // 辅助函数：在反馈文本框中派发带真实 PNG 文件的 paste 事件
+  const pastePng = async (
+    name: string,
+    colorRgb: [number, number, number],
+    size: [number, number] = [24, 24]
+  ) => {
+    await page.evaluate(
+      async ({ fileName, rgb, dims }) => {
+        const canvas = document.createElement("canvas");
+        canvas.width = dims[0];
+        canvas.height = dims[1];
+        const ctx = canvas.getContext("2d")!;
+        ctx.fillStyle = `rgb(${rgb[0]}, ${rgb[1]}, ${rgb[2]})`;
+        ctx.fillRect(0, 0, dims[0], dims[1]);
+        ctx.fillStyle = "#ffffff";
+        ctx.fillRect(4, 4, Math.max(8, dims[0] / 3), Math.max(8, dims[1] / 3));
+        const blob = await new Promise<Blob>((resolve) =>
+          canvas.toBlob((b) => resolve(b!), "image/png")
+        );
+        const file = new File([blob], fileName, { type: "image/png" });
+        const dt = new DataTransfer();
+        dt.items.add(file);
+        const ev = new ClipboardEvent("paste", {
+          bubbles: true,
+          cancelable: true,
+          clipboardData: dt,
+        });
+        const textarea = document.querySelector(".feedback-textarea")!;
+        textarea.dispatchEvent(ev);
+      },
+      { fileName: name, rgb: colorRgb, dims: size }
+    );
+  };
+
+  // 2. 依次粘贴 5 张截图：缩略图显示在输入框下方，且满 5 张时仍无超限报错
+  await pastePng("shot-1.png", [220, 40, 40]);
+  await pastePng("shot-2.png", [40, 180, 70]);
+  await pastePng("shot-3.png", [40, 90, 220]);
+  await pastePng("shot-4.png", [230, 170, 20]);
+  await pastePng("shot-5.png", [150, 50, 210]);
+
+  const thumbs = dialog.locator(".feedback-thumb-item");
+  await expect(thumbs).toHaveCount(5);
+  await expect(dialog.locator(".feedback-image-notice")).toHaveCount(0);
+
+  // 断言每张缩略图在生产 img-src CSP 下都真实解码渲染成功（非破图）
+  await expect
+    .poll(async () =>
+      dialog.locator(".feedback-thumb-img").evaluateAll((imgs) =>
+        imgs.every((el) => {
+          const img = el as HTMLImageElement;
+          return img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+        })
+      )
+    )
+    .toBe(true);
+
+  // 3. 粘贴第 6 张图时才提示超限，且缩略图保持 5 张
+  await pastePng("shot-6.png", [10, 10, 10]);
+  await expect(thumbs).toHaveCount(5);
+  await expect(dialog.locator(".feedback-image-notice")).toContainText("最多只能添加 5 张图片");
+
+  // 4. 点击第 2 张缩略图打开原图灯箱；点图片本身不关闭，点其他空白区域立即关闭原图且保留反馈弹窗
+  await thumbs.nth(1).locator(".feedback-thumb-btn").click();
+  const lightbox = page.locator(".image-lightbox-backdrop");
+  await expect(lightbox).toBeVisible();
+  await expect(lightbox.locator(".image-lightbox-meta")).toContainText("2 / 5");
+  await expect(lightbox.locator(".image-lightbox-meta")).toContainText("shot-2.png");
+  await expect
+    .poll(async () =>
+      lightbox.locator(".image-lightbox-img").evaluate((el) => {
+        const img = el as HTMLImageElement;
+        return img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+      })
+    )
+    .toBe(true);
+
+  await lightbox.locator(".image-lightbox-img").click();
+  await expect(lightbox).toBeVisible();
+
+  // 点击灯箱左上角空白区域关闭原图
+  await lightbox.click({ position: { x: 8, y: 8 } });
+  await expect(lightbox).toHaveCount(0);
+  await expect(dialog).toBeVisible();
+
+  // 5. 移动顺序：先点击第 1 张“向右移动”，再把第 5 张拖拽到第 1 张位置
+  await thumbs.nth(0).hover();
+  await thumbs.nth(0).getByRole("button", { name: "向右移动第 1 张图片" }).click();
+  await expect(thumbs.nth(0).locator("img")).toHaveAttribute("alt", "shot-2.png");
+  await expect(thumbs.nth(1).locator("img")).toHaveAttribute("alt", "shot-1.png");
+
+  await thumbs.nth(4).dragTo(thumbs.nth(0));
+  await expect(thumbs.nth(0).locator("img")).toHaveAttribute("alt", "shot-5.png");
+
+  // 6. 删除第 2 张小图 -> 清除超限提示 -> 再次粘贴新图成功回到 5 张
+  await thumbs.nth(1).getByRole("button", { name: "删除第 2 张图片" }).click();
+  await expect(thumbs).toHaveCount(4);
+  await expect(dialog.locator(".feedback-image-notice")).toHaveCount(0);
+
+  // 粘贴一张超过 1600px 的高分辨率截图，验证客户端自动缩放并转码压缩（不原样传超大 PNG）
+  await pastePng("shot-4k.png", [0, 190, 190], [2200, 1400]);
+  await expect(thumbs).toHaveCount(5);
+  await expect(thumbs.nth(4).locator("img")).toHaveAttribute("alt", /^shot-4k\.(png|webp|jpg)$/);
+
+  // 7. 提交反馈：验证传给后端的图片数组严格保持用户排好的顺序，提交成功后清空缩略图
+  await dialog.locator(".feedback-textarea").fill("附图定位报错");
+  await dialog.getByRole("button", { name: "提交反馈" }).click();
+  await expect(dialog).toContainText("11223344-5566-4777-8888-99aabbccddee");
+  await expect(dialog.locator(".feedback-thumb-strip")).toHaveCount(0);
+
+  const submitted = await page.evaluate(() => {
+    const list = Reflect.get(window, "__SUBMITTED_FEEDBACKS__") as Array<{
+      description: string;
+      images?: Array<{ name: string; mimeType: string; dataBase64: string }>;
+    }>;
+    return list;
+  });
+  expect(submitted).toHaveLength(1);
+  expect(submitted[0].description).toBe("附图定位报错");
+  const submittedNames = submitted[0].images?.map((i) => i.name) ?? [];
+  expect(submittedNames.slice(0, 4)).toEqual([
+    "shot-5.png",
+    "shot-1.png",
+    "shot-3.png",
+    "shot-4.png",
+  ]);
+  expect(submittedNames[4]).toMatch(/^shot-4k\.(png|webp|jpg)$/);
+  for (const img of submitted[0].images ?? []) {
+    expect(["image/png", "image/webp", "image/jpeg"]).toContain(img.mimeType);
+    expect(img.dataBase64.length).toBeGreaterThan(20);
+  }
 });

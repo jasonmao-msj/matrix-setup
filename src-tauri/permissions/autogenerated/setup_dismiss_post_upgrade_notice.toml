@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-dismiss-post-upgrade-notice"
+description = "Enables the setup_dismiss_post_upgrade_notice command without any pre-configured scope."
+commands.allow = ["setup_dismiss_post_upgrade_notice"]
+
+[[permission]]
+identifier = "deny-setup-dismiss-post-upgrade-notice"
+description = "Denies the setup_dismiss_post_upgrade_notice command without any pre-configured scope."
+commands.deny = ["setup_dismiss_post_upgrade_notice"]
