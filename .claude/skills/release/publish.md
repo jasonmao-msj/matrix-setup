@@ -97,30 +97,16 @@ R=jasonmao-msj/matrix-setup
 
 ## 5. 同步五处版本号、打标签与触发发版
 
-1. **核对 5 处版本号必须严格等于目标 `X.Y.Z`（不带 `v`）：**
-   - `package.json` → `"version"`
-   - `package-lock.json` → 根 `"version"` 与 `packages[""].version`
-   - `src-tauri/Cargo.toml` → `[package]` 下的 `version`
-   - `src-tauri/Cargo.lock` → `name = "matrix-setup"` 条目的 `version`
-   - `src-tauri/tauri.conf.json` → `"version"`
-
-   快速校验命令：
+1. **同步并核对 5 处锁步版本号为目标 `X.Y.Z`（不带 `v`）：**
+   统一使用内置脚本原子同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 与 `src-tauri/Cargo.lock`：
    ```bash
-   node -e '
-     const fs = require("fs");
-     const pkg = JSON.parse(fs.readFileSync("package.json", "utf8")).version;
-     const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
-     const tauri = JSON.parse(fs.readFileSync("src-tauri/tauri.conf.json", "utf8")).version;
-     const cargo = fs.readFileSync("src-tauri/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m)?.[1];
-     const cargoLock = fs.readFileSync("src-tauri/Cargo.lock", "utf8").match(/name = "matrix-setup"\r?\nversion = "([^"]+)"/)?.[1];
-     console.log({ pkg, lockRoot: lock.version, lockPkg: lock.packages?.[""]?.version, tauri, cargo, cargoLock });
-   '
+   node scripts/sync-version.mjs --version X.Y.Z
    ```
-   **缺改 `Cargo.lock` 会导致 CI 和 `offline-bundle.yml` 的 `--locked` 直接报错；`tauri.conf.json` 与 tag 不一致会导致客户端启动更新检测死循环。**
+   **缺改 `Cargo.lock` 会导致 `--locked` 构建直接报错；`tauri.conf.json` 与 tag 不一致会导致客户端在线升级版本比对异常。**
 
 2. **若 `origin/main` 尚未升至 `X.Y.Z`：**
    - 在自己的 worktree 从 `origin/main` 切分支 `chore/release-vX.Y.Z`；
-   - 更新上述 5 个文件（`Cargo.lock` 可执行 `cargo check --manifest-path src-tauri/Cargo.toml` 同步后再用 `--locked` 核验）；
+   - 运行 `node scripts/sync-version.mjs --version X.Y.Z`；
    - 本地跑：`npm run bundle:stub && npm test && npm run build && cargo check --locked --manifest-path src-tauri/Cargo.toml`；
    - 开 PR，等 GitHub `CI`（Windows + macOS）全绿，以 `--merge` 合入 `main`。
 

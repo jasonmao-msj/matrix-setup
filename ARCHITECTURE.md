@@ -1,72 +1,86 @@
-# Token Matrix Setup 架构设计蓝图
+# Token Matrix Setup 架构说明
 
-## 1. 设计目标与 SLA
+## 1. 目标与平台范围
 
-- **核心指标**：用户从打开安装包到全套工作台与授权 Agent 就绪，总耗时 **< 5 分钟**（不含安装包下载时间）：
-  - **正常路径（≥ 95% 用户）**：纯确定性并发离线安装 + 静默配置 + 三路并发探针，目标耗时 **40 ~ 90 秒**。
-  - **异常自愈路径（< 5% 用户）**：确定性引擎快速识别阻塞 → 原地唤醒离线内置 `Codex CLI` 靶向排障（限时 90 秒） → 确定性复验通过，目标总耗时 **2.5 ~ 3.5 分钟**。
-- **平台优先级**：**Windows（x64 / arm64）为第一保障平台**；同时在 macOS（Apple Silicon / Intel，也是主力开发机）与 Linux（x64 / arm64）保持完整跨平台架构一致性。
+- **端到端 SLA**：用户从启动安装助手到 Orca、CC Switch 及已授权 Agent 全部通过探针验收，总耗时 **< 5 分钟**（常规确定性路径 **40 ~ 90 秒**，不含弱网首次组件下载耗时）。
+- **平台策略**：**Windows（`x64` / `arm64`）为第一保障平台**，**macOS（`arm64` / `x64`）** 并行支持与日常开发；Linux 暂不纳入 CI 与发版矩阵（仅在 `scripts/bundle-catalog.json` 保留元数据扩展位）。
 
 ---
 
-## 2. 分层架构
+## 2. 模块分层
 
 ```text
-Layer 0: 构建期离线打包层 (scripts/prepare-bundle.mjs)
-  └─ 按 target (win/mac/linux × x64/arm64) 拉取并校验 SHA-256，生成单文件安装包内嵌资源
-       ├─ bundle-manifest.json
-       └─ payload/{codex, claude, agy, ccswitch, orca} (全原生制品，零 Node.js/npm 运行时依赖)
+构建与制品层 (scripts/)
+  ├─ bundle-catalog.json          : 5 大官方原生制品版本、URL、SHA-256 与最低版本下限
+  ├─ prepare-bundle.mjs           : 生成 thin（导出预压缩包 + 精简清单）或 offline（内嵌 payload/）资源
+  ├─ windows-sign.mjs             : Tauri Windows signCommand（覆盖主程序、NSIS 插件、uninstall.exe 与安装包）
+  ├─ generate-release-manifest.mjs: 规范化产物命名并输出 release-manifest.json / components-manifest.json
+  └─ sync-release-to-cos.mjs      : 分片并发直推 COS/S3，供草稿 Release 原子转正前就绪国内镜像
 
-Layer 1: 桌面宿主与安全凭据层 (Tauri 2 + Credential Store + Deep Link)
-  └─ tokenmatrix://connect?key=... 单实例唤起，密钥存入 Windows Credential Manager / macOS Keychain
+桌面宿主、鉴权与在线升级层 (src-tauri/src/)
+  ├─ lib.rs         : Tauri 命令入口、单实例锁、tokenmatrix:// Deep Link 导入、CI 无头 autorun 通道
+  ├─ auth.rs        : 官网邮箱密码 + 2FA 登录、异常系统代理自动切直连回退
+  ├─ credential.rs  : Windows Credential Manager / macOS Keychain 凭据存取
+  ├─ site_config.rs : 拉取 GET /api/installer/config（精选模型/版本下限/REPAIR_SKILL）、探针免扣窗生命周期与量化报告上报
+  ├─ state.rs       : 本地安装状态持久化与升级后延迟收敛记录
+  └─ update.rs      : GET /api/downloads 版本检查、后台静默下载验签、Windows NSIS / macOS 原子交换原地升级与健康握手
 
-Layer 2: 95% 确定性安装内核 (src-tauri/src/installer/)
-  ├─ preflight.rs : OS/Arch 校验、磁盘空间、受管目录可写性、进程互斥检查
-  ├─ cli.rs       : Codex / Claude / Agy 并行落盘（含 Windows 运行中 .exe 重命名热替换）
-  ├─ desktop.rs   : Windows MSI (1618 锁轮询) & NSIS 静默安装 / macOS .app.tar.zst 解包去隔离 / Linux AppImage
-  ├─ env.rs       : Windows HKCU\Environment (保留 REG_EXPAND_SZ) + WM_SETTINGCHANGE 广播；Unix Shell PATH
-  ├─ ccswitch.rs  : 零弹窗静默配置落盘（同步写入 ~/.cc-switch/cc-switch.db 与三大客户端 Live 配置）
-  └─ verify.rs    : 落盘哈希/版本校验 + tokio::join! 三路并发真实客户端连接探针
+制品下载与校验层 (src-tauri/src/bundle/)
+  ├─ mod.rs         : 解析 bundle-manifest.json，统一抽象 offline 内嵌制品与 thin 远端制品
+  └─ downloader.rs  : 4 路并发 Range 分片下载、国内加速源 → 官网 → 上游多源回退、压缩流与解压后二进制双重 SHA-256 校验、持久组件缓存
 
-Layer 3: 5% Codex CLI 兜底自愈层 (src-tauri/src/doctor/)
-  └─ 确定性步骤失败 → 生成结构化 FaultContext → 隔离 CODEX_HOME 原地调用 payload/codex exec --json
-     → 仅利用本地离线制品解除环境阻塞（严禁公网重下二进制）→ 回炉 installer::verify 独立复验
+确定性安装内核 (src-tauri/src/installer/)
+  ├─ mod.rs         : 安装编排状态机、并发预取、本机巡检、配置往返切换与恢复原配置
+  ├─ preflight.rs   : 架构校验、官方标准 CLI 目录准备、v0.1~v0.4.2 私有目录无感迁移清理
+  ├─ cli.rs         : Codex Standalone 完整包 / Claude 官方版本布局 / Agy 单文件落盘（拒绝脚本包装器，支持 Win 热替换）
+  ├─ desktop.rs     : Windows 注册表+PE 版本检测、MSI 1618 锁轮询与 NSIS 静默安装；macOS .app.tar.zst 解包去隔离与 ~/Applications 降级
+  ├─ env.rs         : Windows HKCU\Environment\Path（严格保留 REG_EXPAND_SZ + WM_SETTINGCHANGE）与 Unix 登录 Shell PATH 置顶
+  ├─ ccswitch.rs    : 零弹窗单事务写入 cc-switch.db + 三端 Live 配置（支持自定义目录覆写、PROXY_MANAGED 拦截与孤儿代理自愈）
+  └─ verify.rs      : 确定性四关验收（入口一致 → 制品完整 → 配置清洁 → 隔离沙箱多模型并发探针）
+
+AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, feedback.rs)
+  ├─ doctor/mod.rs  : Codex → Claude → Agy 顺位隔离沙箱调用、工具轨迹解析、交互式提问/插话/截图透传
+  ├─ repair.rs      : 常驻「AI 修复」请求与图片附件（≤3 张、单张 ≤2 MiB）边界解码校验
+  ├─ diagnostics.rs : 全链路密钥/Token 脱敏与 2 MiB 双文件滚动日志 (<appData>/logs/setup.log)
+  └─ feedback.rs    : POST /v1/feedback 诊断上报（纯 JSON 或最多 5 张二进制 multipart/form-data 截图）
 ```
 
 ---
 
-## 3. 核心工程决策细则
+## 3. 关键工程机制
 
-### 3.1 选项 A：单文件全量离线安装包
+### 3.1 双形态分发：默认极速瘦包（`thin`）与全量离线包（`offline`）
 
-下载前由官网识别 `OS + CPU 架构`，向用户交付单个自包含安装包：
-- **Windows（首要保障）**：NSIS 单文件 `.exe` 安装器/引导器，内嵌全部离线 `payload/`，彻底规避用户在 `.zip` 预览窗口直接双击导致丢失同级目录文件、以及 PowerShell `ExecutionPolicy` 拦截脚本的问题。
-- **macOS**：单文件 `.dmg`（内含整包 ad-hoc 或 Developer ID 签名的 `Token Matrix.app`，离线制品置于 `Contents/Resources/bundle/payload/`）。CI 阶段预先将 `CC Switch.dmg` 与 `Orca.dmg` 提取压缩为 `.app.tar.zst`，避免用户机 `hdiutil attach` 卡死，并在落盘时由 Rust 直接剥离 `com.apple.quarantine` 属性，实现全程零二次安全弹窗。
-- **Linux**：单文件 `.deb`（Codex 采用 `musl` 静态链接二进制，AppImage 在无 `libfuse2` 环境下自动 `--appimage-extract` 解包运行）。
+- **`thin` 模式（默认发版形态）**：安装包仅内嵌 `bundle-manifest.json`（记录 5 大组件原始与预压缩 SHA-256、尺寸与上游回退地址），安装包体积约 5 ~ 10 MB。安装期 `bundle/downloader.rs` 优先请求官网/COS 国内加速源，超时或异常时自动剥离坏代理并回退上游，校验通过后缓存至系统缓存目录（`$LOCALAPPDATA\token-matrix-setup\components` / `~/Library/Caches/token-matrix-setup/components`），重装或升级未变组件零重复下载。
+- **`offline` 模式（受限内网可选）**：构建期将 5 大原生制品直接打入资源目录 `payload/`，安装期零网络二进制拉取。
 
-### 3.2 Windows 优先专项加固
+### 3.2 官方标准 CLI 落盘布局与 Windows 专项加固
 
-1. **运行中 `.exe` 免杀进程热替换**：当目标位置存在正在运行的旧版 `codex.exe` / `claude.exe` / `agy.exe` 导致覆写报 `ERROR_SHARING_VIOLATION` 时，利用 NTFS 允许重命名活动可执行文件的特性，将其移为 `<name>.old.<timestamp>.exe`（下次启动清理），再将新版原子移入原位。
-2. **Windows Installer `1618` 互斥锁等待**：安装 `CC Switch.msi` 前探测系统 `Global\_MSIExecute` 互斥体；若遇系统后台更新占用，按指数退避轮询等待（最长 45 秒），避免直接抛出 1618 失败。
-3. **注册表 `PATH` 类型安全**：修改 `HKCU\Environment\Path` 时严格保留 `REG_EXPAND_SZ` 类型（绝不降级为 `REG_SZ`），去重置顶 `%LOCALAPPDATA%\TokenMatrix\bin` 后广播 `WM_SETTINGCHANGE`。
-4. **真实用户主目录定位**：与上游 CC Switch 保持一致，在 Windows 上通过 `FOLDERID_Profile`（`dirs::home_dir()`）定位用户主目录，不受 Git Bash / MSYS 注入的 `HOME` 环境变量干扰。
+为保证用户离开安装助手后在任意终端、IDE 或第三方工具中升级和调用行为完全符合官方预期，自 `v0.5.0` 起统一采用各 CLI 官方原生目录布局（Stage 0 自动清理历史 `%LOCALAPPDATA%\TokenMatrix\bin` 残留与旧 `PATH` 项）：
 
-### 3.3 CC Switch 零弹窗静默种子落盘机制
+1. **目录布局**：
+   - **Codex CLI**：完整解包官方 `codex-package`（含 `codex`、`rg`、`codex-command-runner` / Windows 沙箱伴随组件与 `codex-package.json`）至 `~/.codex/packages/standalone/current`，可见入口落盘于 Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`、macOS `~/.local/bin/codex`。
+   - **Claude Code**：落盘官方版本目录 `~/.local/share/claude/versions/<ver>`，并在 `~/.local/bin/claude(.exe)` 建立入口。
+   - **Antigravity CLI**：落盘 `~/.local/bin/agy(.exe)`。
+2. **拒绝残缺与脚本包装复用**：本机巡检遇到 npm/PowerShell `.cmd`/`.ps1` 包装脚本、低于网关动态 `clientConstraints` 版本下限、或缺失 `codex-package.json` 的单文件残缺二进制时，一律判定 `NeedsInstall` 强制升级为官方原生完整包。
+3. **运行中 `.exe` 免强杀热替换**：Windows 目标 `.exe` 被其他终端持有内核 `SEC_IMAGE` 锁导致写入冲突时，利用 NTFS 允许重命名活动映像文件的特性将其原子改名为 `<name>.old.<ts>.exe`（后续预检自动回收），再落盘新版可执行文件。
+4. **注册表 `PATH` 类型与 MSI 锁保护**：更新 `HKCU\Environment\Path` 时原样保持 `REG_EXPAND_SZ`（防止 `%USERPROFILE%` 等宏失效）并广播 `WM_SETTINGCHANGE`；调用 `msiexec` 前探测 `Global\_MSIExecute` 互斥锁，避免与系统后台安装冲突报 `1618`。
 
-上游 `ccswitch://v1/import` 协议出于防网页诱导考虑强制要求前端弹窗确认，且单槽位队列不支持并发导入。本安装器作为拥有本地系统权限的受信任安装程序，采用**双写原子同步**实现零弹窗静默激活：
+### 3.3 CC Switch 双写同步与多供应商切换
 
-1. **状态检测与原配置保护**：
-   - 检查 `~/.cc-switch/cc-switch.db`（Schema v31+，`providers` 与 `provider_endpoints` 表）以及三大客户端的 Live 配置（`~/.claude/settings.json`、`~/.codex/config.toml` + `auth.json`、`~/.gemini/config/config.json`）。
-   - 若 CC Switch 正在运行，先协调安全连接或提醒关闭，并检测是否存在本地代理接管占位符（`PROXY_MANAGED`）。
-   - 首次接管前将用户原有的非空 Live 配置备份至本机安全备份目录及 CC Switch 供应商表（保留原记录，仅将原记录 `is_current` 置为 `0`），确保用户随时可在 CC Switch 内一键切回原供应商。
-2. **SQLite 供应商表幂等 Upsert**：
-   - 在 `~/.cc-switch/cc-switch.db` 的单个 `SAVEPOINT` 事务中，为已授权的 `claude`、`codex`、`agy` 写入 `Token Matrix` 供应商记录（`is_current = 1`）及对应网关地址（Codex 为 `https://token-matrix.com/v1`，Claude / Agy 为 `https://token-matrix.com`）。
-3. **客户端 Live 配置原子落盘**：
-   - 同步以临时文件 + `fsync` + `rename` 原子更新三大客户端的 Live 配置文件，使 CLI、Orca 与 CC Switch UI 状态在安装完成瞬间 100% 一致，紧接着直接进入三路并发探针验收。
+1. **代理接管安全保护**：安装前检查 `~/.cc-switch/cc-switch.db`（`proxy_config`）与三端 Live 配置中的 `PROXY_MANAGED` 占位符。若 CC Switch 正在运行且开启了本地代理接管，明确提示或协调退出，绝不静默覆写破坏代理链路；若 CC Switch 未运行但残留孤儿占位符，则自动备份至 `.proxy-managed.bak`（不污染真实 `.orig` 原始备份）并复位直连。
+2. **自定义目录覆写感知**：自动读取 `~/.cc-switch/settings.json` 中的 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir`，保证落盘、探针与恢复路径和 CC Switch 完全一致。
+3. **原子落盘与往返切换**：单事务 Upsert `cc-switch.db` 供应商记录并同步更新 `~/.cc-switch/settings.json` 当前供应商指针（`currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy`）及三端 Live 配置（含 Claude `FABLE` / `OPUS` / `SONNET` / `HAIKU` 四档独立环境变量、清理废弃顶层键与未知 Schema 键）。安装后支持在 UI 内一键在 `Token Matrix` 与用户原配置间无损往返切换。
 
-### 3.4 Codex CLI 5% 兜底自愈协议
+### 3.4 确定性四关验收与懒开启免扣探针窗
 
-- **原地免安装启动**：直接调用安装包内置的 `payload/codex/codex(.exe)`，即使前序受管目录写入失败也能正常运行。
-- **配置完全隔离**：每次排障创建一次性临时目录作为 `CODEX_HOME`，动态生成指向 `https://token-matrix.com/v1` 的最小 `config.toml`，绝不污染用户真实的 `~/.codex`。
-- **结构化上下文移交**：向 `codex exec --json` 提供 `FaultContext`（含失败组件、阶段、退出码、尾部 stderr、本地离线制品绝对路径与 SHA-256、环境快照）。
-- **零信任复验**：限时 90 秒；Codex 退出后必须重新执行 `installer::verify` 进行硬核哈希、版本与连通性校验，绝不采信模型口头报告的“已成功”。
+每个已授权 CLI 必须依次通过 `installer::verify` 四道独立门禁才可标记 `Ready`：
+- **关 1（入口一致）**：在真实登录 Shell（macOS）或合并注册表 `PATH`（Windows）中解析命令，确认第一顺位命中目标可执行文件而非 npm/Homebrew 旧版遮蔽。
+- **关 2（制品完整）**：独立进程执行 `--version`（显式禁用 Claude/Agy 后台自动更新器），核验二进制可启动、伴随文件齐全且版本满足下限。
+- **关 3（配置清洁）**：校验 Live 配置文件语法有效、指向 Token Matrix 网关且无冲突旧键或残留环境变量。
+- **关 4（隔离连通探针）**：构造临时隔离沙箱目录（仅复制本次核心网关配置，剥离用户第三方损坏 MCP/插件/旧 `auth.json`），并发探测已授权模型（注入 `X-TM-Install-Probe` 免扣会话头）。免扣窗口延迟至首次实际模型调用前才向 `POST /api/installer/probe/start` 开启并支持自动续期，无免扣资格账号自动静默降级为每端单轻量主力模型探测。
+
+### 3.5 零信任多 CLI AI 自愈与在线静默升级
+
+- **多引擎顺位与零信任复验**：自动自愈与常驻「AI 修复」共享 `doctor` 沙箱执行器，按健康已装 CLI 顺位（`Codex CLI → Claude Code → Antigravity CLI`，优先避开故障组件自身）在一次性隔离目录中运行，多模态截图参数与提示词之间严格以 `--` 分隔；常驻手动修复绝不开启免费探针窗口。任何一轮 AI 返回后必须重新通过上述确定性验证器复验，模型口头声称成功但复验不过一律判败。
+- **应用内在线静默升级**：`update.rs` 从官网 `GET /api/downloads` 获取生效版本与 `sha256`（严格只升不降，遵循后台 `pinned` 控版锁定），后台下载并校验 SHA-256 与系统代码签名后进入 `readyToRestart`。用户确认重启后，Windows 通过静默 NSIS `/S` + `nsis/hooks.nsh` 借 `explorer.exe` 降权自拉起，macOS 在可写且签名合规时执行同目录原子交换与 10 秒启动健康签收（崩溃自动回退旧版）。
