@@ -5,6 +5,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { buildReleaseArtifacts } from "../scripts/generate-release-manifest.mjs";
 import {
   normalizeVersionArg,
@@ -444,4 +445,20 @@ test("sync-version.mjs 原子同步五处锁步版本号并拒绝非法版本", 
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test("offline-bundle.yml 正式版原子转正后等待 GitHub /releases/latest 刷新再推送 Webhook", async () => {
+  const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+  const yml = await fs.readFile(
+    path.join(repoRoot, ".github", "workflows", "offline-bundle.yml"),
+    "utf8",
+  );
+  const editIdx = yml.indexOf(
+    'gh release edit "$RELEASE_TAG" --repo "$GH_REPO" --draft=false --prerelease=false',
+  );
+  const latestPollIdx = yml.indexOf('gh api "repos/${GH_REPO}/releases/latest"');
+  const webhookIdx = yml.indexOf("主动推送 Release 清单至管理后台 Webhook");
+  assert.ok(editIdx > 0, "缺少正式版原子转正步骤");
+  assert.ok(latestPollIdx > editIdx, "原子转正后必须探测 GitHub /releases/latest 是否已刷新");
+  assert.ok(webhookIdx > latestPollIdx, "探测 /releases/latest 必须位于推送 Webhook 之前");
 });
