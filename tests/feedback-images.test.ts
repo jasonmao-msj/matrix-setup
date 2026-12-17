@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   MAX_FEEDBACK_IMAGES,
@@ -29,8 +30,13 @@ test("reorderItems 按拖拽或前移/后移目标位置重排且不修改原数
   assert.deepEqual(src, ["a", "b", "c", "d"]);
 });
 
-test("extractClipboardImageFiles 兼容 items 与 files 并去重、过滤非图片项", () => {
-  const pngFile = new File([new Uint8Array([1, 2, 3])], "shot.png", {
+test("extractClipboardImageFiles 优先 items 并在 lastModified 漂移时不重复产出，无 items 时回退 files", () => {
+  const itemPng = new File([new Uint8Array([1, 2, 3])], "image.png", {
+    type: "image/png",
+    lastModified: 1004,
+  });
+  // 模拟 Chromium/WebView2 中 clipboardData.files 快照与 items.getAsFile() 的 lastModified 差值
+  const filesPng = new File([new Uint8Array([1, 2, 3])], "image.png", {
     type: "image/png",
     lastModified: 1000,
   });
@@ -43,20 +49,29 @@ test("extractClipboardImageFiles 兼容 items 与 files 并去重、过滤非图
     lastModified: 1002,
   });
 
-  const fakeClipboard = {
+  const bothClipboard = {
     items: [
       { kind: "string", type: "text/plain", getAsFile: () => null },
-      { kind: "file", type: "image/png", getAsFile: () => pngFile },
+      { kind: "file", type: "image/png", getAsFile: () => itemPng },
       { kind: "file", type: "text/plain", getAsFile: () => txtFile },
     ],
-    files: [pngFile, webpFile, txtFile],
+    files: [filesPng, txtFile],
   } as unknown as DataTransfer;
 
-  const extracted = extractClipboardImageFiles(fakeClipboard);
   assert.deepEqual(
-    extracted.map((f) => f.name),
-    ["shot.png", "clip.webp"]
+    extractClipboardImageFiles(bothClipboard).map((f) => f.name),
+    ["image.png"]
   );
+
+  const filesOnlyClipboard = {
+    items: [],
+    files: [webpFile, txtFile],
+  } as unknown as DataTransfer;
+  assert.deepEqual(
+    extractClipboardImageFiles(filesOnlyClipboard).map((f) => f.name),
+    ["clip.webp"]
+  );
+
   assert.deepEqual(extractClipboardImageFiles(null), []);
 });
 
@@ -64,4 +79,24 @@ test("normalizeFeedbackMime 归一化 image/jpg 与空白大小写", () => {
   assert.equal(normalizeFeedbackMime(" IMAGE/JPG "), "image/jpeg");
   assert.equal(normalizeFeedbackMime("Image/PNG"), "image/png");
   assert.equal(normalizeFeedbackMime("image/webp"), "image/webp");
+});
+
+test("tauri.conf.json CSP 与 devCsp 的 img-src 均允许 blob: 以保证缩略图和原图正常渲染", () => {
+  const conf = JSON.parse(
+    readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8")
+  ) as {
+    app?: { security?: { csp?: string; devCsp?: string } };
+  };
+  for (const field of ["csp", "devCsp"] as const) {
+    const policy = conf.app?.security?.[field] ?? "";
+    const imgDirective = policy
+      .split(";")
+      .map((part) => part.trim())
+      .find((part) => part.startsWith("img-src "));
+    assert.ok(imgDirective, `${field} 缺少 img-src 指令`);
+    const tokens = imgDirective.split(/\s+/);
+    assert.ok(tokens.includes("blob:"), `${field} 的 img-src 必须包含 blob:，否则 WebView 会拦截 URL.createObjectURL 预览图`);
+    assert.ok(tokens.includes("data:"), `${field} 的 img-src 必须保留 data:`);
+    assert.ok(tokens.includes("'self'"), `${field} 的 img-src 必须保留 'self'`);
+  }
 });

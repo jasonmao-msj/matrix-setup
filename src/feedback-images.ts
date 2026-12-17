@@ -67,7 +67,8 @@ function isLikelyImageFile(file: File): boolean {
 
 /**
  * 兼容 WebView2 / WKWebView / 浏览器与合成剪贴板事件：
- * 同时读取 clipboardData.items 与 clipboardData.files 并去重。
+ * 优先读取 clipboardData.items，仅在 items 未产出图片时回退到 clipboardData.files；
+ * 避免 Chromium / WebView2 中 items[i].getAsFile() 实时生成不同 lastModified 导致单次粘贴出两张重复图。
  */
 export function extractClipboardImageFiles(clipboardData: DataTransfer | null | undefined): File[] {
   if (!clipboardData) return [];
@@ -75,7 +76,7 @@ export function extractClipboardImageFiles(clipboardData: DataTransfer | null | 
   const seen = new Set<string>();
   const pushUnique = (file: File | null | undefined) => {
     if (!file || !isLikelyImageFile(file)) return;
-    const key = `${file.name}:${file.size}:${file.type}:${file.lastModified}`;
+    const key = `${file.name}:${file.size}:${normalizeFeedbackMime(file.type)}`;
     if (seen.has(key)) return;
     seen.add(key);
     files.push(file);
@@ -89,7 +90,7 @@ export function extractClipboardImageFiles(clipboardData: DataTransfer | null | 
       }
     }
   }
-  if (clipboardData.files) {
+  if (files.length === 0 && clipboardData.files) {
     for (let i = 0; i < clipboardData.files.length; i += 1) {
       pushUnique(clipboardData.files[i]);
     }

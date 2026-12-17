@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { expect, test } from "@playwright/test";
 
 test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进度轮播 -> 打开 Orca、AI 修复、展开高阶详情与日志反馈", async ({
@@ -1371,6 +1372,31 @@ test("按场景展示升级/复用/修复文案：旧版 CC Switch 温和退出�
 test("问题反馈弹窗：文本框粘贴图片、缩略图展示、点击看原图/点空白关闭、第 6 张才提示、排序、删除再贴与有序提交", async ({
   page,
 }) => {
+  // 真实按 tauri.conf.json 的生产 img-src CSP 约束页面，防止 WebView 拦截 blob: 缩略图/原图漏检
+  const tauriConf = JSON.parse(
+    readFileSync(new URL("../../src-tauri/tauri.conf.json", import.meta.url), "utf8")
+  ) as { app?: { security?: { csp?: string } } };
+  const imgSrcDirective = (tauriConf.app?.security?.csp ?? "")
+    .split(";")
+    .map((part) => part.trim())
+    .find((part) => part.startsWith("img-src "));
+  expect(imgSrcDirective).toBeTruthy();
+  await page.route("**/", async (route) => {
+    const req = route.request();
+    if (req.resourceType() !== "document") {
+      await route.continue();
+      return;
+    }
+    const resp = await route.fetch();
+    await route.fulfill({
+      response: resp,
+      headers: {
+        ...resp.headers(),
+        "content-security-policy": imgSrcDirective!,
+      },
+    });
+  });
+
   await page.addInitScript(() => {
     const mockState = {
       appVersion: "0.5.8",
@@ -1519,6 +1545,18 @@ test("问题反馈弹窗：文本框粘贴图片、缩略图展示、点击看�
   await expect(thumbs).toHaveCount(5);
   await expect(dialog.locator(".feedback-image-notice")).toHaveCount(0);
 
+  // 断言每张缩略图在生产 img-src CSP 下都真实解码渲染成功（非破图）
+  await expect
+    .poll(async () =>
+      dialog.locator(".feedback-thumb-img").evaluateAll((imgs) =>
+        imgs.every((el) => {
+          const img = el as HTMLImageElement;
+          return img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+        })
+      )
+    )
+    .toBe(true);
+
   // 3. 粘贴第 6 张图时才提示超限，且缩略图保持 5 张
   await pastePng("shot-6.png", [10, 10, 10]);
   await expect(thumbs).toHaveCount(5);
@@ -1530,6 +1568,14 @@ test("问题反馈弹窗：文本框粘贴图片、缩略图展示、点击看�
   await expect(lightbox).toBeVisible();
   await expect(lightbox.locator(".image-lightbox-meta")).toContainText("2 / 5");
   await expect(lightbox.locator(".image-lightbox-meta")).toContainText("shot-2.png");
+  await expect
+    .poll(async () =>
+      lightbox.locator(".image-lightbox-img").evaluate((el) => {
+        const img = el as HTMLImageElement;
+        return img.complete && img.naturalWidth > 0 && img.naturalHeight > 0;
+      })
+    )
+    .toBe(true);
 
   await lightbox.locator(".image-lightbox-img").click();
   await expect(lightbox).toBeVisible();
