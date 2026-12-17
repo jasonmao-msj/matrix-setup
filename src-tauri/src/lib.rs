@@ -438,6 +438,7 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                     platform: Some("orca".into()),
                     categories: vec!["其他".into()],
                     description: "Automated E2E feedback smoke check".into(),
+                    images: Vec::new(),
                     api_key_override: Some(raw_key.clone()),
                 })
                 .await
