@@ -1,9 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Token Matrix",
-  "version": "0.5.6",
+  "version": "0.5.7",
   "identifier": "com.tokenmatrix.setup",
-
   "build": {
     "beforeDevCommand": "npm run bundle:stub && npm run dev",
     "devUrl": "http://localhost:1420",
@@ -28,7 +27,11 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "dmg", "deb"],
+    "targets": [
+      "nsis",
+      "dmg",
+      "deb"
+    ],
     "resources": {
       "resources/bundle/": "bundle/"
     },
@@ -43,7 +46,10 @@
       "nsis": {
         "installMode": "currentUser",
         "compression": "zlib",
-        "languages": ["SimpChinese", "English"],
+        "languages": [
+          "SimpChinese",
+          "English"
+        ],
         "customLanguageFiles": {
           "SimpChinese": "nsis/languages/SimpChinese.nsh",
           "English": "nsis/languages/English.nsh"
@@ -58,7 +64,9 @@
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["tokenmatrix"]
+        "schemes": [
+          "tokenmatrix"
+        ]
       }
     }
   }

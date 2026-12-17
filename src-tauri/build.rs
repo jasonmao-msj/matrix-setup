@@ -22,6 +22,11 @@ fn main() {
             "setup_cancel_ai_repair",
             "setup_check_update",
             "setup_open_update_download",
+            "setup_start_update_download",
+            "setup_cancel_update_download",
+            "setup_apply_update_and_restart",
+            "setup_apply_deferred_reconcile",
+            "setup_dismiss_post_upgrade_notice",
             "setup_switch_cli_config",
         ])),
 

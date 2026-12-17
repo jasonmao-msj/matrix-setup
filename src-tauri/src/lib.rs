@@ -8,6 +8,7 @@ pub mod installer;
 pub mod models;
 pub mod repair;
 pub mod site_config;
+pub mod state;
 pub mod update;
 
 use auth::{EmailLoginRequest, LoginErrorPayload};
@@ -16,8 +17,9 @@ use diagnostics::Diagnostics;
 use feedback::{FeedbackReceipt, FeedbackRequest};
 use installer::{SetupCoordinator, SetupSnapshot, StepStatus};
 use repair::{AiRepairRequest, AiRepairResult, RepairNoteRequest, RepairReplyRequest};
+use serde::Serialize;
 use site_config::InstallerRepairConfig;
-use update::UpdateInfo;
+use update::{ApplyUpdateOutcome, UpdateInfo};
 use serde_json::json;
 use std::io::Read;
 use std::path::PathBuf;
@@ -151,9 +153,63 @@ async fn setup_check_update(
     Ok(coord.check_for_updates(force.unwrap_or(false)).await)
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplyUpdateResponse {
+    exiting: bool,
+    message: Option<String>,
+}
+
 #[tauri::command]
 fn setup_open_update_download(coord: State<'_, Arc<SetupCoordinator>>) -> Result<(), String> {
     coord.open_update_download()
+}
+
+#[tauri::command]
+async fn setup_start_update_download(
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.inner().start_update_download().await
+}
+
+#[tauri::command]
+fn setup_cancel_update_download(coord: State<'_, Arc<SetupCoordinator>>) -> SetupSnapshot {
+    coord.cancel_update_download()
+}
+
+#[tauri::command]
+fn setup_apply_update_and_restart(
+    app: tauri::AppHandle,
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<ApplyUpdateResponse, String> {
+    match coord.apply_update_and_restart()? {
+        ApplyUpdateOutcome::ExitNow => {
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+                app.exit(0);
+            });
+            Ok(ApplyUpdateResponse {
+                exiting: true,
+                message: None,
+            })
+        }
+        ApplyUpdateOutcome::OpenedInstaller { message } => Ok(ApplyUpdateResponse {
+            exiting: false,
+            message: Some(message),
+        }),
+    }
+}
+
+#[tauri::command]
+async fn setup_apply_deferred_reconcile(
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.apply_deferred_reconcile().await
+}
+
+#[tauri::command]
+fn setup_dismiss_post_upgrade_notice(coord: State<'_, Arc<SetupCoordinator>>) -> SetupSnapshot {
+    coord.dismiss_post_upgrade_notice()
 }
 
 #[tauri::command]
@@ -498,11 +554,20 @@ pub fn run() {
             let bundle = OfflineBundle::load(bundle_root)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::NotFound, e))?;
 
+            let state_dir = app
+                .path()
+                .app_local_data_dir()
+                .or_else(|_| app.path().app_data_dir())
+                .ok();
             let diagnostics = match app.path().app_data_dir() {
                 Ok(app_data) => Diagnostics::with_app_data(&app_data),
                 Err(_) => Diagnostics::in_memory(),
             };
-            let coordinator = Arc::new(SetupCoordinator::with_diagnostics(bundle, diagnostics));
+            let coordinator = Arc::new(SetupCoordinator::with_diagnostics_and_state_dir(
+                bundle,
+                diagnostics,
+                state_dir,
+            ));
 
             let autorun = spawn_autorun_if_requested(app.handle().clone(), Arc::clone(&coordinator));
             if !autorun {
@@ -528,10 +593,17 @@ pub fn run() {
                     );
                 });
 
+                // 非 autorun 正常启动瞬间立即签收升级健康文件（macOS 10 秒防回滚握手）并读取升级交接信息
+                let upgrade_handoff =
+                    update::acknowledge_post_upgrade_startup(env!("CARGO_PKG_VERSION"));
+
                 let coord_initial_plan = Arc::clone(&coordinator);
                 tauri::async_runtime::spawn(async move {
                     coord_initial_plan.refresh_local_inspection().await;
                     coord_initial_plan.refresh_stored_key_plan().await;
+                    coord_initial_plan
+                        .handle_post_upgrade_startup(upgrade_handoff)
+                        .await;
                 });
 
                 let coord_update_check = Arc::clone(&coordinator);
@@ -562,6 +634,11 @@ pub fn run() {
             setup_cancel_ai_repair,
             setup_check_update,
             setup_open_update_download,
+            setup_start_update_download,
+            setup_cancel_update_download,
+            setup_apply_update_and_restart,
+            setup_apply_deferred_reconcile,
+            setup_dismiss_post_upgrade_notice,
             setup_switch_cli_config,
         ])
         .run(tauri::generate_context!())
@@ -643,6 +720,18 @@ mod acl_consistency_tests {
             commands.contains("setup_open_update_download"),
             "未解析到 setup_open_update_download 命令"
         );
+        for online_update_cmd in [
+            "setup_start_update_download",
+            "setup_cancel_update_download",
+            "setup_apply_update_and_restart",
+            "setup_apply_deferred_reconcile",
+            "setup_dismiss_post_upgrade_notice",
+        ] {
+            assert!(
+                commands.contains(online_update_cmd),
+                "未解析到 {online_update_cmd} 命令"
+            );
+        }
         assert!(
             !commands.contains("setup_uninstall_cli"),
             "v0.5.0 统一官方标准 CLI 后不应再保留 setup_uninstall_cli 命令"

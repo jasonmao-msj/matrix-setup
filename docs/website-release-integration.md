@@ -101,3 +101,28 @@
      tokenmatrix://connect?key=<encodeURIComponent(order.key)>
      ```
    - 下方附轻量引导：「尚未安装桌面助手？点击下载对应系统离线安装包（约 1 分钟自动装齐并接通全部工具）」。
+
+---
+
+## 五、客户端应用内在线静默升级对接契约
+
+客户端从 `v0.5.7` 起支持应用内后台静默下载（~4–5MB 瘦安装包）、完整性与数字签名校验，以及用户点击「立即重启升级」后的无向导原地替换重启（Windows 静默 NSIS `/S` + `hooks.nsh` 降权自拉起，macOS 同目录原子交换 + 10 秒 Health-Ack 崩溃自动回滚）。
+
+1. **官网接口 `GET /api/downloads` 已有 `sha256` 字段契约（保持稳定）**：
+   - 官网仓库 `matrix`（`shared/utils/downloads.ts` `ClientFile`）已对 `clients[].files[].sha256` 做 64 位十六进制强校验并在 `GET /api/downloads` 原样下发，客户端下载器直接消费该字段完成强制完整性校验：
+     ```json
+     {
+       "os": "windows",
+       "arch": "x64",
+       "format": "exe",
+       "url": "/api/downloads/file/matrix-setup/windows/x64",
+       "fileName": "token-matrix-setup-0.5.7-windows-x64.exe",
+       "size": 4561058,
+       "sha256": "<64位hex>"
+     }
+     ```
+   - 若服务端暂未透传 `sha256`，客户端会自动按**官网批准的精确版本号 `v{version}`** 补查同版本 GitHub Release 的 `release-manifest.json`（绝不查 `releases/latest`，保证后台 `pinned` 控版锁定不被绕过），下载后仍执行严格 SHA-256 与系统代码签名校验。
+2. **后台控版与防降级策略**：
+   - 客户端在线升级严格遵循**只升不降（`remote > current`）**；后台切换 `pinned` 锁定旧版时，会立即阻断未升级存量客户端继续升往新版本，已升级客户端如需回退，通过发布 `vX.Y.(Z+1)` 前向补丁版完成安全滚动修复。
+3. **版本同步规范**：
+   - 发版前统一运行 `node scripts/sync-version.mjs --version <X.Y.Z>`，原子同步五处锁步版本文件（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 与 `src-tauri/Cargo.lock`），确保 `CARGO_PKG_VERSION` 与发布 Tag 一致且 `cargo build --locked` 通过。

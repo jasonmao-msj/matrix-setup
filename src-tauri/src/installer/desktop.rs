@@ -48,6 +48,32 @@ pub fn parse_normalized_semver(raw: &str) -> Option<Version> {
     if clean.is_empty() {
         return None;
     }
+    // 处理形如 Antigravity CLI `1.5.23-4790387785728000` 的连字符纯数字构建号：
+    // 若按 SemVer 2.0 保留 `-<digits>` 会被视作 Pre-release 导致 `1.5.23-4790... < 1.5.23` 触发无限升级循环；
+    // 仅当连字符后缀完全由 ASCII 数字和 `.` 组成（不含字母，不影响 `-rc.1`/`-beta.2`）时归一化为 `+build.<suffix>`。
+    if let Some((base, rest)) = clean.split_once('-') {
+        let (dash_suffix, existing_build) = match rest.split_once('+') {
+            Some((s, b)) => (s, Some(b)),
+            None => (rest, None),
+        };
+        let is_numeric_build_tag = !dash_suffix.is_empty()
+            && dash_suffix
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.')
+            && dash_suffix.bytes().any(|b| b.is_ascii_digit())
+            && !dash_suffix.starts_with('.')
+            && !dash_suffix.ends_with('.')
+            && !dash_suffix.contains("..");
+        if is_numeric_build_tag && Version::parse(base).is_ok() {
+            let normalized = match existing_build {
+                Some(extra) if !extra.is_empty() => format!("{base}+build.{dash_suffix}.{extra}"),
+                _ => format!("{base}+build.{dash_suffix}"),
+            };
+            if let Ok(v) = Version::parse(&normalized) {
+                return Some(v);
+            }
+        }
+    }
     if let Ok(v) = Version::parse(clean) {
         return Some(v);
     }
@@ -1222,6 +1248,8 @@ mod tests {
         assert!(evaluate_version_floor(Some("20.1.0"), "1.4.298").is_ok());
         assert!(evaluate_version_floor(Some("4.0.49"), "4.0.50").is_err());
         assert!(evaluate_version_floor(Some("4.0.50-rc.1"), "4.0.50").is_err());
+        assert!(evaluate_version_floor(Some("1.5.23-4790387785728000"), "1.5.23").is_ok());
+        assert!(evaluate_version_floor(Some("1.5.22-4790387785728000"), "1.5.23").is_err());
         assert!(evaluate_version_floor(None, "1.4.298").is_err());
     }
 

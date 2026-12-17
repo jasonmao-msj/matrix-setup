@@ -114,14 +114,18 @@ test("NSIS 中英语言文件覆盖全部 28 个 Tauri 2.13 LangString 且保留
   }
 });
 
-test("NSIS hooks.nsh 仅在残留主程序时执行有界重试且保护寄存器", async () => {
+test("NSIS hooks.nsh 仅在残留主程序时执行有界重试、保护寄存器，并支持静默在线升级后降权自拉起", async () => {
   const hook = await readFile(join(tauriDir, "nsis/hooks.nsh"), "utf8");
   assert.match(hook, /!macro NSIS_HOOK_POSTUNINSTALL/);
+  assert.match(hook, /!macro NSIS_HOOK_POSTINSTALL/);
   assert.match(hook, /!macroend/);
   assert.match(hook, /Push \$R9/);
   assert.match(hook, /Pop \$R9/);
   assert.match(hook, /\$\{FileExists\}\s+"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"/);
   assert.match(hook, /Delete\s+"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"/);
+  assert.match(hook, /IfSilent\s+0\s+_tm_skip_auto_relaunch/);
+  assert.match(hook, /com\.tokenmatrix\.setup\\updates\\relaunch\.flag/);
+  assert.match(hook, /Exec\s+'"\$WINDIR\\explorer\.exe"\s+"\$INSTDIR\\\$\{MAINBINARYNAME\}\.exe"'/);
 });
 
 test("windows-sign.mjs 构造 signtool 参数、重试瞬态失败、补签 LangDLL 且不泄露密码", async () => {
