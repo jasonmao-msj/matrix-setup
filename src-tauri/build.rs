@@ -7,7 +7,9 @@ fn main() {
             "setup_snapshot",
             "setup_login_email",
             "setup_open_website",
+            "setup_recheck_balance",
             "setup_connect_key",
+
             "setup_disconnect_key",
             "setup_start_install",
             "setup_open_app",

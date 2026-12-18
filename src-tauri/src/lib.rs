@@ -51,6 +51,13 @@ fn setup_open_website(path: Option<String>) -> Result<(), String> {
 }
 
 #[tauri::command]
+async fn setup_recheck_balance(
+    coord: State<'_, Arc<SetupCoordinator>>,
+) -> Result<SetupSnapshot, String> {
+    coord.recheck_balance().await
+}
+
+#[tauri::command]
 async fn setup_connect_key(
     api_key: String,
     coord: State<'_, Arc<SetupCoordinator>>,
@@ -802,6 +809,7 @@ pub fn run() {
             setup_snapshot,
             setup_login_email,
             setup_open_website,
+            setup_recheck_balance,
             setup_connect_key,
             setup_disconnect_key,
             setup_start_install,
@@ -870,6 +878,10 @@ mod acl_consistency_tests {
         assert!(
             commands.contains("setup_open_website"),
             "未解析到 setup_open_website 命令"
+        );
+        assert!(
+            commands.contains("setup_recheck_balance"),
+            "未解析到 setup_recheck_balance 命令"
         );
         assert!(
             !commands.contains("setup_set_install_orca"),
@@ -1166,7 +1178,10 @@ mod acl_consistency_tests {
             account_nickname: Some("Demo".into()),
             masked_key: Some("sk-t****1234".into()),
             plan_ready: true,
+            needs_recharge: false,
+            recharge_notice: Some("当前模型钱包余额 ¥5.00，充值满 ¥10 后即可继续".into()),
             authorized_agent_count: 3,
+
             target: "windows-x64".into(),
             bundle_mode: BundleMode::Thin,
             install_orca: true,

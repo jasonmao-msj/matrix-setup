@@ -16,8 +16,51 @@ use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 pub const WEBSITE_ROOT: &str = "https://www.token-matrix.com";
-
+pub const WALLET_RECHARGE_PATH: &str = "/console/wallet?from=installer";
+/// 安装/验活所需的模型钱包最低可用余额：¥10（1000 分 / 100,000 E4）。
+pub const INSTALL_MIN_BALANCE_FEN: i64 = 1_000;
+pub const INSTALL_MIN_BALANCE_E4: i64 = 100_000;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 将 E4（1/10000 元）向下截断格式化为人民币金额（如 `¥3.50`、`¥9.99`），避免 ¥9.9999 四舍五入显示为 ¥10.00。
+pub fn format_yuan_from_e4(e4: i64) -> String {
+    let fen = e4.max(0) / 100;
+    format!("¥{}.{:02}", fen / 100, fen % 100)
+}
+
+/// 将最低门槛 E4 格式化为简洁金额（整元显示 `¥10`，否则保留两位小数）。
+pub fn format_threshold_from_e4(min_e4: i64) -> String {
+    let fen = min_e4.max(0) / 100;
+    if fen % 100 == 0 {
+        format!("¥{}", fen / 100)
+    } else {
+        format!("¥{}.{:02}", fen / 100, fen % 100)
+    }
+}
+
+/// 生成冷静、自然、非说教的余额不足提示文案。
+pub fn format_min_balance_notice(balance_e4: i64, min_e4: i64, for_login: bool) -> String {
+    let threshold = format_threshold_from_e4(min_e4.max(INSTALL_MIN_BALANCE_E4));
+    if balance_e4 <= 0 {
+        if for_login {
+            format!("当前模型钱包余额不足，充值满 {threshold} 后即可继续")
+        } else {
+            format!("当前模型钱包余额不足，前往官网充值满 {threshold} 后即可继续")
+        }
+    } else {
+        let current = format_yuan_from_e4(balance_e4);
+        format!("当前模型钱包余额 {current}，充值满 {threshold} 后即可继续")
+    }
+}
+
+fn extract_model_wallet_balance_e4(doc: &Value) -> Option<i64> {
+    if let Some(e4) = doc.pointer("/modelWallet/balanceE4").and_then(Value::as_i64) {
+        return Some(e4);
+    }
+    doc.pointer("/modelWallet/balanceFen")
+        .and_then(Value::as_i64)
+        .map(|fen| fen.saturating_mul(100))
+}
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
@@ -113,6 +156,9 @@ pub fn resolve_website_url_with_root(site_root: &str, path: Option<&str>) -> Res
         "/console" | "console" => "/console",
         "/console/center" | "console/center" | "center" => "/console/center",
         "/console/wallet" | "console/wallet" | "wallet" => "/console/wallet",
+        "/console/wallet?from=installer"
+        | "console/wallet?from=installer"
+        | "wallet?from=installer" => WALLET_RECHARGE_PATH,
         _ => return Err("不支持打开该页面地址".into()),
     };
     Ok(format!("{base}{suffix}"))
@@ -487,9 +533,45 @@ pub async fn login_and_fetch_api_key_with_base(
         );
         return Err(LoginErrorPayload::with_action(
             "NO_API_KEY",
-            "该账号尚未开通模型钱包，请先前往官网向模型钱包转入余额",
-            "/console/center",
+            "该账号尚未开通模型钱包，请先前往官网充值",
+            WALLET_RECHARGE_PATH,
         ));
+    }
+
+    // 2.5 POST /api/console/model-wallet（实时向平台同步模型钱包余额，避免 60s 缓存误判；失败时回退 home 副本）
+    let mut live_balance_e4: Option<i64> = None;
+    let mw_url = format!("{base}/api/console/model-wallet");
+    if let Ok(mw_resp) = client
+        .post(&mw_url)
+        .header("Origin", &origin)
+        .json(&json!({}))
+        .send()
+        .await
+    {
+        if mw_resp.status().is_success() {
+            if let Ok(mw_body) = read_bounded_body(mw_resp).await {
+                if let Ok(mw_doc) = serde_json::from_slice::<Value>(&mw_body) {
+                    live_balance_e4 = extract_model_wallet_balance_e4(&mw_doc);
+                }
+            }
+        }
+    }
+    let effective_balance_e4 = live_balance_e4.or_else(|| extract_model_wallet_balance_e4(&home_doc));
+    if let Some(balance_e4) = effective_balance_e4 {
+        if balance_e4 < INSTALL_MIN_BALANCE_E4 {
+            best_effort_logout(&client, base, &origin).await;
+            log.record(
+                format!(
+                    "[账号登录] 模型钱包余额低于安装门槛 ({masked_account}, balanceE4={balance_e4}, minE4={INSTALL_MIN_BALANCE_E4})"
+                ),
+                Some(&password),
+            );
+            return Err(LoginErrorPayload::with_action(
+                "INSUFFICIENT_QUOTA",
+                format_min_balance_notice(balance_e4, INSTALL_MIN_BALANCE_E4, true),
+                WALLET_RECHARGE_PATH,
+            ));
+        }
     }
 
     // 3. POST /api/console/key/reveal（按需获取完整明文 Key）
@@ -514,8 +596,8 @@ pub async fn login_and_fetch_api_key_with_base(
     if reveal_code == 404 {
         return Err(LoginErrorPayload::with_action(
             "NO_API_KEY",
-            "该账号尚未开通模型钱包，请先前往官网向模型钱包转入余额",
-            "/console/center",
+            "该账号尚未开通模型钱包，请先前往官网充值",
+            WALLET_RECHARGE_PATH,
         ));
     }
     if !reveal_status.is_success() {
@@ -630,6 +712,15 @@ mod tests {
             resolve_website_url_with_root("https://www.token-matrix.com", Some("/console/center")).unwrap(),
             "https://www.token-matrix.com/console/center"
         );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", Some(WALLET_RECHARGE_PATH)).unwrap(),
+            "https://www.token-matrix.com/console/wallet?from=installer"
+        );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", Some("wallet?from=installer")).unwrap(),
+            "https://www.token-matrix.com/console/wallet?from=installer"
+        );
+        assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("/console/wallet?from=evil")).is_err());
         assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("//evil.test")).is_err());
         assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("https://evil.test")).is_err());
         assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("/admin")).is_err());
@@ -645,7 +736,7 @@ mod tests {
         let logged_out_srv = Arc::clone(&logged_out);
 
         let server = tokio::spawn(async move {
-            for _ in 0..4 {
+            for _ in 0..5 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let (method, path, headers, body) = read_http_request(&mut sock).await;
                 let has_origin = headers
@@ -675,7 +766,18 @@ mod tests {
                             &mut sock,
                             200,
                             &[],
-                            r#"{"user":{"email":"alice@example.com","nickname":"Alice"},"key":{"masked":"sk-tm••••••••abcd"}}"#,
+                            r#"{"user":{"email":"alice@example.com","nickname":"Alice"},"key":{"masked":"sk-tm••••••••abcd"},"modelWallet":{"balanceFen":1000,"balanceE4":100000}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/model-wallet") => {
+                        assert!(has_origin, "model-wallet refresh must send matching Origin header");
+                        assert!(has_cookie, "model-wallet refresh must carry session cookie");
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"modelWallet":{"balanceFen":1000,"balanceE4":100000}}"#,
                         )
                         .await;
                     }
@@ -807,6 +909,129 @@ mod tests {
         .unwrap_err();
         srv2.await.unwrap();
         assert_eq!(err2.code, "NO_API_KEY");
-        assert_eq!(err2.action_path.as_deref(), Some("/console/center"));
+        assert_eq!(err2.action_path.as_deref(), Some(WALLET_RECHARGE_PATH));
+    }
+
+    #[tokio::test]
+    async fn email_login_enforces_ten_yuan_live_model_wallet_minimum() {
+        // Case 1: home 副本显示 ¥15，但实时刷新已消费到 ¥9.9999 (99999 e4 < 100000 e4) -> 必须拦截并指向充值页，绝不显示 ¥10.00
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site_root = format!("http://127.0.0.1:{}", addr.port());
+        let logged_out = Arc::new(AtomicBool::new(false));
+        let logged_out_srv = Arc::clone(&logged_out);
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=low-bal; Path=/; HttpOnly")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"low@example.com"},"key":{"masked":"sk-tm••••1234"},"modelWallet":{"balanceFen":1500,"balanceE4":150000}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/model-wallet") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"modelWallet":{"balanceFen":999,"balanceE4":99999}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        logged_out_srv.store(true, Ordering::SeqCst);
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected request when balance < ¥10: {other:?}"),
+                }
+            }
+        });
+
+        let log = Diagnostics::in_memory();
+        let err = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "low@example.com".into(),
+                password: "Password123".into(),
+                totp_code: None,
+            },
+            &site_root,
+            &log,
+        )
+        .await
+        .unwrap_err();
+        srv.await.unwrap();
+        assert_eq!(err.code, "INSUFFICIENT_QUOTA");
+        assert_eq!(err.action_path.as_deref(), Some(WALLET_RECHARGE_PATH));
+        assert!(err.message.contains("¥9.99"), "got: {}", err.message);
+        assert!(err.message.contains("¥10"), "got: {}", err.message);
+        assert!(logged_out.load(Ordering::SeqCst));
+
+        // Case 2: 余额为 0 且 model-wallet 502 时回退 home 副本同样拦截
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let site_root2 = format!("http://127.0.0.1:{}", addr2.port());
+        let srv2 = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=zero-bal; Path=/; HttpOnly")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"zero@example.com"},"key":{"masked":"sk-tm••••1234"},"modelWallet":{"balanceFen":0,"balanceE4":0}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/model-wallet") => {
+                        write_http_json(&mut sock, 502, &[], r#"{"message":"temporarily unavailable"}"#).await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected: {other:?}"),
+                }
+            }
+        });
+
+        let err2 = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "zero@example.com".into(),
+                password: "Password123".into(),
+                totp_code: None,
+            },
+            &site_root2,
+            &log,
+        )
+        .await
+        .unwrap_err();
+        srv2.await.unwrap();
+        assert_eq!(err2.code, "INSUFFICIENT_QUOTA");
+        assert_eq!(err2.action_path.as_deref(), Some(WALLET_RECHARGE_PATH));
+        assert!(err2.message.contains("¥10"), "got: {}", err2.message);
     }
 }

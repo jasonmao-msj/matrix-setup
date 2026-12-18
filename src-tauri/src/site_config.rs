@@ -307,6 +307,36 @@ struct ProbeFinishResponse {
     settled: bool,
 }
 
+fn default_min_install_fen() -> i64 {
+    crate::auth::INSTALL_MIN_BALANCE_FEN
+}
+
+fn default_min_install_e4() -> i64 {
+    crate::auth::INSTALL_MIN_BALANCE_E4
+}
+
+/// 官网 `GET /api/installer/balance` 返回的实时模型钱包余额与最低安装门槛。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerBalanceInfo {
+    pub balance_fen: i64,
+    pub balance_e4: i64,
+    #[serde(default = "default_min_install_fen")]
+    pub min_install_fen: i64,
+    #[serde(default = "default_min_install_e4")]
+    pub min_install_e4: i64,
+    pub eligible: bool,
+    #[serde(default)]
+    pub stale: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstallerBalanceCheck {
+    Eligible(InstallerBalanceInfo),
+    Insufficient(InstallerBalanceInfo),
+    Unavailable(String),
+}
+
 /// 内置默认中文 AI 修复 SKILL 与可点选故障预设（离线或服务端暂不可达时无缝降级使用）。
 pub fn default_repair_config() -> InstallerRepairConfig {
     InstallerRepairConfig {
@@ -596,6 +626,59 @@ pub async fn fetch_installer_config(site_root: &str) -> Result<InstallerSiteConf
         cfg.repair.components = fallback.components;
     }
     Ok(cfg)
+}
+
+/// 从 `GET {site_root}/api/installer/balance` 实时核验当前 API Key 对应模型钱包余额是否满足最低安装门槛（¥10）。
+pub async fn fetch_installer_balance(
+    site_root: &str,
+    api_key: &str,
+    log: &Diagnostics,
+) -> InstallerBalanceCheck {
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/installer/balance");
+    let resp = match send_with_direct_fallback(&url, |c| {
+        c.get(&url).header("Authorization", format!("Bearer {api_key}"))
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log.write_stage(
+                "INFO",
+                "balance.check",
+                format!("官网余额接口暂不可达，回退网关校验: {err}"),
+                Some(api_key),
+            );
+            return InstallerBalanceCheck::Unavailable(err);
+        }
+    };
+    let status = resp.status();
+    if !status.is_success() {
+        let code = status.as_u16();
+        log.write_stage(
+            "INFO",
+            "balance.check",
+            format!("官网余额接口返回 HTTP {code}，回退网关校验"),
+            Some(api_key),
+        );
+        return InstallerBalanceCheck::Unavailable(format!("HTTP {code}"));
+    }
+    let body = match read_bounded(resp).await {
+        Ok(b) => b,
+        Err(err) => return InstallerBalanceCheck::Unavailable(err),
+    };
+    let info: InstallerBalanceInfo = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return InstallerBalanceCheck::Unavailable(format!("解析余额响应失败: {err}"));
+        }
+    };
+    let required_e4 = info.min_install_e4.max(crate::auth::INSTALL_MIN_BALANCE_E4);
+    if info.eligible && info.balance_e4 >= required_e4 {
+        InstallerBalanceCheck::Eligible(info)
+    } else {
+        InstallerBalanceCheck::Insufficient(info)
+    }
 }
 
 /// 尝试为一次性安装验收开启免用量记录探针窗口；网络或资格不满足时静默返回 `None`（绝不阻断安装）。
@@ -983,6 +1066,62 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(report_id, "rep-uuid-1");
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_installer_balance_distinguishes_eligible_insufficient_and_unavailable() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    200,
+                    r#"{"balanceFen":500,"balanceE4":50000,"minInstallFen":1000,"minInstallE4":100000,"eligible":false,"stale":false}"#,
+                ),
+                (
+                    200,
+                    r#"{"balanceFen":1000,"balanceE4":100000,"minInstallFen":1000,"minInstallE4":100000,"eligible":true,"stale":false}"#,
+                ),
+                (404, r#"{"message":"not found"}"#),
+            ];
+            for (code, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /api/installer/balance "));
+                assert!(req.contains("authorization: Bearer sk-bal-key") || req.contains("Authorization: Bearer sk-bal-key"));
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let log = Diagnostics::in_memory();
+        match fetch_installer_balance(&root, "sk-bal-key", &log).await {
+            InstallerBalanceCheck::Insufficient(info) => {
+                assert_eq!(info.balance_e4, 50_000);
+                assert!(!info.eligible);
+            }
+            other => panic!("expected Insufficient, got {other:?}"),
+        }
+        match fetch_installer_balance(&root, "sk-bal-key", &log).await {
+            InstallerBalanceCheck::Eligible(info) => {
+                assert_eq!(info.balance_e4, 100_000);
+                assert!(info.eligible);
+            }
+            other => panic!("expected Eligible, got {other:?}"),
+        }
+        match fetch_installer_balance(&root, "sk-bal-key", &log).await {
+            InstallerBalanceCheck::Unavailable(reason) => assert!(reason.contains("404")),
+            other => panic!("expected Unavailable, got {other:?}"),
+        }
 
         server.await.unwrap();
     }

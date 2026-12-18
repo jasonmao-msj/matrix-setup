@@ -1322,6 +1322,15 @@ body {
   gap: 10px;
 }
 
+.cta-wrap.is-split .liquid-cta {
+  min-width: 176px;
+  padding: 0 24px;
+}
+
+.cta-wrap.is-split .liquid-cta-ghost {
+  padding: 0 18px;
+}
+
 .liquid-cta {
   appearance: none;
   border: 1px solid rgba(255, 255, 255, 0.38);
@@ -1368,6 +1377,20 @@ body {
   cursor: not-allowed;
 }
 
+.liquid-cta.is-recharge {
+  background: linear-gradient(135deg, rgba(235, 138, 22, 0.96) 0%, rgba(217, 112, 12, 0.96) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.48),
+    0 12px 26px -14px rgba(196, 102, 12, 0.58);
+}
+
+.liquid-cta.is-recharge:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(224, 126, 14, 0.98) 0%, rgba(199, 98, 8, 0.98) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.54),
+    0 16px 30px -12px rgba(196, 102, 12, 0.66);
+}
+
 .liquid-cta-ghost {
   appearance: none;
   height: 48px;
@@ -1376,7 +1399,76 @@ body {
   color: var(--ink-900);
   font: 600 14px/1 var(--font-sans);
   cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  white-space: nowrap;
   transition: background 0.18s ease, transform 0.18s var(--ease-spring);
+}
+
+.msg-banner.recharge-banner,
+.msg-banner.recharge-stage-tip {
+  justify-content: center;
+  text-align: center;
+}
+
+.msg-banner.recharge-stage-tip {
+  width: 100%;
+  max-width: 390px;
+}
+
+.recharge-resume-btn {
+  appearance: none;
+  width: 100%;
+  height: 40px;
+  padding: 0 16px;
+  border-radius: 999px;
+  color: var(--ink-700);
+  font: 500 13px/1 var(--font-sans);
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  transition: background 0.16s ease, color 0.16s ease, transform 0.16s var(--ease-spring);
+}
+
+.recharge-resume-btn:hover:not(:disabled) {
+  background: var(--glass-bg-strong);
+  color: var(--ink-950);
+  transform: translateY(-1px);
+}
+
+.recharge-resume-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.spinner.is-dark {
+  border-color: rgba(18, 48, 32, 0.18);
+  border-top-color: var(--ink-700);
+}
+
+.done-summary.is-recharge {
+  background: rgba(255, 248, 238, 0.9);
+  border-color: rgba(217, 119, 6, 0.24);
+}
+
+.repair-recharge-actions {
+  margin-top: 10px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.btn-glass-accent.is-recharge-sm {
+  background: linear-gradient(135deg, rgba(235, 138, 22, 0.94), rgba(217, 112, 12, 0.94));
+}
+
+.btn-glass-accent.is-recharge-sm:hover:not(:disabled) {
+  background: linear-gradient(135deg, rgba(224, 126, 14, 0.98), rgba(199, 98, 8, 0.98));
 }
 
 .liquid-cta-ghost:hover:not(:disabled) {
