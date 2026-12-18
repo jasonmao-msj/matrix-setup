@@ -346,6 +346,37 @@ function runAutorunExecutable(
 }
 
 /**
+ * Classify a case without hiding cleanup failures.
+ *
+ * A cleanup-only failure still blocks the run because it can contaminate the next
+ * case. Giving it a separate status keeps that gate while making the report clear
+ * that the product assertions themselves passed.
+ */
+export function classifyCaseStatus({
+  fatalError,
+  actionResult,
+  verifyAutoResults = [],
+  verifyManualResults = [],
+  cleanupResults = [],
+}) {
+  const autoFailed = verifyAutoResults.some((r) => !r.ok);
+  const manualFailed = verifyManualResults.some((r) => r.status === "fail");
+  const cleanupFailed = cleanupResults.some((r) => !r.ok);
+  const actionOk = Boolean(actionResult?.ok);
+  const passed = !fatalError && actionOk && !autoFailed && !manualFailed && !cleanupFailed;
+  const cleanupOnlyFailure =
+    cleanupFailed && !fatalError && actionOk && !autoFailed && !manualFailed;
+
+  return {
+    passed,
+    status: passed ? "PASS" : cleanupOnlyFailure ? "CLEANUP_FAIL" : "FAIL",
+    autoFailed,
+    manualFailed,
+    cleanupFailed,
+  };
+}
+
+/**
  * Execute a single test case with strict safety guardrails and guaranteed finally cleanup.
  * Supports dependency injection (contextOptions, actionRunner, manualPrompter) for isolated testing.
  */
@@ -672,10 +703,13 @@ export async function executeSingleCase(
     }
   }
 
-  const autoFailed = verifyAutoResults.some((r) => !r.ok);
-  const manualFailed = verifyManualResults.some((r) => r.status === "fail");
-  const cleanupFailed = cleanupResults.some((r) => !r.ok);
-  const passed = !fatalError && actionResult.ok && !autoFailed && !manualFailed && !cleanupFailed;
+  const classification = classifyCaseStatus({
+    fatalError,
+    actionResult,
+    verifyAutoResults,
+    verifyManualResults,
+    cleanupResults,
+  });
 
   return {
     id: caseData.id,
@@ -683,7 +717,7 @@ export async function executeSingleCase(
     scene: caseData.scene,
     tier: caseData.tier,
     aiMode: caseData.aiMode || null,
-    passed,
+    ...classification,
     elapsedMs: Date.now() - startedAt,
     fatalError,
     actionResult,
@@ -697,6 +731,7 @@ export async function executeSingleCase(
 export function renderRunReportMarkdown(results, meta = {}) {
   const passCount = results.filter((r) => r.passed).length;
   const failCount = results.length - passCount;
+  const cleanupOnlyFailCount = results.filter((r) => r.status === "CLEANUP_FAIL").length;
   const totalSec = (results.reduce((sum, r) => sum + r.elapsedMs, 0) / 1000).toFixed(1);
   const ranLiveAi = results.some((r) => r.aiMode === "live");
   const pendingManualTotal = results.reduce(
@@ -727,7 +762,7 @@ export function renderRunReportMarkdown(results, meta = {}) {
   const pendingSuffix =
     pendingManualTotal > 0 ? `；另有 ${pendingManualTotal} 项人工核对未执行（待真机确认）` : "";
   lines.push(
-    `- **总体结论**：${failCount === 0 ? "PASS" : "FAIL"}（自动核验通过 ${passCount} / 失败 ${failCount} / 共 ${results.length} 条，耗时 ${totalSec}s${pendingSuffix}）`
+    `- **总体结论**：${failCount === 0 ? "PASS" : "FAIL"}（自动核验通过 ${passCount} / 失败 ${failCount} / 共 ${results.length} 条${cleanupOnlyFailCount > 0 ? `，其中清理失败 ${cleanupOnlyFailCount} 条` : ""}，耗时 ${totalSec}s${pendingSuffix}）`
   );
   lines.push(`- **是否运行真实 AI 付费项**：${ranLiveAi ? "是" : "否（0 真实 AI 救火费）"}`);
   lines.push("");
@@ -748,7 +783,7 @@ export function renderRunReportMarkdown(results, meta = {}) {
             ? `${manualPass}/${r.verifyManualResults.length} (待真机 ${manualPending})`
             : `${manualPass}/${r.verifyManualResults.length}`;
     lines.push(
-      `| ${r.passed ? "PASS" : "FAIL"} | \`${r.id}\` | ${r.title} | ${autoPass}/${autoTotal} | ${manualSummary} | ${(r.elapsedMs / 1000).toFixed(1)}s |`
+      `| ${r.status || (r.passed ? "PASS" : "FAIL")} | \`${r.id}\` | ${r.title} | ${autoPass}/${autoTotal} | ${manualSummary} | ${(r.elapsedMs / 1000).toFixed(1)}s |`
     );
   }
   lines.push("");
@@ -759,6 +794,9 @@ export function renderRunReportMarkdown(results, meta = {}) {
     lines.push("");
     for (const f of failed) {
       lines.push(`### ${f.id} — ${f.title}`);
+      if (f.status === "CLEANUP_FAIL") {
+        lines.push("- **结果分类**：清理失败（动作与自动核验均已通过，但测试环境未完全还原）");
+      }
       if (f.fatalError) lines.push(`- **执行异常**：${f.fatalError}`);
       if (!f.actionResult.ok) lines.push(`- **动作异常**：${f.actionResult.detail}`);
       for (const v of f.verifyAutoResults.filter((x) => !x.ok)) {
@@ -895,7 +933,7 @@ async function main() {
       });
       results.push(res);
       console.log(
-        `[run-plan] ${res.passed ? "PASS" : "FAIL"} ${res.id} (${(res.elapsedMs / 1000).toFixed(1)}s)`
+        `[run-plan] ${res.status || (res.passed ? "PASS" : "FAIL")} ${res.id} (${(res.elapsedMs / 1000).toFixed(1)}s)`
       );
     }
 

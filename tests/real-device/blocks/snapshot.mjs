@@ -24,6 +24,23 @@ function sleepMs(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function appendRemovalDiagnostics(err, targetPath, isWindows) {
+  if (!isWindows || !err || typeof err.message !== "string") return;
+  try {
+    const stat = fs.lstatSync(targetPath);
+    if (!stat.isDirectory()) return;
+    const remaining = fs
+      .readdirSync(targetPath, { withFileTypes: true })
+      .slice(0, 12)
+      .map((entry) => `${entry.isDirectory() ? "dir" : "file"}:${entry.name}`);
+    if (remaining.length > 0) {
+      err.message = `${err.message}; 清理时仍存在 ${remaining.length} 项: ${remaining.join(", ")}`;
+    }
+  } catch {
+    // The path may disappear between the failed removal and diagnostics.
+  }
+}
+
 /**
  * Remove a file or directory tree with progressive async backoff.
  * On Windows, freshly terminated CLI processes and Defender scans often keep a file
@@ -54,12 +71,16 @@ export async function removePathWithRetry(
       lastErr = err;
       const code = err && typeof err.code === "string" ? err.code : "";
       if (!RETRYABLE_RM_CODES.has(code) || attempt === delaysMs.length) {
+        appendRemovalDiagnostics(lastErr, targetPath, isWindows);
         throw lastErr;
       }
       await sleepMs(delaysMs[attempt]);
     }
   }
-  if (lastErr) throw lastErr;
+  if (lastErr) {
+    appendRemovalDiagnostics(lastErr, targetPath, isWindows);
+    throw lastErr;
+  }
 }
 
 const RETRYABLE_CP_CODES = new Set([
@@ -172,6 +193,106 @@ function clearReadonlyRecursive(targetPath, isWindows) {
   } catch {
     // Best-effort permission relaxation before cleanup
   }
+}
+
+/**
+ * Stop CLI processes that the installer launched without returning a child handle.
+ *
+ * The desktop process is tracked in `ctx.spawnedChildren`, but the installer can
+ * launch the managed CLIs from Rust. On Windows those descendants may outlive the
+ * desktop process and keep `$MANAGED_BIN_DIR` open while the next case restores it.
+ * Restrict the scan to the test-owned managed directories so unrelated processes
+ * are never terminated.
+ */
+export function terminateManagedProcesses(ctx) {
+  if (!ctx?.isWindows || !ctx.cloudMode) {
+    return { ok: true, killedCount: 0, detail: "" };
+  }
+
+  const roots = [...new Set([ctx.managedBinDir, ctx.codexBinDir].filter(Boolean))]
+    .map((raw) => path.resolve(raw).replace(/[\\/]+$/, ""))
+    .filter(Boolean);
+  if (roots.length === 0) {
+    return { ok: true, killedCount: 0, detail: "" };
+  }
+
+  if (typeof ctx.terminateManagedProcessesImpl === "function") {
+    try {
+      const result = ctx.terminateManagedProcessesImpl(roots);
+      const killedCount = Number.isFinite(result?.killedCount) ? result.killedCount : 0;
+      return {
+        ok: result?.ok !== false,
+        killedCount,
+        detail: result?.detail || `已扫描 ${roots.length} 个受管目录中的残留进程`,
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        killedCount: 0,
+        detail: `受管目录进程清理扫描失败: ${err?.message || String(err)}`,
+      };
+    }
+  }
+
+  const script = String.raw`
+$roots = @($env:TM_E2E_MANAGED_ROOTS -split '\|') | Where-Object { $_ -and $_.Trim() }
+$rows = @()
+try {
+  $rows = @(Get-CimInstance Win32_Process -ErrorAction Stop)
+} catch {
+  Write-Error $_
+  exit 2
+}
+foreach ($row in $rows) {
+  $exe = $row.ExecutablePath
+  if ([string]::IsNullOrWhiteSpace($exe)) { continue }
+  foreach ($root in $roots) {
+    $prefix = $root.TrimEnd('\') + '\'
+    if ($exe.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+      Stop-Process -Id $row.ProcessId -Force -ErrorAction SilentlyContinue
+      Write-Output "$($row.ProcessId) $exe"
+      break
+    }
+  }
+}`;
+  const result = spawnSync(
+    "powershell.exe",
+    ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", script],
+    {
+      env: { ...process.env, TM_E2E_MANAGED_ROOTS: roots.join("|") },
+      encoding: "utf8",
+      windowsHide: true,
+      timeout: 8_000,
+    }
+  );
+  if (result.error) {
+    return {
+      ok: false,
+      killedCount: 0,
+      detail: `受管目录进程清理扫描失败: ${result.error.message}`,
+    };
+  }
+  if (result.status !== 0) {
+    const detail = String(result.stderr || result.stdout || `exit=${result.status}`).trim();
+    return {
+      ok: false,
+      killedCount: 0,
+      detail: `受管目录进程清理扫描失败: ${detail}`,
+    };
+  }
+
+  const killedCount = String(result.stdout || "")
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean).length;
+  return {
+    ok: true,
+    killedCount,
+    detail:
+      killedCount > 0
+        ? `已终止 ${killedCount} 个受管目录残留进程`
+        : `已扫描 ${roots.length} 个受管目录，未发现残留进程`,
+  };
 }
 
 function queryWindowsUserPath(ctx) {
@@ -456,6 +577,18 @@ export const restoreHomeSnapshotBlock = {
         }
       }
       notes.push(`已终止 ${children.length} 个辅助进程`);
+    }
+
+    // The Rust installer may have spawned a CLI without leaving a Node child handle.
+    // Kill only processes whose executable path is inside the test-managed folders.
+    const managedProcessCleanup = terminateManagedProcesses(ctx);
+    if (managedProcessCleanup.detail) {
+      notes.push(managedProcessCleanup.detail);
+    }
+    if (managedProcessCleanup.killedCount > 0) {
+      // Give Windows a short interval to release image and antivirus handles before
+      // the snapshot directory is removed.
+      await sleepMs(250);
     }
 
     // 2. Close mock HTTP servers
