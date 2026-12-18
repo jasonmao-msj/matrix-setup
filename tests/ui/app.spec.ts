@@ -11,6 +11,8 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
       accountEmail: null as string | null,
       maskedKey: null as string | null,
       planReady: false,
+      needsRecharge: false,
+      rechargeNotice: null as string | null,
       authorizedAgentCount: 0,
       target: "windows-x64",
       bundleMode: "thin" as "offline" | "thin",
@@ -197,8 +199,8 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
           if (req.email === "nokey@example.com") {
             throw {
               code: "NO_API_KEY",
-              message: "该账号尚未开通模型钱包，请先前往官网向模型钱包转入余额",
-              actionPath: "/console/center",
+              message: "该账号尚未开通模型钱包，请先前往官网充值",
+              actionPath: "/console/wallet?from=installer",
             };
           }
           if (req.email === "2fa@example.com" && !req.totpCode) {
@@ -393,13 +395,14 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
   const loginBtn = page.getByRole("button", { name: "登录", exact: true });
   await page.getByRole("button", { name: /官网/ }).click();
 
-  // 2. 未开通模型钱包友好提示（无 API 字样）
+  // 2. 未开通模型钱包自然切换为充值续接态（无 API 字样，主按钮直达钱包充值页）
   await emailInput.fill("nokey@example.com");
   await passwordInput.fill("Pass123456");
   await loginBtn.click();
   await expect(page.getByText(/尚未开通模型钱包/)).toBeVisible();
   await expect(page.getByText(/API/i)).toHaveCount(0);
-  await page.locator(".msg-banner .msg-action").click();
+  await page.getByRole("button", { name: "前往官网充值 ↗" }).click();
+  await expect(page.getByText(/切回此窗口/)).toBeVisible();
 
   // 3. 2FA 登录进入主舞台
   await emailInput.fill("2fa@example.com");
@@ -548,7 +551,7 @@ test("极简闭环：邮箱 2FA 登录 -> 液态玻璃无框一键安装与进�
     }
     return { websitePaths, categories };
   });
-  expect(audit.websitePaths).toEqual(["home", "/console/center"]);
+  expect(audit.websitePaths).toEqual(["home", "/console/wallet?from=installer"]);
   expect(audit.categories).toEqual(["客户端连接"]);
 });
 
@@ -1643,4 +1646,260 @@ test("问题反馈弹窗：文本框粘贴图片、缩略图展示、点击看�
     expect(["image/png", "image/webp", "image/jpeg"]).toContain(img.mimeType);
     expect(img.dataBase64.length).toBeGreaterThan(20);
   }
+});
+
+test("余额不足自然跳转充值与切回自动续接：登录页充值续接 + 验活余额不足跳钱包切回自动续跑安装", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    let rechargedForLogin = false;
+    let rechargedForInstall = false;
+    let installAttempts = 0;
+    let recheckCalls = 0;
+
+    const mockState = {
+      appVersion: "0.5.9",
+      connected: false,
+      accountEmail: null as string | null,
+      maskedKey: null as string | null,
+      planReady: false,
+      needsRecharge: false,
+      rechargeNotice: null as string | null,
+      authorizedAgentCount: 0,
+      target: "macos-arm64",
+      bundleMode: "thin" as const,
+      installOrca: true,
+      hasInstalled: false,
+      aiRepair: {
+        running: false,
+        phase: "idle" as const,
+        component: null,
+        engine: null,
+        round: 0,
+        maxRounds: 3,
+        startedAt: 0,
+        elapsedMs: 0,
+        message: "",
+        steps: [],
+        touchedFiles: [],
+        pendingQuestion: null,
+        hasPendingNote: false,
+        lastResult: null,
+      },
+      installDir: "~/.local/bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: "~/Library/Application Support/com.tokenmatrix.setup/logs/setup.log",
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        {
+          id: "codex",
+          title: "Codex CLI",
+          kind: "cli",
+          status: "pending",
+          installed: false,
+          version: "0.177.4",
+          selectedModel: null as string | null,
+          detail: "",
+          modelProbes: [],
+        },
+        {
+          id: "claude",
+          title: "Claude Code",
+          kind: "cli",
+          status: "pending",
+          installed: false,
+          version: "2.1.334",
+          selectedModel: null as string | null,
+          detail: "",
+          modelProbes: [],
+        },
+        {
+          id: "agy",
+          title: "Antigravity CLI",
+          kind: "cli",
+          status: "pending",
+          installed: false,
+          version: "1.5.30",
+          selectedModel: null as string | null,
+          detail: "",
+          modelProbes: [],
+        },
+        {
+          id: "ccswitch",
+          title: "CC Switch",
+          kind: "desktop",
+          status: "pending",
+          installed: false,
+          version: "4.0.54",
+          selectedModel: null as string | null,
+          detail: "",
+        },
+        {
+          id: "orca",
+          title: "Orca",
+          kind: "desktop",
+          status: "pending",
+          installed: false,
+          version: "1.4.299",
+          selectedModel: null as string | null,
+          detail: "",
+        },
+      ],
+      events: ["[12:00:00] Token Matrix Setup 启动"],
+    };
+
+    const websitePaths: string[] = [];
+    const mockWin = window as unknown as {
+      __MARK_LOGIN_RECHARGED__?: () => void;
+      __MARK_INSTALL_RECHARGED__?: () => void;
+      __GET_AUDIT__?: () => {
+        websitePaths: string[];
+        installAttempts: number;
+        recheckCalls: number;
+      };
+      __TAURI_INTERNALS__?: unknown;
+    };
+    mockWin.__MARK_LOGIN_RECHARGED__ = () => {
+      rechargedForLogin = true;
+    };
+    mockWin.__MARK_INSTALL_RECHARGED__ = () => {
+      rechargedForInstall = true;
+    };
+    mockWin.__GET_AUDIT__ = () => ({ websitePaths, installAttempts, recheckCalls });
+
+    mockWin.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return null;
+        if (cmd === "setup_open_website") {
+          websitePaths.push(String(args.path ?? ""));
+          return null;
+        }
+        if (cmd === "setup_login_email") {
+          if (!rechargedForLogin) {
+            throw {
+              code: "NO_API_KEY",
+              message: "该账号尚未开通模型钱包，请先前往官网充值",
+              actionPath: "/console/wallet?from=installer",
+            };
+          }
+          mockState.connected = true;
+          mockState.accountEmail = "fresh@example.com";
+          mockState.maskedKey = "sk-t••••9999";
+          mockState.planReady = true;
+          mockState.needsRecharge = false;
+          mockState.authorizedAgentCount = 3;
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_start_install") {
+          installAttempts += 1;
+          if (!rechargedForInstall) {
+            mockState.needsRecharge = true;
+            mockState.rechargeNotice = "当前模型钱包余额 ¥5.00，充值满 ¥10 后即可继续";
+            mockState.hasFailure = true;
+            mockState.rows[0].status = "failed";
+            mockState.rows[0].detail = "当前模型钱包余额 ¥5.00，充值满 ¥10 后即可继续";
+            return structuredClone(mockState);
+          }
+          mockState.needsRecharge = false;
+          mockState.rechargeNotice = null;
+          mockState.hasFailure = false;
+          mockState.hasInstalled = true;
+          for (const row of mockState.rows) {
+            row.status = "ready";
+            row.installed = true;
+            row.detail = "已就绪";
+          }
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_recheck_balance") {
+          recheckCalls += 1;
+          if (rechargedForInstall) {
+            mockState.needsRecharge = false;
+            mockState.rechargeNotice = null;
+            mockState.hasFailure = false;
+            mockState.rows[0].status = "pending";
+            mockState.rows[0].detail = "";
+          }
+          return structuredClone(mockState);
+        }
+        return null;
+      },
+    };
+  });
+
+  await page.goto("/");
+
+  // 1. 登录阶段遇到未开通模型钱包 -> 保留已填邮箱密码，主按钮自然切换为「前往官网充值 ↗」
+  await page.getByPlaceholder("邮箱").fill("fresh@example.com");
+  await page.getByPlaceholder("密码").fill("Pass123456");
+  await page.getByRole("button", { name: "登录", exact: true }).click();
+
+  await expect(page.locator(".msg-banner.is-error")).toHaveCount(0);
+  await expect(page.locator(".recharge-banner")).toContainText("尚未开通模型钱包");
+  await expect(page.getByPlaceholder("邮箱")).toHaveValue("fresh@example.com");
+  await expect(page.getByPlaceholder("密码")).toHaveValue("Pass123456");
+
+  // 2. 点击「前往官网充值 ↗」跳转至 /console/wallet?from=installer
+  await page.getByRole("button", { name: "前往官网充值 ↗" }).click();
+  await expect(page.locator(".recharge-banner")).toContainText("完成充值后切回此窗口，将自动继续登录");
+
+  // 3. 尚未付款先切回窗口 -> 静默复检仍保持温和等待态，不弹红错、不丢凭据
+  await page.evaluate(() => {
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+  await expect(page.locator(".msg-banner.is-error")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "前往官网充值 ↗" })).toBeVisible();
+
+  // 4. 在浏览器完成支付后再次切回窗口 -> 自动静默续接登录进入工作台
+  await page.waitForTimeout(1600);
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__MARK_LOGIN_RECHARGED__");
+    if (typeof fn === "function") fn();
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+
+  await expect(page.getByRole("button", { name: "一键安装" })).toBeVisible();
+  await expect(page.locator(".toast-float")).toContainText("余额已生效");
+
+  // 5. 点击「一键安装」后余额低于 ¥10 -> 工作台自然切为充值续接态（展示具体余额与满 ¥10 提示，隐藏 AI 修复与一键安装）
+  await page.getByRole("button", { name: "一键安装" }).click();
+  await expect(page.locator(".recharge-stage-tip")).toContainText("当前模型钱包余额 ¥5.00，充值满 ¥10 后即可继续");
+  await expect(page.getByRole("button", { name: "前往官网充值 ↗" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "我已充值，继续" })).toBeVisible();
+  await expect(page.getByRole("button", { name: /AI 修复/ })).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "一键安装" })).toHaveCount(0);
+
+  // 6. 点击工作台「前往官网充值 ↗」，在浏览器充值完成后切回窗口 -> 自动调用 setup_recheck_balance 并自动续跑安装直至就绪
+  await page.getByRole("button", { name: "前往官网充值 ↗" }).click();
+  await expect(page.locator(".recharge-stage-tip")).toContainText("完成支付后切回此窗口自动继续");
+
+  await page.waitForTimeout(1600);
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__MARK_INSTALL_RECHARGED__");
+    if (typeof fn === "function") fn();
+    window.dispatchEvent(new Event("blur"));
+    window.dispatchEvent(new Event("focus"));
+  });
+
+  await expect(page.getByRole("button", { name: "打开 Orca" })).toBeVisible();
+
+  const audit = await page.evaluate(() => {
+    const fn = Reflect.get(window, "__GET_AUDIT__");
+    return typeof fn === "function" ? fn() : null;
+  });
+  expect(audit).toEqual({
+    websitePaths: [
+      "/console/wallet?from=installer",
+      "/console/wallet?from=installer",
+    ],
+    installAttempts: 2,
+    recheckCalls: 1,
+  });
 });

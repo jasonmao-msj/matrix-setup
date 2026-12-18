@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-setup-recheck-balance"
+description = "Enables the setup_recheck_balance command without any pre-configured scope."
+commands.allow = ["setup_recheck_balance"]
+
+[[permission]]
+identifier = "deny-setup-recheck-balance"
+description = "Denies the setup_recheck_balance command without any pre-configured scope."
+commands.deny = ["setup_recheck_balance"]

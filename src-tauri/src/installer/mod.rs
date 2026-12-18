@@ -115,6 +115,8 @@ pub struct SetupSnapshot {
     pub account_nickname: Option<String>,
     pub masked_key: Option<String>,
     pub plan_ready: bool,
+    pub needs_recharge: bool,
+    pub recharge_notice: Option<String>,
     pub authorized_agent_count: usize,
     pub target: String,
     pub bundle_mode: BundleMode,
@@ -143,6 +145,8 @@ struct ComponentTelemetry {
 
 struct InnerState {
     running: bool,
+    needs_recharge: bool,
+    recharge_notice: Option<String>,
     started_at: u64,
     finished_at: u64,
     active_plan: Option<ModelPlan>,
@@ -217,6 +221,8 @@ impl SetupCoordinator {
             probe_window_mgr: tokio::sync::Mutex::new(None),
             state: Arc::new(Mutex::new(InnerState {
                 running: false,
+                needs_recharge: false,
+                recharge_notice: None,
                 started_at: 0,
                 finished_at: 0,
                 active_plan: None,
@@ -521,6 +527,8 @@ impl SetupCoordinator {
             account_nickname,
             masked_key,
             plan_ready,
+            needs_recharge: guard.needs_recharge,
+            recharge_notice: guard.recharge_notice.clone(),
             authorized_agent_count,
             target: self.bundle.manifest.target.clone(),
             bundle_mode: self.bundle.manifest.mode,
@@ -1690,8 +1698,12 @@ impl SetupCoordinator {
         let mut plan = models::verify_key_and_plan(&auth_res.api_key, &self.log)
             .await
             .map_err(|msg| {
-                if msg.contains("额度") || msg.contains("余额") {
-                    LoginErrorPayload::with_action("INSUFFICIENT_QUOTA", msg, "/console/center")
+                if models::is_quota_exhausted_text(&msg) {
+                    LoginErrorPayload::with_action(
+                        "INSUFFICIENT_QUOTA",
+                        msg,
+                        auth::WALLET_RECHARGE_PATH,
+                    )
                 } else {
                     LoginErrorPayload::new("GATEWAY_VERIFY_FAILED", msg)
                 }
@@ -1707,6 +1719,7 @@ impl SetupCoordinator {
         } else {
             credential::delete_account_nickname();
         }
+        self.set_needs_recharge(false);
         self.refresh_local_inspection_with_config(&site_cfg).await;
         self.apply_model_plan_with_secret(plan, Some(&auth_res.api_key));
         self.log.record(
@@ -1727,17 +1740,120 @@ impl SetupCoordinator {
             .map_err(|_| "安装流程正在执行中，请待完成后再切换账号".to_string())?;
 
         let validated = credential::validate_api_key(raw_key)?;
+        self.check_site_install_balance(&validated).await?;
         let mut plan = models::verify_key_and_plan(&validated, &self.log).await?;
         let site_cfg = self.fetch_and_cache_site_config().await;
         models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
         credential::delete_account_email();
         credential::delete_account_nickname();
         credential::save_api_key(&validated)?;
+        self.set_needs_recharge(false);
         self.refresh_local_inspection_with_config(&site_cfg).await;
         self.apply_model_plan_with_secret(plan, Some(&validated));
         self.log
             .record("API Key 已通过网关鉴权并加密保存至系统凭据存储", Some(&validated));
         Ok(self.snapshot())
+    }
+
+    fn set_needs_recharge(&self, needs_recharge: bool) {
+        let mut guard = self.state.lock().unwrap();
+        guard.needs_recharge = needs_recharge;
+        if needs_recharge {
+            guard.active_plan = None;
+        } else {
+            guard.recharge_notice = None;
+        }
+    }
+
+    fn set_needs_recharge_notice(&self, notice: String) {
+        let mut guard = self.state.lock().unwrap();
+        guard.needs_recharge = true;
+        guard.recharge_notice = Some(notice);
+        guard.active_plan = None;
+    }
+
+    /// 调用官网 `GET /api/installer/balance` 实时校验模型钱包是否达到安装门槛（¥10）。
+    /// 未达门槛时写入 `needs_recharge = true` 与具体金额提示并返回 `Err`；
+    /// 离线占位模式或旧版官网未提供该接口时静默回退网关 `/v1/models` 校验。
+    async fn check_site_install_balance(&self, api_key: &str) -> Result<(), String> {
+        // 离线占位模式或指向本机 Mock 网关但未配置 Mock 站点时，跳过访问线上官网，直接回退网关校验。
+        if std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none()
+            && (self.bundle.manifest.stub || std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_some())
+        {
+            return Ok(());
+        }
+        let site_root = auth::effective_website_root();
+        match site_config::fetch_installer_balance(&site_root, api_key, &self.log).await {
+            site_config::InstallerBalanceCheck::Insufficient(info) => {
+                let min_e4 = info.min_install_e4.max(auth::INSTALL_MIN_BALANCE_E4);
+                let msg = auth::format_min_balance_notice(info.balance_e4, min_e4, false);
+                self.set_needs_recharge_notice(msg.clone());
+                self.log.record(
+                    format!(
+                        "[余额检查] 模型钱包余额低于安装门槛 (balanceE4={}, minE4={min_e4})",
+                        info.balance_e4
+                    ),
+                    Some(api_key),
+                );
+                Err(msg)
+            }
+            site_config::InstallerBalanceCheck::Eligible(_)
+            | site_config::InstallerBalanceCheck::Unavailable(_) => Ok(()),
+        }
+    }
+
+    /// 余额恢复后清理此前仅因余额不足被标记为失败的组件行，便于用户无缝继续安装或验证。
+    fn clear_quota_failed_rows(&self) {
+        let mut guard = self.state.lock().unwrap();
+        for row in guard.rows.values_mut() {
+            if row.status != StepStatus::Failed {
+                continue;
+            }
+            let detail_is_quota = models::is_quota_exhausted_text(&row.detail);
+            let probes_all_quota = !row.model_probes.is_empty()
+                && row
+                    .model_probes
+                    .iter()
+                    .filter(|p| !p.ok)
+                    .all(|p| p.error.as_deref().is_some_and(models::is_quota_exhausted_text));
+            if detail_is_quota || probes_all_quota {
+                row.status = StepStatus::Pending;
+                row.detail.clear();
+                row.model_probes.clear();
+            }
+        }
+    }
+
+    /// 充值切回窗口或手动点击「我已充值，继续」时实时复检已登录账号余额与模型规划。
+    /// 若仍无余额返回 `Ok(snapshot)`（`needsRecharge = true`）避免前端闪报错条；
+    /// 若余额已到账则清除 `needsRecharge`、重置余额相关失败行并返回最新快照。
+    pub async fn recheck_balance(&self) -> Result<SetupSnapshot, String> {
+        let Ok(_guard) = self.gate.try_lock() else {
+            return Ok(self.snapshot());
+        };
+        let Some(stored) = credential::load_api_key()? else {
+            self.set_needs_recharge(false);
+            return Ok(self.snapshot());
+        };
+        if self.check_site_install_balance(&stored).await.is_err() {
+            return Ok(self.snapshot());
+        }
+        match models::verify_key_and_plan(&stored, &self.log).await {
+            Ok(mut plan) => {
+                let site_cfg = self.fetch_and_cache_site_config().await;
+                models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
+                self.set_needs_recharge(false);
+                self.clear_quota_failed_rows();
+                self.refresh_local_inspection_with_config(&site_cfg).await;
+                self.apply_model_plan_with_secret(plan, Some(&stored));
+                Ok(self.snapshot())
+            }
+            Err(err) if models::is_quota_exhausted_text(&err) => {
+                self.set_needs_recharge(true);
+                Ok(self.snapshot())
+            }
+            Err(err) => Err(err),
+        }
     }
 
     /// 启动或深链接导入后后台刷新已保存密钥的模型规划（若当前离线则静默延后到点击安装时核验）。
@@ -1755,15 +1871,31 @@ impl SetupCoordinator {
                 .active_plan
                 .as_ref()
                 .is_some_and(|p| p.key_fingerprint == fp)
+                && !guard.needs_recharge
             {
                 return;
             }
         }
-        if let Ok(mut plan) = models::verify_key_and_plan(&stored, &self.log).await {
-            let site_cfg = self.fetch_and_cache_site_config().await;
-            models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
-            self.refresh_local_inspection_with_config(&site_cfg).await;
-            self.apply_model_plan_with_secret(plan, Some(&stored));
+        if self.check_site_install_balance(&stored).await.is_err() {
+            return;
+        }
+        match models::verify_key_and_plan(&stored, &self.log).await {
+            Ok(mut plan) => {
+                let site_cfg = self.fetch_and_cache_site_config().await;
+                models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
+                self.set_needs_recharge(false);
+                self.clear_quota_failed_rows();
+                self.refresh_local_inspection_with_config(&site_cfg).await;
+                self.apply_model_plan_with_secret(plan, Some(&stored));
+            }
+            Err(err) if models::is_quota_exhausted_text(&err) => {
+                self.set_needs_recharge(true);
+                self.log.record(
+                    "[余额检查] 已保存账号当前余额不足，等待充值后继续",
+                    Some(&stored),
+                );
+            }
+            Err(_) => {}
         }
     }
 
@@ -1782,6 +1914,8 @@ impl SetupCoordinator {
         let (rows, installed_paths) = Self::initial_rows_and_paths(&self.bundle);
         {
             let mut guard = self.state.lock().unwrap();
+            guard.needs_recharge = false;
+            guard.recharge_notice = None;
             guard.active_plan = None;
             guard.started_at = 0;
             guard.finished_at = 0;
@@ -2264,16 +2398,30 @@ impl SetupCoordinator {
         }
 
         let result = self.execute_pipeline(&api_key).await;
+        let precheck_quota_abort = result
+            .as_ref()
+            .err()
+            .is_some_and(|e| models::is_quota_exhausted_text(e));
 
         {
             let mut s = self.state.lock().unwrap();
             s.running = false;
-            s.finished_at = now_ms();
+            if precheck_quota_abort
+                && !s
+                    .rows
+                    .values()
+                    .any(|r| r.installed || r.status == StepStatus::Ready || r.status == StepStatus::Failed)
+            {
+                s.started_at = 0;
+                s.finished_at = 0;
+            } else {
+                s.finished_at = now_ms();
+            }
         }
 
         if let Err(err) = &result {
             self.log.record(format!("[中止] {err}"), Some(&api_key));
-            if self.log.last_task().is_none() {
+            if !precheck_quota_abort && self.log.last_task().is_none() {
                 self.log.record_task_summary(
                     DoctorTaskRecord {
                         component: "installer".into(),
@@ -2321,12 +2469,26 @@ impl SetupCoordinator {
         }
 
         let snap = self.snapshot();
-        self.dispatch_auto_install_report(
-            &api_key,
-            &snap,
-            result.as_ref().err().map(String::as_str),
-        )
-        .await;
+        let quota_only_failure = precheck_quota_abort
+            || (snap.needs_recharge && {
+                let failed: Vec<&ComponentRow> = snap
+                    .rows
+                    .iter()
+                    .filter(|r| r.status == StepStatus::Failed)
+                    .collect();
+                !failed.is_empty()
+                    && failed
+                        .iter()
+                        .all(|r| models::is_quota_exhausted_text(&r.detail))
+            });
+        if !quota_only_failure {
+            self.dispatch_auto_install_report(
+                &api_key,
+                &snap,
+                result.as_ref().err().map(String::as_str),
+            )
+            .await;
+        }
 
         result?;
         Ok(snap)
@@ -2764,7 +2926,7 @@ impl SetupCoordinator {
         let run_res: Result<AiRepairResult, String> = async {
             let bin_dir = preflight::managed_bin_dir()?;
             let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
-            let plan = self.ensure_active_plan(&api_key).await?;
+            let plan = self.ensure_active_plan_fresh(&api_key, true).await?;
             let repair_config = self.fetch_and_cache_site_config().await.repair;
             let doctor_candidates = plan.doctor_candidates();
             if doctor_candidates.is_empty() {
@@ -3031,7 +3193,12 @@ impl SetupCoordinator {
                 async move {
                     // 仅在自然终态（Succeeded / Failed）上报量化报告，用户主动取消不误报失败。
                     // 在 autorun E2E 模式下先 await 发送完成再置 running=false，防止进程立刻 exit(0) 截断上报请求。
+                    let is_quota_err = res
+                        .error
+                        .as_deref()
+                        .is_some_and(models::is_quota_exhausted_text);
                     if phase != AiRepairPhase::Cancelled
+                        && !is_quota_err
                         && !(coord.bundle.manifest.stub
                             && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none())
                     {
@@ -3162,7 +3329,7 @@ impl SetupCoordinator {
             let prep: Result<_, String> = async {
                 let bin_dir = preflight::managed_bin_dir()?;
                 let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
-                let plan = coord.ensure_active_plan(&api_key).await?;
+                let plan = coord.ensure_active_plan_fresh(&api_key, true).await?;
                 let repair_config = coord.fetch_and_cache_site_config().await.repair;
                 let doctor_candidates = plan.doctor_candidates();
                 if doctor_candidates.is_empty() {
@@ -3622,6 +3789,13 @@ impl SetupCoordinator {
                 self.update_row_probes(id, results.clone());
                 let failed: Vec<&ModelProbeResult> = results.iter().filter(|r| !r.ok).collect();
                 if !failed.is_empty() {
+                    if failed
+                        .iter()
+                        .any(|f| f.error.as_deref().is_some_and(models::is_quota_exhausted_text))
+                    {
+                        self.set_needs_recharge(true);
+                        return Err("当前模型钱包余额不足，请前往官网充值后继续".into());
+                    }
                     let msg = failed
                         .iter()
                         .map(|f| {
@@ -3728,6 +3902,13 @@ impl SetupCoordinator {
                     let failed: Vec<&ModelProbeResult> =
                         results.iter().filter(|r| !r.ok).collect();
                     if !failed.is_empty() {
+                        if failed
+                            .iter()
+                            .any(|f| f.error.as_deref().is_some_and(models::is_quota_exhausted_text))
+                        {
+                            self.set_needs_recharge(true);
+                            return Err("当前模型钱包余额不足，请前往官网充值后继续".into());
+                        }
                         let names = failed
                             .iter()
                             .map(|f| f.model.as_str())
@@ -3750,25 +3931,39 @@ impl SetupCoordinator {
         }
     }
 
-    async fn ensure_active_plan(&self, api_key: &str) -> Result<ModelPlan, String> {
+    async fn ensure_active_plan_fresh(
+        &self,
+        api_key: &str,
+        force_live: bool,
+    ) -> Result<ModelPlan, String> {
         let fp = credential::key_fingerprint(api_key);
-        {
+        let offline_stub =
+            self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_none();
+        if !force_live || offline_stub {
             let guard = self.state.lock().unwrap();
             if let Some(existing) = &guard.active_plan {
-                if existing.key_fingerprint == fp {
+                if existing.key_fingerprint == fp && !guard.needs_recharge {
                     return Ok(existing.clone());
                 }
             }
         }
 
+        self.check_site_install_balance(api_key).await?;
+
         match models::verify_key_and_plan(api_key, &self.log).await {
             Ok(mut plan) => {
                 let site_cfg = self.fetch_and_cache_site_config().await;
                 models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
+                self.set_needs_recharge(false);
+                self.clear_quota_failed_rows();
                 self.apply_model_plan_with_secret(plan.clone(), Some(api_key));
                 Ok(plan)
             }
-            Err(err) if self.bundle.manifest.stub && std::env::var_os("TOKEN_MATRIX_GATEWAY_URL").is_none() => {
+            Err(err) if models::is_quota_exhausted_text(&err) => {
+                self.set_needs_recharge(true);
+                Err(err)
+            }
+            Err(err) if offline_stub => {
                 self.log.record(
                     format!(
                         "[开发占位] 网关未连接 ({err})，在 --stub 模式下使用本地模拟模型规划"
@@ -3822,7 +4017,7 @@ impl SetupCoordinator {
         preflight::verify_host_compatibility(&self.bundle)?;
         let bin_dir = preflight::managed_bin_dir()?;
         let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
-        let plan = self.ensure_active_plan(api_key).await?;
+        let plan = self.ensure_active_plan_fresh(api_key, true).await?;
         let doctor_candidates = plan.doctor_candidates();
         let has_doctor = !doctor_candidates.is_empty();
 
@@ -5061,6 +5256,13 @@ impl SetupCoordinator {
                         .filter(|r| !r.ok)
                         .map(|r| r.model.as_str())
                         .collect();
+                    let probe_quota_exhausted = results
+                        .iter()
+                        .filter(|r| !r.ok)
+                        .any(|r| r.error.as_deref().is_some_and(models::is_quota_exhausted_text));
+                    if probe_quota_exhausted {
+                        self.set_needs_recharge(true);
+                    }
                     let failed_summary = results
                         .iter()
                         .filter(|r| !r.ok)
@@ -5073,29 +5275,33 @@ impl SetupCoordinator {
                         })
                         .collect::<Vec<_>>()
                         .join("；");
-                    self.log.record_task_summary(
-                        DoctorTaskRecord {
-                            component: id.as_str().to_owned(),
-                            stage: "verify_probe".into(),
-                            deterministic_error: failed_summary.clone(),
-                            doctor_triggered: has_doctor,
-                            doctor_engine: None,
-                            engine_source: None,
-                            trigger_code: Some("gate4_model_probe".into()),
-                            post_verify_passed: Some(false),
-                            doctor_model: plan.primary_doctor_model().map(str::to_owned),
-                            outcome: "probe_failed".into(),
-                            rounds: 0,
-                            exit_code: None,
-                            elapsed_ms: results.iter().map(|r| r.elapsed_ms).sum(),
-                            summary: failed_summary.clone(),
-                        },
-                        Some(api_key),
-                    );
+                    if !probe_quota_exhausted {
+                        self.log.record_task_summary(
+                            DoctorTaskRecord {
+                                component: id.as_str().to_owned(),
+                                stage: "verify_probe".into(),
+                                deterministic_error: failed_summary.clone(),
+                                doctor_triggered: has_doctor,
+                                doctor_engine: None,
+                                engine_source: None,
+                                trigger_code: Some("gate4_model_probe".into()),
+                                post_verify_passed: Some(false),
+                                doctor_model: plan.primary_doctor_model().map(str::to_owned),
+                                outcome: "probe_failed".into(),
+                                rounds: 0,
+                                exit_code: None,
+                                elapsed_ms: results.iter().map(|r| r.elapsed_ms).sum(),
+                                summary: failed_summary.clone(),
+                            },
+                            Some(api_key),
+                        );
+                    }
                     self.update_row(
                         id,
                         StepStatus::Failed,
-                        if failed_names.is_empty() {
+                        if probe_quota_exhausted {
+                            "当前模型钱包余额不足，充值后自动继续验证".into()
+                        } else if failed_names.is_empty() {
                             "模型验收未通过".into()
                         } else {
                             format!("模型验收未通过: {}", failed_names.join("、"))
@@ -5106,6 +5312,7 @@ impl SetupCoordinator {
                         Some(api_key),
                     );
                 }
+
             }
 
         }
@@ -7095,6 +7302,70 @@ mod tests {
             RunningCcswitchUpgradeAction::BlockedByActiveProxy
         );
     }
+
+    #[test]
+    fn clear_quota_failed_rows_resets_only_quota_failures_and_clears_needs_recharge() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": "macos-arm64",
+            "mode": "thin",
+            "stub": true,
+            "components": {
+                "ccswitch": { "id": "ccswitch", "title": "CC Switch", "kind": "desktop", "version": "4.0.51", "minimumVersion": "4.0.50", "format": "dmg", "relativePath": "payload/ccswitch/stub", "sha256": "0".repeat(64) },
+                "orca": { "id": "orca", "title": "Orca", "kind": "desktop", "version": "1.4.299", "minimumVersion": "1.4.298", "format": "dmg", "relativePath": "payload/orca/stub", "sha256": "0".repeat(64) },
+                "codex": { "id": "codex", "title": "Codex CLI", "kind": "cli", "version": "0.177.4", "minimumVersion": "0.177.0", "format": "codex_package", "relativePath": "payload/codex/stub", "sha256": "0".repeat(64) },
+                "claude": { "id": "claude", "title": "Claude Code", "kind": "cli", "version": "2.1.334", "minimumVersion": "2.1.334", "format": "binary", "relativePath": "payload/claude/stub", "sha256": "0".repeat(64) },
+                "agy": { "id": "agy", "title": "Antigravity CLI", "kind": "cli", "version": "1.5.30", "minimumVersion": "1.5.30", "format": "binary", "relativePath": "payload/agy/stub", "sha256": "0".repeat(64) }
+            }
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::with_diagnostics(bundle, Diagnostics::in_memory());
+
+        coord.set_needs_recharge(true);
+        {
+            let mut st = coord.state.lock().unwrap();
+            let codex = st.rows.get_mut(&ComponentId::Codex).unwrap();
+            codex.status = StepStatus::Failed;
+            codex.detail = "当前模型钱包余额不足，充值后自动继续验证".into();
+
+            let claude = st.rows.get_mut(&ComponentId::Claude).unwrap();
+            claude.status = StepStatus::Failed;
+            claude.detail = "模型验收未通过: claude-sonnet-5-5".into();
+            claude.model_probes = vec![ModelProbeResult {
+                model: "claude-sonnet-5-5".into(),
+                tier: "日常".into(),
+                ok: false,
+                elapsed_ms: 310,
+                error: Some("insufficient_quota".into()),
+            }];
+
+            let agy = st.rows.get_mut(&ComponentId::Agy).unwrap();
+            agy.status = StepStatus::Failed;
+            agy.detail = "本地配置文件缺失".into();
+        }
+
+        assert!(coord.snapshot().needs_recharge);
+
+        coord.set_needs_recharge(false);
+        coord.clear_quota_failed_rows();
+
+        let snap = coord.snapshot();
+        assert!(!snap.needs_recharge);
+        let row_of = |id: ComponentId| snap.rows.iter().find(|r| r.id == id).unwrap().clone();
+        assert_eq!(row_of(ComponentId::Codex).status, StepStatus::Pending);
+        assert!(row_of(ComponentId::Codex).detail.is_empty());
+        assert_eq!(row_of(ComponentId::Claude).status, StepStatus::Pending);
+        assert!(row_of(ComponentId::Claude).model_probes.is_empty());
+        assert_eq!(row_of(ComponentId::Agy).status, StepStatus::Failed);
+        assert_eq!(row_of(ComponentId::Agy).detail, "本地配置文件缺失");
+    }
 }
+
 
 

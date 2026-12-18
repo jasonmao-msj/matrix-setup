@@ -219,6 +219,8 @@ export interface SetupSnapshot {
   accountNickname?: string | null;
   maskedKey: string | null;
   planReady: boolean;
+  needsRecharge?: boolean;
+  rechargeNotice?: string | null;
   authorizedAgentCount: number;
   target: string;
   bundleMode: BundleMode;
@@ -371,6 +373,8 @@ export interface LoginErrorPayload {
   actionPath?: string | null;
 }
 
+export const WALLET_RECHARGE_PATH = "/console/wallet?from=installer" as const;
+
 export type WebsitePath =
   | "home"
   | "login"
@@ -378,7 +382,8 @@ export type WebsitePath =
   | "forgot"
   | "console"
   | "/console/center"
-  | "/console/wallet";
+  | "/console/wallet"
+  | typeof WALLET_RECHARGE_PATH;
 
 export interface FeedbackImageAttachment {
   name: string;
@@ -404,6 +409,7 @@ export const api = {
     invoke<SetupSnapshot>("setup_login_email", { request }),
   openWebsite: (path?: WebsitePath | string) =>
     invoke<void>("setup_open_website", { path: path ?? "home" }),
+  recheckBalance: () => invoke<SetupSnapshot>("setup_recheck_balance"),
   connectKey: (apiKey: string) => invoke<SetupSnapshot>("setup_connect_key", { apiKey }),
   disconnectKey: () => invoke<SetupSnapshot>("setup_disconnect_key"),
   startInstall: () => invoke<SetupSnapshot>("setup_start_install"),
@@ -459,6 +465,26 @@ export function parseLoginError(err: unknown): LoginErrorPayload {
   };
 }
 
+export function isQuotaErrorText(msg: string): boolean {
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  return (
+    lower.includes("insufficient_quota") ||
+    lower.includes("insufficient_balance") ||
+    lower.includes("insufficient balance") ||
+    lower.includes("payg_empty") ||
+    lower.includes("payment required") ||
+    msg.includes("模型钱包余额不足") ||
+    msg.includes("余额不足") ||
+    msg.includes("余额已用完") ||
+    msg.includes("余额已耗尽") ||
+    msg.includes("充值满") ||
+    msg.includes("额度不足") ||
+    msg.includes("额度已用完") ||
+    msg.includes("额度已耗尽")
+  );
+}
+
 export function formatError(err: unknown): string {
   if (typeof err === "string") return err;
   if (err && typeof err === "object" && "message" in err && typeof err.message === "string") {
@@ -467,3 +493,4 @@ export function formatError(err: unknown): string {
   if (err instanceof Error) return err.message;
   return String(err);
 }
+

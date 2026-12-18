@@ -261,6 +261,12 @@
           "markdownDescription": "Enables the setup_open_website command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_recheck_balance command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-recheck-balance",
+          "markdownDescription": "Enables the setup_recheck_balance command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_reorient_ai_repair command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-reorient-ai-repair",
@@ -409,6 +415,12 @@
           "type": "string",
           "const": "deny-setup-open-website",
           "markdownDescription": "Denies the setup_open_website command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_recheck_balance command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-recheck-balance",
+          "markdownDescription": "Denies the setup_recheck_balance command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_reorient_ai_repair command without any pre-configured scope.",

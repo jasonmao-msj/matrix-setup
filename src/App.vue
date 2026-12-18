@@ -10,8 +10,10 @@ import {
   formatRowSubDetail,
 } from "./statusCopy";
 import {
+  WALLET_RECHARGE_PATH,
   api,
   formatError,
+  isQuotaErrorText,
   parseLoginError,
   type AiRepairPhase,
   type CliComponentId,
@@ -55,6 +57,22 @@ const errorText = ref("");
 const errorActionPath = ref<string | null>(null);
 const toastText = ref("");
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
+
+interface LoginRechargePrompt {
+  code: "NO_API_KEY" | "INSUFFICIENT_QUOTA";
+  message: string;
+  actionPath: string;
+  openedBrowser: boolean;
+}
+
+const loginRechargePrompt = ref<LoginRechargePrompt | null>(null);
+const checkingRechargeReturn = ref(false);
+const workspaceRechargeOpened = ref(false);
+const resumeActionAfterRecharge = ref<"install" | "repair" | null>(null);
+const awaitingRechargeFocus = ref(false);
+let leftWindowForRecharge = false;
+let openedRechargeAt = 0;
+let lastAutoResumeAt = 0;
 
 const updateInfo = ref<UpdateInfo | null>(null);
 const updateDismissed = ref(false);
@@ -182,6 +200,8 @@ const categoryOptions = [
 ];
 
 const isLoggedIn = computed(() => Boolean(state.value?.connected));
+
+const needsRecharge = computed(() => Boolean(state.value?.needsRecharge));
 
 const currentAppVersion = computed(
   () => state.value?.appVersion || updateInfo.value?.currentVersion || ""
@@ -439,9 +459,26 @@ const currentTickerMessage = computed(() => {
   return pool[tickerTick.value % pool.length] || "正在准备安装环境…";
 });
 
+const rechargeNotice = computed(() => state.value?.rechargeNotice?.trim() || "");
+
+const showWorkspaceRechargeGate = computed(
+  () =>
+    needsRecharge.value &&
+    !state.value?.running &&
+    (visualStage.value !== "ready" || resumeActionAfterRecharge.value === "install")
+);
+
+const repairQuotaBlocked = computed(() => {
+  if (repairDisplayMode.value !== "failed") return false;
+  if (needsRecharge.value) return true;
+  const msg = aiRepairState.value?.lastResult?.error || aiRepairState.value?.message || "";
+  return isQuotaErrorText(msg);
+});
+
 const statusLineRatio = computed(() => {
   const total = activeRows.value.length;
   if (visualStage.value === "running") return runningStepCount.value;
+  if (showWorkspaceRechargeGate.value) return "";
   if (visualStage.value === "failed") return `${failedCount.value} 项异常`;
   if (visualStage.value === "ready") return `${total} / ${total}`;
   if (visualStage.value === "partial") return `${readyOrInstalledCount.value} / ${total}`;
@@ -450,6 +487,9 @@ const statusLineRatio = computed(() => {
 
 const statusLineText = computed(() => {
   if (visualStage.value === "running") return currentTickerMessage.value;
+  if (showWorkspaceRechargeGate.value) {
+    return "查看组件状态";
+  }
   if (visualStage.value === "failed") {
     const first = failedRows.value[0];
     return first ? `${first.title} 待处理` : "安装未完成";
@@ -507,7 +547,10 @@ const shellMood = computed<"idle" | "failed" | "healing" | "asking" | "success">
   }
   if (repairDisplayMode.value === "asking") return "asking";
   if (repairDisplayMode.value === "success") return "success";
-  if (repairDisplayMode.value === "failed") return "failed";
+  if (repairDisplayMode.value === "failed") {
+    return repairQuotaBlocked.value ? "asking" : "failed";
+  }
+  if (showWorkspaceRechargeGate.value) return "asking";
   if (visualStage.value === "failed") return "failed";
   return "idle";
 });
@@ -1213,11 +1256,34 @@ watch(
   }
 );
 
+watch([emailInput, passwordInput], () => {
+  if (loginRechargePrompt.value) {
+    loginRechargePrompt.value = null;
+    awaitingRechargeFocus.value = false;
+    leftWindowForRecharge = false;
+  }
+});
+
+watch(
+  needsRecharge,
+  (need) => {
+    if (!need) {
+      workspaceRechargeOpened.value = false;
+    }
+  },
+  { immediate: false }
+);
+
 watch(
   isLoggedIn,
   async (loggedIn) => {
     errorText.value = "";
     errorActionPath.value = null;
+    loginRechargePrompt.value = null;
+    workspaceRechargeOpened.value = false;
+    resumeActionAfterRecharge.value = null;
+    awaitingRechargeFocus.value = false;
+    leftWindowForRecharge = false;
     showAccountMenu.value = false;
     if (!loggedIn) {
       showDetails.value = false;
@@ -1233,10 +1299,61 @@ watch(
   { immediate: false }
 );
 
+function handleWindowBlur() {
+  if (awaitingRechargeFocus.value) {
+    leftWindowForRecharge = true;
+  }
+}
+
+function handleVisibilityChange() {
+  if (document.visibilityState === "hidden") {
+    if (awaitingRechargeFocus.value) {
+      leftWindowForRecharge = true;
+    }
+    return;
+  }
+  if (document.visibilityState === "visible") {
+    void handleRechargeWindowReturn();
+  }
+}
+
+function handleWindowFocus() {
+  void handleRechargeWindowReturn();
+}
+
+async function handleRechargeWindowReturn() {
+  if (!awaitingRechargeFocus.value) return;
+  if (busy.value || checkingRechargeReturn.value || state.value?.running || aiRepairRunning.value) {
+    return;
+  }
+  const now = Date.now();
+  if (!leftWindowForRecharge && now - openedRechargeAt < 1500) {
+    return;
+  }
+  if (now - lastAutoResumeAt < 1500) {
+    return;
+  }
+  lastAutoResumeAt = now;
+  leftWindowForRecharge = false;
+
+  if (!isLoggedIn.value && loginRechargePrompt.value) {
+    if (!canSubmitLogin.value) return;
+    await submitLogin({ fromRechargeResume: true, silentOnRecharge: true });
+    return;
+  }
+
+  if (isLoggedIn.value && (needsRecharge.value || repairQuotaBlocked.value)) {
+    await recheckBalanceAndResume({ autoResume: true, silent: true });
+  }
+}
+
 onMounted(async () => {
   window.addEventListener("keydown", handleKeydown);
   window.addEventListener("paste", handlePaste);
   window.addEventListener("click", handleWindowClick);
+  window.addEventListener("blur", handleWindowBlur);
+  window.addEventListener("focus", handleWindowFocus);
+  document.addEventListener("visibilitychange", handleVisibilityChange);
   await refresh();
   if (!updateInfo.value) {
     void checkForUpdate(false);
@@ -1251,6 +1368,9 @@ onUnmounted(() => {
   window.removeEventListener("keydown", handleKeydown);
   window.removeEventListener("paste", handlePaste);
   window.removeEventListener("click", handleWindowClick);
+  window.removeEventListener("blur", handleWindowBlur);
+  window.removeEventListener("focus", handleWindowFocus);
+  document.removeEventListener("visibilitychange", handleVisibilityChange);
   if (pollTimer) clearTimeout(pollTimer);
   if (toastTimer) clearTimeout(toastTimer);
   if (tickerTimer) clearInterval(tickerTimer);
@@ -1264,12 +1384,92 @@ async function openWebsite(path: WebsitePath | string = "home") {
   showAccountMenu.value = false;
   try {
     await api.openWebsite(path);
+    return true;
   } catch (err) {
     errorText.value = formatError(err);
+    return false;
   }
 }
 
-async function submitLogin() {
+async function openRechargeFromLogin() {
+  const target = loginRechargePrompt.value?.actionPath || WALLET_RECHARGE_PATH;
+  const ok = await openWebsite(target);
+  if (!ok) return;
+  if (loginRechargePrompt.value) {
+    loginRechargePrompt.value = {
+      ...loginRechargePrompt.value,
+      openedBrowser: true,
+    };
+  }
+  awaitingRechargeFocus.value = true;
+  leftWindowForRecharge = false;
+  openedRechargeAt = Date.now();
+}
+
+async function openRechargeFromWorkspace(resumeAction: "install" | "repair" = "install") {
+  const ok = await openWebsite(WALLET_RECHARGE_PATH);
+  if (!ok) return;
+  workspaceRechargeOpened.value = true;
+  resumeActionAfterRecharge.value = resumeAction;
+  awaitingRechargeFocus.value = true;
+  leftWindowForRecharge = false;
+  openedRechargeAt = Date.now();
+}
+
+async function recheckBalanceAndResume(opts: { autoResume?: boolean; silent?: boolean } = {}) {
+  if (checkingRechargeReturn.value || busy.value || state.value?.running || aiRepairRunning.value) {
+    return;
+  }
+  checkingRechargeReturn.value = true;
+  errorText.value = "";
+  try {
+    const nextSnap = await api.recheckBalance();
+    state.value = nextSnap;
+    if (!nextSnap.needsRecharge) {
+      const pendingAction = resumeActionAfterRecharge.value;
+      awaitingRechargeFocus.value = false;
+      leftWindowForRecharge = false;
+      workspaceRechargeOpened.value = false;
+      resumeActionAfterRecharge.value = null;
+
+      if (opts.autoResume && pendingAction === "repair") {
+        if (repairDisplayMode.value === "failed") {
+          repairView.value = "pick";
+        }
+        showToast("余额已到账，可以继续修复");
+      } else if (opts.autoResume && (pendingAction === "install" || visualStage.value !== "ready")) {
+        showToast("充值已生效，正在继续…");
+        checkingRechargeReturn.value = false;
+        await startInstall();
+        return;
+      } else {
+        showToast("余额已恢复，可继续使用");
+      }
+    } else if (!opts.silent) {
+      showToast(nextSnap.rechargeNotice || "暂未检测到余额到账，请完成充值后再试");
+    }
+  } catch (err) {
+    if (!opts.silent) {
+      errorText.value = formatError(err);
+    }
+  } finally {
+    checkingRechargeReturn.value = false;
+  }
+}
+
+async function onLoginFormSubmit() {
+  if (loginRechargePrompt.value) {
+    if (loginRechargePrompt.value.openedBrowser) {
+      await submitLogin({ fromRechargeResume: true });
+    } else {
+      await openRechargeFromLogin();
+    }
+    return;
+  }
+  await submitLogin();
+}
+
+async function submitLogin(opts: { fromRechargeResume?: boolean; silentOnRecharge?: boolean } = {}) {
   if (!canSubmitLogin.value) return;
   busy.value = true;
   errorText.value = "";
@@ -1283,8 +1483,35 @@ async function submitLogin() {
     passwordInput.value = "";
     totpInput.value = "";
     needTotp.value = false;
+    loginRechargePrompt.value = null;
+    awaitingRechargeFocus.value = false;
+    leftWindowForRecharge = false;
+    if (opts.fromRechargeResume) {
+      showToast("余额已生效，可以开始安装");
+    }
   } catch (err) {
     const parsed = parseLoginError(err);
+    if (
+      parsed.code === "NO_API_KEY" ||
+      parsed.code === "INSUFFICIENT_QUOTA" ||
+      isQuotaErrorText(parsed.message)
+    ) {
+      const prevOpened = Boolean(loginRechargePrompt.value?.openedBrowser);
+      loginRechargePrompt.value = {
+        code: parsed.code === "NO_API_KEY" ? "NO_API_KEY" : "INSUFFICIENT_QUOTA",
+        message: parsed.message,
+        actionPath: parsed.actionPath || WALLET_RECHARGE_PATH,
+        openedBrowser: prevOpened,
+      };
+      if (opts.fromRechargeResume && !opts.silentOnRecharge) {
+        showToast(parsed.message || "暂未检测到余额到账，请完成充值后再试");
+      }
+      return;
+    }
+
+    loginRechargePrompt.value = null;
+    awaitingRechargeFocus.value = false;
+    leftWindowForRecharge = false;
     errorText.value = parsed.message;
     errorActionPath.value = parsed.actionPath ?? null;
     if (parsed.code === "TOTP_REQUIRED" || parsed.code === "TOTP_INVALID") {
@@ -1308,6 +1535,11 @@ async function logout() {
     state.value = await api.disconnectKey();
     needTotp.value = false;
     totpInput.value = "";
+    loginRechargePrompt.value = null;
+    workspaceRechargeOpened.value = false;
+    resumeActionAfterRecharge.value = null;
+    awaitingRechargeFocus.value = false;
+    leftWindowForRecharge = false;
   } catch (err) {
     errorText.value = formatError(err);
   } finally {
@@ -1320,9 +1552,28 @@ async function startInstall() {
   busy.value = true;
   errorText.value = "";
   try {
-    state.value = await api.startInstall();
+    const nextSnap = await api.startInstall();
+    state.value = nextSnap;
+    if (nextSnap.needsRecharge) {
+      resumeActionAfterRecharge.value = "install";
+      workspaceRechargeOpened.value = false;
+    }
   } catch (err) {
-    errorText.value = formatError(err);
+    const msg = formatError(err);
+    if (isQuotaErrorText(msg)) {
+      resumeActionAfterRecharge.value = "install";
+      workspaceRechargeOpened.value = false;
+      try {
+        state.value = await api.snapshot();
+      } catch {
+        // 忽略快照补刷失败，下面做本地兜底标记
+      }
+      if (state.value && !state.value.needsRecharge) {
+        state.value = { ...state.value, needsRecharge: true };
+      }
+    } else {
+      errorText.value = msg;
+    }
   } finally {
     busy.value = false;
   }
@@ -1330,6 +1581,10 @@ async function startInstall() {
 
 async function enterRepairPick() {
   if (state.value?.running) return;
+  if (needsRecharge.value) {
+    resumeActionAfterRecharge.value = "install";
+    return;
+  }
   if (repairIsActive.value) {
     repairView.value = "live";
     repairMinimized.value = false;
@@ -2029,6 +2284,15 @@ async function copyText(text: string, label: string) {
                   <span>官网控制台</span>
                   <span aria-hidden="true">↗</span>
                 </button>
+                <button
+                  type="button"
+                  class="popover-item"
+                  role="menuitem"
+                  @click="openRechargeFromWorkspace('install')"
+                >
+                  <span>模型钱包充值</span>
+                  <span aria-hidden="true">↗</span>
+                </button>
                 <div class="popover-sep" />
                 <button
                   type="button"
@@ -2251,7 +2515,7 @@ async function copyText(text: string, label: string) {
         <div class="glass-surface login-box">
           <h1 class="login-heading">登录账号</h1>
 
-          <form class="login-form" novalidate @submit.prevent="submitLogin">
+          <form class="login-form" novalidate @submit.prevent="onLoginFormSubmit">
             <div class="field">
               <input
                 ref="emailInputRef"
@@ -2306,7 +2570,22 @@ async function copyText(text: string, label: string) {
               />
             </div>
 
-            <div v-if="errorText" class="msg-banner is-error" role="alert">
+            <div
+              v-if="loginRechargePrompt"
+              class="msg-banner is-warn recharge-banner"
+              role="status"
+              aria-live="polite"
+            >
+              <span>
+                {{
+                  loginRechargePrompt.openedBrowser
+                    ? "完成充值后切回此窗口，将自动继续登录"
+                    : loginRechargePrompt.message
+                }}
+              </span>
+            </div>
+
+            <div v-else-if="errorText" class="msg-banner is-error" role="alert">
               <span>{{ errorText }}</span>
               <button
                 v-if="errorActionPath"
@@ -2318,7 +2597,28 @@ async function copyText(text: string, label: string) {
               </button>
             </div>
 
+            <template v-if="loginRechargePrompt">
+              <button
+                type="button"
+                class="liquid-cta is-full is-recharge"
+                :disabled="busy"
+                @click="openRechargeFromLogin"
+              >
+                <span>前往官网充值 ↗</span>
+              </button>
+              <button
+                type="button"
+                class="glass-pill recharge-resume-btn"
+                :disabled="!canSubmitLogin"
+                @click="submitLogin({ fromRechargeResume: true })"
+              >
+                <span v-if="busy" class="spinner is-dark" aria-hidden="true" />
+                <span>{{ busy ? "正在确认充值状态..." : "我已充值，继续登录" }}</span>
+              </button>
+            </template>
+
             <button
+              v-else
               type="submit"
               class="liquid-cta is-full"
               :disabled="!canSubmitLogin"
@@ -2679,15 +2979,40 @@ async function copyText(text: string, label: string) {
             <!-- 未通过验收摘要 -->
             <div
               v-if="repairDisplayMode === 'failed'"
-              class="done-summary is-failed"
-              role="alert"
+              class="done-summary"
+              :class="repairQuotaBlocked ? 'is-recharge' : 'is-failed'"
+              :role="repairQuotaBlocked ? 'status' : 'alert'"
             >
-              <div class="done-title is-failed">
-                <span>{{ repairComponentLabel }} 未通过自动验收</span>
+              <div class="done-title" :class="{ 'is-failed': !repairQuotaBlocked }">
+                <span>{{ repairQuotaBlocked ? "当前模型钱包余额不足" : `${repairComponentLabel} 未通过自动验收` }}</span>
                 <span class="done-meta">{{ repairElapsedFormatted }}</span>
               </div>
               <div class="done-fail-reason">
-                {{ aiRepairState?.lastResult?.error || aiRepairState?.message || "可补充更多报错或截图继续修复" }}
+                {{
+                  repairQuotaBlocked
+                    ? workspaceRechargeOpened
+                      ? "完成充值后切回此窗口，将自动继续"
+                      : rechargeNotice || "前往官网充值后回到此处即可继续"
+                    : aiRepairState?.lastResult?.error || aiRepairState?.message || "可补充更多报错或截图继续修复"
+                }}
+              </div>
+              <div v-if="repairQuotaBlocked" class="repair-recharge-actions">
+                <button
+                  type="button"
+                  class="btn-glass-accent is-recharge-sm"
+                  :disabled="checkingRechargeReturn"
+                  @click="openRechargeFromWorkspace('repair')"
+                >
+                  前往官网充值 ↗
+                </button>
+                <button
+                  type="button"
+                  class="btn-glass-subtle"
+                  :disabled="checkingRechargeReturn"
+                  @click="recheckBalanceAndResume({ autoResume: true, silent: false })"
+                >
+                  {{ checkingRechargeReturn ? "确认中…" : "我已充值，继续" }}
+                </button>
               </div>
             </div>
 
@@ -2802,7 +3127,7 @@ async function copyText(text: string, label: string) {
 
             <!-- 非安装态：唯一清晰主动作 + 轻触展开行 -->
             <template v-else>
-              <div v-if="visualStage === 'failed' && updateAvailable && updateInfo" class="failed-upgrade-tip glass-surface">
+              <div v-if="!showWorkspaceRechargeGate && visualStage === 'failed' && updateAvailable && updateInfo" class="failed-upgrade-tip glass-surface">
                 <span>推荐在线升级至 v{{ updateInfo.latestVersion }} 以修复旧版本问题</span>
                 <button
                   v-if="updatePhase === 'readyToRestart'"
@@ -2824,8 +3149,44 @@ async function copyText(text: string, label: string) {
                 </button>
               </div>
 
-              <div class="cta-wrap">
-                <template v-if="visualStage === 'ready' && primaryLaunchApp">
+              <div
+                v-if="showWorkspaceRechargeGate"
+                class="msg-banner is-warn recharge-stage-tip"
+                role="status"
+                aria-live="polite"
+              >
+                <span>
+                  {{
+                    workspaceRechargeOpened
+                      ? "已在浏览器打开充值页，完成支付后切回此窗口自动继续"
+                      : rechargeNotice || "当前模型钱包余额不足，前往官网充值满 ¥10 后即可继续"
+                  }}
+                </span>
+              </div>
+
+              <div class="cta-wrap" :class="{ 'is-split': showWorkspaceRechargeGate }">
+                <template v-if="showWorkspaceRechargeGate">
+
+                  <button
+                    type="button"
+                    class="liquid-cta is-recharge"
+                    :disabled="busy || checkingRechargeReturn"
+                    @click="openRechargeFromWorkspace('install')"
+                  >
+                    <span>前往官网充值 ↗</span>
+                  </button>
+                  <button
+                    type="button"
+                    class="glass-pill liquid-cta-ghost"
+                    :disabled="busy || checkingRechargeReturn"
+                    @click="recheckBalanceAndResume({ autoResume: true, silent: false })"
+                  >
+                    <span v-if="checkingRechargeReturn" class="spinner is-dark" aria-hidden="true" />
+                    <span>{{ checkingRechargeReturn ? "确认中…" : "我已充值，继续" }}</span>
+                  </button>
+                </template>
+
+                <template v-else-if="visualStage === 'ready' && primaryLaunchApp">
                   <button
                     type="button"
                     class="liquid-cta"
@@ -3202,9 +3563,10 @@ async function copyText(text: string, label: string) {
 
         <div v-if="isLoggedIn && state" class="footer-tools">
           <button
-            v-if="state.hasInstalled || installedCliRows.length > 0 || visualStage === 'failed' || visualStage === 'partial'"
+            v-if="!showWorkspaceRechargeGate && (state.hasInstalled || installedCliRows.length > 0 || visualStage === 'failed' || visualStage === 'partial')"
             type="button"
             class="foot-tool-btn is-repair"
+
             :class="{ 'is-active': repairDisplayMode !== 'home' }"
             title="遇到报错或配置异常时，使用 AI 自动排查修复"
             :disabled="busy || switchingCli !== null || state.running"

@@ -302,7 +302,7 @@ pub async fn verify_key_and_plan_with_base(
         return Err("模型网关返回了异常重定向响应，已安全中止鉴权".into());
     }
 
-    if !status.is_success() && code != 400 {
+    if !status.is_success() && !matches!(code, 400 | 402 | 403 | 429) {
         log.record(
             format!(
                 "[模型网关] GET /v1/models 鉴权未通过 -> HTTP {code} ({}ms)",
@@ -378,8 +378,8 @@ pub async fn verify_key_and_plan_with_base(
 }
 
 pub fn classify_gateway_error(status: u16, body: &str) -> String {
-    if status == 402 || (status == 400 && is_quota_exhausted_body(body)) {
-        return "当前账号模型钱包额度不足，请先前往官网充值后再试".into();
+    if status == 402 || (matches!(status, 400 | 403 | 429) && is_quota_exhausted_text(body)) {
+        return "当前模型钱包余额不足，请前往官网充值后继续".into();
     }
     match status {
         401 => "当前账号登录状态无效或已失效，请重新登录".into(),
@@ -389,13 +389,22 @@ pub fn classify_gateway_error(status: u16, body: &str) -> String {
     }
 }
 
-fn is_quota_exhausted_body(body: &str) -> bool {
+/// 统一判定网关响应、官网提示或 CLI 探针错误是否属于「模型钱包余额/额度不足」。
+pub fn is_quota_exhausted_text(body: &str) -> bool {
     let lower = body.to_ascii_lowercase();
     lower.contains("insufficient_quota")
-        || body.contains("额度已用完")
-        || body.contains("额度不足")
-        || body.contains("额度已耗尽")
+        || lower.contains("insufficient_balance")
+        || lower.contains("insufficient balance")
+        || lower.contains("payg_empty")
+        || lower.contains("payment required")
+        || body.contains("模型钱包余额不足")
         || body.contains("余额不足")
+        || body.contains("余额已用完")
+        || body.contains("余额已耗尽")
+        || body.contains("充值满")
+        || body.contains("额度不足")
+        || body.contains("额度已用完")
+        || body.contains("额度已耗尽")
 }
 
 #[derive(Debug, Clone)]
@@ -1376,8 +1385,13 @@ mod tests {
 
     #[test]
     fn distinguishes_quota_exhaustion_and_empty_catalog() {
-        assert!(classify_gateway_error(400, "当前 API Key 额度已用完").contains("额度不足"));
-        assert!(classify_gateway_error(402, "").contains("额度不足"));
+        assert!(is_quota_exhausted_text(&classify_gateway_error(400, "当前 API Key 额度已用完")));
+        assert!(is_quota_exhausted_text(&classify_gateway_error(400, "模型钱包余额不足，请在官网充值后继续使用。")));
+        assert!(is_quota_exhausted_text(&classify_gateway_error(402, "")));
+        assert!(is_quota_exhausted_text(&classify_gateway_error(403, r#"{"error":{"code":"INSUFFICIENT_BALANCE"}}"#)));
+        assert!(is_quota_exhausted_text(&classify_gateway_error(429, r#"{"error":{"type":"insufficient_quota"}}"#)));
+        assert!(classify_gateway_error(429, r#"{"error":{"type":"rate_limit_error"}}"#).contains("过于频繁"));
+        assert!(classify_gateway_error(403, r#"{"error":{"code":"FORBIDDEN"}}"#).contains("暂无模型访问权限"));
         assert!(classify_gateway_error(401, "").contains("无效"));
         assert!(plan_models_from_catalog(&json!({ "data": [] }))
             .unwrap_err()
@@ -1434,7 +1448,8 @@ mod tests {
         let err_quota = verify_key_and_plan_with_base("sk-tm-quota-empty-0000", &base, &log)
             .await
             .unwrap_err();
-        assert!(err_quota.contains("额度不足"));
+        assert!(is_quota_exhausted_text(&err_quota), "got: {err_quota}");
+
 
         let plan = verify_key_and_plan_with_base(valid_key, &base, &log)
             .await

@@ -390,6 +390,9 @@ fn prepare_isolated_codex_probe_home(
 }
 
 fn friendly_probe_error_hint(id: ComponentId, raw_err: &str) -> Option<String> {
+    if crate::models::is_quota_exhausted_text(raw_err) {
+        return Some("当前模型钱包余额不足，请前往官网充值后继续".into());
+    }
     let lower = raw_err.to_ascii_lowercase();
     let is_toolbox_schema_err = lower.contains("agent executor error")
         || lower.contains("advertises an invalid parameter schema")
@@ -419,6 +422,9 @@ pub fn is_transient_probe_timeout(failure: &ProbeFailure) -> bool {
 
 /// 判断报错文本是否明确指向云端网关/上游渠道或账号额度异常（非本机配置/环境故障，禁止无意义触发本机 AI 自愈）。
 pub fn is_upstream_non_local_error_text(msg: &str) -> bool {
+    if crate::models::is_quota_exhausted_text(msg) {
+        return true;
+    }
     let lower = msg.to_ascii_lowercase();
     const UPSTREAM_MARKERS: &[&str] = &[
         "云端模型通道返回",
@@ -432,10 +438,6 @@ pub fn is_upstream_non_local_error_text(msg: &str) -> bool {
         "too many requests",
         "rate_limit",
         "rate limit",
-        "insufficient_quota",
-        "余额不足",
-        "额度不足",
-        "额度已用尽",
     ];
     UPSTREAM_MARKERS.iter().any(|m| lower.contains(m))
 }
@@ -1103,6 +1105,9 @@ pub fn should_try_fallback_model(failure: &ProbeFailure) -> bool {
         failure.diagnostic_detail.to_ascii_lowercase()
     );
 
+    if crate::models::is_quota_exhausted_text(&combined) {
+        return false;
+    }
     const HARD_STOP_MARKERS: &[&str] = &[
         "401",
         "unauthorized",
@@ -1113,7 +1118,6 @@ pub fn should_try_fallback_model(failure: &ProbeFailure) -> bool {
         "只能在",
         "请在",
         "额度",
-        "insufficient_quota",
         "验证超时",
         "timeout=",
         "advertises an invalid parameter schema",
@@ -1242,6 +1246,23 @@ mod tests {
             agy_hint.as_deref().is_some_and(|s| s.contains("云端模型通道")),
             "got: {agy_hint:?}"
         );
+
+        let quota_hint = friendly_probe_error_hint(
+            ComponentId::Codex,
+            "ERROR: 模型钱包余额不足，请在官网充值后继续使用。",
+        );
+        assert!(
+            quota_hint.as_deref().is_some_and(crate::models::is_quota_exhausted_text),
+            "got: {quota_hint:?}"
+        );
+        assert!(is_upstream_non_local_error_text("模型钱包余额不足，请在官网充值后继续使用。"));
+        assert!(!should_try_fallback_model(&ProbeFailure {
+            user_message: "当前模型钱包余额不足，请前往官网充值后继续".into(),
+            diagnostic_detail: "status=429 insufficient_quota".into(),
+            exit_code: Some(1),
+            elapsed_ms: 420,
+        }));
+
         assert!(is_upstream_non_local_error_text(agy_hint.as_deref().unwrap()));
 
         let local_hint = friendly_probe_error_hint(

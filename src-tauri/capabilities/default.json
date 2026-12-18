@@ -11,6 +11,7 @@
     "allow-setup-snapshot",
     "allow-setup-login-email",
     "allow-setup-open-website",
+    "allow-setup-recheck-balance",
     "allow-setup-connect-key",
     "allow-setup-disconnect-key",
     "allow-setup-start-install",
