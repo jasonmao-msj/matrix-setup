@@ -7,9 +7,17 @@ import path from "node:path";
 import test from "node:test";
 import { createBlockContext, resolvePathTemplate } from "./real-device/blocks/paths.mjs";
 import { runBlock } from "./real-device/blocks/registry.mjs";
-import { copyDirWithRetry, removePathWithRetry } from "./real-device/blocks/snapshot.mjs";
+import {
+  copyDirWithRetry,
+  removePathWithRetry,
+  terminateManagedProcesses,
+} from "./real-device/blocks/snapshot.mjs";
 import { parseWindowsRegPathQuery } from "./real-device/blocks/verify-auto.mjs";
-import { executeSingleCase, renderRunReportMarkdown } from "./real-device/run-plan.mjs";
+import {
+  classifyCaseStatus,
+  executeSingleCase,
+  renderRunReportMarkdown,
+} from "./real-device/run-plan.mjs";
 
 async function makeIsolatedCtx(extra = {}) {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "tm-rd-block-test-"));
@@ -366,6 +374,39 @@ test("真机执行器：无安全锁拒跑主机；隔离目录端到端执行�
   } finally {
     await fs.rm(root, { recursive: true, force: true });
   }
+});
+
+test("真机报告分类：清理失败继续阻断流水线，但明确标记为 CLEANUP_FAIL", () => {
+  const classification = classifyCaseStatus({
+    fatalError: null,
+    actionResult: { ok: true },
+    verifyAutoResults: [{ ok: true }],
+    verifyManualResults: [],
+    cleanupResults: [{ ok: false, detail: "模拟 Windows ENOTEMPTY" }],
+  });
+  assert.equal(classification.passed, false);
+  assert.equal(classification.status, "CLEANUP_FAIL");
+
+  const md = renderRunReportMarkdown(
+    [
+      {
+        id: "A99-cleanup-only",
+        title: "仅清理异常",
+        passed: classification.passed,
+        status: classification.status,
+        elapsedMs: 100,
+        fatalError: null,
+        actionResult: { ok: true, detail: "ok" },
+        verifyAutoResults: [{ ok: true, skipped: false }],
+        verifyManualResults: [],
+        cleanupResults: [{ ok: false, block: "restore_home_snapshot", detail: "模拟 Windows ENOTEMPTY" }],
+      },
+    ],
+    { cloudMode: true }
+  );
+  assert.match(md, /CLEANUP_FAIL/);
+  assert.match(md, /动作与自动核验均已通过/);
+  assert.match(md, /清理失败 1 条/);
 });
 
 test("真机执行器：action 抛出异常时 finally 仍必须强制还原快照并关闭 Mock 服务", async () => {
@@ -1227,6 +1268,40 @@ test("云端挤水分加固：真实损坏缓存替换、二次重装零流量�
       },
     });
     assert.equal(rmAttempts, 3);
+
+    const diagnosticDir = path.join(root, "diagnostic-dir");
+    await fs.mkdir(diagnosticDir, { recursive: true });
+    await fs.writeFile(path.join(diagnosticDir, "leftover.exe"), "locked", "utf8");
+    await assert.rejects(
+      () =>
+        removePathWithRetry(diagnosticDir, true, {
+          delaysMs: [],
+          skipClearReadonly: true,
+          rmImpl: async () => {
+            const e = new Error("ENOTEMPTY: directory not empty") as NodeJS.ErrnoException;
+            e.code = "ENOTEMPTY";
+            throw e;
+          },
+        }),
+      /清理时仍存在 1 项: file:leftover\.exe/
+    );
+    await fs.rm(diagnosticDir, { recursive: true, force: true });
+
+    const processCleanup = terminateManagedProcesses({
+      isWindows: true,
+      cloudMode: true,
+      managedBinDir: path.join(root, "managed-bin"),
+      codexBinDir: path.join(root, "codex-bin"),
+      terminateManagedProcessesImpl: (roots) => {
+        assert.deepEqual(roots, [
+          path.join(root, "managed-bin"),
+          path.join(root, "codex-bin"),
+        ]);
+        return { ok: true, killedCount: 2, detail: "模拟终止 2 个进程" };
+      },
+    });
+    assert.equal(processCleanup.ok, true);
+    assert.equal(processCleanup.killedCount, 2);
 
     let cpAttempts = 0;
     await copyDirWithRetry(path.join(root, "src-dir"), path.join(root, "dst-dir"), true, {
