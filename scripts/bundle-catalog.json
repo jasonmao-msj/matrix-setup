@@ -53,49 +53,49 @@
     "orca": {
       "title": "Orca",
       "kind": "desktop",
-      "minimumVersion": "1.4.298",
+      "minimumVersion": "1.4.300",
       "targets": {
         "windows-x64": {
-          "version": "1.4.299",
+          "version": "1.4.314",
           "format": "nsis",
           "filename": "orca-setup.exe",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-windows-setup.exe",
-          "sha256": "103b4cbf9929b3ecb3715a805fced8103af104a5000ce0ce5c62177815dcbdda"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-windows-setup.exe",
+          "sha256": "243381ab3caa115ebe28a5279788dcb6c6e1b0093a29f5248bd1aa09f97fec9a"
         },
         "windows-arm64": {
-          "version": "1.4.299",
+          "version": "1.4.314",
           "format": "nsis",
           "filename": "orca-setup.exe",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-windows-setup-arm64.exe",
-          "sha256": "ae5cae8c858f8c000f72affe7eca9e8fe0fc1f430c986b15b829663e05eb5c60"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-windows-setup-arm64.exe",
+          "sha256": "b9f849cd89f39add629171f6657cc20240d97a73e3c86357b21a79183bf9503f"
         },
         "macos-arm64": {
-          "version": "1.4.299",
+          "version": "1.4.314",
           "format": "dmg",
           "filename": "orca.dmg",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-macos-arm64.dmg",
-          "sha256": "cb7d274e953344a2ffa96e130ef496b4b3099d8f36fb4b921bacf41fbdcfeead"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-macos-arm64.dmg",
+          "sha256": "82e58bb16eca9e6997f28939686de31adf420018ce85063f7379c3f127310f49"
         },
         "macos-x64": {
-          "version": "1.4.299",
+          "version": "1.4.314",
           "format": "dmg",
           "filename": "orca.dmg",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-macos-x64.dmg",
-          "sha256": "b4844ab53d56ecc7478d13bf06a66371aa497e1899f60a640d32786e6d1854f4"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-macos-x64.dmg",
+          "sha256": "7491fef98b1ad4f6dae013903c2b959c231a01d1b51d859dab53f5736805b828"
         },
         "linux-x64": {
-          "version": "1.4.299",
+          "version": "1.4.314",
           "format": "appimage",
           "filename": "Orca.AppImage",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-linux.AppImage",
-          "sha256": "b76cd27a8de4d1e7f6976ee6b1ff015e1288b917dcf0f5c87c64a24619441814"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-linux.AppImage",
+          "sha256": "9c627cf7421918520133b13b37b7859071810e880efe8d6d2bcf3ec18ce6bfaf"
         },
         "linux-arm64": {
-          "version": "1.4.299",
+          "version": "1.4.314",
           "format": "appimage",
           "filename": "Orca.AppImage",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.299/orca-linux-arm64.AppImage",
-          "sha256": "d89ef677ad91f42f1ba8caba2cc4249d6dcd9d6621c41e09f177686b77a25bdf"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-linux-arm64.AppImage",
+          "sha256": "edcd3c4eefdda61a16c52bf5dd49e73df58ca39e47834e60c9b96e262f347f09"
         }
       }
     },
@@ -250,5 +250,6 @@
         }
       }
     }
-  }
+  },
+  "updatedAt": "2026-12-19"
 }
