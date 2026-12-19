@@ -156,7 +156,26 @@ export const placeShadowCliOnPathBlock = {
     ) {
       errors.push("binaryName 必须为不含路径分隔符的非空字符串");
     }
-    if (typeof params.fakeVersion !== "string" || !params.fakeVersion.trim()) {
+    const copyNode = params.copyNodeExecutable === true;
+    if (
+      params.copyNodeExecutable !== undefined &&
+      typeof params.copyNodeExecutable !== "boolean"
+    ) {
+      errors.push("copyNodeExecutable 必须为布尔值");
+    }
+    if (
+      params.stashManagedCopy !== undefined &&
+      typeof params.stashManagedCopy !== "boolean"
+    ) {
+      errors.push("stashManagedCopy 必须为布尔值");
+    }
+    if (!copyNode && (typeof params.fakeVersion !== "string" || !params.fakeVersion.trim())) {
+      errors.push("未开启 copyNodeExecutable 时 fakeVersion 必须为非空字符串");
+    }
+    if (
+      params.fakeVersion !== undefined &&
+      (typeof params.fakeVersion !== "string" || !params.fakeVersion.trim())
+    ) {
       errors.push("fakeVersion 必须为非空字符串");
     }
     if (
@@ -174,13 +193,45 @@ export const placeShadowCliOnPathBlock = {
     registerTempDir(ctx, shadowDir);
 
     const rawName = params.binaryName.trim();
-    let scriptPath;
+    const base = rawName.replace(/\.(exe|cmd|bat)$/i, "");
+    const exeName = ctx.isWindows ? `${base}.exe` : base;
 
-    if (ctx.isWindows) {
-      const base = rawName.replace(/\.(exe|cmd|bat)$/i, "");
+    let stashNote = "";
+    if (params.stashManagedCopy) {
+      const managedPath = path.join(ctx.managedBinDir, exeName);
+      if (fs.existsSync(managedPath)) {
+        const stashDir = path.join(ctx.tmpDir, `tm-rd-stash-${rand}`);
+        fs.mkdirSync(stashDir, { recursive: true });
+        registerTempDir(ctx, stashDir);
+        const stashPath = path.join(stashDir, exeName);
+        fs.copyFileSync(managedPath, stashPath);
+        if (!ctx.isWindows) {
+          fs.chmodSync(stashPath, 0o755);
+        }
+        if (!ctx.stashedManagedBinaries || typeof ctx.stashedManagedBinaries !== "object") {
+          ctx.stashedManagedBinaries = {};
+        }
+        ctx.stashedManagedBinaries[base] = stashPath;
+        fs.rmSync(managedPath, { force: true });
+        stashNote = `；已暂存并移除受管原文件 ${managedPath}`;
+      }
+    }
+
+    let scriptPath;
+    let descVersion;
+
+    if (params.copyNodeExecutable) {
+      scriptPath = path.join(shadowDir, exeName);
+      fs.copyFileSync(process.execPath, scriptPath);
+      if (!ctx.isWindows) {
+        fs.chmodSync(scriptPath, 0o755);
+      }
+      descVersion = `node-native ${process.version}`;
+    } else if (ctx.isWindows) {
       scriptPath = path.join(shadowDir, `${base}.cmd`);
       const safeVer = params.fakeVersion.replace(/[\r\n]+/g, " ");
       fs.writeFileSync(scriptPath, `@echo off\r\necho ${safeVer}\r\n`, "utf8");
+      descVersion = params.fakeVersion;
     } else {
       scriptPath = path.join(shadowDir, rawName);
       const safeVer = escapePosixDoubleQuotes(
@@ -188,6 +239,7 @@ export const placeShadowCliOnPathBlock = {
       );
       fs.writeFileSync(scriptPath, `#!/bin/sh\necho "${safeVer}"\n`, "utf8");
       fs.chmodSync(scriptPath, 0o755);
+      descVersion = params.fakeVersion;
     }
 
     if (!ctx.prependPathDirs.includes(shadowDir)) {
@@ -208,7 +260,7 @@ export const placeShadowCliOnPathBlock = {
 
     return {
       ok: true,
-      detail: `已在前置 PATH 目录放置遮蔽旧版 CLI: ${scriptPath} (${params.fakeVersion})${persistNote}`,
+      detail: `已在前置 PATH 目录放置遮蔽旧版 CLI: ${scriptPath} (${descVersion})${stashNote}${persistNote}`,
     };
   },
 };

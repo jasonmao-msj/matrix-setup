@@ -1,0 +1,87 @@
+{
+  "schemaVersion": 1,
+  "id": "B15-claude-legacy-v1-missing-tools-flag-upgrade",
+  "title": "无远端版本约束时拒绝复用旧版 Claude v1.0.x 并强制升级为受管标准版",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/verify.rs"
+  ],
+  "tags": ["upgrade", "cli", "claude", "path"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-18",
+    "os": "macos/windows",
+    "appVersion": "0.5.9",
+    "symptom": "网关未下发 clientConstraints 时，本机旧版 Claude Code v1.0.103 被直接复用，随后关 4 探针传入 --tools 参数全部报 unknown option '--tools'",
+    "rootCause": "effective_version_bounds_with_cfg 与 evaluate_cli_reuse 对 Claude 的内置兜底下限过低（1.0.0），低于探针自身所需 CLI 参数最低版本 2.1.0",
+    "fixedIn": "PR #50 (v0.5.11)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"],
+      "includeUserPath": true
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    },
+    {
+      "block": "place_shadow_cli_on_path",
+      "binaryName": "claude",
+      "fakeVersion": "1.0.103 (Claude Code)",
+      "persistInUserShell": true
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在用户 Shell PATH 放置旧版 claude v1.0.103 且 Mock 站点返回空的 clientConstraints",
+      "自动执行完整安装流，确认安装器触发内置探针最低下限 2.1.0 拒绝复用旧版，安装受管标准版并通过全部模型探针（0 次 AI 自愈）"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/claude$EXE" },
+    { "block": "path_precedence_ok", "binaryName": "claude" },
+    { "block": "cli_version_ok", "binary": "claude" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["低于最低要求 v2.1.0"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "maxDoctorCalls": 0,
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认无远端版本约束时旧版 Claude Code v1.0.x 不会再被误复用，自动升级至受管原生版并通过关 4 探针"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}
