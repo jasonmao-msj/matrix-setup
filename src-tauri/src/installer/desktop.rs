@@ -33,6 +33,7 @@ pub struct UninstallRecord {
     pub publisher: Option<String>,
     pub install_location: Option<String>,
     pub display_icon: Option<String>,
+    pub uninstall_string: Option<String>,
 }
 
 /// 将 Windows 4 段版本号（如 `1.4.299.0`）、带 `v` 前缀或尾部架构说明的版本字符串归一化解析为 SemVer。
@@ -153,6 +154,56 @@ pub fn extract_exe_from_icon_spec(icon_raw: &str) -> Option<PathBuf> {
     Some(PathBuf::from(unquoted))
 }
 
+/// 从 Windows 注册表 `UninstallString`（如 `"\"C:\\Users\\Alice\\AppData\\Local\\Programs\\orca\\Uninstall Orca.exe\" /currentuser"`）
+/// 提取卸载程序可执行文件路径，便于在 `InstallLocation` 缺失时反推安装根目录。
+pub fn extract_exe_from_uninstall_string(raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        let end = rest.find('"')?;
+        let path = rest[..end].trim();
+        return (!path.is_empty()).then(|| PathBuf::from(path));
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if let Some(exe_idx) = lower.find(".exe") {
+        let path = trimmed[..exe_idx + 4].trim();
+        return (!path.is_empty()).then(|| PathBuf::from(path));
+    }
+    let first = trimmed.split_whitespace().next().unwrap_or_default().trim();
+    (!first.is_empty()).then(|| PathBuf::from(first))
+}
+
+/// 在 Windows 桌面检测中综合 PE 元数据版本与卸载注册表/辅源版本：
+/// 部分 Electron 安装包（如 Orca 1.4.314+）会在 `Orca.exe` 的 PE 资源里保留截断的 `1.4.0`，
+/// 而由 NSIS 写入注册表 `DisplayVersion` 或 `resources/bin/orca.exe --version` 提供真实发布版本。
+/// 两者均能解析为合法 SemVer 时取更高版本，避免误判已安装最新版为旧版导致无限重装；
+/// 仅一侧合法时采信合法侧。
+pub fn select_windows_version(
+    pe_version: Option<&str>,
+    supplemental_version: Option<&str>,
+) -> Option<String> {
+    let pe_clean = pe_version.map(str::trim).filter(|s| !s.is_empty());
+    let sup_clean = supplemental_version.map(str::trim).filter(|s| !s.is_empty());
+
+    match (
+        pe_clean.and_then(|s| parse_normalized_semver(s).map(|v| (s, v))),
+        sup_clean.and_then(|s| parse_normalized_semver(s).map(|v| (s, v))),
+    ) {
+        (Some((pe_s, pe_v)), Some((sup_s, sup_v))) => {
+            if sup_v.cmp_precedence(&pe_v).is_gt() {
+                Some(sup_s.to_owned())
+            } else {
+                Some(pe_s.to_owned())
+            }
+        }
+        (Some((pe_s, _)), None) => Some(pe_s.to_owned()),
+        (None, Some((sup_s, _))) => Some(sup_s.to_owned()),
+        (None, None) => pe_clean.or(sup_clean).map(str::to_owned),
+    }
+}
+
 /// 纯函数：判断一条 Windows 注册表卸载记录是否匹配目标组件，并推导出候选主程序路径。
 pub fn candidates_from_uninstall_record(id: ComponentId, rec: &UninstallRecord) -> Vec<PathBuf> {
     let name = rec.display_name.trim().to_ascii_lowercase();
@@ -199,20 +250,43 @@ pub fn candidates_from_uninstall_record(id: ComponentId, rec: &UninstallRecord) 
         }
     }
 
+    let mut dirs_to_probe: Vec<PathBuf> = Vec::new();
     if let Some(loc) = rec
         .install_location
         .as_deref()
         .map(|s| s.trim().trim_matches('"'))
         .filter(|s| !s.is_empty())
     {
-        let dir = PathBuf::from(loc);
+        dirs_to_probe.push(PathBuf::from(loc));
+    }
+    if let Some(uninst_dir) = rec
+        .uninstall_string
+        .as_deref()
+        .and_then(extract_exe_from_uninstall_string)
+        .and_then(|p| {
+            let s = p.to_string_lossy();
+            let sep = s.rfind(['\\', '/'])?;
+            (sep > 0).then(|| PathBuf::from(&s[..sep]))
+        })
+    {
+        if !dirs_to_probe.contains(&uninst_dir) {
+            dirs_to_probe.push(uninst_dir);
+        }
+    }
+
+    for dir in dirs_to_probe {
+        let mut push_unique = |p: PathBuf| {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        };
         match id {
             ComponentId::Ccswitch => {
-                out.push(dir.join("CC Switch.exe"));
-                out.push(dir.join("cc-switch.exe"));
+                push_unique(dir.join("CC Switch.exe"));
+                push_unique(dir.join("cc-switch.exe"));
             }
             ComponentId::Orca => {
-                out.push(dir.join("Orca.exe"));
+                push_unique(dir.join("Orca.exe"));
             }
             _ => {}
         }
@@ -705,17 +779,13 @@ mod windows_impl {
             return None;
         }
 
-        let raw_version = pe
-            .version
-            .clone()
-            .filter(|v| parse_normalized_semver(v).is_some())
-            .or_else(|| {
-                registry_version
-                    .filter(|v| parse_normalized_semver(v).is_some())
-                    .map(str::to_owned)
-            })
-            .or(pe.version)
-            .or_else(|| registry_version.map(str::to_owned));
+        let cli_version = if id == ComponentId::Orca && registry_version.is_none() {
+            read_windows_orca_cli_version(&candidate)
+        } else {
+            None
+        };
+        let supplemental = registry_version.or(cli_version.as_deref());
+        let raw_version = select_windows_version(pe.version.as_deref(), supplemental);
 
         let version = raw_version.as_deref().and_then(parse_normalized_semver);
         Some(DetectedDesktopApp {
@@ -724,6 +794,31 @@ mod windows_impl {
             raw_version,
             source,
         })
+    }
+
+    fn read_windows_orca_cli_version(gui_exe: &Path) -> Option<String> {
+        use std::os::windows::process::CommandExt;
+        let cli = gui_exe.parent()?.join("resources").join("bin").join("orca.exe");
+        if !cli.is_file() {
+            return None;
+        }
+        let mut cmd = std::process::Command::new(&cli);
+        cmd.arg("--version")
+            .stdin(std::process::Stdio::null())
+            .creation_flags(0x0800_0000);
+        let out = cmd.output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let first_line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()?
+            .trim()
+            .to_owned();
+        first_line
+            .split_whitespace()
+            .find(|tok| parse_normalized_semver(tok).is_some())
+            .map(str::to_owned)
     }
 
     fn scan_uninstall_registry(id: ComponentId) -> Vec<(PathBuf, Option<String>)> {
@@ -753,6 +848,7 @@ mod windows_impl {
                         publisher: item.get_value("Publisher").ok(),
                         install_location: item.get_value("InstallLocation").ok(),
                         display_icon: item.get_value("DisplayIcon").ok(),
+                        uninstall_string: item.get_value("UninstallString").ok(),
                     };
                     for path in candidates_from_uninstall_record(id, &rec) {
                         if path.is_file() {
@@ -1262,6 +1358,7 @@ mod tests {
             install_location: Some(r"C:\Program Files (x86)\Orca".into()),
             display_icon: Some(r#""C:\Program Files (x86)\Orca\Orca.exe",0"#.into()),
             display_version: Some("5.0.10011.0".into()),
+            ..Default::default()
         };
         assert!(candidates_from_uninstall_record(ComponentId::Orca, &ms_orca).is_empty());
 
@@ -1272,11 +1369,27 @@ mod tests {
             install_location: Some(r"C:\Users\Alice\AppData\Local\Programs\Orca".into()),
             display_icon: Some(r#""C:\Users\Alice\AppData\Local\Programs\Orca\Orca.exe",0"#.into()),
             display_version: Some("1.4.299".into()),
+            ..Default::default()
         };
         let orca_paths = candidates_from_uninstall_record(ComponentId::Orca, &stably_orca);
         assert_eq!(
             orca_paths[0],
             PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\Orca\Orca.exe")
+        );
+
+        // 2b. electron-builder NSIS 仅写 UninstallString 且 DisplayIcon 指向卸载器时仍可反推 Orca.exe
+        let nsis_only_uninst = UninstallRecord {
+            display_name: "Orca 1.4.314".into(),
+            publisher: Some("stablyai".into()),
+            install_location: None,
+            display_icon: Some(r#""C:\Users\Alice\AppData\Local\Programs\orca\Uninstall Orca.exe",0"#.into()),
+            uninstall_string: Some(r#""C:\Users\Alice\AppData\Local\Programs\orca\Uninstall Orca.exe" /currentuser"#.into()),
+            display_version: Some("1.4.314".into()),
+        };
+        let nsis_paths = candidates_from_uninstall_record(ComponentId::Orca, &nsis_only_uninst);
+        assert_eq!(
+            nsis_paths,
+            vec![PathBuf::from(r"C:\Users\Alice\AppData\Local\Programs\orca").join("Orca.exe")]
         );
 
         // 3. 拦截 DisplayIcon 指向卸载器 unins000.exe 或安装器 orca-windows-setup.exe 的记录
@@ -1323,6 +1436,33 @@ mod tests {
         assert_eq!(
             best.executable,
             PathBuf::from("/Applications/Orca.app/Contents/MacOS/Orca")
+        );
+    }
+
+    #[test]
+    fn select_windows_version_prefers_higher_semver_when_pe_version_is_truncated() {
+        // Orca 1.4.314+ PE ProductVersion 为 1.4.0，注册表 DisplayVersion / CLI 为 1.4.314
+        assert_eq!(
+            select_windows_version(Some("1.4.0"), Some("1.4.314")).as_deref(),
+            Some("1.4.314")
+        );
+        // 便携或就地覆盖的新 PE 高于旧注册表时仍采信 PE
+        assert_eq!(
+            select_windows_version(Some("1.5.0"), Some("1.4.314")).as_deref(),
+            Some("1.5.0")
+        );
+        // 真正旧版本（1.4.299）仍如实返回以触发升级
+        assert_eq!(
+            select_windows_version(Some("1.4.299"), Some("1.4.299")).as_deref(),
+            Some("1.4.299")
+        );
+        assert_eq!(
+            select_windows_version(None, Some("1.4.314")).as_deref(),
+            Some("1.4.314")
+        );
+        assert_eq!(
+            select_windows_version(Some("1.4.0"), None).as_deref(),
+            Some("1.4.0")
         );
     }
 }

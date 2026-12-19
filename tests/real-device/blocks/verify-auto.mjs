@@ -1400,29 +1400,6 @@ export const autorunResultAssertBlock = {
       failures.push(`ready 应为 ${params.expectReady}，实际为 ${actualReady}`);
     }
 
-    if (params.expectOutcome !== undefined) {
-      const actualOutcome =
-        typeof doc.outcome === "string"
-          ? doc.outcome
-          : actualReady
-            ? "ready"
-            : "failed";
-      if (actualOutcome !== params.expectOutcome) {
-        failures.push(
-          `outcome 应为 ${params.expectOutcome}，实际为 ${actualOutcome}`
-        );
-      }
-    }
-
-    if (params.expectAction !== undefined) {
-      const actualAction = typeof doc.action === "string" ? doc.action : "";
-      if (actualAction !== params.expectAction) {
-        failures.push(
-          `action 应为 "${params.expectAction}"，实际为 "${actualAction || "<missing>"}"`
-        );
-      }
-    }
-
     const rows = Array.isArray(doc.rows) ? doc.rows : [];
     const describeRowDiag = (row) => {
       if (!row || typeof row !== "object") return "";
@@ -1453,6 +1430,58 @@ export const autorunResultAssertBlock = {
       }
       return bits.length > 0 ? ` (${bits.join(" | ")})` : "";
     };
+
+    if (params.expectOutcome !== undefined) {
+      const actualOutcome =
+        typeof doc.outcome === "string"
+          ? doc.outcome
+          : actualReady
+            ? "ready"
+            : "failed";
+      if (actualOutcome !== params.expectOutcome) {
+        const diagBits = [];
+        const nonReady = rows.filter(
+          (r) => r && r.status !== "ready" && r.status !== "skipped"
+        );
+        if (nonReady.length > 0) {
+          diagBits.push(
+            `nonReady=[${nonReady
+              .map((r) => `${r.id}:${r.status}${describeRowDiag(r)}`)
+              .join("; ")}]`
+          );
+        }
+        const aiTasks = Array.isArray(doc.aiTasks) ? doc.aiTasks : [];
+        const failedTasks = aiTasks.filter((t) => t && t.outcome !== "success");
+        if (failedTasks.length > 0) {
+          diagBits.push(
+            `aiTasks=[${failedTasks
+              .slice(0, 3)
+              .map(
+                (t) =>
+                  `${t.component}/${t.stage}:${String(t.deterministicError || t.summary || "").slice(0, 220)}`
+              )
+              .join("; ")}]`
+          );
+        }
+        if (typeof doc.error === "string" && doc.error.trim()) {
+          diagBits.push(`error=${doc.error.trim().slice(0, 200)}`);
+        }
+        const suffix = diagBits.length > 0 ? ` | ${diagBits.join(" | ")}` : "";
+        failures.push(
+          `outcome 应为 ${params.expectOutcome}，实际为 ${actualOutcome}${suffix}`
+        );
+      }
+    }
+
+    if (params.expectAction !== undefined) {
+      const actualAction = typeof doc.action === "string" ? doc.action : "";
+      if (actualAction !== params.expectAction) {
+        failures.push(
+          `action 应为 "${params.expectAction}"，实际为 "${actualAction || "<missing>"}"`
+        );
+      }
+    }
+
 
     if (params.expectComponents) {
       const rowMap = new Map(rows.map((r) => [r.id, r]));
