@@ -1,0 +1,1358 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Token Matrix 钱包</title>
+  <style>
+    :root {
+      --bg: var(--orca-bg-sidebar, var(--orca-bg-base, #111312));
+      --fg: var(--orca-text-primary, #eceef0);
+      --muted: var(--orca-text-secondary, #8c959b);
+      --border: var(--orca-border-subtle, rgba(255, 255, 255, 0.085));
+      --hover: var(--orca-bg-hover, rgba(255, 255, 255, 0.055));
+      --surface-subtle: var(--orca-bg-elevated, rgba(255, 255, 255, 0.04));
+      --green: #07c160;
+      --green-hi: #34d399;
+      --green-fg: #ffffff;
+      --warn: #f59e0b;
+      --danger: #ef4444;
+      --tm-bezel-bg: radial-gradient(circle at 78% 18%, #1e6b43 0%, #0d3a23 42%, #06180f 100%);
+      --tm-bezel-shadow: 0 2px 6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      --tm-wm: linear-gradient(102deg, #ffffff 0%, #f1fcf6 38%, #c5f7dd 64%, #76ebb0 84%, #10b981 100%);
+      --font-sans: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
+      --font-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
+    }
+
+    html.light {
+      --bg: var(--orca-bg-sidebar, var(--orca-bg-base, #f7f8f8));
+      --fg: var(--orca-text-primary, #111827);
+      --muted: var(--orca-text-secondary, #6b7280);
+      --border: var(--orca-border-subtle, rgba(17, 24, 39, 0.09));
+      --hover: var(--orca-bg-hover, rgba(17, 24, 39, 0.045));
+      --surface-subtle: var(--orca-bg-elevated, rgba(17, 24, 39, 0.035));
+      --tm-bezel-shadow: 0 2px 6px rgba(3, 23, 14, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      --tm-wm: linear-gradient(102deg, #03170e 0%, #08482c 30%, #088f4c 58%, #07c160 80%, #44e391 100%);
+    }
+
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; overflow: hidden; }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      line-height: 1.45;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .app {
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow: hidden;
+    }
+
+    /* Non-blocking shimmer bar while syncing */
+    .sync-bar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      z-index: 20;
+      pointer-events: none;
+      opacity: 0;
+      overflow: hidden;
+      transition: opacity 0.18s ease;
+    }
+    .sync-bar.active { opacity: 1; }
+    .sync-bar::after {
+      content: "";
+      position: absolute;
+      inset: 0;
+      width: 42%;
+      background: linear-gradient(90deg, transparent, var(--green-hi), transparent);
+      animation: sweep 0.95s ease-in-out infinite;
+    }
+    @keyframes sweep {
+      0% { transform: translateX(-110%); }
+      100% { transform: translateX(340%); }
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+
+    /* Brand Header */
+    .brand-bar {
+      padding: 10px 14px 9px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .brand-lockup {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex: 1;
+      min-width: 0;
+    }
+    .brand-meta {
+      display: flex;
+      flex-direction: column;
+      flex: 1;
+      min-width: 0;
+      gap: 1px;
+    }
+    .brand-bezel {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      background: var(--tm-bezel-bg);
+      box-shadow: var(--tm-bezel-shadow);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .brand-wordmark {
+      font-size: 13.5px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      line-height: 1.15;
+      background: var(--tm-wm);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .brand-account {
+      display: block;
+      width: 100%;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.25;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .icon-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      flex-shrink: 0;
+    }
+    .ico-btn {
+      width: 24px;
+      height: 24px;
+      border-radius: 5px;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      padding: 0;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .ico-btn:hover { background: var(--hover); color: var(--fg); }
+    .ico-btn.spinning { color: var(--green-hi); }
+    .ico-btn.spinning svg { animation: spin 0.75s linear infinite; }
+
+    /* Signed-In View */
+    .wallet-view {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .wallet-view.hidden { display: none; }
+
+    /* Server-driven Update Notice Bar */
+    .update-bar {
+      display: none;
+      margin: 10px 14px 0;
+      padding: 9px 11px;
+      border-radius: 8px;
+      border: 1px solid rgba(52, 211, 153, 0.28);
+      background: rgba(16, 185, 129, 0.08);
+      flex-shrink: 0;
+    }
+    .update-bar.show { display: block; }
+    .upd-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      margin-bottom: 3px;
+    }
+    .upd-title {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg);
+    }
+    .upd-ver {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--green-hi);
+    }
+    .upd-desc {
+      margin: 0 0 8px;
+      font-size: 11px;
+      color: var(--muted);
+      line-height: 1.4;
+    }
+    .upd-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .upd-btn {
+      height: 24px;
+      padding: 0 9px;
+      border-radius: 5px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--fg);
+      font-size: 11px;
+      font-weight: 500;
+      cursor: pointer;
+      font-family: inherit;
+    }
+    .upd-btn:hover:not(:disabled) { background: var(--hover); }
+    .upd-btn.primary {
+      background: var(--green);
+      border-color: transparent;
+      color: var(--green-fg);
+      font-weight: 600;
+    }
+    .upd-btn.primary:hover:not(:disabled) { filter: brightness(1.07); }
+    .upd-btn:disabled { opacity: 0.6; cursor: default; }
+    .upd-ignore {
+      margin-left: auto;
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11px;
+      cursor: pointer;
+      font-family: inherit;
+      padding: 2px 4px;
+    }
+    .upd-ignore:hover { color: var(--fg); }
+
+    /* Hero Balance */
+    .hero {
+      padding: 12px 14px 12px;
+      flex-shrink: 0;
+    }
+    .hero-label {
+      font-size: 11.5px;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    .hero-main {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .balance {
+      font-size: 27px;
+      font-weight: 700;
+      letter-spacing: -0.025em;
+      font-variant-numeric: tabular-nums;
+      line-height: 1.1;
+      color: var(--fg);
+      transition: opacity 0.16s ease, color 0.16s ease;
+    }
+    .balance.is-low { color: var(--warn); }
+    .balance.is-critical { color: var(--danger); }
+    .balance.updating { opacity: 0.74; }
+
+    .recharge-btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      height: 28px;
+      padding: 0 11px 0 9px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 500;
+      text-decoration: none;
+      white-space: nowrap;
+      cursor: pointer;
+      transition: background 0.14s ease, border-color 0.14s ease;
+    }
+    .recharge-btn:hover {
+      background: var(--hover);
+      border-color: rgba(52, 211, 153, 0.35);
+    }
+    .hero-sub {
+      margin-top: 6px;
+      font-size: 11.5px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Spend Summary Row */
+    .summary-row {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      margin: 0 14px;
+      padding: 11px 0;
+      border-top: 1px solid var(--border);
+      border-bottom: 1px solid var(--border);
+      flex-shrink: 0;
+    }
+    .summary-cell { display: flex; flex-direction: column; gap: 3px; }
+    .summary-cell + .summary-cell {
+      padding-left: 14px;
+      border-left: 1px solid var(--border);
+    }
+    .s-label { font-size: 11px; color: var(--muted); }
+    .s-val {
+      font-size: 16.5px;
+      font-weight: 650;
+      font-variant-numeric: tabular-nums;
+      letter-spacing: -0.015em;
+    }
+
+    /* Models Section */
+    .models-section {
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+      padding: 11px 14px 4px;
+    }
+    .sec-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 7px;
+      flex-shrink: 0;
+    }
+    .sec-title {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--fg);
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .sec-count {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      color: var(--muted);
+      font-weight: 400;
+    }
+    .sec-link {
+      font-size: 11.5px;
+      color: var(--muted);
+      text-decoration: none;
+      cursor: pointer;
+    }
+    .sec-link:hover { color: var(--fg); }
+
+    .model-list-wrap {
+      position: relative;
+      flex: 1;
+      min-height: 0;
+      display: flex;
+      flex-direction: column;
+    }
+    .model-list {
+      flex: 1;
+      min-height: 0;
+      overflow-y: auto;
+      padding-right: 2px;
+      scrollbar-width: thin;
+      scrollbar-color: rgba(255, 255, 255, 0.14) transparent;
+    }
+    .model-list::-webkit-scrollbar { width: 4px; }
+    .model-list::-webkit-scrollbar-thumb {
+      background: rgba(255, 255, 255, 0.14);
+      border-radius: 999px;
+    }
+    .model-fade {
+      position: absolute;
+      left: 0;
+      right: 6px;
+      bottom: 0;
+      height: 22px;
+      background: linear-gradient(to bottom, transparent, var(--bg));
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.15s ease;
+    }
+    .model-fade.visible { opacity: 1; }
+    .model-row {
+      padding: 7px 6px;
+      margin: 0 -6px;
+      border-radius: 6px;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      transition: background 0.12s ease;
+    }
+    .model-row:hover { background: var(--hover); }
+    .model-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .model-name {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12px;
+      min-width: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
+    .model-right {
+      display: inline-flex;
+      align-items: baseline;
+      gap: 6px;
+      flex-shrink: 0;
+      font-variant-numeric: tabular-nums;
+    }
+    .model-amt { font-family: var(--font-mono); font-size: 12px; color: var(--fg); }
+    .model-pct { font-size: 11px; color: var(--muted); min-width: 26px; text-align: right; }
+    .mbar {
+      height: 2.5px;
+      border-radius: 999px;
+      background: var(--border);
+      overflow: hidden;
+    }
+    .mbar-fill { height: 100%; border-radius: 999px; transition: width 0.28s ease; }
+    .models-empty {
+      padding: 20px 0;
+      text-align: center;
+      font-size: 11.5px;
+      color: var(--muted);
+    }
+
+    /* Invite Card */
+    .invite-slot {
+      padding: 8px 14px 12px;
+      flex-shrink: 0;
+    }
+    .invite-card {
+      position: relative;
+      border-radius: 10px;
+      padding: 12px;
+      border: 1px solid rgba(52, 211, 153, 0.24);
+      background:
+        radial-gradient(ellipse 92% 72% at 96% 0%, rgba(16, 185, 129, 0.18), transparent 62%),
+        radial-gradient(ellipse 80% 62% at 0% 100%, rgba(245, 158, 11, 0.10), transparent 58%),
+        var(--surface-subtle);
+      overflow: hidden;
+    }
+    .invite-card::before {
+      content: "";
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 2px;
+      background: linear-gradient(90deg, transparent 5%, #07c160 28%, #34d399 54%, #f59e0b 78%, transparent 95%);
+    }
+    .inv-head {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-bottom: 6px;
+    }
+    .inv-title {
+      font-size: 12.5px;
+      font-weight: 700;
+      background: linear-gradient(95deg, #34d399 0%, #6ee7b7 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    html.light .inv-title {
+      background: linear-gradient(95deg, #047857 0%, #059669 100%);
+      -webkit-background-clip: text;
+      background-clip: text;
+      color: transparent;
+    }
+    .inv-desc {
+      margin: 0 0 8px;
+      font-size: 11.5px;
+      color: var(--muted);
+      line-height: 1.5;
+    }
+    .inv-perks {
+      list-style: none;
+      margin: 0 0 10px;
+      padding: 7px 0 0;
+      border-top: 1px dashed var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--fg);
+    }
+    .inv-perks li {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .inv-perks li::before {
+      content: "";
+      width: 4.5px;
+      height: 4.5px;
+      border-radius: 50%;
+      background: #10b981;
+      flex-shrink: 0;
+    }
+    .inv-btn {
+      width: 100%;
+      height: 32px;
+      border-radius: 7px;
+      border: 1px solid transparent;
+      background: var(--green);
+      color: var(--green-fg);
+      font-size: 12px;
+      font-weight: 550;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: filter 0.14s ease, transform 0.1s ease;
+    }
+    .inv-btn:hover { filter: brightness(1.07); }
+    .inv-btn:active { transform: scale(0.985); }
+
+    /* Browser OAuth / PKCE Authorize View */
+    .auth-view {
+      display: none;
+      flex: 1;
+      min-height: 0;
+      position: relative;
+      flex-direction: column;
+      padding: 20px 20px 24px;
+      overflow-y: auto;
+    }
+    .auth-view.show { display: flex; }
+
+    .auth-glow {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 140px;
+      background: radial-gradient(ellipse 85% 90% at 80% -10%, rgba(16, 185, 129, 0.18), transparent 72%);
+      pointer-events: none;
+    }
+    .auth-body {
+      position: relative;
+      z-index: 1;
+      margin: auto 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      text-align: center;
+      padding-bottom: 18px;
+    }
+    .auth-logo {
+      width: 40px;
+      height: 40px;
+      border-radius: 11px;
+      background: var(--tm-bezel-bg);
+      box-shadow: var(--tm-bezel-shadow);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 14px;
+    }
+    .auth-title {
+      margin: 0 0 6px;
+      font-size: 17px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--fg);
+    }
+    .auth-sub {
+      margin: 0 0 22px;
+      font-size: 12px;
+      color: var(--muted);
+      line-height: 1.55;
+      max-width: 260px;
+    }
+
+    @keyframes auth-sheen {
+      0%, 56% { transform: translateX(-145%) skewX(-22deg); opacity: 0; }
+      62% { opacity: 1; }
+      92% { transform: translateX(240%) skewX(-22deg); opacity: 1; }
+      100% { transform: translateX(240%) skewX(-22deg); opacity: 0; }
+    }
+    .auth-primary {
+      position: relative;
+      overflow: hidden;
+      width: 100%;
+      height: 39px;
+      border-radius: 9px;
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      background: linear-gradient(135deg, #10b981 0%, #07c160 52%, #059669 100%);
+      color: #ffffff;
+      font-size: 13.5px;
+      font-weight: 600;
+      letter-spacing: 0.01em;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      font-family: inherit;
+      box-shadow: 0 2px 12px rgba(7, 193, 96, 0.26), inset 0 1px 0 rgba(255, 255, 255, 0.22);
+      transition: filter 0.16s ease, transform 0.1s ease, box-shadow 0.16s ease;
+    }
+    .auth-primary::after {
+      content: "";
+      position: absolute;
+      inset: -1px auto -1px 0;
+      width: 48%;
+      background: linear-gradient(
+        108deg,
+        transparent 10%,
+        rgba(255, 255, 255, 0.08) 30%,
+        rgba(167, 243, 208, 0.42) 46%,
+        rgba(255, 255, 255, 0.72) 52%,
+        rgba(110, 231, 183, 0.36) 60%,
+        transparent 82%
+      );
+      pointer-events: none;
+      will-change: transform, opacity;
+      animation: auth-sheen 3.6s cubic-bezier(0.25, 0.1, 0.25, 1) infinite;
+    }
+    .auth-primary:hover:not(:disabled) {
+      filter: brightness(1.06);
+      box-shadow: 0 4px 16px rgba(7, 193, 96, 0.36), inset 0 1px 0 rgba(255, 255, 255, 0.28);
+    }
+    .auth-primary:active:not(:disabled) { transform: scale(0.99); }
+    .auth-primary:disabled { opacity: 0.55; cursor: default; }
+    .auth-primary:disabled::after { animation: none; opacity: 0; }
+    @media (prefers-reduced-motion: reduce) {
+      .auth-primary::after { animation: none; opacity: 0; }
+    }
+
+    /* Flat Orca-native Waiting State */
+    .auth-wait {
+      width: 100%;
+      display: none;
+      flex-direction: column;
+      align-items: center;
+    }
+    .auth-wait.show { display: flex; }
+    .wait-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 12.5px;
+      color: var(--fg);
+      margin-bottom: 12px;
+    }
+    .wait-spinner {
+      width: 12px;
+      height: 12px;
+      border-radius: 50%;
+      border: 1.6px solid var(--border);
+      border-top-color: var(--green-hi);
+      animation: spin 0.8s linear infinite;
+      flex-shrink: 0;
+    }
+    .wait-links {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+    .wait-link {
+      border: none;
+      background: transparent;
+      color: var(--fg);
+      font-size: 12px;
+      font-weight: 500;
+      padding: 4px 8px;
+      border-radius: 5px;
+      cursor: pointer;
+      font-family: inherit;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .wait-link:hover { background: var(--hover); }
+    .wait-link.muted { color: var(--muted); font-weight: 400; }
+    .wait-link.muted:hover { color: var(--fg); }
+    .wait-sep { color: var(--border); user-select: none; }
+    .wait-divider {
+      width: 100%;
+      height: 1px;
+      background: var(--border);
+      margin: 18px 0 12px;
+    }
+    .manual-toggle {
+      border: none;
+      background: transparent;
+      color: var(--muted);
+      font-size: 11.5px;
+      cursor: pointer;
+      font-family: inherit;
+      padding: 3px 8px;
+      border-radius: 5px;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .manual-toggle:hover { color: var(--fg); background: var(--hover); }
+    .manual-form {
+      width: 100%;
+      display: none;
+      flex-direction: column;
+      margin-top: 10px;
+    }
+    .manual-form.show { display: flex; }
+    .manual-row {
+      display: flex;
+      align-items: center;
+      height: 32px;
+      padding: 2px 3px 2px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: transparent;
+      transition: border-color 0.14s ease;
+    }
+    .manual-row:focus-within { border-color: rgba(52, 211, 153, 0.5); }
+    .manual-input {
+      flex: 1;
+      min-width: 0;
+      height: 100%;
+      padding: 0 6px 0 0;
+      border: none;
+      background: transparent;
+      color: var(--fg);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      outline: none;
+    }
+    .manual-input::placeholder { color: var(--muted); opacity: 0.72; }
+    .manual-submit {
+      height: 24px;
+      padding: 0 10px;
+      border-radius: 4px;
+      border: none;
+      background: var(--hover);
+      color: var(--fg);
+      font-size: 11.5px;
+      font-weight: 500;
+      cursor: pointer;
+      font-family: inherit;
+      flex-shrink: 0;
+      transition: background 0.14s ease, color 0.14s ease;
+    }
+    .manual-submit:hover { background: var(--green); color: var(--green-fg); }
+
+    .auth-error {
+      width: 100%;
+      margin: 10px 0 0;
+      font-size: 11.5px;
+      color: var(--danger);
+      text-align: center;
+      display: none;
+    }
+    .auth-error.show { display: block; }
+
+    .toast {
+      position: fixed;
+      left: 50%;
+      bottom: 16px;
+      transform: translateX(-50%) translateY(10px);
+      background: rgba(15, 23, 20, 0.94);
+      color: #eefbf4;
+      border: 1px solid rgba(52, 211, 153, 0.35);
+      border-radius: 999px;
+      padding: 6px 12px;
+      font-size: 11.5px;
+      opacity: 0;
+      pointer-events: none;
+      transition: opacity 0.18s ease, transform 0.18s ease;
+      z-index: 30;
+      white-space: nowrap;
+      max-width: calc(100% - 28px);
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .toast.show { opacity: 1; transform: translateX(-50%) translateY(0); }
+  </style>
+</head>
+<body>
+  <div class="app">
+    <div id="sync-bar" class="sync-bar"></div>
+
+    <header id="brand-bar" class="brand-bar">
+      <div class="brand-lockup">
+        <span class="brand-bezel" aria-hidden="true">
+          <svg width="13" height="13" viewBox="0 0 18 18" fill="none">
+            <circle cx="5.2" cy="5.2" r="2.1" fill="#3de08c" />
+            <circle cx="12.8" cy="5.2" r="2.1" fill="#e6faef" fill-opacity="0.92" />
+            <circle cx="5.2" cy="12.8" r="2.1" fill="#e6faef" fill-opacity="0.92" />
+            <circle cx="12.8" cy="12.8" r="2.1" fill="#07c160" />
+          </svg>
+        </span>
+        <div class="brand-meta">
+          <span class="brand-wordmark">Token Matrix</span>
+          <span id="brand-account" class="brand-account"></span>
+        </div>
+      </div>
+      <div class="icon-actions">
+        <button id="btn-mask" class="ico-btn" type="button" title="隐藏 / 显示金额" aria-label="隐藏或显示金额">
+          <svg id="eye-ico" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0" />
+            <circle cx="12" cy="12" r="3" />
+          </svg>
+        </button>
+        <button id="btn-refresh" class="ico-btn" type="button" title="刷新" aria-label="刷新余额与用量">
+          <svg width="13.5" height="13.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8" />
+            <path d="M21 3v5h-5" />
+          </svg>
+        </button>
+      </div>
+    </header>
+
+    <div id="wallet-view" class="wallet-view">
+      <div id="update-bar" class="update-bar" role="status">
+        <div class="upd-top">
+          <span class="upd-title">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#34d399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="10" />
+              <path d="m16 12-4-4-4 4" />
+              <path d="M12 16V8" />
+            </svg>
+            <span>检测到插件更新</span>
+          </span>
+          <span id="upd-ver" class="upd-ver"></span>
+        </div>
+        <p id="upd-desc" class="upd-desc"></p>
+        <div class="upd-actions">
+          <button id="btn-upd-now" class="upd-btn primary" type="button">立即更新</button>
+          <button id="btn-upd-later" class="upd-btn" type="button">稍后</button>
+          <button id="btn-upd-ignore" class="upd-ignore" type="button">此版本不再提示</button>
+        </div>
+      </div>
+
+      <section class="hero">
+        <div id="balance-title" class="hero-label">可用余额</div>
+        <div class="hero-main">
+          <div id="balance-val" class="balance">¥0.00</div>
+          <a id="recharge-link" class="recharge-btn" href="https://www.token-matrix.com/console/wallet">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+              <defs>
+                <linearGradient id="pw-flap" x1="3" y1="3" x2="20" y2="10" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#34D399" />
+                  <stop offset="100%" stop-color="#059669" />
+                </linearGradient>
+                <linearGradient id="pw-body" x1="2" y1="7" x2="21" y2="22" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#10B981" />
+                  <stop offset="60%" stop-color="#07C160" />
+                  <stop offset="100%" stop-color="#047857" />
+                </linearGradient>
+                <linearGradient id="pw-clasp" x1="15" y1="11" x2="22" y2="17" gradientUnits="userSpaceOnUse">
+                  <stop offset="0%" stop-color="#ECFDF5" />
+                  <stop offset="100%" stop-color="#A7F3D0" />
+                </linearGradient>
+              </defs>
+              <path d="M5.5 7.5V6.2C5.5 4.98 6.48 4 7.7 4H17.2C18.42 4 19.4 4.98 19.4 6.2V7.5H5.5Z" fill="url(#pw-flap)" />
+              <rect x="2.5" y="7" width="18" height="13.5" rx="3.4" fill="url(#pw-body)" />
+              <path d="M15.5 11.3H20.8C21.46 11.3 22 11.84 22 12.5V15.5C22 16.16 21.46 16.7 20.8 16.7H15.5C14.01 16.7 12.8 15.49 12.8 14C12.8 12.51 14.01 11.3 15.5 11.3Z" fill="url(#pw-clasp)" />
+              <circle cx="15.8" cy="14" r="1.25" fill="#047857" />
+              <circle cx="6.8" cy="12.5" r="0.9" fill="#FFFFFF" fill-opacity="0.9" />
+              <circle cx="9.8" cy="12.5" r="0.9" fill="#A7F3D0" fill-opacity="0.85" />
+              <circle cx="6.8" cy="15.5" r="0.9" fill="#A7F3D0" fill-opacity="0.85" />
+              <circle cx="9.8" cy="15.5" r="0.9" fill="#FFFFFF" fill-opacity="0.9" />
+            </svg>
+            <span id="recharge-label">去充值</span>
+          </a>
+        </div>
+        <div id="hero-sub" class="hero-sub"></div>
+      </section>
+
+      <section class="summary-row">
+        <div class="summary-cell">
+          <span id="today-label" class="s-label">今日已用</span>
+          <span id="today-val" class="s-val">¥0.00</span>
+        </div>
+        <div class="summary-cell">
+          <span id="month-label" class="s-label">本月已用</span>
+          <span id="month-val" class="s-val">¥0.00</span>
+        </div>
+      </section>
+
+      <section id="models-section" class="models-section">
+        <div class="sec-head">
+          <span class="sec-title">
+            <span id="models-title">本月模型分布</span>
+            <span id="models-count" class="sec-count"></span>
+          </span>
+          <a id="models-more" class="sec-link" href="https://www.token-matrix.com/console/usage?tab=detail">用量明细 ›</a>
+        </div>
+        <div class="model-list-wrap">
+          <div id="model-list" class="model-list"></div>
+          <div id="model-fade" class="model-fade"></div>
+        </div>
+      </section>
+
+      <section id="invite-slot" class="invite-slot">
+        <div class="invite-card">
+          <div class="inv-head">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#f59e0b" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="8" width="18" height="4" rx="1" />
+              <path d="M12 8v13" />
+              <path d="M19 12v7a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2v-7" />
+              <path d="M7.5 8a2.5 2.5 0 0 1 0-5A4.8 8 0 0 1 12 8a4.8 8 0 0 1 4.5-5 2.5 2.5 0 0 1 0 5" />
+            </svg>
+            <span id="inv-title" class="inv-title">好友充值 返平台红包</span>
+          </div>
+          <p id="inv-desc" class="inv-desc"></p>
+          <ul id="inv-perks" class="inv-perks"></ul>
+          <button id="btn-copy-link" class="inv-btn" type="button">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect width="14" height="14" x="8" y="8" rx="2" />
+              <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2" />
+            </svg>
+            <span id="inv-link-label">复制邀请链接</span>
+          </button>
+        </div>
+      </section>
+    </div>
+
+    <section id="auth-view" class="auth-view" aria-label="登录 Token Matrix">
+      <div class="auth-glow" aria-hidden="true"></div>
+      <div class="auth-body">
+        <div class="auth-logo" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 18 18" fill="none">
+            <circle cx="5.2" cy="5.2" r="2.1" fill="#3de08c" />
+            <circle cx="12.8" cy="5.2" r="2.1" fill="#e6faef" fill-opacity="0.92" />
+            <circle cx="5.2" cy="12.8" r="2.1" fill="#e6faef" fill-opacity="0.92" />
+            <circle cx="12.8" cy="12.8" r="2.1" fill="#07c160" />
+          </svg>
+        </div>
+        <h2 class="auth-title">Token Matrix</h2>
+        <p id="auth-sub" class="auth-sub">登录后查看可用余额与本月用量分布</p>
+
+        <button id="btn-browser-auth" class="auth-primary" type="button">登录 / 注册</button>
+
+        <div id="auth-wait" class="auth-wait">
+          <div class="wait-status">
+            <span class="wait-spinner" aria-hidden="true"></span>
+            <span>等待浏览器完成授权…</span>
+          </div>
+          <div class="wait-links">
+            <button id="btn-reopen-auth" class="wait-link" type="button">重新打开浏览器</button>
+            <span class="wait-sep" aria-hidden="true">·</span>
+            <button id="btn-cancel-auth" class="wait-link muted" type="button">取消</button>
+          </div>
+          <div class="wait-divider" aria-hidden="true"></div>
+          <button id="btn-manual-toggle" class="manual-toggle" type="button">未自动返回？粘贴授权码</button>
+          <form id="manual-form" class="manual-form" novalidate>
+            <div class="manual-row">
+              <input id="manual-code-input" class="manual-input" type="text" placeholder="粘贴授权码" autocomplete="off" />
+              <button id="btn-manual-submit" class="manual-submit" type="submit">确认</button>
+            </div>
+          </form>
+        </div>
+
+        <p id="auth-error" class="auth-error" role="alert"></p>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    const EYE_OPEN = '<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>';
+    const EYE_OFF = '<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>';
+
+    let current = null;
+    let toastTimer = null;
+    let manualExpanded = false;
+
+    const $ = (id) => document.getElementById(id);
+
+    function showToast(msg) {
+      const el = $("toast");
+      el.textContent = msg;
+      el.classList.add("show");
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.remove("show"), 2000);
+    }
+
+    function setAuthError(msg) {
+      const el = $("auth-error");
+      el.textContent = msg || "";
+      el.classList.toggle("show", Boolean(msg));
+    }
+
+    function fmtMoney(v) {
+      return "¥" + Number(v || 0).toFixed(2);
+    }
+
+    function escapeHtml(text) {
+      return String(text || "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;");
+    }
+
+    function maskEmailText(email) {
+      const s = String(email || "").trim();
+      const at = s.indexOf("@");
+      if (at <= 0) return s;
+      const local = s.slice(0, at);
+      const domain = s.slice(at + 1);
+      if (local.includes("*")) return local + "@" + domain;
+      return local.slice(0, Math.min(2, local.length)) + "***@" + domain;
+    }
+
+    function formatAccountDisplay(account) {
+      if (!account) return "";
+      const name = String(account.nickname || "").trim();
+      const email = maskEmailText(account.maskedEmail || "");
+      if (name && email) return name + "（" + email + "）";
+      return name || email;
+    }
+
+    async function openExternalSafe(url) {
+      let parsed;
+      try {
+        parsed = new URL(url);
+      } catch {
+        showToast("链接地址无效");
+        return { opened: false, reason: "invalid" };
+      }
+      const configuredOrigin = current && current.apiOrigin ? current.apiOrigin : "https://www.token-matrix.com";
+      const isOfficial =
+        parsed.protocol === "https:" &&
+        (parsed.hostname === "www.token-matrix.com" || parsed.hostname === "token-matrix.com");
+      const isConfigured = parsed.origin === configuredOrigin;
+      if (!isOfficial && !isConfigured) {
+        showToast("已拦截非官网域名链接");
+        return { opened: false, reason: "blocked" };
+      }
+      if (window.orca && window.orca.shell && typeof window.orca.shell.openExternal === "function") {
+        const res = await window.orca.shell.openExternal(url);
+        return { opened: Boolean(res && res.opened), reason: res ? res.reason : undefined };
+      }
+      window.open(url, "_blank", "noopener,noreferrer");
+      return { opened: true };
+    }
+
+    function updateScrollFade() {
+      const list = $("model-list");
+      const fade = $("model-fade");
+      const hasOverflow = list.scrollHeight - list.clientHeight > 4;
+      const nearBottom = list.scrollTop + list.clientHeight >= list.scrollHeight - 4;
+      fade.classList.toggle("visible", hasOverflow && !nearBottom);
+    }
+
+    function render(s) {
+      const prevStatus = current ? current.authStatus : null;
+      current = s;
+      const cfg = s.config;
+      const busy = Boolean(s.refreshing || s.updatingPlugin);
+      $("sync-bar").classList.toggle("active", busy);
+
+      $("recharge-link").href = cfg.links.walletUrl;
+      $("models-more").href = cfg.links.usageUrl;
+
+      const signedOut = s.authStatus !== "signed_in";
+      $("brand-bar").style.display = signedOut ? "none" : "flex";
+      $("wallet-view").classList.toggle("hidden", signedOut);
+      $("auth-view").classList.toggle("show", signedOut);
+
+      if (signedOut) {
+        $("update-bar").classList.remove("show");
+        const waiting = s.authFlow === "waiting";
+        $("btn-browser-auth").style.display = waiting ? "none" : "inline-flex";
+        $("auth-wait").classList.toggle("show", waiting);
+        $("auth-sub").textContent = waiting
+          ? "请在浏览器完成授权，完成后自动返回"
+          : "登录后查看可用余额与本月用量分布";
+        if (!waiting) {
+          manualExpanded = false;
+          $("manual-form").classList.remove("show");
+          $("manual-code-input").value = "";
+        }
+        if (s.lastError) setAuthError(s.lastError);
+        return;
+      }
+
+      if (prevStatus === "signed_out") {
+        setAuthError("");
+        manualExpanded = false;
+        showToast("已授权登录");
+      }
+
+      const acctLabel = formatAccountDisplay(s.account);
+      const acctEl = $("brand-account");
+      acctEl.textContent = acctLabel;
+      acctEl.title = acctLabel;
+      $("eye-ico").innerHTML = s.masked ? EYE_OFF : EYE_OPEN;
+      $("btn-refresh").classList.toggle("spinning", Boolean(s.refreshing));
+
+      const updBar = $("update-bar");
+      if (s.updateVisible && cfg.update) {
+        updBar.classList.add("show");
+        $("upd-ver").textContent = "v" + cfg.update.version;
+        $("upd-desc").textContent = cfg.update.summary;
+        const nowBtn = $("btn-upd-now");
+        nowBtn.disabled = Boolean(s.updatingPlugin);
+        nowBtn.textContent = s.updatingPlugin ? "更新中…" : "立即更新";
+        $("btn-upd-later").disabled = Boolean(s.updatingPlugin);
+        $("btn-upd-ignore").disabled = Boolean(s.updatingPlugin);
+      } else {
+        updBar.classList.remove("show");
+      }
+
+      $("balance-title").textContent = cfg.labels.balanceTitle;
+      $("recharge-label").textContent = cfg.labels.rechargeCta;
+
+      const balEl = $("balance-val");
+      balEl.textContent = s.masked ? "****" : fmtMoney(s.balanceYuan);
+      balEl.classList.toggle("updating", Boolean(s.refreshing));
+      balEl.classList.toggle("is-critical", !s.masked && s.level === "critical");
+      balEl.classList.toggle("is-low", !s.masked && s.level === "low");
+
+      const subEl = $("hero-sub");
+      if (s.masked) {
+        subEl.textContent = "已隐藏金额";
+      } else if (s.balanceYuan <= 0) {
+        subEl.textContent = "充值后即可开始使用";
+      } else if (s.dailyAvgYuan > 0.01) {
+        subEl.textContent = s.estDays > 0
+          ? "按日均 " + fmtMoney(s.dailyAvgYuan) + "，预计可用约 " + s.estDays + " 天"
+          : "按日均 " + fmtMoney(s.dailyAvgYuan) + "，预计可用不足 1 天";
+      } else {
+        subEl.textContent = "余额充足";
+      }
+
+      $("today-label").textContent = cfg.labels.todayLabel;
+      $("month-label").textContent = cfg.labels.monthLabel;
+      $("today-val").textContent = s.masked ? "****" : fmtMoney(s.todayYuan);
+      $("month-val").textContent = s.masked ? "****" : fmtMoney(s.monthYuan);
+
+      const modelsSec = $("models-section");
+      modelsSec.style.display = cfg.models.enabled ? "flex" : "none";
+      if (cfg.models.enabled) {
+        $("models-title").textContent = cfg.labels.modelsTitle;
+        $("models-count").textContent = s.models.length > 0 ? String(s.models.length) : "";
+        $("models-more").textContent = cfg.labels.modelsMoreLabel + " ›";
+        const listEl = $("model-list");
+        if (s.models.length === 0) {
+          listEl.innerHTML = '<div class="models-empty">本月暂无模型用量</div>';
+        } else {
+          listEl.innerHTML = s.models.map((m) => `
+            <div class="model-row">
+              <div class="model-top">
+                <span class="model-name"><span class="dot" style="background:${escapeHtml(m.color)}"></span>${escapeHtml(m.name)}</span>
+                <span class="model-right">
+                  <span class="model-amt">${s.masked ? "****" : fmtMoney(m.spentYuan)}</span>
+                  <span class="model-pct">${s.masked ? "--" : m.sharePct + "%"}</span>
+                </span>
+              </div>
+              <div class="mbar"><div class="mbar-fill" style="width:${s.masked ? 0 : m.sharePct}%;background:${escapeHtml(m.color)}"></div></div>
+            </div>
+          `).join("");
+        }
+        requestAnimationFrame(updateScrollFade);
+      }
+
+      const invSlot = $("invite-slot");
+      invSlot.style.display = cfg.invite.enabled ? "block" : "none";
+      if (cfg.invite.enabled) {
+        $("inv-title").textContent = cfg.invite.title;
+        $("inv-desc").textContent = cfg.invite.desc;
+        $("inv-link-label").textContent = cfg.invite.copyLinkLabel;
+        $("inv-perks").innerHTML = cfg.invite.perks.map((p) => "<li>" + escapeHtml(p) + "</li>").join("");
+      }
+    }
+
+    async function copyText(text, label) {
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("已复制" + label);
+      } catch {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+        showToast("已复制" + label);
+      }
+    }
+
+    $("recharge-link").addEventListener("click", (e) => {
+      e.preventDefault();
+      if (current) void openExternalSafe(current.config.links.walletUrl);
+    });
+    $("models-more").addEventListener("click", (e) => {
+      e.preventDefault();
+      if (current) void openExternalSafe(current.config.links.usageUrl);
+    });
+    $("btn-mask").addEventListener("click", async () => {
+      if (window.orca) render(await window.orca.plugin.request("wallet:toggleMask"));
+    });
+    $("btn-refresh").addEventListener("click", async () => {
+      if (!window.orca) return;
+      const next = await window.orca.plugin.request("wallet:refresh");
+      render(next);
+      if (next.lastError) showToast(next.lastError);
+    });
+    $("btn-copy-link").addEventListener("click", () => {
+      if (!current) return;
+      const inviteUrl = current.config.invite.inviteUrl;
+      try {
+        const parsed = new URL(inviteUrl);
+        const isOfficial =
+          parsed.protocol === "https:" &&
+          (parsed.hostname === "www.token-matrix.com" || parsed.hostname === "token-matrix.com");
+        if (!isOfficial && parsed.origin !== current.apiOrigin) {
+          showToast("已拦截非官网邀请链接");
+          return;
+        }
+      } catch {
+        showToast("邀请链接无效");
+        return;
+      }
+      copyText(inviteUrl, "邀请链接");
+    });
+
+    $("btn-upd-now").addEventListener("click", async () => {
+      if (!window.orca) return;
+      const res = await window.orca.plugin.request("wallet:applyUpdate");
+      if (res && res.ok) {
+        showToast(res.message || "插件已更新");
+      } else if (res && res.fallbackUrl) {
+        await openExternalSafe(res.fallbackUrl);
+      } else {
+        showToast((res && res.message) || "请在 Orca 插件设置中完成更新");
+      }
+    });
+    $("btn-upd-later").addEventListener("click", async () => {
+      if (window.orca) {
+        render(await window.orca.plugin.request("wallet:snoozeUpdate"));
+        showToast("24 小时后再次提醒");
+      }
+    });
+    $("btn-upd-ignore").addEventListener("click", async () => {
+      if (window.orca && current && current.config.update) {
+        render(await window.orca.plugin.request("wallet:ignoreUpdateVersion", { version: current.config.update.version }));
+        showToast("已跳过此版本提醒");
+      }
+    });
+
+    $("btn-browser-auth").addEventListener("click", async () => {
+      if (!window.orca) return;
+      setAuthError("");
+      const btn = $("btn-browser-auth");
+      btn.disabled = true;
+      try {
+        const res = await window.orca.plugin.request("wallet:startBrowserAuth");
+        if (!res.ok || !res.authorizeUrl) {
+          setAuthError(res.error || "无法启动浏览器授权，请重试");
+          return;
+        }
+        const openRes = await openExternalSafe(res.authorizeUrl);
+        if (!openRes.opened && openRes.reason !== "cancelled") {
+          setAuthError("未能自动打开浏览器，可点击「重新打开浏览器」重试");
+        }
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("btn-reopen-auth").addEventListener("click", async () => {
+      if (!current || !current.authUrl) return;
+      setAuthError("");
+      const openRes = await openExternalSafe(current.authUrl);
+      if (!openRes.opened && openRes.reason !== "cancelled") {
+        setAuthError("未能打开浏览器，请确认允许打开授权页面");
+      }
+    });
+
+    $("btn-cancel-auth").addEventListener("click", async () => {
+      if (!window.orca) return;
+      setAuthError("");
+      manualExpanded = false;
+      render(await window.orca.plugin.request("wallet:cancelBrowserAuth"));
+    });
+
+    $("btn-manual-toggle").addEventListener("click", () => {
+      manualExpanded = !manualExpanded;
+      $("manual-form").classList.toggle("show", manualExpanded);
+      if (manualExpanded) {
+        setTimeout(() => $("manual-code-input").focus(), 20);
+      }
+    });
+
+    $("manual-code-input").addEventListener("input", () => setAuthError(""));
+
+    $("manual-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      if (!window.orca) return;
+      const submitBtn = $("btn-manual-submit");
+      if (submitBtn.disabled) return;
+      const code = $("manual-code-input").value.trim();
+      if (!code) {
+        setAuthError("请输入授权码");
+        $("manual-code-input").focus();
+        return;
+      }
+      setAuthError("");
+      submitBtn.disabled = true;
+      try {
+        const res = await window.orca.plugin.request("wallet:completeManualCode", { code });
+        if (!res.ok) {
+          setAuthError(res.error || "授权码无效或已过期");
+          return;
+        }
+        render(await window.orca.plugin.request("wallet:getState"));
+      } finally {
+        submitBtn.disabled = false;
+      }
+    });
+
+    $("model-list").addEventListener("scroll", updateScrollFade, { passive: true });
+    window.addEventListener("resize", updateScrollFade);
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && window.orca) {
+        void window.orca.plugin.request("wallet:panelOpened").then(render);
+      }
+    });
+
+    (async () => {
+      if (!window.orca) return;
+      window.orca.plugin.on("wallet:update", render);
+      render(await window.orca.plugin.request("wallet:panelOpened"));
+    })();
+  </script>
+</body>
+</html>

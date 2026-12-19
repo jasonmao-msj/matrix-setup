@@ -206,6 +206,7 @@ pub struct SetupCoordinator {
     download_semaphore: Arc<tokio::sync::Semaphore>,
     auto_doctor_gate: Arc<tokio::sync::Mutex<()>>,
     probe_window_mgr: tokio::sync::Mutex<Option<ProbeWindowGuardState>>,
+    orca_plugin_watch_active: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<Mutex<InnerState>>,
     repair_session: Arc<Mutex<Option<ActiveRepairSession>>>,
 }
@@ -236,6 +237,7 @@ impl SetupCoordinator {
             )),
             auto_doctor_gate: Arc::new(tokio::sync::Mutex::new(())),
             probe_window_mgr: tokio::sync::Mutex::new(None),
+            orca_plugin_watch_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state: Arc::new(Mutex::new(InnerState {
                 running: false,
                 needs_recharge: false,
@@ -1311,6 +1313,30 @@ impl SetupCoordinator {
                         ));
                     }
                 }
+            }
+        }
+
+        // 阶段 2B：升级收敛后同步核验并安装/补装 Token Matrix Orca 钱包插件（支持离线内嵌安装与打开 Orca 后自动补装）
+        let orca_floor = self.effective_desktop_floor(ComponentId::Orca);
+        if let DesktopInspection::Satisfied(orca_app) =
+            desktop::inspect_installed_desktop(ComponentId::Orca, &orca_floor)
+        {
+            match self
+                .setup_orca_wallet_plugin_and_watch(
+                    home,
+                    Some(orca_app.executable.as_path()),
+                    &api_key,
+                )
+                .await
+            {
+                orca_plugin::OrcaWalletPluginOutcome::Installed => {
+                    actions_done.push("已安装 Token Matrix Orca 钱包插件".into());
+                }
+                orca_plugin::OrcaWalletPluginOutcome::HostNotReady => {
+                    actions_done.push("已就绪 Orca 钱包插件（打开 Orca 后自动启用）".into());
+                }
+                orca_plugin::OrcaWalletPluginOutcome::AlreadyReady
+                | orca_plugin::OrcaWalletPluginOutcome::Skipped => {}
             }
         }
 
@@ -2464,6 +2490,7 @@ impl SetupCoordinator {
         let bin_dir = preflight::managed_bin_dir()?;
         let fresh_path = env::build_desktop_launch_path(&bin_dir, &extra_cli_dirs)?;
 
+        let mut launched = false;
         #[cfg(target_os = "macos")]
         {
             if let Some(app_bundle) = path
@@ -2479,21 +2506,138 @@ impl SetupCoordinator {
                     .arg(app_bundle)
                     .spawn()
                     .map_err(|e| format!("启动 {} 失败: {e}", id.title()))?;
-                return Ok(());
+                launched = true;
             }
         }
 
-        let mut cmd = std::process::Command::new(&path);
-        cmd.env("PATH", &fresh_path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        if let Some(home) = dirs::home_dir() {
-            cmd.current_dir(home);
+        if !launched {
+            let mut cmd = std::process::Command::new(&path);
+            cmd.env("PATH", &fresh_path)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            if let Some(home) = dirs::home_dir() {
+                cmd.current_dir(home);
+            }
+            cmd.spawn()
+                .map_err(|e| format!("启动 {} 失败: {e}", id.title()))?;
         }
-        cmd.spawn()
-            .map_err(|e| format!("启动 {} 失败: {e}", id.title()))?;
+
+        if id == ComponentId::Orca {
+            if let (Some(home), Some(api_key)) = (
+                dirs::home_dir(),
+                credential::load_api_key().ok().flatten(),
+            ) {
+                let site_root = auth::effective_website_root();
+                self.arm_orca_wallet_plugin_watcher(
+                    home,
+                    Some(path),
+                    site_root,
+                    api_key,
+                    true,
+                );
+            }
+        }
         Ok(())
+    }
+
+    async fn setup_orca_wallet_plugin_and_watch(
+        &self,
+        home: &std::path::Path,
+        installed_orca_exe: Option<&std::path::Path>,
+        api_key: &str,
+    ) -> orca_plugin::OrcaWalletPluginOutcome {
+        let site_root = auth::effective_website_root();
+        let outcome = orca_plugin::setup_orca_wallet_plugin_best_effort(
+            home,
+            installed_orca_exe,
+            &site_root,
+            api_key,
+            &self.log,
+        )
+        .await;
+        if outcome == orca_plugin::OrcaWalletPluginOutcome::HostNotReady {
+            self.arm_orca_wallet_plugin_watcher(
+                home.to_path_buf(),
+                installed_orca_exe.map(std::path::Path::to_path_buf),
+                site_root,
+                zeroize::Zeroizing::new(api_key.to_owned()),
+                false,
+            );
+        }
+        outcome
+    }
+
+    /// 当安装或升级结束时 Orca 尚未打开，或者用户刚点击「打开 Orca」时，在后台轻量监听 Orca 宿主就绪后
+    /// 自动静默完成钱包插件离线安装与审批（全局单飞原子锁，未启动时不拉任何子进程）。
+    fn arm_orca_wallet_plugin_watcher(
+        &self,
+        home: PathBuf,
+        orca_exe: Option<PathBuf>,
+        site_root: String,
+        api_key: zeroize::Zeroizing<String>,
+        launched_now: bool,
+    ) {
+        use std::sync::atomic::Ordering;
+        if cfg!(test)
+            || self.bundle.manifest.stub
+            || std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some()
+        {
+            return;
+        }
+        if self
+            .orca_plugin_watch_active
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let active_flag = Arc::clone(&self.orca_plugin_watch_active);
+        let log = self.log.clone();
+        tauri::async_runtime::spawn(async move {
+            struct ClearOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            impl Drop for ClearOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(false, Ordering::SeqCst);
+                }
+            }
+            let _guard = ClearOnDrop(active_flag);
+
+            if !launched_now {
+                // 等待用户从任意入口（桌面快捷方式/开始菜单/安装助手）打开 Orca，最多守候 5 分钟
+                let mut detected = false;
+                for _ in 0..150 {
+                    if desktop::is_desktop_process_running(ComponentId::Orca) {
+                        detected = true;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                }
+                if !detected {
+                    return;
+                }
+            }
+
+            // Orca 刚拉起后给 Electron 主进程与本地 IPC 套接字预热 2 秒，随后最多重试 12 次（~32s）
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            for attempt in 0..12 {
+                let outcome = orca_plugin::setup_orca_wallet_plugin_best_effort(
+                    &home,
+                    orca_exe.as_deref(),
+                    &site_root,
+                    &api_key,
+                    &log,
+                )
+                .await;
+                if outcome != orca_plugin::OrcaWalletPluginOutcome::HostNotReady {
+                    break;
+                }
+                if attempt < 11 {
+                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                }
+            }
+        });
     }
 
     pub fn restore_original_configs(&self) -> Result<SetupSnapshot, String> {
@@ -5674,15 +5818,9 @@ impl SetupCoordinator {
 
         // 阶段 4B：Orca 就绪后顺手安装 Token Matrix 钱包插件并落盘一次性只读交接凭据（静默 best-effort，不阻断装机）
         if let Some(exe_path) = &orca_exe {
-            let site_root = auth::effective_website_root();
-            orca_plugin::setup_orca_wallet_plugin_best_effort(
-                &home,
-                Some(exe_path.as_path()),
-                &site_root,
-                api_key,
-                &self.log,
-            )
-            .await;
+            let _ = self
+                .setup_orca_wallet_plugin_and_watch(&home, Some(exe_path.as_path()), api_key)
+                .await;
         }
 
         Ok(())

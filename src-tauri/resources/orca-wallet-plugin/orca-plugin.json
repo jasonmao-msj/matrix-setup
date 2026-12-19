@@ -1,0 +1,85 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "wallet",
+  "name": "Token Matrix 钱包",
+  "version": "1.0.0",
+  "description": "在 Orca 状态栏与右侧边栏实时查看 Token Matrix 可用余额与本月模型用量分布（纯金额视图，零 Token 指标）。",
+  "icon": "assets/icon.png",
+  "author": {
+    "name": "Token Matrix"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.300"
+  },
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "secrets:own" },
+    { "kind": "notifications:show" }
+  ],
+  "contributes": {
+    "panels": [
+      {
+        "id": "wallet",
+        "title": "Token Matrix 钱包",
+        "icon": {
+          "path": "M7 19a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0ZM34 19a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0ZM7 45a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0ZM34 45a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0Z",
+          "viewBox": "0 0 64 64",
+          "mode": "fill"
+        },
+        "entry": "src/panel.html",
+        "ui": "html"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "tm-balance",
+        "text": "⠶ 未登录",
+        "tone": "neutral",
+        "alignment": "right",
+        "tooltip": "Token Matrix 钱包",
+        "command": "wallet.toggleSidebar"
+      },
+      {
+        "id": "tm-refresh",
+        "text": "↻",
+        "tone": "neutral",
+        "alignment": "right",
+        "tooltip": "刷新",
+        "command": "wallet.refresh"
+      }
+    ],
+    "commands": [
+      {
+        "id": "wallet.toggleSidebar",
+        "title": "Token Matrix: 展开/收起钱包侧栏",
+        "action": "sidebar.right.toggle"
+      },
+      {
+        "id": "wallet.refresh",
+        "title": "Token Matrix: 刷新钱包余额"
+      },
+      {
+        "id": "wallet.togglePrivacy",
+        "title": "Token Matrix: 切换余额隐私遮罩"
+      },
+      {
+        "id": "wallet.signOut",
+        "title": "Token Matrix: 退出钱包登录"
+      }
+    ],
+    "settings": [
+      {
+        "key": "apiOrigin",
+        "type": "string",
+        "default": "https://www.token-matrix.com",
+        "title": "Token Matrix 官网地址",
+        "description": "默认连接 Token Matrix 官网，仅在自建或联调环境修改。"
+      }
+    ]
+  }
+}
