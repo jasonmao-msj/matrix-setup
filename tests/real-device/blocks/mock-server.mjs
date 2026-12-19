@@ -7,6 +7,7 @@ import zlib from "node:zlib";
 const VALID_GATEWAY_BEHAVIORS = new Set([
   "doctor_noop_lie_success",
   "doctor_heal_claude_config",
+  "doctor_heal_claude_binary_re_resolve",
   "codex_401_fallback_claude",
   "hang_timeout",
   "probe_ok",
@@ -16,6 +17,7 @@ const VALID_GATEWAY_BEHAVIORS = new Set([
 const DOCTOR_FORCE_BEHAVIORS = new Set([
   "doctor_noop_lie_success",
   "doctor_heal_claude_config",
+  "doctor_heal_claude_binary_re_resolve",
   "codex_401_fallback_claude",
   "hang_timeout",
 ]);
@@ -50,6 +52,7 @@ const VALID_DOWNLOAD_MODES = new Set([
   "cos_timeout_fallback_upstream",
   "corrupt_sha256",
   "range_resume",
+  "cos_head_blocked_and_stream_drop",
 ]);
 
 function selectModelsForAccountProfile(accountProfile = "full") {
@@ -1004,6 +1007,33 @@ export const startMockGatewayBlock = {
               return;
             }
 
+            if (behavior === "doctor_heal_claude_binary_re_resolve") {
+              // 模拟真实线上场景：不删除外部只读旧二进制，而是在受管目录安装合法新版 Claude Code，
+              // 验证 verify_probe 复验能否动态重解析受管新二进制并刷新元数据与 Gate 4。
+              const exeName = ctx.isWindows ? "claude.exe" : "claude";
+              const stashedPath = ctx.stashedManagedBinaries?.claude;
+              const managedTarget = path.join(ctx.managedBinDir, exeName);
+              if (stashedPath && fs.existsSync(stashedPath)) {
+                fs.mkdirSync(ctx.managedBinDir, { recursive: true });
+                fs.copyFileSync(stashedPath, managedTarget);
+                if (!ctx.isWindows) {
+                  fs.chmodSync(managedTarget, 0o755);
+                }
+              }
+              sendProtocolReply(
+                res,
+                pathname,
+                parsedBody,
+                JSON.stringify({
+                  status: "fixed",
+                  summary: "已在受管目录恢复原生新版 Claude Code 以覆盖外部旧版路径",
+                  touchedFiles: [`$MANAGED_BIN_DIR/${exeName}`],
+                }),
+                urlObj
+              );
+              return;
+            }
+
             if (behavior === "codex_401_fallback_claude") {
               if (engineHint === "codex") {
                 sendJson(res, 401, {
@@ -1126,12 +1156,35 @@ export function loadRealThinComponentsCatalog(componentsDir) {
   return targets.size > 0 ? targets : null;
 }
 
-function serveBufferOrFileWithRange(req, res, { method, buffer, filePath, contentType, corruptLastByte, state }) {
+function serveBufferOrFileWithRange(
+  req,
+  res,
+  {
+    method,
+    buffer,
+    filePath,
+    contentType,
+    corruptLastByte,
+    dropOnceKey,
+    state,
+  }
+) {
   const totalSize = buffer ? buffer.length : fs.statSync(filePath).size;
   const rangeHeader = req.headers.range;
 
   const sendSlice = (start, end, statusCode) => {
     const length = end - start + 1;
+    const shouldDropMidStream =
+      method === "GET" &&
+      Boolean(dropOnceKey) &&
+      length > 64 * 1024 &&
+      state.droppedKeys instanceof Set &&
+      !state.droppedKeys.has(dropOnceKey);
+    if (shouldDropMidStream) {
+      state.droppedKeys.add(dropOnceKey);
+      state.streamDropCount = (state.streamDropCount || 0) + 1;
+    }
+
     const headers = {
       "content-type": contentType,
       "accept-ranges": "bytes",
@@ -1151,7 +1204,29 @@ function serveBufferOrFileWithRange(req, res, { method, buffer, filePath, conten
       if (corruptLastByte && end === totalSize - 1 && slice.length > 0) {
         slice[slice.length - 1] ^= 0x01;
       }
+      if (shouldDropMidStream) {
+        const half = Math.max(1, Math.floor(slice.length / 2));
+        res.write(slice.subarray(0, half), () => res.destroy());
+        return;
+      }
       res.end(slice);
+      return;
+    }
+    if (shouldDropMidStream) {
+      const cutoff = Math.max(1, Math.floor(length / 2));
+      const partialStream = fs.createReadStream(filePath, {
+        start,
+        end: start + cutoff - 1,
+      });
+      partialStream.on("data", (chunk) => {
+        if (!res.destroyed) res.write(chunk);
+      });
+      partialStream.on("end", () => {
+        if (!res.destroyed) res.destroy();
+      });
+      partialStream.on("error", () => {
+        if (!res.destroyed) res.destroy();
+      });
       return;
     }
     const stream = fs.createReadStream(filePath, { start, end });
@@ -1268,6 +1343,9 @@ export const startMockDownloadOriginBlock = {
       assetHitsAfterFirstRun: null,
       completedRuns: 0,
       rangeRequestCount: 0,
+      headHits: 0,
+      streamDropCount: 0,
+      droppedKeys: new Set(),
       fallbackHits: 0,
       rawSha256,
       compressedSha256,
@@ -1305,7 +1383,11 @@ export const startMockDownloadOriginBlock = {
                     `${baseUrl}/assets/cos-primary-fail/${encodedTarget}/${encodedAsset}`,
                     `${baseUrl}/assets/upstream-fallback/${encodedTarget}/${encodedAsset}`,
                   ]
-                : [`${baseUrl}/assets/real/${encodedTarget}/${encodedAsset}`];
+                : mode === "cos_head_blocked_and_stream_drop"
+                  ? [
+                      `${baseUrl}/api/downloads/component/${encodedTarget}/${encodeURIComponent(compKey)}`,
+                    ]
+                  : [`${baseUrl}/assets/real/${encodedTarget}/${encodedAsset}`];
             outComponents[compKey] = {
               version: meta.version,
               filename: meta.filename,
@@ -1330,7 +1412,9 @@ export const startMockDownloadOriginBlock = {
                 `${baseUrl}/assets/cos-primary-fail.bin.gz`,
                 `${baseUrl}/assets/upstream-fallback.bin.gz`,
               ]
-            : [`${baseUrl}/assets/mock-component.bin.gz`];
+            : mode === "cos_head_blocked_and_stream_drop"
+              ? [`${baseUrl}/api/downloads/component/${encodeURIComponent(targetName)}/claude`]
+              : [`${baseUrl}/assets/mock-component.bin.gz`];
 
         const makeEntry = (name) => ({
           version: "9.9.9-mock",
@@ -1352,6 +1436,87 @@ export const startMockDownloadOriginBlock = {
             ccswitch: makeEntry("ccswitch"),
             orca: makeEntry("orca"),
           },
+        });
+        return;
+      }
+
+      if (
+        mode === "cos_head_blocked_and_stream_drop" &&
+        pathname.startsWith("/api/downloads/component/")
+      ) {
+        if (method === "HEAD") {
+          state.headHits += 1;
+          sendJson(res, 404, { error: "Nitro GET-only component redirect rejects HEAD" });
+          return;
+        }
+        const rest = pathname.slice("/api/downloads/component/".length);
+        const parts = rest.split("/");
+        if (parts.length === 2) {
+          const targetName = decodeURIComponent(parts[0]);
+          const compKey = decodeURIComponent(parts[1]);
+          const realTarget = realTargets?.get(targetName);
+          const meta = realTarget?.components?.[compKey];
+          const location = meta
+            ? `${baseUrl}/cos/${encodeURIComponent(targetName)}/${encodeURIComponent(meta.assetName)}`
+            : `${baseUrl}/cos/mock/mock-component.bin.gz`;
+          res.writeHead(302, {
+            location,
+            "cache-control": "no-store",
+            "content-length": 0,
+            connection: "close",
+          });
+          res.end();
+          return;
+        }
+      }
+
+      if (
+        mode === "cos_head_blocked_and_stream_drop" &&
+        pathname.startsWith("/cos/")
+      ) {
+        if (method === "HEAD") {
+          state.headHits += 1;
+          sendJson(res, 403, { error: "COS SigV4 GET presigned URL rejects HEAD" });
+          return;
+        }
+        state.assetDownloadHits += 1;
+        const cosRest = pathname.slice("/cos/".length);
+        const parts = cosRest.split("/");
+        if (realTargets && parts.length === 2) {
+          const targetName = decodeURIComponent(parts[0]);
+          const assetName = decodeURIComponent(parts[1]);
+          const realTarget = realTargets.get(targetName);
+          if (
+            realTarget &&
+            !assetName.includes("..") &&
+            !assetName.includes("/") &&
+            !assetName.includes("\\")
+          ) {
+            const candidate = path.join(realTarget.dir, assetName);
+            if (fs.existsSync(candidate)) {
+              serveBufferOrFileWithRange(req, res, {
+                method,
+                filePath: candidate,
+                contentType: assetName.endsWith(".gz")
+                  ? "application/gzip"
+                  : "application/octet-stream",
+                corruptLastByte: false,
+                dropOnceKey: `${targetName}/${assetName}`,
+                state,
+              });
+              return;
+            }
+          }
+          sendJson(res, 404, { error: `Real COS asset not found: ${cosRest}` });
+          return;
+        }
+        serveBufferOrFileWithRange(req, res, {
+          method,
+          buffer: gzPayload,
+          contentType: "application/gzip",
+          corruptLastByte: false,
+          dropOnceKey: "mock/mock-component.bin.gz",
+          state,
         });
         return;
       }
@@ -1576,6 +1741,30 @@ export const mockGatewayAssertBlock = {
     ) {
       errors.push("minDoctorImageRequests 必须为非负整数");
     }
+    if (params.expectReportComponentMeta !== undefined) {
+      if (!isPlainObject(params.expectReportComponentMeta)) {
+        errors.push("expectReportComponentMeta 必须为组件元数据断言对象");
+      } else {
+        for (const [compId, rule] of Object.entries(params.expectReportComponentMeta)) {
+          if (!isPlainObject(rule)) {
+            errors.push(`expectReportComponentMeta.${compId} 必须为对象`);
+            continue;
+          }
+          if (rule.installMethod !== undefined && typeof rule.installMethod !== "string") {
+            errors.push(`expectReportComponentMeta.${compId}.installMethod 必须为字符串`);
+          }
+          if (rule.probeOk !== undefined && typeof rule.probeOk !== "boolean") {
+            errors.push(`expectReportComponentMeta.${compId}.probeOk 必须为布尔值`);
+          }
+          if (rule.probeHealedByAi !== undefined && typeof rule.probeHealedByAi !== "boolean") {
+            errors.push(`expectReportComponentMeta.${compId}.probeHealedByAi 必须为布尔值`);
+          }
+          if (rule.versionNot !== undefined && typeof rule.versionNot !== "string") {
+            errors.push(`expectReportComponentMeta.${compId}.versionNot 必须为字符串`);
+          }
+        }
+      }
+    }
     return errors;
   },
   async run(ctx, params = {}) {
@@ -1727,7 +1916,8 @@ export const mockGatewayAssertBlock = {
       params.minReports !== undefined ||
       params.expectReportOutcome !== undefined ||
       params.expectReportMinProbes !== undefined ||
-      params.expectReportAiFallback !== undefined;
+      params.expectReportAiFallback !== undefined ||
+      params.expectReportComponentMeta !== undefined;
 
     if (params.minReports !== undefined && reports.length < params.minReports) {
       failures.push(
@@ -1782,6 +1972,47 @@ export const mockGatewayAssertBlock = {
             failures.push(
               `量化安装报告 components[].modelProbes 总数=${totalProbes}，低于预期下限 ${params.expectReportMinProbes}`
             );
+          }
+        }
+        if (isPlainObject(params.expectReportComponentMeta) && Array.isArray(latest.components)) {
+          for (const [compId, rule] of Object.entries(params.expectReportComponentMeta)) {
+            const comp = latest.components.find((c) => c?.id === compId);
+            if (!comp) {
+              failures.push(`量化安装报告缺少组件 ${compId}`);
+              continue;
+            }
+            if (rule.installMethod !== undefined && comp.installMethod !== rule.installMethod) {
+              failures.push(
+                `报告组件 ${compId}.installMethod 应为 "${rule.installMethod}"，实际为 ${JSON.stringify(comp.installMethod)}`
+              );
+            }
+            if (rule.versionNot !== undefined && comp.version === rule.versionNot) {
+              failures.push(
+                `报告组件 ${compId}.version 未刷新（仍残留旧版本 ${JSON.stringify(comp.version)}）`
+              );
+            }
+            if (rule.probeOk !== undefined || rule.probeHealedByAi !== undefined) {
+              const probeGate = Array.isArray(comp.gates)
+                ? comp.gates.find((g) => g?.gate === "probe")
+                : null;
+              if (!probeGate) {
+                failures.push(`报告组件 ${compId} 缺少 probe gate`);
+              } else {
+                if (rule.probeOk !== undefined && Boolean(probeGate.ok) !== rule.probeOk) {
+                  failures.push(
+                    `报告组件 ${compId} probe gate ok 应为 ${rule.probeOk}，实际为 ${JSON.stringify(probeGate.ok)}`
+                  );
+                }
+                if (
+                  rule.probeHealedByAi !== undefined &&
+                  Boolean(probeGate.healedByAi) !== rule.probeHealedByAi
+                ) {
+                  failures.push(
+                    `报告组件 ${compId} probe gate healedByAi 应为 ${rule.probeHealedByAi}，实际为 ${JSON.stringify(probeGate.healedByAi)}`
+                  );
+                }
+              }
+            }
           }
         }
         const serializedReport = JSON.stringify(latest);
@@ -1892,14 +2123,28 @@ export const mockDownloadAssertBlock = {
     ) {
       errors.push("expectZeroAssetDownloadsOnRepeat 必须为布尔值");
     }
+    if (
+      params.maxHeadHits !== undefined &&
+      (!Number.isInteger(params.maxHeadHits) || params.maxHeadHits < 0)
+    ) {
+      errors.push("maxHeadHits 必须为非负整数");
+    }
+    if (
+      params.minStreamDropsRecovered !== undefined &&
+      (!Number.isInteger(params.minStreamDropsRecovered) || params.minStreamDropsRecovered < 0)
+    ) {
+      errors.push("minStreamDropsRecovered 必须为非负整数");
+    }
     const hasAny =
       params.minFallbackHits !== undefined ||
       params.minRangeRequests !== undefined ||
       params.expectCorruptCacheReplaced !== undefined ||
-      params.expectZeroAssetDownloadsOnRepeat !== undefined;
+      params.expectZeroAssetDownloadsOnRepeat !== undefined ||
+      params.maxHeadHits !== undefined ||
+      params.minStreamDropsRecovered !== undefined;
     if (!hasAny) {
       errors.push(
-        "minFallbackHits / minRangeRequests / expectCorruptCacheReplaced / expectZeroAssetDownloadsOnRepeat 至少需提供一项"
+        "minFallbackHits / minRangeRequests / expectCorruptCacheReplaced / expectZeroAssetDownloadsOnRepeat / maxHeadHits / minStreamDropsRecovered 至少需提供一项"
       );
     }
     return errors;
@@ -1930,6 +2175,24 @@ export const mockDownloadAssertBlock = {
     ) {
       failures.push(
         `Range 分片请求次数 rangeRequestCount=${state.rangeRequestCount}，低于预期下限 ${params.minRangeRequests}`
+      );
+    }
+
+    if (
+      params.maxHeadHits !== undefined &&
+      (state.headHits || 0) > params.maxHeadHits
+    ) {
+      failures.push(
+        `COS 探测发出了 ${state.headHits || 0} 次 HEAD 请求，超出上限 ${params.maxHeadHits}（应改用 GET Range: bytes=0-0）`
+      );
+    }
+
+    if (
+      params.minStreamDropsRecovered !== undefined &&
+      (state.streamDropCount || 0) < params.minStreamDropsRecovered
+    ) {
+      failures.push(
+        `触发并恢复的中途断流次数 streamDropCount=${state.streamDropCount || 0}，低于预期下限 ${params.minStreamDropsRecovered}`
       );
     }
 

@@ -1516,3 +1516,159 @@ test("执行器防假阳性与新积木能力：无 executable 拒跑判败、ex
     await cleanup();
   }
 });
+
+test("COS 302 禁 HEAD 断流模拟下载源与 AI 二进制重解析 Mock 积木（B15/D07/C06 支撑）", async () => {
+  const { root, ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    // 1. 验证 place_shadow_cli_on_path 的 copyNodeExecutable + stashManagedCopy 以及 doctor_heal_claude_binary_re_resolve
+    const exeName = ctx.isWindows ? "claude.exe" : "claude";
+    const managedClaude = path.join(ctx.managedBinDir, exeName);
+    await fs.writeFile(managedClaude, "real-official-claude-payload", "utf8");
+
+    const shadowRes = await runBlock("setup", {
+      block: "place_shadow_cli_on_path",
+      binaryName: "claude",
+      copyNodeExecutable: true,
+      stashManagedCopy: true,
+      persistInUserShell: false,
+    }, ctx);
+    assert.equal(shadowRes.ok, true, shadowRes.detail);
+    assert.equal(existsSync(managedClaude), false, "stashManagedCopy 应先移除受管原文件");
+    assert.ok(ctx.stashedManagedBinaries?.claude && existsSync(ctx.stashedManagedBinaries.claude));
+
+    const gwRes = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "doctor_heal_claude_binary_re_resolve",
+      mockSite: true,
+    }, ctx);
+    assert.equal(gwRes.ok, true, gwRes.detail);
+
+    const healResp = await fetch(`${ctx.mockGateway.url}/v1/responses`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        model: "gpt-6.3-astra",
+        input: "FaultContext: verify_probe failed on external binary",
+      }),
+    });
+    assert.equal(healResp.status, 200);
+    assert.equal(await fs.readFile(managedClaude, "utf8"), "real-official-claude-payload");
+
+    // 上报包含刷新后元数据的报告并校验 expectReportComponentMeta
+    await fetch(`${ctx.mockGateway.url}/api/installer/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        reportKey: "00000000-0000-4000-8000-000000000009",
+        appVersion: "0.5.11",
+        outcome: "success",
+        aiFallback: true,
+        device: { os: "macos", arch: "arm64" },
+        components: [
+          {
+            id: "claude",
+            version: "2.1.334",
+            installMethod: "official_native",
+            gates: [{ gate: "probe", ok: true, healedByAi: true }],
+          },
+        ],
+        aiTasks: [],
+      }),
+    });
+
+    const metaOk = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      minDoctorCalls: 1,
+      minReports: 1,
+      expectReportOutcome: "success",
+      expectReportAiFallback: true,
+      expectReportComponentMeta: {
+        claude: {
+          installMethod: "official_native",
+          versionNot: "1.0.103",
+          probeOk: true,
+          probeHealedByAi: true,
+        },
+      },
+    }, ctx);
+    assert.equal(metaOk.ok, true, metaOk.detail);
+
+    // 2. 验证 start_mock_download_origin 的 cos_head_blocked_and_stream_drop 模式
+    const fakeCompDir = path.join(root, "fake-thin-comp");
+    const targetKey = `${ctx.platform}-${process.arch === "arm64" ? "arm64" : "x64"}`;
+    const targetSub = path.join(fakeCompDir, targetKey);
+    await fs.mkdir(targetSub, { recursive: true });
+    const bigPayload = Buffer.alloc(200 * 1024, 0x42);
+    const bigAsset = "claude.bin";
+    await fs.writeFile(path.join(targetSub, bigAsset), bigPayload);
+    const bigSha = createHash("sha256").update(bigPayload).digest("hex");
+    await fs.writeFile(
+      path.join(targetSub, "target-components.json"),
+      JSON.stringify({
+        target: targetKey,
+        components: {
+          claude: {
+            version: "2.1.334",
+            filename: "claude.bin",
+            assetName: bigAsset,
+            sha256: bigSha,
+            size: bigPayload.length,
+            compression: "none",
+            compressedSha256: bigSha,
+            compressedSize: bigPayload.length,
+          },
+        },
+      }),
+      "utf8"
+    );
+
+    const dlRes = await runBlock("setup", {
+      block: "start_mock_download_origin",
+      mode: "cos_head_blocked_and_stream_drop",
+      componentsDir: fakeCompDir,
+    }, ctx);
+    assert.equal(dlRes.ok, true, dlRes.detail);
+
+    // GET Range: bytes=0-0 经 302 跳转至 /cos 应返回 206 且零 HEAD
+    const probeResp = await fetch(
+      `${ctx.mockDownloadOrigin.url}/api/downloads/component/${encodeURIComponent(targetKey)}/claude`,
+      { headers: { range: "bytes=0-0" } }
+    );
+    assert.equal(probeResp.status, 206);
+    assert.equal(probeResp.headers.get("content-range"), `bytes 0-0/${bigPayload.length}`);
+    await probeResp.arrayBuffer();
+
+    // 首次大 Range 切片主动断流，第二次应完整返回
+    let sawDrop = false;
+    try {
+      const r1 = await fetch(
+        `${ctx.mockDownloadOrigin.url}/api/downloads/component/${encodeURIComponent(targetKey)}/claude`,
+        { headers: { range: `bytes=0-${bigPayload.length - 1}` } }
+      );
+      await r1.arrayBuffer();
+    } catch {
+      sawDrop = true;
+    }
+    assert.equal(sawDrop, true, "首个 >64KiB Range 请求应触发中途断流模拟");
+
+    const r2 = await fetch(
+      `${ctx.mockDownloadOrigin.url}/api/downloads/component/${encodeURIComponent(targetKey)}/claude`,
+      { headers: { range: `bytes=0-${bigPayload.length - 1}` } }
+    );
+    assert.equal(r2.status, 206);
+    const fullBuf = Buffer.from(await r2.arrayBuffer());
+    assert.equal(fullBuf.length, bigPayload.length);
+
+    const dlAssert = await runBlock("verifyAuto", {
+      block: "mock_download_assert",
+      minRangeRequests: 3,
+      maxHeadHits: 0,
+      minStreamDropsRecovered: 1,
+    }, ctx);
+    assert.equal(dlAssert.ok, true, dlAssert.detail);
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});

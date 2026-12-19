@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "id": "C06-cos-range-probe-and-stream-resume-no-ai",
+  "title": "COS 拒绝 HEAD 探测与中途断流时改用 GET Range 分片续传且跳过无效 AI 自愈",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/bundle/downloader.rs",
+    "src-tauri/src/bundle/mod.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["thin", "downloader", "network"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-18",
+    "os": "windows",
+    "appVersion": "0.5.9",
+    "symptom": "用户安装耗时 74 分钟，COS 4 路并发分片失效且正常慢网在 180 秒被掐断并盲目拉起多轮并发 AI 自愈空转",
+    "rootCause": "probe_range_support 使用 HEAD 在官网 302 路由报 404 且在 COS SigV4 预签名链接报 403，CHUNK_TIMEOUT 误设整包 180s 死线，且纯网络流中断未跳过 AI 自愈",
+    "fixedIn": "PR #50 (v0.5.11)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "$MANAGED_BIN_DIR",
+        "$CODEX_BIN_DIR",
+        "~/.codex",
+        "~/.claude",
+        "~/.gemini",
+        "~/.cc-switch"
+      ]
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    },
+    {
+      "block": "isolate_component_cache"
+    },
+    {
+      "block": "start_mock_download_origin",
+      "mode": "cos_head_blocked_and_stream_drop"
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "隔离空缓存并启动模拟生产 COS 行为的本地下载源：/api/downloads/component 拒绝 HEAD 返回 404、302 后的 /cos 拒绝 HEAD 返回 403，并在首个大分片传输中途主动断开 TCP 连接",
+      "自动执行完整安装流，确认下载器零 HEAD 请求、通过 GET Range: bytes=0-0 激活 4 路并发分片并自动断点续传恢复断流，全程 0 次触发无效 AI 自愈"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    { "block": "cli_version_ok", "binary": "claude" },
+    {
+      "block": "mock_download_assert",
+      "minRangeRequests": 5,
+      "maxHeadHits": 0,
+      "minStreamDropsRecovered": 1
+    },
+    {
+      "block": "mock_gateway_assert",
+      "maxDoctorCalls": 0,
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认国内 COS 加速源在 HEAD 404/403 场景下能直接激活 4 路 Range 分片并发并在中途断流后无感续传，不触发无效 AI 救火"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 420
+}

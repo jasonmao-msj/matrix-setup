@@ -243,8 +243,28 @@ pub fn extract_semver_from_version_output(output: &str) -> Option<String> {
     None
 }
 
+/// Claude Code 探针强依赖 `--tools ""`、`--no-session-persistence`、`--strict-mcp-config` 等 2.1+ 参数；
+/// 远古 v1.x（如 v1.0.103）复用后会在关 4 探针报 `unknown option '--tools'`，故内置硬下限 2.1.0。
+pub const CLAUDE_PROBE_MIN_VERSION: &str = "2.1.0";
+
+/// 计算 Claude Code 生效最低版本下限：不得低于探针自身依赖的 `CLAUDE_PROBE_MIN_VERSION`。
+pub fn clamp_claude_min_version(remote_min: Option<&str>) -> String {
+    if let Some(raw) = remote_min.map(str::trim).filter(|s| !s.is_empty()) {
+        if let (Some(rem), Some(floor)) = (
+            parse_normalized_semver(raw),
+            parse_normalized_semver(CLAUDE_PROBE_MIN_VERSION),
+        ) {
+            if rem.cmp_precedence(&floor).is_ge() {
+                return raw.to_owned();
+            }
+        }
+    }
+    CLAUDE_PROBE_MIN_VERSION.to_owned()
+}
+
 /// 判断本机已安装的 CLI 是否满足复用条件：
-/// 版本落在 `[min_version, max_version]` 区间（留空表示该侧不限制）且健康完整（Codex 必须拥有完整本地包）。
+/// 版本落在 `[min_version, max_version]` 区间（留空表示该侧不限制）且健康完整（Codex 必须拥有完整本地包，
+/// Claude Code 必须至少满足内置探针参数下限 `CLAUDE_PROBE_MIN_VERSION`）。
 pub fn evaluate_cli_reuse(
     id: ComponentId,
     candidate_binary: &Path,
@@ -278,6 +298,19 @@ pub fn evaluate_cli_reuse(
                 existing_version: Some(parsed_str.clone()),
                 reason: format!("本机版本 v{parsed_str} 低于最低要求 v{min_raw}"),
             };
+        }
+    }
+
+    if id == ComponentId::Claude {
+        if let Some(probe_floor) = parse_normalized_semver(CLAUDE_PROBE_MIN_VERSION) {
+            if actual_ver.cmp_precedence(&probe_floor).is_lt() {
+                return CliReuseDecision::NeedsInstall {
+                    existing_version: Some(parsed_str.clone()),
+                    reason: format!(
+                        "本机版本 v{parsed_str} 低于最低要求 v{CLAUDE_PROBE_MIN_VERSION}（不支持 --tools 等探针必需参数）"
+                    ),
+                };
+            }
         }
     }
 
@@ -1006,5 +1039,56 @@ mod tests {
                 "wrapper {wrapper} must not be reused: {decision:?}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_legacy_claude_v1_even_when_remote_constraint_is_empty_or_lower() {
+        let tmp = tempfile::tempdir().unwrap();
+        let claude_bin = tmp.path().join(binary_filename(ComponentId::Claude));
+        fs::write(&claude_bin, b"legacy-claude-binary").unwrap();
+
+        assert_eq!(clamp_claude_min_version(None), "2.1.0");
+        assert_eq!(clamp_claude_min_version(Some("")), "2.1.0");
+        assert_eq!(clamp_claude_min_version(Some("1.0.0")), "2.1.0");
+        assert_eq!(clamp_claude_min_version(Some("2.0.99")), "2.1.0");
+        assert_eq!(clamp_claude_min_version(Some("2.1.300")), "2.1.300");
+
+        for min_opt in [None, Some("1.0.0"), Some("2.1.0")] {
+            let dec = evaluate_cli_reuse(
+                ComponentId::Claude,
+                &claude_bin,
+                "1.0.103 (Claude Code)",
+                min_opt,
+                None,
+                "external_brew",
+            );
+            assert!(
+                matches!(dec, CliReuseDecision::NeedsInstall { ref existing_version, ref reason }
+                    if existing_version.as_deref() == Some("1.0.103") && reason.contains("2.1.0")),
+                "legacy v1.0.103 must never be reused (min={min_opt:?}): {dec:?}"
+            );
+        }
+
+        let ok_2_1 = evaluate_cli_reuse(
+            ComponentId::Claude,
+            &claude_bin,
+            "2.1.100 (Claude Code)",
+            None,
+            None,
+            "external_brew",
+        );
+        assert!(matches!(ok_2_1, CliReuseDecision::Reuse { ref version, .. } if version == "2.1.100"));
+
+        let rejected_by_remote = evaluate_cli_reuse(
+            ComponentId::Claude,
+            &claude_bin,
+            "2.1.100 (Claude Code)",
+            Some("2.1.300"),
+            None,
+            "external_brew",
+        );
+        assert!(
+            matches!(rejected_by_remote, CliReuseDecision::NeedsInstall { ref reason, .. } if reason.contains("低于最低要求 v2.1.300"))
+        );
     }
 }
