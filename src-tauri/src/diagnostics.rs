@@ -387,7 +387,7 @@ impl Diagnostics {
                         }
                     }
                 }
-                for prefix in ["sk-", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AIza"] {
+                for prefix in ["sk-", "tmo_", "tm_oa_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "AIza"] {
                     if let Some(body) = rest.strip_prefix(prefix) {
                         let len = body
                             .find(|c: char| !is_token_char(c))
@@ -563,5 +563,13 @@ mod tests {
         assert!(decoded.starts_with("头部上下文 key=[已隐藏]"));
         assert!(decoded.ends_with("末尾关键错误码 1618"));
         assert!(decoded.contains("省略"));
+
+        let plugin_leaked = Diagnostics::redact(
+            "token=tmo_readonly_secret_1234567890 code=tm_oa_onetime_secret_1234567890",
+            None,
+        );
+        assert!(!plugin_leaked.contains("tmo_"));
+        assert!(!plugin_leaked.contains("tm_oa_"));
+        assert_eq!(plugin_leaked, "token=[已隐藏] code=[已隐藏]");
     }
 }

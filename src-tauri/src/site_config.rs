@@ -178,6 +178,16 @@ pub struct ProbeWindowStartResponse {
     pub reason: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallerPluginToken {
+    pub access_token: String,
+    #[serde(default)]
+    pub token_type: String,
+    pub scope: String,
+    pub expires_at: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProbeWindowSession {
     pub session_id: String,
@@ -679,6 +689,55 @@ pub async fn fetch_installer_balance(
     } else {
         InstallerBalanceCheck::Insufficient(info)
     }
+}
+
+/// 向官网 `POST {site_root}/api/plugin/oauth/exchange-installer` 换发一枚仅具 `wallet:read` 权限的
+/// Orca 钱包只读凭据（`tmo_...`），失败时静默返回 `None`（绝不阻断安装，也不暴露原始 API Key）。
+pub async fn exchange_installer_plugin_token(
+    site_root: &str,
+    api_key: &str,
+    log: &Diagnostics,
+) -> Option<InstallerPluginToken> {
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/plugin/oauth/exchange-installer");
+    let payload = json!({
+        "clientId": "orca-wallet",
+        "deviceLabel": format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH),
+    });
+    let resp = match send_with_direct_fallback(&url, |c| {
+        c.post(&url).bearer_auth(api_key).json(&payload)
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(err) => {
+            log.write_stage(
+                "INFO",
+                "orca.plugin",
+                format!("换发 Orca 钱包只读凭据跳过（网络未连通）: {err}"),
+                Some(api_key),
+            );
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        log.write_stage(
+            "INFO",
+            "orca.plugin",
+            format!(
+                "换发 Orca 钱包只读凭据未就绪 (HTTP {})，用户首次打开可走官网一键授权",
+                resp.status().as_u16()
+            ),
+            Some(api_key),
+        );
+        return None;
+    }
+    let body = read_bounded(resp).await.ok()?;
+    let token: InstallerPluginToken = serde_json::from_slice(&body).ok()?;
+    if !token.access_token.starts_with("tmo_") || token.scope.trim() != "wallet:read" {
+        return None;
+    }
+    Some(token)
 }
 
 /// 尝试为一次性安装验收开启免用量记录探针窗口；网络或资格不满足时静默返回 `None`（绝不阻断安装）。

@@ -2,6 +2,7 @@ pub mod ccswitch;
 pub mod cli;
 pub mod desktop;
 pub mod env;
+pub mod orca_plugin;
 pub mod preflight;
 pub mod verify;
 
@@ -5660,7 +5661,7 @@ impl SetupCoordinator {
         }
 
         // 阶段 4（最后）：安装必装 Orca 桌面工作台（直接复用阶段 0 并行下载的安装包，异常不影响前面已就绪的 CLI 与 CC Switch）
-        let _ = self
+        let orca_exe = self
             .install_preloaded_desktop(
                 ComponentId::Orca,
                 pre_orca,
@@ -5670,6 +5671,19 @@ impl SetupCoordinator {
                 &doctor_candidates,
             )
             .await;
+
+        // 阶段 4B：Orca 就绪后顺手安装 Token Matrix 钱包插件并落盘一次性只读交接凭据（静默 best-effort，不阻断装机）
+        if let Some(exe_path) = &orca_exe {
+            let site_root = auth::effective_website_root();
+            orca_plugin::setup_orca_wallet_plugin_best_effort(
+                &home,
+                Some(exe_path.as_path()),
+                &site_root,
+                api_key,
+                &self.log,
+            )
+            .await;
+        }
 
         Ok(())
     }
