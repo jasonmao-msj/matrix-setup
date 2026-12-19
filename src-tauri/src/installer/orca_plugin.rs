@@ -405,6 +405,7 @@ async fn run_orca_plugin_cmd(orca_bin: &Path, args: &[&str]) -> Result<(i32, Str
     };
 
     cmd.stdin(Stdio::null());
+    cmd.kill_on_drop(true);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
