@@ -22,7 +22,7 @@ import type {
   WalletSummary,
 } from "./types";
 
-const PLUGIN_VERSION = "1.0.0";
+const PLUGIN_VERSION = "1.1.0";
 const PLUGIN_CLIENT_ID = "orca-wallet";
 const DEFAULT_API_ORIGIN = "https://www.token-matrix.com";
 const SECRET_TOKEN_KEY = "wallet.readToken";
@@ -30,7 +30,75 @@ const STORAGE_STATE_KEY = "wallet.cache.v1";
 const SNOOZE_MS = 24 * 60 * 60 * 1000;
 const AUTH_SESSION_TTL_MS = 5 * 60 * 1000;
 const HTTP_TIMEOUT_MS = 12_000;
+const STARTUP_JITTER_MIN_MS = 1_500;
+const STARTUP_JITTER_MAX_MS = 15_000;
+const POLL_JITTER_MIN = 0.85;
+const POLL_JITTER_SPAN = 0.3;
+const RETRY_AFTER_MIN_SEC = 5;
+const RETRY_AFTER_MAX_SEC = 1_800;
+const RETRY_AFTER_JITTER_SPAN = 0.15;
+const BACKOFF_MAX_SEC = 1_800;
+const BACKOFF_MAX_EXP = 4;
+const IDLE_STEP_DOWN_THRESHOLD = 3;
+const IDLE_MAX_POLL_SEC = 900;
+const SLEEP_DRIFT_THRESHOLD_MS = 60_000;
+const SLEEP_RECOVERY_MIN_MS = 3_000;
+const SLEEP_RECOVERY_MAX_MS = 30_000;
+const MANUAL_REFRESH_COOLDOWN_MS = 5_000;
+const SPINNER_INTERVAL_MS = 200;
 const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
+
+export interface PollDelayOptions {
+  consecutiveFailures?: number;
+  retryAfterMs?: number | null;
+  consecutiveUnchanged304?: number;
+  panelVisible?: boolean;
+  rng?: () => number;
+}
+
+export interface WorkerRuntimeOverrides {
+  now?: () => number;
+  rng?: () => number;
+  setPollTimeout?: (fn: () => void, delayMs: number) => unknown;
+  clearPollTimeout?: (handle: unknown) => void;
+  setSpinnerInterval?: (fn: () => void, intervalMs: number) => unknown;
+  clearSpinnerInterval?: (handle: unknown) => void;
+}
+
+interface WorkerRuntimeDeps {
+  now: () => number;
+  rng: () => number;
+  setPollTimeout: (fn: () => void, delayMs: number) => unknown;
+  clearPollTimeout: (handle: unknown) => void;
+  setSpinnerInterval: (fn: () => void, intervalMs: number) => unknown;
+  clearSpinnerInterval: (handle: unknown) => void;
+}
+
+const DEFAULT_RUNTIME_DEPS: WorkerRuntimeDeps = {
+  now: () => Date.now(),
+  rng: () => Math.random(),
+  setPollTimeout: (fn, delayMs) => setTimeout(fn, delayMs),
+  clearPollTimeout: (handle) => clearTimeout(handle as number),
+  setSpinnerInterval: (fn, intervalMs) => setInterval(fn, intervalMs),
+  clearSpinnerInterval: (handle) => clearInterval(handle as number),
+};
+
+let runtimeDeps: WorkerRuntimeDeps = { ...DEFAULT_RUNTIME_DEPS };
+
+export function setWorkerRuntimeForTest(overrides: WorkerRuntimeOverrides | null): void {
+  if (!overrides) {
+    runtimeDeps = { ...DEFAULT_RUNTIME_DEPS };
+    return;
+  }
+  runtimeDeps = {
+    now: overrides.now ?? DEFAULT_RUNTIME_DEPS.now,
+    rng: overrides.rng ?? DEFAULT_RUNTIME_DEPS.rng,
+    setPollTimeout: overrides.setPollTimeout ?? DEFAULT_RUNTIME_DEPS.setPollTimeout,
+    clearPollTimeout: overrides.clearPollTimeout ?? DEFAULT_RUNTIME_DEPS.clearPollTimeout,
+    setSpinnerInterval: overrides.setSpinnerInterval ?? DEFAULT_RUNTIME_DEPS.setSpinnerInterval,
+    clearSpinnerInterval: overrides.clearSpinnerInterval ?? DEFAULT_RUNTIME_DEPS.clearSpinnerInterval,
+  };
+}
 
 const MODEL_COLORS = [
   "#10b981",
@@ -62,6 +130,8 @@ interface CachedState {
   models: ModelShare[];
   config: RemoteConfig | null;
   handoffApiOrigin: string | null;
+  summaryEtag: string | null;
+  overviewEtag: string | null;
   masked: boolean;
   ignoredUpdateVersion: string | null;
   snoozedUntilMs: number;
@@ -91,6 +161,8 @@ const DEFAULT_CACHE: CachedState = {
   models: [],
   config: null,
   handoffApiOrigin: null,
+  summaryEtag: null,
+  overviewEtag: null,
   masked: false,
   ignoredUpdateVersion: null,
   snoozedUntilMs: 0,
@@ -309,6 +381,92 @@ export function isNewerSemver(remote: string, current: string): boolean {
   return false;
 }
 
+function clampUnit(value: number): number {
+  return Number.isFinite(value) ? Math.max(0, Math.min(1, value)) : 0.5;
+}
+
+export function computeStartupJitterMs(rng: () => number = runtimeDeps.rng): number {
+  const u = clampUnit(rng());
+  return Math.round(STARTUP_JITTER_MIN_MS + u * (STARTUP_JITTER_MAX_MS - STARTUP_JITTER_MIN_MS));
+}
+
+export function parseRetryAfterMs(
+  headerValue: string | null | undefined,
+  nowMs: number = runtimeDeps.now(),
+): number | null {
+  if (typeof headerValue !== "string") return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const sec = Number(trimmed);
+    if (!Number.isFinite(sec)) return null;
+    const clampedSec = Math.max(RETRY_AFTER_MIN_SEC, Math.min(RETRY_AFTER_MAX_SEC, sec));
+    return Math.round(clampedSec * 1000);
+  }
+
+  const targetMs = Date.parse(trimmed);
+  if (!Number.isFinite(targetMs)) return null;
+  const deltaSec = (targetMs - nowMs) / 1000;
+  const clampedSec = Math.max(RETRY_AFTER_MIN_SEC, Math.min(RETRY_AFTER_MAX_SEC, deltaSec));
+  return Math.round(clampedSec * 1000);
+}
+
+export function computeIdlePollSec(
+  baseSec: number,
+  consecutiveUnchanged304: number,
+  panelVisible: boolean,
+): number {
+  const base = Math.max(60, Math.min(3600, Math.round(Number(baseSec) || 300)));
+  if (panelVisible || consecutiveUnchanged304 < IDLE_STEP_DOWN_THRESHOLD) {
+    return base;
+  }
+  const tier = Math.min(2, Math.floor(consecutiveUnchanged304 / IDLE_STEP_DOWN_THRESHOLD));
+  const capSec = Math.max(base, IDLE_MAX_POLL_SEC);
+  return Math.min(capSec, base * (1 + tier));
+}
+
+export function computePollDelayMs(
+  baseSec: number,
+  options: PollDelayOptions = {},
+): number {
+  const rng = options.rng ?? runtimeDeps.rng;
+  const u = clampUnit(rng());
+  const base = Math.max(60, Math.min(3600, Math.round(Number(baseSec) || 300)));
+
+  if (typeof options.retryAfterMs === "number" && Number.isFinite(options.retryAfterMs)) {
+    const clampedMs = Math.max(
+      RETRY_AFTER_MIN_SEC * 1000,
+      Math.min(RETRY_AFTER_MAX_SEC * 1000, options.retryAfterMs),
+    );
+    return Math.round(clampedMs * (1 + u * RETRY_AFTER_JITTER_SPAN));
+  }
+
+  const failures = Math.max(0, Math.floor(options.consecutiveFailures ?? 0));
+  if (failures > 0) {
+    const exp = Math.min(failures, BACKOFF_MAX_EXP);
+    const capSec = Math.max(base, BACKOFF_MAX_SEC);
+    const backedOffSec = Math.min(capSec, base * 2 ** exp);
+    return Math.round(backedOffSec * 1000 * (POLL_JITTER_MIN + u * POLL_JITTER_SPAN));
+  }
+
+  const effectiveSec = computeIdlePollSec(
+    base,
+    Math.max(0, Math.floor(options.consecutiveUnchanged304 ?? 0)),
+    Boolean(options.panelVisible),
+  );
+  return Math.round(effectiveSec * 1000 * (POLL_JITTER_MIN + u * POLL_JITTER_SPAN));
+}
+
+export function isSleepWakeDrift(scheduledForAtMs: number, actualNowMs: number): boolean {
+  return actualNowMs > scheduledForAtMs + SLEEP_DRIFT_THRESHOLD_MS;
+}
+
+export function computeSleepWakeDeferMs(rng: () => number = runtimeDeps.rng): number {
+  const u = clampUnit(rng());
+  return Math.round(SLEEP_RECOVERY_MIN_MS + u * (SLEEP_RECOVERY_MAX_MS - SLEEP_RECOVERY_MIN_MS));
+}
+
 function resolveTimezone(): string {
   try {
     return Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Shanghai";
@@ -505,14 +663,16 @@ function shouldShowUpdate(cache: CachedState, config: RemoteConfig, authStatus: 
 }
 
 let activeAuthSession: PendingAuthSession | null = null;
-let pollTimer: ReturnType<typeof setTimeout> | null = null;
-let activeSpinTimer: ReturnType<typeof setInterval> | null = null;
+let cancelPollTimer: (() => void) | null = null;
+let cancelSpinTimer: (() => void) | null = null;
+let workerDeactivated = false;
 const activeControllers = new Set<AbortController>();
 
 function stopSpinner(): void {
-  if (activeSpinTimer) {
-    clearInterval(activeSpinTimer);
-    activeSpinTimer = null;
+  if (cancelSpinTimer) {
+    const cancel = cancelSpinTimer;
+    cancelSpinTimer = null;
+    cancel();
   }
 }
 
@@ -539,13 +699,15 @@ function teardownPendingAuth(): void {
 }
 
 function stopPolling(): void {
-  if (pollTimer) {
-    clearTimeout(pollTimer);
-    pollTimer = null;
+  if (cancelPollTimer) {
+    const cancel = cancelPollTimer;
+    cancelPollTimer = null;
+    cancel();
   }
 }
 
 export function deactivate(): void {
+  workerDeactivated = true;
   stopPolling();
   stopSpinner();
   abortActiveRequests();
@@ -607,6 +769,10 @@ function runOrcaCliJson(args: readonly string[]): Promise<{ ok: boolean; stdout:
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
+  workerDeactivated = false;
+  stopPolling();
+  stopSpinner();
+
   const saved = await orca.storage.get(STORAGE_STATE_KEY);
   const parsed =
     saved && typeof saved === "object" && !Array.isArray(saved)
@@ -620,6 +786,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ...(parsed.account ?? {}),
     },
     models: Array.isArray(parsed.models) ? parsed.models : [],
+    summaryEtag:
+      typeof parsed.summaryEtag === "string" && parsed.summaryEtag.trim()
+        ? parsed.summaryEtag.trim()
+        : null,
+    overviewEtag:
+      typeof parsed.overviewEtag === "string" && parsed.overviewEtag.trim()
+        ? parsed.overviewEtag.trim()
+        : null,
   };
 
   const readEffectiveApiOrigin = async (): Promise<string> => {
@@ -633,6 +807,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   let apiOrigin = await readEffectiveApiOrigin();
   let accessToken = (await orca.secrets.get(SECRET_TOKEN_KEY))?.trim() || null;
+  let claimedFreshHandoff = false;
 
   // Claim one-time read-only token handed off by `matrix-setup` after installing Orca.
   // Only delete the handoff file AFTER OS keychain storage (`orca.secrets.set`) succeeds.
@@ -643,24 +818,37 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         await orca.secrets.set(SECRET_TOKEN_KEY, handoff.payload.accessToken);
         handoff.cleanup();
         accessToken = handoff.payload.accessToken;
-        if (handoff.payload.apiOrigin) {
-          const normalizedHandoffOrigin = normalizeApiOrigin(handoff.payload.apiOrigin);
-          cache = { ...cache, handoffApiOrigin: normalizedHandoffOrigin };
-          apiOrigin = await readEffectiveApiOrigin();
-          await orca.storage.set(STORAGE_STATE_KEY, cache as unknown as JsonValue);
-        }
+        claimedFreshHandoff = true;
+        const normalizedHandoffOrigin = handoff.payload.apiOrigin
+          ? normalizeApiOrigin(handoff.payload.apiOrigin)
+          : cache.handoffApiOrigin;
+        cache = {
+          ...cache,
+          handoffApiOrigin: normalizedHandoffOrigin,
+          summaryEtag: null,
+          overviewEtag: null,
+        };
+        apiOrigin = await readEffectiveApiOrigin();
+        await orca.storage.set(STORAGE_STATE_KEY, cache as unknown as JsonValue);
       } catch (err) {
         orca.log(`failed to store installer handoff secret: ${(err as Error).message}`);
       }
     }
   }
 
-  let summaryEtag: string | null = null;
-  let overviewEtag: string | null = null;
+  let panelVisible = false;
+  let consecutiveFailures = 0;
+  let pendingRetryAfterMs: number | null = null;
+  let consecutiveUnchanged304 = 0;
+  let lastManualRefreshCompletedAt: { summary: number | null; overview: number | null } = {
+    summary: null,
+    overview: null,
+  };
   let refreshing = false;
   let updatingPlugin = false;
   let manualCodeInFlight = false;
   let lastError: string | null = null;
+  let inflightSummary: { force: boolean; promise: Promise<WalletSummary> } | null = null;
   let inflightOverview: { force: boolean; promise: Promise<WalletSummary> } | null = null;
 
   const currentAuthStatus = (): AuthStatus => (accessToken ? "signed_in" : "signed_out");
@@ -696,7 +884,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       masked: cache.masked,
       refreshing,
       updatingPlugin,
-      updateVisible: shouldShowUpdate(cache, config, authStatus, Date.now()),
+      updateVisible: shouldShowUpdate(cache, config, authStatus, runtimeDeps.now()),
       lastError,
     };
   };
@@ -777,14 +965,37 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
+  const startSpinner = (): void => {
+    stopSpinner();
+    let frameIdx = 0;
+    const clearFn = runtimeDeps.clearSpinnerInterval;
+    const handle = runtimeDeps.setSpinnerInterval(() => {
+      if (workerDeactivated || !accessToken || !refreshing) {
+        stopSpinner();
+        return;
+      }
+      frameIdx = (frameIdx + 1) % SPINNER_FRAMES.length;
+      void orca.host.call("statusBar.update", {
+        id: "tm-refresh",
+        text: SPINNER_FRAMES[frameIdx],
+        tooltip: "正在刷新余额…",
+        tone: "neutral",
+        visible: true,
+      });
+    }, SPINNER_INTERVAL_MS);
+    cancelSpinTimer = () => clearFn(handle);
+  };
+
   const clearAuthLocal = async (errorNotice: string | null = null): Promise<WalletSummary> => {
     stopPolling();
     stopSpinner();
     teardownPendingAuth();
     refreshing = false;
     accessToken = null;
-    summaryEtag = null;
-    overviewEtag = null;
+    consecutiveFailures = 0;
+    pendingRetryAfterMs = null;
+    consecutiveUnchanged304 = 0;
+    lastManualRefreshCompletedAt = { summary: null, overview: null };
     lastError = errorNotice;
     await orca.secrets.delete(SECRET_TOKEN_KEY).catch(() => {});
     cache = {
@@ -797,15 +1008,48 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return emitCurrent(true);
   };
 
+  const schedulePollTimer = (delayMs: number, task: () => void): void => {
+    stopPolling();
+    if (workerDeactivated || !accessToken) return;
+    const safeDelayMs = Math.max(0, Math.round(delayMs));
+    const scheduledForAt = runtimeDeps.now() + safeDelayMs;
+    const clearFn = runtimeDeps.clearPollTimeout;
+    const handle = runtimeDeps.setPollTimeout(() => {
+      cancelPollTimer = null;
+      if (workerDeactivated || !accessToken) return;
+      const actualNow = runtimeDeps.now();
+      if (isSleepWakeDrift(scheduledForAt, actualNow)) {
+        const deferMs = computeSleepWakeDeferMs(runtimeDeps.rng);
+        schedulePollTimer(deferMs, task);
+        return;
+      }
+      task();
+    }, safeDelayMs);
+    cancelPollTimer = () => clearFn(handle);
+  };
+
+  const runScheduledSummaryPoll = (): void => {
+    void fetchSummaryRemote(false).finally(() => {
+      if (!workerDeactivated && accessToken) {
+        scheduleNextPoll();
+      }
+    });
+  };
+
   const scheduleNextPoll = (): void => {
     stopPolling();
-    if (!accessToken) return;
-    const sec = Math.max(60, Math.min(3600, currentConfig().policy.summaryPollSec || 300));
-    pollTimer = setTimeout(() => {
-      void fetchSummaryRemote(false).finally(() => {
-        if (accessToken) scheduleNextPoll();
-      });
-    }, sec * 1000);
+    if (workerDeactivated || !accessToken) return;
+    const retryAfterMs = pendingRetryAfterMs;
+    pendingRetryAfterMs = null;
+    const baseSec = currentConfig().policy.summaryPollSec || 300;
+    const delayMs = computePollDelayMs(baseSec, {
+      consecutiveFailures,
+      retryAfterMs,
+      consecutiveUnchanged304,
+      panelVisible,
+      rng: runtimeDeps.rng,
+    });
+    schedulePollTimer(delayMs, runScheduledSummaryPoll);
   };
 
   const fetchJsonWithTimeout = async (
@@ -823,58 +1067,150 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
-  const fetchSummaryRemote = async (forceRefresh: boolean): Promise<WalletSummary> => {
+  const fetchSummaryRemote = async (
+    forceRefresh: boolean,
+    options: { showSpinner?: boolean; reschedulePoll?: boolean } = {},
+  ): Promise<WalletSummary> => {
     if (!accessToken) return buildSummary();
-    const tz = encodeURIComponent(resolveTimezone());
-    const url = `${apiOrigin}/api/plugin/wallet/summary?timezone=${tz}${forceRefresh ? "&refresh=1" : ""}`;
-    const headers: Record<string, string> = {
-      authorization: `Bearer ${accessToken}`,
-      accept: "application/json",
-    };
-    if (!forceRefresh && summaryEtag) {
-      headers["if-none-match"] = summaryEtag;
+    if (inflightSummary) {
+      if (!forceRefresh || inflightSummary.force) {
+        return inflightSummary.promise;
+      }
+      await inflightSummary.promise.catch(() => {});
+      if (!accessToken) return buildSummary();
     }
 
-    try {
-      const res = await fetchJsonWithTimeout(url, { method: "GET", headers });
-      if (res.status === 401 || res.status === 403) {
-        return clearAuthLocal("登录已失效，请重新授权");
+    const tokenAtStart = accessToken;
+    const showSpinner = Boolean(options.showSpinner);
+    const promise = (async (): Promise<WalletSummary> => {
+      if (showSpinner) {
+        refreshing = true;
+        const pendingSummary = buildSummary();
+        orca.panels.post("wallet:update", pendingSummary as unknown as JsonValue);
+        await syncStatusBar(pendingSummary, SPINNER_FRAMES[0]);
+        startSpinner();
       }
-      if (res.status === 304) {
-        lastError = null;
-        return buildSummary();
-      }
-      if (!res.ok) {
-        return buildSummary();
-      }
-      const nextEtag = res.headers.get("etag");
-      if (nextEtag) summaryEtag = nextEtag;
-      const data = (await res.json()) as ServerSummaryResponse;
-      const cfg = currentConfig();
-      const nextPolicy = {
-        ...cfg.policy,
-        summaryPollSec: Math.max(60, Math.min(3600, Number(data.pollSec) || cfg.policy.summaryPollSec)),
-      };
-      const nextLevel = resolveBalanceLevel(Number(data.balanceYuan) || 0, nextPolicy);
-      cache = {
-        ...cache,
-        balanceYuan: Number(data.balanceYuan) || 0,
-        todayYuan: Number(data.todayYuan) || 0,
-        config: {
-          ...cfg,
-          labels: {
-            ...cfg.labels,
-            statusPrefix: data.statusPrefix || cfg.labels.statusPrefix,
+
+      let signedOutDuringFetch = false;
+      let emitted = false;
+      try {
+        const tz = encodeURIComponent(resolveTimezone());
+        const url = `${apiOrigin}/api/plugin/wallet/summary?timezone=${tz}${forceRefresh ? "&refresh=1" : ""}`;
+        const headers: Record<string, string> = {
+          authorization: `Bearer ${tokenAtStart}`,
+          accept: "application/json",
+        };
+        if (!forceRefresh && cache.summaryEtag) {
+          headers["if-none-match"] = cache.summaryEtag;
+        }
+
+        const res = await fetchJsonWithTimeout(url, { method: "GET", headers });
+        if (accessToken !== tokenAtStart) {
+          signedOutDuringFetch = true;
+          return buildSummary();
+        }
+        if (res.status === 401 || res.status === 403) {
+          signedOutDuringFetch = true;
+          return clearAuthLocal("登录已失效，请重新授权");
+        }
+        if (res.status === 304) {
+          consecutiveFailures = 0;
+          pendingRetryAfterMs = null;
+          if (!panelVisible && !forceRefresh) {
+            consecutiveUnchanged304 += 1;
+          } else {
+            consecutiveUnchanged304 = 0;
+          }
+          const nextEtag = res.headers.get("etag")?.trim() || null;
+          if (nextEtag && nextEtag !== cache.summaryEtag) {
+            cache = { ...cache, summaryEtag: nextEtag };
+            await orca.storage.set(STORAGE_STATE_KEY, cache as unknown as JsonValue);
+          }
+          lastError = null;
+          return buildSummary();
+        }
+        if (res.status === 429) {
+          consecutiveFailures += 1;
+          pendingRetryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), runtimeDeps.now());
+          if (forceRefresh) {
+            lastError = "请求过于频繁，当前展示缓存数据";
+          }
+          return buildSummary();
+        }
+        if (!res.ok) {
+          consecutiveFailures += 1;
+          pendingRetryAfterMs = null;
+          if (forceRefresh) {
+            lastError = `同步失败 (${res.status})，当前展示缓存数据`;
+          }
+          return buildSummary();
+        }
+
+        consecutiveFailures = 0;
+        pendingRetryAfterMs = null;
+        consecutiveUnchanged304 = 0;
+        const nextEtag = res.headers.get("etag")?.trim() || null;
+        const data = (await res.json()) as ServerSummaryResponse;
+        const cfg = currentConfig();
+        const nextPolicy = {
+          ...cfg.policy,
+          summaryPollSec: Math.max(60, Math.min(3600, Number(data.pollSec) || cfg.policy.summaryPollSec)),
+        };
+        const nextLevel = resolveBalanceLevel(Number(data.balanceYuan) || 0, nextPolicy);
+        cache = {
+          ...cache,
+          balanceYuan: Number(data.balanceYuan) || 0,
+          todayYuan: Number(data.todayYuan) || 0,
+          summaryEtag: nextEtag ?? cache.summaryEtag,
+          config: {
+            ...cfg,
+            labels: {
+              ...cfg.labels,
+              statusPrefix: data.statusPrefix || cfg.labels.statusPrefix,
+            },
+            policy: nextPolicy,
           },
-          policy: nextPolicy,
-        },
-      };
-      lastError = null;
-      await maybeNotifyBalanceThreshold(nextLevel, cache.balanceYuan);
-      return emitCurrent(true);
-    } catch {
-      // Keep last cached balance on transient network hiccups.
-      return buildSummary();
+        };
+        lastError = null;
+        await maybeNotifyBalanceThreshold(nextLevel, cache.balanceYuan);
+        if (showSpinner) {
+          stopSpinner();
+          refreshing = false;
+        }
+        emitted = true;
+        return emitCurrent(true);
+      } catch {
+        // Keep last cached balance on transient network hiccups.
+        if (accessToken === tokenAtStart) {
+          consecutiveFailures += 1;
+          pendingRetryAfterMs = null;
+          if (forceRefresh) {
+            lastError = "网络异常，当前展示上次同步数据";
+          }
+        }
+        return buildSummary();
+      } finally {
+        if (showSpinner) {
+          stopSpinner();
+          refreshing = false;
+        }
+        if (options.reschedulePoll && !signedOutDuringFetch && accessToken === tokenAtStart && accessToken) {
+          scheduleNextPoll();
+        }
+        if (showSpinner && !emitted && !signedOutDuringFetch && accessToken === tokenAtStart) {
+          await emitCurrent(false);
+        }
+      }
+    })();
+
+    const slot = { force: forceRefresh, promise };
+    inflightSummary = slot;
+    try {
+      return await promise;
+    } finally {
+      if (inflightSummary === slot) {
+        inflightSummary = null;
+      }
     }
   };
 
@@ -894,23 +1230,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       const pendingSummary = buildSummary();
       orca.panels.post("wallet:update", pendingSummary as unknown as JsonValue);
 
-      let frameIdx = 0;
       await syncStatusBar(pendingSummary, SPINNER_FRAMES[0]);
-      stopSpinner();
-      activeSpinTimer = setInterval(() => {
-        if (!accessToken || !refreshing) {
-          stopSpinner();
-          return;
-        }
-        frameIdx = (frameIdx + 1) % SPINNER_FRAMES.length;
-        void orca.host.call("statusBar.update", {
-          id: "tm-refresh",
-          text: SPINNER_FRAMES[frameIdx],
-          tooltip: "正在刷新余额…",
-          tone: "neutral",
-          visible: true,
-        });
-      }, 85);
+      startSpinner();
 
       let signedOutDuringFetch = false;
       try {
@@ -920,8 +1241,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           authorization: `Bearer ${tokenAtStart}`,
           accept: "application/json",
         };
-        if (!forceRefresh && overviewEtag) {
-          headers["if-none-match"] = overviewEtag;
+        if (!forceRefresh && cache.overviewEtag) {
+          headers["if-none-match"] = cache.overviewEtag;
         }
 
         const res = await fetchJsonWithTimeout(url, { method: "GET", headers });
@@ -934,13 +1255,32 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           return clearAuthLocal("登录已失效，请重新授权");
         }
         if (res.status === 304) {
-          cache = { ...cache, lastOverviewAtMs: Date.now() };
+          consecutiveFailures = 0;
+          pendingRetryAfterMs = null;
+          consecutiveUnchanged304 = 0;
+          const nextEtag = res.headers.get("etag")?.trim() || null;
+          cache = {
+            ...cache,
+            lastOverviewAtMs: runtimeDeps.now(),
+            overviewEtag: nextEtag ?? cache.overviewEtag,
+          };
           lastError = null;
+          scheduleNextPoll();
+        } else if (res.status === 429) {
+          consecutiveFailures += 1;
+          pendingRetryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), runtimeDeps.now());
+          lastError = "请求过于频繁，当前展示缓存数据";
+          scheduleNextPoll();
         } else if (!res.ok) {
+          consecutiveFailures += 1;
+          pendingRetryAfterMs = null;
           lastError = `同步失败 (${res.status})，当前展示缓存数据`;
+          scheduleNextPoll();
         } else {
-          const nextEtag = res.headers.get("etag");
-          if (nextEtag) overviewEtag = nextEtag;
+          consecutiveFailures = 0;
+          pendingRetryAfterMs = null;
+          consecutiveUnchanged304 = 0;
+          const nextEtag = res.headers.get("etag")?.trim() || null;
 
           const data = (await res.json()) as ServerOverviewResponse;
           const models: ModelShare[] = Array.isArray(data.models)
@@ -970,7 +1310,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             estDays: Math.max(0, Math.floor(Number(data.estDays) || 0)),
             models,
             config: nextConfig,
-            lastOverviewAtMs: Date.now(),
+            overviewEtag: nextEtag ?? cache.overviewEtag,
+            lastOverviewAtMs: runtimeDeps.now(),
           };
           lastError = null;
           await maybeNotifyBalanceThreshold(nextLevel, cache.balanceYuan);
@@ -978,7 +1319,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
       } catch {
         if (accessToken === tokenAtStart) {
+          consecutiveFailures += 1;
+          pendingRetryAfterMs = null;
           lastError = "网络异常，当前展示上次同步数据";
+          scheduleNextPoll();
         }
       } finally {
         stopSpinner();
@@ -997,6 +1341,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         inflightOverview = null;
       }
     }
+  };
+
+  const triggerManualRefresh = async (scope: "summary" | "overview"): Promise<WalletSummary> => {
+    if (!accessToken) return buildSummary();
+    if (scope === "overview" && inflightOverview?.force) {
+      return inflightOverview.promise;
+    }
+    if (scope === "summary" && inflightSummary?.force) {
+      return inflightSummary.promise;
+    }
+    const lastCompleted = lastManualRefreshCompletedAt[scope];
+    if (lastCompleted !== null && runtimeDeps.now() - lastCompleted < MANUAL_REFRESH_COOLDOWN_MS) {
+      return buildSummary();
+    }
+
+    consecutiveUnchanged304 = 0;
+    const tokenAtStart = accessToken;
+    const result =
+      scope === "overview"
+        ? await fetchOverviewRemote(true)
+        : await fetchSummaryRemote(true, { showSpinner: true, reschedulePoll: true });
+    if (accessToken === tokenAtStart && accessToken) {
+      lastManualRefreshCompletedAt[scope] = runtimeDeps.now();
+    }
+    return result;
   };
 
   const exchangeCodeForToken = async (
@@ -1030,11 +1399,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       await orca.secrets.set(SECRET_TOKEN_KEY, body.accessToken);
       accessToken = body.accessToken;
-      summaryEtag = null;
-      overviewEtag = null;
+      panelVisible = true;
+      consecutiveFailures = 0;
+      pendingRetryAfterMs = null;
+      consecutiveUnchanged304 = 0;
+      lastManualRefreshCompletedAt = { summary: null, overview: null };
+      cache = { ...cache, summaryEtag: null, overviewEtag: null };
       lastError = null;
       await fetchOverviewRemote(true);
-      scheduleNextPoll();
       return { ok: true };
     } catch {
       return { ok: false, error: "连接官网校验授权码失败，请检查网络后重试" };
@@ -1244,18 +1616,31 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
-  // Panel RPC handlers
-  orca.panels.handle("wallet:getState", () => buildSummary() as unknown as JsonValue);
-  orca.panels.handle("wallet:panelOpened", async () => {
+  const handlePanelOpened = async (): Promise<JsonValue> => {
+    const wasSteppedDown = !panelVisible && consecutiveUnchanged304 >= IDLE_STEP_DOWN_THRESHOLD;
+    panelVisible = true;
+    consecutiveUnchanged304 = 0;
     if (!accessToken) return buildSummary() as unknown as JsonValue;
     const ttlMs = Math.max(30, currentConfig().policy.overviewCacheSec || 300) * 1000;
-    if (Date.now() - cache.lastOverviewAtMs > ttlMs) {
+    if (cache.lastOverviewAtMs === 0 || runtimeDeps.now() - cache.lastOverviewAtMs > ttlMs) {
       void fetchOverviewRemote(false);
+    } else if (wasSteppedDown && consecutiveFailures === 0) {
+      scheduleNextPoll();
     }
+    return buildSummary() as unknown as JsonValue;
+  };
+
+  // Panel RPC handlers
+  orca.panels.handle("wallet:getState", () => buildSummary() as unknown as JsonValue);
+  orca.panels.handle("wallet:panelOpened", handlePanelOpened);
+  orca.panels.handle("wallet:ready", handlePanelOpened);
+  orca.panels.handle("wallet:panelHidden", () => {
+    panelVisible = false;
     return buildSummary() as unknown as JsonValue;
   });
   orca.panels.handle("wallet:refresh", async () => {
-    const next = await fetchOverviewRemote(true);
+    panelVisible = true;
+    const next = await triggerManualRefresh("overview");
     return next as unknown as JsonValue;
   });
   orca.panels.handle("wallet:toggleMask", async () => {
@@ -1303,7 +1688,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     return res as unknown as JsonValue;
   });
   orca.panels.handle("wallet:snoozeUpdate", async () => {
-    cache = { ...cache, snoozedUntilMs: Date.now() + SNOOZE_MS };
+    cache = { ...cache, snoozedUntilMs: runtimeDeps.now() + SNOOZE_MS };
     const next = await emitCurrent(true);
     return next as unknown as JsonValue;
   });
@@ -1316,7 +1701,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   // Commands (accessible via Command Palette and Status Bar)
   orca.commands.register("wallet.refresh", async () => {
-    await fetchOverviewRemote(true);
+    await triggerManualRefresh(panelVisible ? "overview" : "summary");
   });
   orca.commands.register("wallet.togglePrivacy", async () => {
     cache = { ...cache, masked: !cache.masked };
@@ -1330,20 +1715,40 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     if (change.key === "apiOrigin") {
       void readEffectiveApiOrigin().then((nextOrigin) => {
         apiOrigin = nextOrigin;
-        summaryEtag = null;
-        overviewEtag = null;
-        cache = { ...cache, config: null, lastOverviewAtMs: 0 };
+        consecutiveFailures = 0;
+        pendingRetryAfterMs = null;
+        consecutiveUnchanged304 = 0;
+        lastManualRefreshCompletedAt = { summary: null, overview: null };
+        cache = {
+          ...cache,
+          config: null,
+          summaryEtag: null,
+          overviewEtag: null,
+          lastOverviewAtMs: 0,
+        };
         void emitCurrent(true);
-        if (accessToken) void fetchOverviewRemote(false);
+        if (accessToken) {
+          if (panelVisible) {
+            void fetchOverviewRemote(false);
+          } else {
+            void fetchSummaryRemote(false, { reschedulePoll: true });
+          }
+        }
       });
     }
   });
 
-  // Render cached balance immediately (0ms perceived startup), then refresh asynchronously.
+  // Render cached balance immediately (0ms perceived startup).
+  // Never call /overview on cold startup while panel is closed; schedule jittered /summary
+  // (bypassed only when a fresh installer handoff credential just arrived).
   await syncStatusBar(buildSummary());
   if (accessToken) {
-    void fetchOverviewRemote(false).finally(() => {
-      if (accessToken) scheduleNextPoll();
-    });
+    if (claimedFreshHandoff) {
+      void fetchSummaryRemote(false).finally(() => {
+        if (!workerDeactivated && accessToken) scheduleNextPoll();
+      });
+    } else {
+      schedulePollTimer(computeStartupJitterMs(runtimeDeps.rng), runScheduledSummaryPoll);
+    }
   }
 }

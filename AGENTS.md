@@ -12,6 +12,7 @@
 - 按改动的影响范围选择测试，具体遵循 [测试规则](./TESTING.md)。
 - 发版上线、多会话协调一起发、回退止损遵循 [发版协议](./.claude/skills/release/SKILL.md)（先拿 `.claude/skills/release/lease.sh` 租约，同一时间只允许一个会话发版）。
 - 更新依赖时维护 `package-lock.json` 和 `src-tauri/Cargo.lock`，禁止提交 `node_modules`、`dist`、`target`、离线大体积 `payload`、`tests/real-device/reports/` 或密钥。
+- **内嵌 Orca 钱包插件轮询抗压红线（`src-tauri/resources/orca-wallet-plugin/`）**：与独立仓 `token-matrix-orca-wallet` 保持运行产物逐字节同步并同步更新 `EMBEDDED_WALLET_PLUGIN_VERSION`，任何改动严禁破坏抗压四件套——（1）冷启动零 `/overview` + 1.5s–15s 启动抖动 + `±15%` 轮询抖动；（2）HTTP `429` 严格遵守 `Retry-After`（5s–1800s 夹紧 + 正向抖动）及 `5xx`/网络超时指数退避（上限 1800s，200/304 立即清零）；（3）侧栏收起连续 `304` 降频（300s → 600s → 900s 上限，打开/刷新/余额变动立即恢复）与系统休眠唤醒漂移保护（超 60s 延迟 3s–30s 错峰）；（4）`summaryEtag`/`overviewEtag` 持久化跨重启命中 `304` + 手动刷新按作用域 5s 防抖 + 状态栏转圈 IPC 降频至 200ms。
 
 ## 真机测试集与用户反馈防回归（必守规范）
 

@@ -22,7 +22,7 @@ use std::time::{Duration, SystemTime};
 use tokio::process::Command;
 
 pub const DEFAULT_ORCA_WALLET_PLUGIN_SOURCE: &str = "jasonmao-msj/token-matrix-orca-wallet";
-pub const EMBEDDED_WALLET_PLUGIN_VERSION: &str = "1.0.0";
+pub const EMBEDDED_WALLET_PLUGIN_VERSION: &str = "1.1.0";
 const ORCA_CLI_FAST_TIMEOUT: Duration = Duration::from_secs(15);
 const ORCA_CLI_INSTALL_TIMEOUT: Duration = Duration::from_secs(30);
 const HANDOFF_REUSE_MAX_AGE: Duration = Duration::from_secs(30 * 60);
@@ -34,7 +34,7 @@ const ALLOWED_PLUGIN_CAPABILITIES: &[&str] = &[
 ];
 const ALLOWED_WALLET_PLUGIN_KEYS: &[&str] = &["local.wallet", "jasonmao-msj.wallet"];
 
-/// 内嵌的官方 `token-matrix-orca-wallet` v1.0.0 精简离线包（~148 KB 原文 / ~25 KB 压缩）：
+/// 内嵌的官方 `token-matrix-orca-wallet` v1.1.0 精简离线包（仅内嵌运行必需 8 文件）：
 /// 直接以 Orca 原生 `local-path` 目录安装，彻底摆脱国内网络直连 GitHub 超时/断连问题。
 const EMBEDDED_WALLET_PLUGIN_FILES: &[(&str, &[u8])] = &[
     (
@@ -173,7 +173,7 @@ fn atomic_replace_file(dest: &Path, bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// 将二进制内嵌的官方钱包插件释放到 `~/.token-matrix/orca-wallet-plugin/v1.0.0`（幂等、零外网）。
+/// 将二进制内嵌的官方钱包插件释放到 `~/.token-matrix/orca-wallet-plugin/v1.1.0`（幂等、零外网）。
 pub fn materialize_embedded_plugin_dir(home: &Path) -> Result<PathBuf, String> {
     let root = embedded_plugin_dir_path(home);
     std::fs::create_dir_all(&root).map_err(|e| format!("创建插件目录失败: {e}"))?;
@@ -1084,8 +1084,9 @@ mod tests {
 
         let manifest_raw = std::fs::read_to_string(extracted.join("orca-plugin.json")).unwrap();
         let manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+        assert_eq!(EMBEDDED_WALLET_PLUGIN_VERSION, "1.1.0");
         assert_eq!(manifest["id"], "wallet");
-        assert_eq!(manifest["version"], EMBEDDED_WALLET_PLUGIN_VERSION);
+        assert_eq!(manifest["version"], "1.1.0");
         assert!(extracted.join("src/worker.ts").is_file());
         assert!(extracted.join("src/panel.html").is_file());
         assert!(extracted.join("assets/icon.png").is_file());
@@ -1102,15 +1103,15 @@ mod tests {
           "result": {
             "plugins": [
               { "pluginKey": "stablyai.orca-github-vscode-theme", "version": "1.0.0", "status": "idle", "isDev": false },
-              { "pluginKey": "jasonmao-msj.wallet", "publisher": "jasonmao-msj", "version": "1.0.0", "status": "running", "needsReconsent": false, "isDev": false }
+              { "pluginKey": "jasonmao-msj.wallet", "publisher": "jasonmao-msj", "version": "1.1.0", "status": "running", "needsReconsent": false, "isDev": false }
             ]
           }
         }"#;
         assert_eq!(
-            parse_installed_wallet_plugin_status(git_installed, "1.0.0"),
+            parse_installed_wallet_plugin_status(git_installed, EMBEDDED_WALLET_PLUGIN_VERSION),
             WalletPluginListState::AlreadySatisfied {
                 plugin_key: "jasonmao-msj.wallet".into(),
-                version: "1.0.0".into(),
+                version: "1.1.0".into(),
             }
         );
 
@@ -1118,30 +1119,30 @@ mod tests {
           "ok": true,
           "result": {
             "plugins": [
-              { "pluginKey": "local.wallet", "publisher": "jasonmao-msj", "version": "1.0.0", "status": "running", "needsReconsent": false, "isDev": false }
+              { "pluginKey": "local.wallet", "publisher": "jasonmao-msj", "version": "1.1.0", "status": "running", "needsReconsent": false, "isDev": false }
             ]
           }
         }"#;
         assert_eq!(
-            parse_installed_wallet_plugin_status(local_installed, "1.0.0"),
+            parse_installed_wallet_plugin_status(local_installed, EMBEDDED_WALLET_PLUGIN_VERSION),
             WalletPluginListState::AlreadySatisfied {
                 plugin_key: "local.wallet".into(),
-                version: "1.0.0".into(),
+                version: "1.1.0".into(),
             }
         );
 
-        // Older local version or dev-only plugin must trigger install/upgrade
+        // Older v1.0.0 or dev-only plugin must trigger upgrade to embedded v1.1.0
         let outdated = r#"{
           "ok": true,
           "result": {
             "plugins": [
-              { "pluginKey": "local.wallet", "version": "0.9.0", "status": "running", "isDev": false },
-              { "pluginKey": "local.wallet", "version": "1.0.0", "status": "running", "isDev": true }
+              { "pluginKey": "local.wallet", "version": "1.0.0", "status": "running", "isDev": false },
+              { "pluginKey": "local.wallet", "version": "1.1.0", "status": "running", "isDev": true }
             ]
           }
         }"#;
         assert_eq!(
-            parse_installed_wallet_plugin_status(outdated, "1.0.0"),
+            parse_installed_wallet_plugin_status(outdated, EMBEDDED_WALLET_PLUGIN_VERSION),
             WalletPluginListState::NeedsInstallOrUpgrade
         );
 
@@ -1150,12 +1151,12 @@ mod tests {
           "ok": true,
           "result": {
             "plugins": [
-              { "pluginKey": "local.wallet", "version": "1.0.0", "status": "error", "isDev": false }
+              { "pluginKey": "local.wallet", "version": "1.1.0", "status": "error", "isDev": false }
             ]
           }
         }"#;
         assert_eq!(
-            parse_installed_wallet_plugin_status(errored, "1.0.0"),
+            parse_installed_wallet_plugin_status(errored, EMBEDDED_WALLET_PLUGIN_VERSION),
             WalletPluginListState::NeedsInstallOrUpgrade
         );
     }

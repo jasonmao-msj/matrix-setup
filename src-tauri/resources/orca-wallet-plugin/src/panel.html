@@ -1343,15 +1343,27 @@
     $("model-list").addEventListener("scroll", updateScrollFade, { passive: true });
     window.addEventListener("resize", updateScrollFade);
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && window.orca) {
+      if (!window.orca) return;
+      if (document.hidden) {
+        void window.orca.plugin.request("wallet:panelHidden").catch(() => {});
+      } else {
         void window.orca.plugin.request("wallet:panelOpened").then(render);
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      if (window.orca) {
+        void window.orca.plugin.request("wallet:panelHidden").catch(() => {});
       }
     });
 
     (async () => {
       if (!window.orca) return;
       window.orca.plugin.on("wallet:update", render);
-      render(await window.orca.plugin.request("wallet:panelOpened"));
+      render(
+        await window.orca.plugin.request(
+          document.hidden ? "wallet:getState" : "wallet:panelOpened",
+        ),
+      );
     })();
   </script>
 </body>
