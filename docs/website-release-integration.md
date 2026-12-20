@@ -31,7 +31,9 @@
 | 官网 `matrix` | `GET /api/downloads` | 客户端启动版本检查与网页下载唯一清单源（含当前后台生效 `version`、各系统文件 `url`、`size`、`sha256`、`note`） |
 | 官网 `matrix` | `GET /api/downloads/components/:target` & `/component/:target/:componentId` | `thin` 瘦安装器拉取当前目标平台的预压缩组件清单与 COS/CDN 加速下载跳转 |
 | 官网 `matrix` | `GET /api/installer/config` | 下发 6 档精选模型推荐表、网关动态客户端最低版本约束 `clientConstraints` 及后台可热更新的 `repairConfig`（`REPAIR_SKILL.md` 与常见故障预设） |
-| 官网 `matrix` | `POST /api/installer/probe/{start,extend,finish}` | 懒开启一次性安装探针免扣窗口（30 分钟 TTL，自动排障期可续期至最长 60 分钟；首次达标新号零用量记录并在结束后静默发放上限 ¥5「平台红包」，老号或未达标号静默降级为单轻量模型探测；常驻手动「AI 修复」绝不开窗） |
+| 官网 `matrix` | `GET /api/installer/balance` | 实时校验当前 API Key 对应模型钱包余额是否满足最低安装门槛（¥10，返回 `balanceFen`、`balanceE4`、`minInstallFen`、`minInstallE4`、`eligible`、`stale`）；不可达或旧版官网时静默回退网关 `/v1/models` 校验 |
+| 官网 `matrix` | `POST /api/plugin/oauth/exchange-installer` | 在安装或升级 Orca 后换发仅具 `wallet:read` 只读权限的 Orca 钱包插件凭据（`tmo_...`），由 `installer/orca_plugin.rs` 绑定 `keyFingerprint` 原子写入 `~/.token-matrix/orca-wallet-handoff.json`（Unix `0600`），供内嵌离线钱包插件首次启动转存 `orca.secrets` 后立即销毁 |
+| 官网 `matrix` | `POST /api/installer/probe/{start,extend,finish}` | 懒开启一次性安装探针免扣窗口（30 分钟 TTL，自动排障期可续期至最长 60 分钟；首次达标新号走网关直免扣且零扣费不入账，`consumer_payg_usage_daily`/`consumer_payg_usage_hourly` 与零钱/平台红包及 Orca 钱包余额均零变动，仅独立探针审计表 `consumer_payg_probe_logs` 与 `installer_subsidies` 记录内部成本，终身预算上限 5 元 / 120 次 / 5 次开窗；老号或未达标号静默降级为单轻量模型探测；常驻手动「AI 修复」绝不开窗） |
 | 官网 `matrix` | `POST /api/installer/reports` | 自动上报脱敏量化安装报告（≤ 256 KiB，含四关门禁结果、`modelProbes`、`aiTasks`、存量迁移摘要），供后台 `GET /api/admin/downloads/metrics` 聚合钻取 |
 | 网关 `token2api` | `GET /v1/models` | 校验 API Key 有效性并按 `(family, tools)` 返回该 Key 实际授权可用的模型集合 |
 | 网关 `token2api` | `POST /v1/feedback` | 用户主动提交诊断反馈：无图时走 `application/json`（≤ 256 KiB），附带截图时走二进制 `multipart/form-data`（`report` JSON + 最多 5 张 PNG/JPEG/WebP 原始图片，单张 ≤ 1 MiB、总图 ≤ 4 MiB），成功返回 `HTTP 201 {"id":"<36位UUID>"}` |

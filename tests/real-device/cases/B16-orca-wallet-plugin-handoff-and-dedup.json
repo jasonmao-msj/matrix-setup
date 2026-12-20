@@ -1,0 +1,70 @@
+{
+  "schemaVersion": 1,
+  "id": "B16-orca-wallet-plugin-handoff-and-dedup",
+  "title": "Orca 钱包插件离线内嵌释放、只读交接指纹绑定与双实例去重升级",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/orca_plugin.rs",
+    "src-tauri/resources/orca-wallet-plugin/",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/site_config.rs"
+  ],
+  "tags": ["orca", "desktop", "upgrade", "site-config"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "~/.token-matrix"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.token-matrix/orca-wallet-handoff.json"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "确保测试前关闭本机 Orca 宿主（云端 VM 默认无 GUI 宿主）并启动带模拟官网路由（/api/installer/balance、/api/plugin/oauth/exchange-installer）的本地 0 元 Mock 网关",
+      "自动执行完整安装流，验证安装前余额门槛校验生效、Orca 就绪后通过只读换发接口原子落盘绑定 keyFingerprint 的 ~/.token-matrix/orca-wallet-handoff.json 且日志全量脱敏"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "orca": "ready"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.token-matrix/orca-wallet-handoff.json",
+      "keys": ["accessToken", "apiOrigin", "expiresAt", "keyFingerprint"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "minBalanceChecks": 1,
+      "minPluginTokenExchanges": 1,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在桌面环境打开 Orca，确认仅存在单一 local.wallet（v1.1.1）且旧版或共存 jasonmao-msj.wallet 已卸载去重；~/.token-matrix/orca-wallet-plugin/current 含完整 8 运行文件且旧 v1.0.0/v1.1.0 目录已清理；插件首次启动认领后立即删除 ~/.token-matrix/orca-wallet-handoff.json",
+    "在安装助手执行退出账号或切换账号后，确认 ~/.token-matrix/orca-wallet-handoff.json 被立即清理，且切换账号重启 Orca 后钱包插件自动切换至新账号并彻底清空旧账号余额缓存"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

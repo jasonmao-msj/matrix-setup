@@ -10,6 +10,7 @@ export interface InstallerHandoffPayload {
   accessToken: string;
   apiOrigin?: string;
   expiresAt?: string;
+  keyFingerprint?: string;
 }
 
 export function defaultHandoffFilePath(): string {
@@ -65,8 +66,17 @@ export function readInstallerHandoff(filePath = defaultHandoffFilePath()): Pendi
       typeof parsed.apiOrigin === "string" && parsed.apiOrigin.trim()
         ? parsed.apiOrigin.trim().replace(/\/+$/, "")
         : undefined;
+    const keyFingerprint =
+      typeof parsed.keyFingerprint === "string" && parsed.keyFingerprint.trim()
+        ? parsed.keyFingerprint.trim()
+        : undefined;
     return {
-      payload: { accessToken: token, apiOrigin, expiresAt: parsed.expiresAt },
+      payload: {
+        accessToken: token,
+        apiOrigin,
+        expiresAt: parsed.expiresAt,
+        ...(keyFingerprint ? { keyFingerprint } : {}),
+      },
       cleanup: () => safeUnlink(filePath),
     };
   } catch {

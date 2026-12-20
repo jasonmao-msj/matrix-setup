@@ -3774,6 +3774,19 @@ exit 0
         .unwrap();
         assert!(toml.contains("X-TM-Install-Probe"));
         assert!(toml.contains("tmprobe-sandbox-123"));
+        assert!(toml.contains("supports_websockets = false"));
+
+        // Manual AI repair (no probe nonce) must not inject X-TM-Install-Probe or force supports_websockets
+        let manual_toml = ccswitch::build_codex_config_toml_for_sandbox(
+            "sk-tm-doc",
+            "gpt-6.2-sol",
+            &["gpt-6.2-sol".into()],
+            "https://token-matrix.com/v1",
+            None,
+        )
+        .unwrap();
+        assert!(!manual_toml.contains("X-TM-Install-Probe"));
+        assert!(!manual_toml.contains("supports_websockets"));
 
         let tmp = tempfile::tempdir().unwrap();
         let prompt = build_round_prompt(&make_base_fault(tmp.path(), false), ComponentId::Codex);

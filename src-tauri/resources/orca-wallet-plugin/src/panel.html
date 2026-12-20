@@ -1251,6 +1251,7 @@
       if (res && res.ok) {
         showToast(res.message || "插件已更新");
       } else if (res && res.fallbackUrl) {
+        if (res.message) showToast(res.message);
         await openExternalSafe(res.fallbackUrl);
       } else {
         showToast((res && res.message) || "请在 Orca 插件设置中完成更新");

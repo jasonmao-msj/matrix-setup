@@ -9,7 +9,8 @@
 ## 核心能力
 
 - **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：默认分发约 5 ~ 10 MB 瘦安装包，按需从国内 COS 加速源、官网镜像或上游并发分片拉取预压缩原生制品，执行传输流与解压后二进制双重 SHA-256 校验并落盘本地组件缓存（重装零重复流量）；同时保留 `--mode offline` 单文件全量离线封装模式。
-- **账号直登、Deep Link 与动态模型规划**：支持邮箱密码 + 2FA 登录、API Key 粘贴连接及官网 `tokenmatrix://connect?key=...` 单实例唤起；结合 `GET /api/installer/config` 与 `GET /v1/models` 动态规划授权 Agent、6 档精选模型及网关 `clientConstraints` 最低版本要求，未授权组件自动标记 `skipped`。
+- **账号直登、Deep Link、余额校验与动态模型规划**：支持邮箱密码 + 2FA 登录、API Key 粘贴连接及官网 `tokenmatrix://connect?key=...` 单实例唤起；结合 `GET /api/installer/balance`（¥10 最低安装门槛校验）、`GET /api/installer/config` 与 `GET /v1/models` 动态规划授权 Agent、6 档精选模型及网关 `clientConstraints` 最低版本要求，未授权组件自动标记 `skipped`；首次安装探针通过网关直免扣豁免并隔离记录至 `consumer_payg_probe_logs`，模型钱包余额与 C 端用量零变动。
+- **内嵌 Orca 钱包插件离线安装与零登录只读交接**：内置官方 `token-matrix-orca-wallet` 精简 8 文件离线包，安装 Orca 后自动释放至 `~/.token-matrix/orca-wallet-plugin/current`、对旧版或共存 `jasonmao-msj.wallet` 自动去重升级并通过 fail-closed 权限白名单审批；同时经 `POST /api/plugin/oauth/exchange-installer` 换发绑定 `keyFingerprint` 的 `wallet:read` 只读凭据实现首次零登录认领与退登/切号即时销毁，绝不向插件传递模型 API Key。
 - **Windows 优先的确定性安装内核**：
   - 对齐各 CLI 官方标准落盘目录（`~/.local/bin` 与 Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`，自动迁移清理 `v0.1 ~ v0.4.2` 旧版私有目录），拒绝复用 npm `.cmd`/`.ps1` 脚本包装器或缺失伴随文件的残缺安装。
   - 内置 Windows 注册表 `Uninstall` + `version.dll` PE 版本识别（排除 Microsoft SDK 同名 `Orca.exe`）、运行中 `.exe` 重命名热替换（`.old.<ts>.exe`）、MSI `Global\_MSIExecute`（1618）互斥锁等待、`REG_EXPAND_SZ` 用户 `Path` 无损广播，以及 macOS `.app.tar.zst` 去隔离落盘与非管理员 `~/Applications` 自动降级。

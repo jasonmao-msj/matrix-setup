@@ -41,7 +41,7 @@
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [
-    "达标账号在安装与自动排障期间模型钱包余额分毫不减，consumer_payg_usage_daily、零钱与平台红包均零流水记录；内部 installer_subsidies 累计记录实际成本（终身 5 元 / 120 次 / 最多 5 次开窗，单次会话 30 分钟且每 5 分钟续期至最长 60 分钟）",
+    "达标账号在安装与自动排障期间走网关直免扣（零扣费不入账），模型钱包余额与 Orca 钱包插件显示余额及今日/本月已用均零变动；consumer_payg_usage_daily、consumer_payg_usage_hourly、零钱与平台红包均零流水记录，仅独立探针审计表 consumer_payg_probe_logs 与内部 installer_subsidies 记录成本（终身 5 元 / 120 次 / 最多 5 次开窗，单次会话 30 分钟且每 5 分钟续期至最长 60 分钟）",
     "已耗尽终身额度或未充够 10 元账号均静默降级为每端 1 个轻量主模型验收，界面无报错且不阻断安装"
   ],
   "cleanup": [
