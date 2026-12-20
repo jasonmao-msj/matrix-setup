@@ -23,6 +23,14 @@ export interface UpdateNotice {
   version: string;
   summary: string;
   downloadUrl?: string;
+  bundleUrl?: string;
+  bundleUrls?: string[];
+  bundleSha256?: string;
+  bundleSize?: number;
+  signatureKeyId?: string;
+  signature?: string;
+  minOrca?: string;
+  requiresReconsent?: boolean;
 }
 
 export interface RemoteConfig {
@@ -79,6 +87,8 @@ export interface WalletSummary {
   refreshing: boolean;
   updatingPlugin: boolean;
   updateVisible: boolean;
+  justUpdatedVersion?: string | null;
+  updateBlockedReason?: string | null;
   lastError: string | null;
 }
 
@@ -95,7 +105,15 @@ export interface CompleteCodeResult {
 
 export interface ApplyUpdateResult {
   ok: boolean;
+  status?:
+    | "applying"
+    | "updated"
+    | "reconsent_required"
+    | "orca_upgrade_required"
+    | "fallback"
+    | "error";
   updated?: boolean;
+  targetVersion?: string;
   fallbackUrl?: string;
   message?: string;
 }

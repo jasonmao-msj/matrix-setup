@@ -149,6 +149,8 @@ export function resetMockGatewayTelemetry(mockGateway) {
   st.downloadsCheckCount = 0;
   st.balanceCheckCount = 0;
   st.pluginTokenExchanges = [];
+  st.walletLatestChecks = 0;
+  st.walletBundleHits = [];
 }
 
 function appendLoopbackNoProxy(existingValue) {
@@ -706,6 +708,9 @@ export const startMockGatewayBlock = {
         }
       }
     }
+    if (params.mockWalletRelease !== undefined && !isPlainObject(params.mockWalletRelease)) {
+      errors.push("mockWalletRelease 必须为对象");
+    }
     return errors;
   },
   async run(ctx, params) {
@@ -723,6 +728,9 @@ export const startMockGatewayBlock = {
     const clientConstraints = isPlainObject(params.clientConstraints)
       ? params.clientConstraints
       : null;
+    const mockWalletRelease = isPlainObject(params.mockWalletRelease)
+      ? params.mockWalletRelease
+      : null;
     const activeModels = selectModelsForAccountProfile(accountProfile);
     let gatewayBaseUrl = "";
 
@@ -733,6 +741,7 @@ export const startMockGatewayBlock = {
       probeEligible,
       mockUpdateVersion,
       clientConstraints,
+      mockWalletRelease,
       requests: [],
       probeRequests: [],
       probeWindowOpened: false,
@@ -749,6 +758,8 @@ export const startMockGatewayBlock = {
       downloadsCheckCount: 0,
       balanceCheckCount: 0,
       pluginTokenExchanges: [],
+      walletLatestChecks: 0,
+      walletBundleHits: [],
     };
 
     const { server, close } = createClosableServer(
@@ -901,6 +912,77 @@ export const startMockGatewayBlock = {
               eligible: true,
               stale: false,
             });
+            return;
+          }
+          if (method === "GET" && pathname === "/api/downloads/orca-wallet/latest") {
+            state.walletLatestChecks += 1;
+            const rel = state.mockWalletRelease;
+            if (!rel || typeof rel.version !== "string" || !rel.version.trim()) {
+              sendJson(res, 404, { error: "no_mirrored_wallet_release" });
+              return;
+            }
+            const ver = rel.version.trim();
+            const defaultBundleUrl = `${gatewayBaseUrl}/api/downloads/orca-wallet/bundle/${encodeURIComponent(ver)}`;
+            const downloadUrl =
+              typeof rel.downloadUrl === "string" && rel.downloadUrl.trim()
+                ? rel.downloadUrl.trim()
+                : defaultBundleUrl;
+            const downloadUrls =
+              Array.isArray(rel.downloadUrls) && rel.downloadUrls.length > 0
+                ? rel.downloadUrls
+                : [downloadUrl];
+            sendJson(res, 200, {
+              version: ver,
+              tag: rel.tag || `v${ver}`,
+              minOrca: rel.minOrca || "1.4.300",
+              summary: rel.summary || "Mock Orca Wallet Release",
+              requiresReconsent: Boolean(rel.requiresReconsent),
+              filename: rel.filename || `orca-wallet-${ver}.bundle.json.gz`,
+              sha256: rel.sha256 || "",
+              size: Number(rel.size || 0),
+              signatureKeyId: rel.signatureKeyId || "k1",
+              signature: rel.signature || "",
+              publishedAt: rel.publishedAt || "2026-12-20T17:30:00.000Z",
+              downloadUrl,
+              downloadUrls,
+            });
+            return;
+          }
+          if (
+            method === "GET" &&
+            pathname.startsWith("/api/downloads/orca-wallet/bundle/")
+          ) {
+            const requestedVersion = decodeURIComponent(
+              pathname.slice("/api/downloads/orca-wallet/bundle/".length)
+            );
+            state.walletBundleHits.push({
+              version: requestedVersion,
+              at: new Date().toISOString(),
+            });
+            const rel = state.mockWalletRelease;
+            if (rel && rel.version === requestedVersion) {
+              if (typeof rel.redirectTo === "string" && rel.redirectTo.trim()) {
+                res.statusCode = 302;
+                res.setHeader("Location", rel.redirectTo.trim());
+                res.setHeader("Cache-Control", "no-store");
+                res.end();
+                return;
+              }
+              const rawBuf = Buffer.isBuffer(rel.bundleBytes)
+                ? rel.bundleBytes
+                : typeof rel.bundleBase64 === "string"
+                  ? Buffer.from(rel.bundleBase64, "base64")
+                  : null;
+              if (rawBuf) {
+                res.statusCode = 200;
+                res.setHeader("Content-Type", "application/gzip");
+                res.setHeader("Cache-Control", "no-store");
+                res.setHeader("Content-Length", String(rawBuf.length));
+                res.end(rawBuf);
+                return;
+              }
+            }
+            sendJson(res, 404, { error: "wallet_bundle_not_found" });
             return;
           }
           if (method === "POST" && pathname === "/api/plugin/oauth/exchange-installer") {
@@ -1794,6 +1876,20 @@ export const mockGatewayAssertBlock = {
       errors.push("minPluginTokenExchanges 必须为非负整数");
     }
     if (
+      params.minWalletLatestChecks !== undefined &&
+      (!Number.isInteger(params.minWalletLatestChecks) ||
+        params.minWalletLatestChecks < 0)
+    ) {
+      errors.push("minWalletLatestChecks 必须为非负整数");
+    }
+    if (
+      params.minWalletBundleHits !== undefined &&
+      (!Number.isInteger(params.minWalletBundleHits) ||
+        params.minWalletBundleHits < 0)
+    ) {
+      errors.push("minWalletBundleHits 必须为非负整数");
+    }
+    if (
       params.minDoctorImageRequests !== undefined &&
       (!Number.isInteger(params.minDoctorImageRequests) ||
         params.minDoctorImageRequests < 0)
@@ -2143,6 +2239,28 @@ export const mockGatewayAssertBlock = {
         : 0;
       failures.push(
         `POST /api/plugin/oauth/exchange-installer 换发调用次数=${actual}，低于预期下限 ${params.minPluginTokenExchanges}`
+      );
+    }
+
+    if (
+      params.minWalletLatestChecks !== undefined &&
+      (state.walletLatestChecks || 0) < params.minWalletLatestChecks
+    ) {
+      failures.push(
+        `GET /api/downloads/orca-wallet/latest 调用次数=${state.walletLatestChecks || 0}，低于预期下限 ${params.minWalletLatestChecks}`
+      );
+    }
+
+    if (
+      params.minWalletBundleHits !== undefined &&
+      (Array.isArray(state.walletBundleHits) ? state.walletBundleHits.length : 0) <
+        params.minWalletBundleHits
+    ) {
+      const actual = Array.isArray(state.walletBundleHits)
+        ? state.walletBundleHits.length
+        : 0;
+      failures.push(
+        `GET /api/downloads/orca-wallet/bundle/:version 调用次数=${actual}，低于预期下限 ${params.minWalletBundleHits}`
       );
     }
 

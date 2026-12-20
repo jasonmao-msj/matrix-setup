@@ -1708,13 +1708,48 @@ test("Mock 官网路由：/api/installer/balance（含 no-balance 分流）与 /
     assert.equal(exJson.scope, "wallet:read");
     assert.equal(exJson.tokenType, "Bearer");
 
+    // 默认未配置 mockWalletRelease 时，/api/downloads/orca-wallet/latest 与 /bundle/:version 应返回 404 回退并记录指标
+    const walletLatest404 = await fetch(`${base}/api/downloads/orca-wallet/latest`);
+    assert.equal(walletLatest404.status, 404);
+    const walletBundle404 = await fetch(`${base}/api/downloads/orca-wallet/bundle/1.2.0`);
+    assert.equal(walletBundle404.status, 404);
+
     const okAssert = await runBlock("verifyAuto", {
       block: "mock_gateway_assert",
       minBalanceChecks: 1,
       minPluginTokenExchanges: 1,
+      minWalletLatestChecks: 1,
+      minWalletBundleHits: 1,
       zeroUpstreamLeak: true,
     }, ctx);
     assert.equal(okAssert.ok, true, okAssert.detail);
+
+    // 1b. 配置 mockWalletRelease 时，/api/downloads/orca-wallet/latest 与 /bundle/:version 返回自定义载荷
+    const sampleGz = Buffer.from([0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const startWallet = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      mockWalletRelease: {
+        version: "1.2.0",
+        minOrca: "1.4.300",
+        sha256: "a".repeat(64),
+        size: sampleGz.length,
+        signatureKeyId: "k1",
+        signature: "AAAA",
+        bundleBase64: sampleGz.toString("base64"),
+      },
+    }, ctx);
+    assert.equal(startWallet.ok, true, startWallet.detail);
+    const walletBase = ctx.childEnv.TOKEN_MATRIX_SITE_URL;
+    const latestOk = await fetch(`${walletBase}/api/downloads/orca-wallet/latest`);
+    assert.equal(latestOk.status, 200);
+    const latestJson = await latestOk.json();
+    assert.equal(latestJson.version, "1.2.0");
+    assert.equal(latestJson.downloadUrl, `${walletBase}/api/downloads/orca-wallet/bundle/1.2.0`);
+    const bundleOk = await fetch(latestJson.downloadUrl);
+    assert.equal(bundleOk.status, 200);
+    assert.deepEqual(Buffer.from(await bundleOk.arrayBuffer()), sampleGz);
 
     // 2. 无余额账号（no-balance）：balance 返回 eligible=false
     const startNoBal = await runBlock("setup", {
