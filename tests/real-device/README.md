@@ -7,8 +7,8 @@
 
 ```bash
 # 按上个发版 tag 以来改动的文件自动筛出必测 Case（运行前确认当前 HEAD 已对齐 origin/main）
-npm run test:plan -- --since v0.5.9 --platform windows
-npm run test:plan -- --since v0.5.9 --platform macos
+npm run test:plan -- --since <上个版本tag> --platform windows
+npm run test:plan -- --since <上个版本tag> --platform macos
 
 # 按预设套餐筛选：cloud | device-only | smoke | installer | upgrade | ai-repair | full
 npm run test:plan -- --preset cloud --platform windows
@@ -27,7 +27,7 @@ gh workflow run cloud-e2e.yml --repo jasonmao-msj/matrix-setup --ref main \
   -f targets=both -f preset=cloud -f bundle_mode=thin -f include_ai_live=false
 ```
 
-- 一次性 `windows-latest` + `macos-latest` VM 会自动构建真实瘦安装包、核验 5 大预压缩组件摘要与 CLI 启动、拉起本地 0 元 Mock 网关与下载源，全自动跑完所有 `cloudAuto: true` 案例（Windows 21 条 / macOS 20 条），并将验收报告与剩余 `device-only` 真机清单输出到 **Job Summary**。
+- 一次性 `windows-latest` + `macos-latest` VM 会自动构建真实瘦安装包、核验 5 大预压缩组件摘要与 CLI 启动、拉起本地 0 元 Mock 网关与下载源，全自动跑完所有 `cloudAuto: true` 案例（当前 Windows 25 条 / macOS 24 条），并将验收报告与剩余 `device-only` 真机清单输出到 **Job Summary**。
 - 云端全绿后，真机仅需按 `npm run test:plan -- --preset device-only` 过完系统安全弹窗、Deep Link、真实坏代理、非管理员/中文路径、全界面点击与线上网关 UA 兼容等物理不可替代项。
 
 ## 3. 在真机上执行用例

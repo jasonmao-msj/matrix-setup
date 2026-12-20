@@ -14,7 +14,7 @@ R=jasonmao-msj/matrix-setup
 | 先问运维 | 怎么认出，要注意什么 |
 |---|---|
 | 大版本 / 破坏性变更 | 计划升 Minor/Major（如 `v0.5.0` → `v0.6.0`），或 diff 改了安装目录结构、CLI/CC Switch 落盘路径、存量用户迁移、NSIS 卸载钩子（`src-tauri/nsis/`） |
-| 跨仓协议联动 | diff 改了 `src-tauri/src/site_config.rs`、`auth.rs`、`feedback.rs` 或探针/版本约束/Webhook 协议，依赖 `matrix` 或 `token2api` 新增接口/字段；**须确认服务端已上线**再发客户端 |
+| 跨仓协议联动 | diff 改了 `src-tauri/src/site_config.rs`、`auth.rs`、`update.rs`、`feedback.rs`、`installer/orca_plugin.rs` 或探针/版本约束/Webhook 协议，依赖 `matrix` 或 `token2api` 新增接口/字段；**须确认服务端已上线**再发客户端 |
 | 打包形态、平台矩阵或签名/Secrets 调整 | 要发 `offline` 全量包、改动 `.github/workflows/offline-bundle.yml` 目标矩阵（勿私自恢复 Linux）、涉及 `WINDOWS_CERTIFICATE_*` / `APPLE_*` / `COS_*` / `RELEASE_WEBHOOK_*` 变更 |
 | 开启付费真实大模型验收 | 准备在 `cloud-e2e.yml` 勾选 `include_ai_live=true`，或在 `offline-bundle.yml` 勾选 `live=true`（消耗 `TOKEN_MATRIX_E2E_KEY` 真实额度，仅大版本按需） |
 | 官网后台锁定回滚 / 下架坏版本 | 桌面包发出后只能通过官网后台「安装包」管理页切回上一稳定 Tag 止损；改动官网后台设置属于改生产，需运维操作或当场批准 |
@@ -40,7 +40,7 @@ R=jasonmao-msj/matrix-setup
   ```
 - **确认当前对外生效版本：**
   - GitHub 最新正式版：`gh release view --repo $R --json tagName,isDraft,isPrerelease,publishedAt`
-  - 官网实际对买家下发的版本可能被后台锁定在某个历史 Tag（不一定等于 GitHub Latest），核对官网公开下载接口或按私有官网仓库文档用只读管理接口确认。
+  - 官网实际对买家下发的版本可能被后台锁定在某个历史 Tag（不一定等于 GitHub Latest），携带客户端自更新 UA（`curl -sS -H "User-Agent: TokenMatrixSetup/<semver>" https://www.token-matrix.com/api/downloads`，无此 UA 且无网页登录态会返回 `401`）或按私有官网仓库文档用只读管理接口确认。
 
 ## 3. 发什么、什么时候发
 
@@ -146,7 +146,7 @@ R=jasonmao-msj/matrix-setup
    - 「主动推送 Release 清单至管理后台 Webhook」检查响应码与 JSON 体：**HTTP 202 且 `"triggered":true`** 才表示官网已触发立即同步；**HTTP 200 且 `"triggered":false`** 表示请求被官网按策略忽略（例如关闭了「自动同步」、仓库不匹配、后台锁定了指定 Tag，或预发布被跳过），不能报成“已即时同步”；若返回 4xx/5xx 或超时按 `scenarios.md` 排查。
 
 3. **核对官网实际同步结果：**
-   - 通过官网公开 `/api/downloads` 或按私有官网仓库文档提供的只读管理接口（不读密钥文件），确认官网已收录 `vX.Y.Z` 及 4 平台 COS/下载地址（若后台手动锁定了旧版，在汇报中注明）。
+   - 携带自更新 UA 查询官网 `/api/downloads`（`-H "User-Agent: TokenMatrixSetup/<semver>"`，仅返回 `matrix-setup` 条目）或按私有官网仓库文档提供的只读管理接口（不读密钥文件），确认官网已收录 `vX.Y.Z` 及 4 平台 COS/下载地址（若后台手动锁定了旧版，在汇报中注明）。
 
 4. **按 `notes.md` 补写面向用户的中文 Release 说明：**
    流水线默认用 `--generate-notes` 生成英文标题列表，核对通过后用 `gh release edit vX.Y.Z --repo $R --notes-file ...` 替换为规范、脱敏的中文说明（不会重新触发构建或 Webhook）。
@@ -217,7 +217,7 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 | 做法 | 原因 |
 |---|---|
 | 合并多个待发 PR 后统一升版打一次 tag | `offline-bundle.yml` 四平台编译+打包约需 14–22 分钟，合并一批发一次最省等待且减少用户反复更新提示 |
-| 发版前优先跑 `cloud-e2e.yml`（默认 `include_ai_live=false`） | 公开仓云端 VM 免费、0 元 Mock 网关覆盖 ~75% 案例，远比发版后靠真机踩坑成本低 |
+| 发版前优先跑 `cloud-e2e.yml`（默认 `include_ai_live=false`） | 公开仓云端 VM 免费、0 元 Mock 网关覆盖约七成案例（当前 Windows 25 条 / macOS 24 条），远比发版后靠真机踩坑成本低 |
 | 合并前试打安装包用 `workflow_dispatch` 且保持 `targets=priority`、`publish_release=false` | 仅构 win-x64 + mac-arm64 并上传 Artifact，不污染 Release 和 COS |
 | 仅在 `publish_release` 失败且 Release 仍处于草稿态时用 `gh run rerun <id> --failed` | `sync-release-to-cos.mjs` 幂等跳过已存在文件，避免重编译 4 个平台 |
 | 不开启 `include_ai_live` / `live=true` 做常规巡检 | 两者消耗 `TOKEN_MATRIX_E2E_KEY` 真实余额，仅大版本或运维批准时开启 |

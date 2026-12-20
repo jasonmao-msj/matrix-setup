@@ -8,15 +8,15 @@
 
 ## 核心能力
 
-- **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：默认分发约 5 ~ 10 MB 瘦安装包，按需从国内 COS 加速源、官网镜像或上游并发分片拉取预压缩原生制品，执行传输流与解压后二进制双重 SHA-256 校验并落盘本地组件缓存（重装零重复流量）；同时保留 `--mode offline` 单文件全量离线封装模式。
+- **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：默认分发约 5 ~ 10 MB 瘦安装包，面向 5 大官方原生制品（`CC Switch`、`Orca`、`Codex CLI`、`Claude Code`、`Antigravity CLI`，版本与最低下限统一以 `scripts/bundle-catalog.json` 为准），按需从国内 COS 加速源、官网镜像或上游并发分片拉取预压缩原生制品，执行传输流与解压后二进制双重 SHA-256 校验并落盘本地组件缓存（重装零重复流量）；同时保留 `--mode offline` 单文件全量离线封装模式。
 - **账号直登、Deep Link、余额校验与动态模型规划**：支持邮箱密码 + 2FA 登录、API Key 粘贴连接及官网 `tokenmatrix://connect?key=...` 单实例唤起；结合 `GET /api/installer/balance`（¥10 最低安装门槛校验）、`GET /api/installer/config` 与 `GET /v1/models` 动态规划授权 Agent、6 档精选模型及网关 `clientConstraints` 最低版本要求，未授权组件自动标记 `skipped`；首次安装探针通过网关直免扣豁免并隔离记录至 `consumer_payg_probe_logs`，模型钱包余额与 C 端用量零变动。
 - **内嵌 Orca 钱包插件离线安装与零登录只读交接**：内置官方 `token-matrix-orca-wallet` 精简 8 文件离线包，安装 Orca 后自动释放至 `~/.token-matrix/orca-wallet-plugin/current`、对旧版或共存 `jasonmao-msj.wallet` 自动去重升级并通过 fail-closed 权限白名单审批；同时经 `POST /api/plugin/oauth/exchange-installer` 换发绑定 `keyFingerprint` 的 `wallet:read` 只读凭据实现首次零登录认领与退登/切号即时销毁，绝不向插件传递模型 API Key。
 - **Windows 优先的确定性安装内核**：
   - 对齐各 CLI 官方标准落盘目录（`~/.local/bin` 与 Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`，自动迁移清理 `v0.1 ~ v0.4.2` 旧版私有目录），拒绝复用 npm `.cmd`/`.ps1` 脚本包装器或缺失伴随文件的残缺安装。
-  - 内置 Windows 注册表 `Uninstall` + `version.dll` PE 版本识别（排除 Microsoft SDK 同名 `Orca.exe`）、运行中 `.exe` 重命名热替换（`.old.<ts>.exe`）、MSI `Global\_MSIExecute`（1618）互斥锁等待、`REG_EXPAND_SZ` 用户 `Path` 无损广播，以及 macOS `.app.tar.zst` 去隔离落盘与非管理员 `~/Applications` 自动降级。
+  - 内置 Windows 注册表 `Uninstall`（`DisplayVersion` / `UninstallString`）+ `version.dll` PE + `resources/bin/orca.exe --version` 综合版本识别（兼容 Orca `1.4.314+` PE 版本截断为 `1.4.0` 并排除 Microsoft SDK 同名 `Orca.exe`）、运行中 `.exe` 重命名热替换（`.old.<ts>.exe`）、MSI `Global\_MSIExecute`（1618）互斥锁等待、`REG_EXPAND_SZ` 用户 `Path` 无损广播，以及 macOS 静默挂载 `.dmg`（`hdiutil` + `ditto`）提取 `.app`、清除 `com.apple.quarantine` 隔离属性与非管理员 `~/Applications` 自动降级。
 - **CC Switch 零弹窗落盘与配置往返切换**：单事务同步写入 `~/.cc-switch/cc-switch.db` 与三大客户端 Live 配置（兼容 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` 自定义目录覆写），自动识别运行中 `PROXY_MANAGED` 本地代理拦截并自愈异常残留的孤儿代理占位符；备份用户原配置，支持在界面内随时切换 `Token Matrix` / 原始供应商配置或一键恢复。
 - **多 CLI 顺位 AI 自愈与原位交互式「AI 修复」**：确定性步骤异常或用户主动发起常驻「AI 修复」时，按 `Codex CLI → Claude Code → Antigravity CLI` 顺位在隔离沙箱内结合服务端 `REPAIR_SKILL.md` 限时排障（支持附带最多 3 张 / 单张 ≤ 2 MiB 截图、中途补充说明与交互确认），排障结束后强制交回确定性四关验证器独立复验。
-- **应用内静默升级与脱敏反馈闭环**：启动后自动检查新版本并在后台静默下载验签，支持一键重启原地替换（Windows 静默 NSIS `/S` + 降权自拉起，macOS 同目录原子交换 + 10 秒健康握手防回滚）；全程脱敏写入 `<appData>/logs/setup.log`，支持附带最多 5 张截图（二进制 `multipart/form-data`）通过 `POST /v1/feedback` 提交诊断反馈并返回 36 位回执单号。
+- **应用内静默升级与脱敏反馈闭环**：启动后携带 `TokenMatrixSetup/<semver>` User-Agent 查询官网 `/api/downloads`（官网不可达时回退 GitHub Release 清单）并在后台静默下载验签，支持一键重启原地替换（Windows 静默 NSIS `/S` + 降权自拉起，macOS 同目录原子交换 + 10 秒健康握手防回滚）及升级后配置/组件/钱包插件增量收敛；全程脱敏写入 `<appData>/logs/setup.log`，支持附带最多 5 张截图（二进制 `multipart/form-data`）通过 `POST /v1/feedback` 提交诊断反馈并返回 36 位回执单号。
 
 ## 本地开发
 
@@ -32,7 +32,7 @@ npm run tauri dev
 
 ```sh
 # 默认极速瘦包（thin，导出预压缩组件并生成精简内嵌清单）
-npm run bundle:prepare:thin -- --target windows-x64 --export-components-dir ./thin-components
+npm run bundle:prepare:thin -- --target windows-x64 --export-components ./thin-components
 npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
 
 # 可选：单文件全量离线包（offline）
