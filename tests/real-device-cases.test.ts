@@ -137,6 +137,23 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
     "改动 downloader.rs 应命中 C05"
   );
 
+  // 3b. 改动 orca_plugin.rs 或内嵌钱包插件产物：必须命中 B16
+  for (const changed of [
+    "src-tauri/src/installer/orca_plugin.rs",
+    "src-tauri/resources/orca-wallet-plugin/src/worker.ts",
+  ]) {
+    const walletPlan = selectCases(loaded, {
+      platform: "windows",
+      changedFiles: [changed],
+    });
+    assert.ok(
+      walletPlan.selected.some(
+        (s) => s.caseData.id === "B16-orca-wallet-plugin-handoff-and-dedup"
+      ),
+      `改动 ${changed} 应命中 B16`
+    );
+  }
+
   // 4. 预设套餐 upgrade 应命中 E03（上游 UA 兼容）
   const upgPlan = selectCases(loaded, {
     platform: "all",

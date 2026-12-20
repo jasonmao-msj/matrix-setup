@@ -1972,6 +1972,11 @@ impl SetupCoordinator {
         } else {
             credential::delete_account_nickname();
         }
+        if !self.bundle.manifest.stub {
+            if let Some(home) = dirs::home_dir() {
+                orca_plugin::remove_handoff_file(&home);
+            }
+        }
         self.set_needs_recharge(false);
         self.refresh_local_inspection_with_config(&site_cfg).await;
         self.apply_model_plan_with_secret(plan, Some(&auth_res.api_key));
@@ -2000,6 +2005,11 @@ impl SetupCoordinator {
         credential::delete_account_email();
         credential::delete_account_nickname();
         credential::save_api_key(&validated)?;
+        if !self.bundle.manifest.stub {
+            if let Some(home) = dirs::home_dir() {
+                orca_plugin::remove_handoff_file(&home);
+            }
+        }
         self.set_needs_recharge(false);
         self.refresh_local_inspection_with_config(&site_cfg).await;
         self.apply_model_plan_with_secret(plan, Some(&validated));
@@ -2153,15 +2163,23 @@ impl SetupCoordinator {
     }
 
     pub fn disconnect_key(&self) -> Result<SetupSnapshot, String> {
+        let home = if !self.bundle.manifest.stub {
+            dirs::home_dir()
+        } else {
+            None
+        };
+        self.disconnect_key_in_home(home.as_deref())
+    }
+
+    fn disconnect_key_in_home(&self, home: Option<&std::path::Path>) -> Result<SetupSnapshot, String> {
         let _guard = self
             .gate
             .try_lock()
             .map_err(|_| "安装流程正在执行中，请待完成后再退出账号".to_string())?;
         credential::delete_api_key()?;
-        if !self.bundle.manifest.stub {
-            if let Some(home) = dirs::home_dir() {
-                ccswitch::clear_cached_tm_snapshots(&home);
-            }
+        if let Some(home) = home {
+            ccswitch::clear_cached_tm_snapshots(home);
+            orca_plugin::remove_handoff_file(home);
         }
         self.log.clear_models_and_tasks();
         let (rows, installed_paths) = Self::initial_rows_and_paths(&self.bundle);
@@ -8051,6 +8069,56 @@ mod tests {
         assert!(probe_gate.ok);
         assert_eq!(probe_gate.healed_by_ai, Some(true));
         assert_eq!(probe_gate.message.as_deref(), Some("4/4 主模型通过"));
+    }
+
+    #[test]
+    fn disconnect_key_proactively_removes_orca_wallet_handoff_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": "macos-arm64",
+            "mode": "thin",
+            "stub": true,
+            "components": {
+                "ccswitch": { "id": "ccswitch", "title": "CC Switch", "kind": "desktop", "version": "4.0.51", "minimumVersion": "4.0.50", "format": "dmg", "relativePath": "payload/ccswitch/stub", "sha256": "0".repeat(64) },
+                "orca": { "id": "orca", "title": "Orca", "kind": "desktop", "version": "1.4.299", "minimumVersion": "1.4.298", "format": "dmg", "relativePath": "payload/orca/stub", "sha256": "0".repeat(64) },
+                "codex": { "id": "codex", "title": "Codex CLI", "kind": "cli", "version": "0.177.4", "minimumVersion": "0.177.0", "format": "codex_package", "relativePath": "payload/codex/stub", "sha256": "0".repeat(64) },
+                "claude": { "id": "claude", "title": "Claude Code", "kind": "cli", "version": "2.1.334", "minimumVersion": "2.1.334", "format": "binary", "relativePath": "payload/claude/stub", "sha256": "0".repeat(64) },
+                "agy": { "id": "agy", "title": "Antigravity CLI", "kind": "cli", "version": "1.5.30", "minimumVersion": "1.5.30", "format": "binary", "relativePath": "payload/agy/stub", "sha256": "0".repeat(64) }
+            }
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::with_diagnostics(bundle, Diagnostics::in_memory());
+
+        let fake_home = tmp.path().join("home");
+        std::fs::create_dir_all(&fake_home).unwrap();
+        let fp = credential::key_fingerprint("sk-disconnect-test-key-123456");
+        let tok = crate::site_config::InstallerPluginToken {
+            access_token: "tmo_disconnect_cleanup_token_1234567890".into(),
+            token_type: "Bearer".into(),
+            scope: "wallet:read".into(),
+            expires_at: "2027-01-19T00:00:00Z".into(),
+        };
+        let handoff_path = orca_plugin::write_plugin_handoff_file(
+            &fake_home,
+            &tok,
+            "https://www.token-matrix.com",
+            &fp,
+        )
+        .unwrap();
+        assert!(handoff_path.is_file());
+
+        let snap = coord.disconnect_key_in_home(Some(&fake_home)).unwrap();
+        assert!(!snap.connected);
+        assert!(
+            !handoff_path.exists(),
+            "disconnect_key must proactively remove ~/.token-matrix/orca-wallet-handoff.json"
+        );
     }
 }
 

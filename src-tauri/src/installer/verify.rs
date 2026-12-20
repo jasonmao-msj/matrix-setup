@@ -1292,7 +1292,9 @@ base_url = "https://token-matrix.com/v1"
 wire_api = "responses"
 requires_openai_auth = false
 experimental_bearer_token = "sk-tm-test"
-http_headers = { "x-codex-turn-metadata" = "1" }
+supports_websockets = true
+http_headers = { "x-codex-turn-metadata" = "1", "x-tm-install-probe" = "stale-nonce" }
+env_http_headers = { "X-TM-Install-Probe" = "ENV_STALE_PROBE" }
 
 [mcp_servers.broken]
 command = "node"
@@ -1318,9 +1320,24 @@ enabled = true
         assert!(!out_toml.contains("notify"), "must strip notify: {out_toml}");
         assert!(out_toml.contains("X-TM-Install-Probe"), "must inject probe header: {out_toml}");
         assert!(out_toml.contains("tmprobe-abc12345"), "must carry nonce: {out_toml}");
+        assert!(!out_toml.contains("stale-nonce"), "must deduplicate case-insensitive probe header: {out_toml}");
+        assert!(!out_toml.contains("ENV_STALE_PROBE"), "must strip conflicting env_http_headers probe entry: {out_toml}");
+        assert!(out_toml.contains("supports_websockets = false"), "probe config must set supports_websockets = false defense-in-depth: {out_toml}");
+        assert!(out_toml.contains("x-codex-turn-metadata"), "must preserve non-probe headers: {out_toml}");
         assert!(out_toml.contains("sk-tm-test"), "must preserve bearer token: {out_toml}");
         assert!(!isolated.join("auth.json").exists(), "must not copy user auth.json");
         assert!(isolated.join("token-matrix-model-catalog.json").is_file());
+
+        // Live source config.toml must remain untouched
+        let live_after = fs::read_to_string(src_codex.join("config.toml")).unwrap();
+        assert!(live_after.contains("supports_websockets = true"));
+
+        // Without probe_nonce (non-subsidized degraded check), native transport setting is preserved
+        let sandbox_no_nonce = tmp.path().join("sandbox-no-nonce");
+        let isolated_no_nonce =
+            prepare_isolated_codex_probe_home(&src_codex, &sandbox_no_nonce, None).unwrap();
+        let no_nonce_toml = fs::read_to_string(isolated_no_nonce.join("config.toml")).unwrap();
+        assert!(no_nonce_toml.contains("supports_websockets = true"));
     }
 
     #[test]

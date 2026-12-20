@@ -22,9 +22,10 @@ import type {
   WalletSummary,
 } from "./types";
 
-const PLUGIN_VERSION = "1.1.0";
+const PLUGIN_VERSION = "1.1.1";
 const PLUGIN_CLIENT_ID = "orca-wallet";
 const DEFAULT_API_ORIGIN = "https://www.token-matrix.com";
+const DEFAULT_DOWNLOAD_URL = "https://www.token-matrix.com/#download";
 const SECRET_TOKEN_KEY = "wallet.readToken";
 const STORAGE_STATE_KEY = "wallet.cache.v1";
 const SNOOZE_MS = 24 * 60 * 60 * 1000;
@@ -59,6 +60,8 @@ export interface PollDelayOptions {
 export interface WorkerRuntimeOverrides {
   now?: () => number;
   rng?: () => number;
+  getTimezone?: () => string;
+  runOrcaCliJson?: (args: readonly string[]) => Promise<{ ok: boolean; stdout: string }>;
   setPollTimeout?: (fn: () => void, delayMs: number) => unknown;
   clearPollTimeout?: (handle: unknown) => void;
   setSpinnerInterval?: (fn: () => void, intervalMs: number) => unknown;
@@ -68,6 +71,8 @@ export interface WorkerRuntimeOverrides {
 interface WorkerRuntimeDeps {
   now: () => number;
   rng: () => number;
+  getTimezone: () => string;
+  runOrcaCliJson: (args: readonly string[]) => Promise<{ ok: boolean; stdout: string }>;
   setPollTimeout: (fn: () => void, delayMs: number) => unknown;
   clearPollTimeout: (handle: unknown) => void;
   setSpinnerInterval: (fn: () => void, intervalMs: number) => unknown;
@@ -77,6 +82,8 @@ interface WorkerRuntimeDeps {
 const DEFAULT_RUNTIME_DEPS: WorkerRuntimeDeps = {
   now: () => Date.now(),
   rng: () => Math.random(),
+  getTimezone: () => resolveTimezone(),
+  runOrcaCliJson: (args) => runOrcaCliJson(args),
   setPollTimeout: (fn, delayMs) => setTimeout(fn, delayMs),
   clearPollTimeout: (handle) => clearTimeout(handle as number),
   setSpinnerInterval: (fn, intervalMs) => setInterval(fn, intervalMs),
@@ -93,6 +100,8 @@ export function setWorkerRuntimeForTest(overrides: WorkerRuntimeOverrides | null
   runtimeDeps = {
     now: overrides.now ?? DEFAULT_RUNTIME_DEPS.now,
     rng: overrides.rng ?? DEFAULT_RUNTIME_DEPS.rng,
+    getTimezone: overrides.getTimezone ?? DEFAULT_RUNTIME_DEPS.getTimezone,
+    runOrcaCliJson: overrides.runOrcaCliJson ?? DEFAULT_RUNTIME_DEPS.runOrcaCliJson,
     setPollTimeout: overrides.setPollTimeout ?? DEFAULT_RUNTIME_DEPS.setPollTimeout,
     clearPollTimeout: overrides.clearPollTimeout ?? DEFAULT_RUNTIME_DEPS.clearPollTimeout,
     setSpinnerInterval: overrides.setSpinnerInterval ?? DEFAULT_RUNTIME_DEPS.setSpinnerInterval,
@@ -127,6 +136,7 @@ interface CachedState {
   monthYuan: number;
   dailyAvgYuan: number;
   estDays: number;
+  level: BalanceLevel | null;
   models: ModelShare[];
   config: RemoteConfig | null;
   handoffApiOrigin: string | null;
@@ -158,6 +168,7 @@ const DEFAULT_CACHE: CachedState = {
   monthYuan: 0,
   dailyAvgYuan: 0,
   estDays: 0,
+  level: null,
   models: [],
   config: null,
   handoffApiOrigin: null,
@@ -365,6 +376,13 @@ export function resolveBalanceLevel(
   return "normal";
 }
 
+export function parseServerBalanceLevel(raw: unknown): BalanceLevel | null {
+  if (raw === "normal" || raw === "low" || raw === "critical") {
+    return raw;
+  }
+  return null;
+}
+
 export function isNewerSemver(remote: string, current: string): boolean {
   const parse = (v: string) =>
     v
@@ -379,6 +397,20 @@ export function isNewerSemver(remote: string, current: string): boolean {
     if ((r[i] ?? 0) < (c[i] ?? 0)) return false;
   }
   return false;
+}
+
+export function isSemverAtLeast(installed: string, target: string): boolean {
+  const pattern = /^\s*v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/i;
+  const mi = pattern.exec(installed);
+  const mt = pattern.exec(target);
+  if (!mi || !mt) return false;
+  const ri = [Number(mi[1]), Number(mi[2]), Number(mi[3] ?? 0)];
+  const rt = [Number(mt[1]), Number(mt[2]), Number(mt[3] ?? 0)];
+  for (let i = 0; i < 3; i++) {
+    if (ri[i]! > rt[i]!) return true;
+    if (ri[i]! < rt[i]!) return false;
+  }
+  return true;
 }
 
 function clampUnit(value: number): number {
@@ -473,6 +505,10 @@ function resolveTimezone(): string {
   } catch {
     return "Asia/Shanghai";
   }
+}
+
+export function getClientTimezone(): string {
+  return runtimeDeps.getTimezone();
 }
 
 function escapeHtml(text: string): string {
@@ -785,6 +821,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       ...DEFAULT_CACHE.account,
       ...(parsed.account ?? {}),
     },
+    level: parseServerBalanceLevel(parsed.level),
     models: Array.isArray(parsed.models) ? parsed.models : [],
     summaryEtag:
       typeof parsed.summaryEtag === "string" && parsed.summaryEtag.trim()
@@ -809,24 +846,50 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let accessToken = (await orca.secrets.get(SECRET_TOKEN_KEY))?.trim() || null;
   let claimedFreshHandoff = false;
 
-  // Claim one-time read-only token handed off by `matrix-setup` after installing Orca.
-  // Only delete the handoff file AFTER OS keychain storage (`orca.secrets.set`) succeeds.
-  if (!accessToken) {
-    const handoff = readInstallerHandoff();
-    if (handoff) {
+  // Always inspect installer handoff on startup—even when already signed in—so switching
+  // accounts in `matrix-setup` overwrites stale secrets/cache, and no plaintext `tmo_...`
+  // handoff file ever lingers on disk (same token, cross-origin, expired, or invalid).
+  const handoff = readInstallerHandoff();
+  if (handoff) {
+    const configuredSettingOrigin = normalizeApiOrigin(await orca.settings.get("apiOrigin"));
+    const rawHandoffOrigin = handoff.payload.apiOrigin;
+    const normalizedHandoffOrigin = rawHandoffOrigin ? normalizeApiOrigin(rawHandoffOrigin) : null;
+    const handoffOriginValid =
+      !rawHandoffOrigin ||
+      (() => {
+        try {
+          const parsedUrl = new URL(rawHandoffOrigin);
+          return `${parsedUrl.protocol}//${parsedUrl.host}` === normalizedHandoffOrigin;
+        } catch {
+          return false;
+        }
+      })();
+
+    const effectiveHandoffOrigin = normalizedHandoffOrigin ?? DEFAULT_API_ORIGIN;
+    const originMatches = !handoffOriginValid
+      ? false
+      : accessToken
+        ? effectiveHandoffOrigin === apiOrigin
+        : configuredSettingOrigin === DEFAULT_API_ORIGIN ||
+          !normalizedHandoffOrigin ||
+          normalizedHandoffOrigin === configuredSettingOrigin;
+
+    if (!originMatches) {
+      handoff.cleanup();
+    } else if (accessToken && handoff.payload.accessToken === accessToken) {
+      handoff.cleanup();
+    } else {
       try {
         await orca.secrets.set(SECRET_TOKEN_KEY, handoff.payload.accessToken);
         handoff.cleanup();
         accessToken = handoff.payload.accessToken;
         claimedFreshHandoff = true;
-        const normalizedHandoffOrigin = handoff.payload.apiOrigin
-          ? normalizeApiOrigin(handoff.payload.apiOrigin)
-          : cache.handoffApiOrigin;
         cache = {
-          ...cache,
-          handoffApiOrigin: normalizedHandoffOrigin,
-          summaryEtag: null,
-          overviewEtag: null,
+          ...DEFAULT_CACHE,
+          account: { ...DEFAULT_CACHE.account },
+          models: [],
+          masked: cache.masked,
+          handoffApiOrigin: normalizedHandoffOrigin ?? cache.handoffApiOrigin,
         };
         apiOrigin = await readEffectiveApiOrigin();
         await orca.storage.set(STORAGE_STATE_KEY, cache as unknown as JsonValue);
@@ -864,7 +927,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   const buildSummary = (): WalletSummary => {
     const authStatus = currentAuthStatus();
     const config = currentConfig();
-    const level = resolveBalanceLevel(cache.balanceYuan, config.policy);
+    const level = cache.level ?? resolveBalanceLevel(cache.balanceYuan, config.policy);
     return {
       pluginVersion: PLUGIN_VERSION,
       apiOrigin,
@@ -1110,7 +1173,8 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       let signedOutDuringFetch = false;
       let emitted = false;
       try {
-        const tz = encodeURIComponent(resolveTimezone());
+        const clientTz = getClientTimezone();
+        const tz = encodeURIComponent(clientTz);
         const url = `${apiOrigin}/api/plugin/wallet/summary?timezone=${tz}${forceRefresh ? "&refresh=1" : ""}`;
         const headers: Record<string, string> = {
           authorization: `Bearer ${tokenAtStart}`,
@@ -1149,7 +1213,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         if (res.status === 429) {
           consecutiveFailures += 1;
-          pendingRetryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), runtimeDeps.now());
+          const nowMs = runtimeDeps.now();
+          const retryMs = parseRetryAfterMs(res.headers.get("retry-after"), nowMs);
+          pendingRetryAfterMs = retryMs;
+          const backoffMs = computePollDelayMs(currentConfig().policy.summaryPollSec || 300, {
+            consecutiveFailures,
+            retryAfterMs: retryMs,
+            rng: runtimeDeps.rng,
+          });
+          nextAllowedOverviewAtMs = Math.max(nextAllowedOverviewAtMs, nowMs + backoffMs);
           if (forceRefresh) {
             lastError = "请求过于频繁，当前展示缓存数据";
           }
@@ -1158,6 +1230,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (!res.ok) {
           consecutiveFailures += 1;
           pendingRetryAfterMs = null;
+          const nowMs = runtimeDeps.now();
+          const backoffMs = computePollDelayMs(currentConfig().policy.summaryPollSec || 300, {
+            consecutiveFailures,
+            rng: runtimeDeps.rng,
+          });
+          nextAllowedOverviewAtMs = Math.max(nextAllowedOverviewAtMs, nowMs + backoffMs);
           if (forceRefresh) {
             lastError = `同步失败 (${res.status})，当前展示缓存数据`;
           }
@@ -1176,12 +1254,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           ...cfg.policy,
           summaryPollSec: Math.max(60, Math.min(3600, Number(data.pollSec) || cfg.policy.summaryPollSec)),
         };
-        const nextLevel = resolveBalanceLevel(Number(data.balanceYuan) || 0, nextPolicy);
+        const nextBalanceYuan = Number(data.balanceYuan) || 0;
+        const preserveOverviewToday = clientTz !== "Asia/Shanghai" && cache.lastOverviewAtMs > 0;
+        const nextTodayYuan = preserveOverviewToday
+          ? cache.todayYuan
+          : Number(data.todayYuan) || 0;
+        const moneyChanged =
+          Math.abs(nextBalanceYuan - cache.balanceYuan) > 1e-6 ||
+          Math.abs(nextTodayYuan - cache.todayYuan) > 1e-6;
+        const serverLevel = parseServerBalanceLevel(data.level);
+        const nextLevel = serverLevel ?? resolveBalanceLevel(nextBalanceYuan, nextPolicy);
         cache = {
           ...cache,
-          balanceYuan: Number(data.balanceYuan) || 0,
-          todayYuan: Number(data.todayYuan) || 0,
+          balanceYuan: nextBalanceYuan,
+          todayYuan: nextTodayYuan,
+          level: serverLevel,
           summaryEtag: nextEtag ?? cache.summaryEtag,
+          overviewEtag: moneyChanged ? null : cache.overviewEtag,
+          lastOverviewAtMs: moneyChanged ? 0 : cache.lastOverviewAtMs,
           config: {
             ...cfg,
             labels: {
@@ -1205,6 +1295,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (!workerDeactivated && accessToken === tokenAtStart) {
           consecutiveFailures += 1;
           pendingRetryAfterMs = null;
+          const nowMs = runtimeDeps.now();
+          const backoffMs = computePollDelayMs(currentConfig().policy.summaryPollSec || 300, {
+            consecutiveFailures,
+            rng: runtimeDeps.rng,
+          });
+          nextAllowedOverviewAtMs = Math.max(nextAllowedOverviewAtMs, nowMs + backoffMs);
           if (forceRefresh) {
             lastError = "网络异常，当前展示上次同步数据";
           }
@@ -1269,7 +1365,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
       let signedOutDuringFetch = false;
       try {
-        const tz = encodeURIComponent(resolveTimezone());
+        const tz = encodeURIComponent(getClientTimezone());
         const url = `${apiOrigin}/api/plugin/wallet/overview?timezone=${tz}${forceRefresh ? "&refresh=1" : ""}`;
         const headers: Record<string, string> = {
           authorization: `Bearer ${tokenAtStart}`,
@@ -1311,7 +1407,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             retryAfterMs: retryMs,
             rng: runtimeDeps.rng,
           });
-          nextAllowedOverviewAtMs = runtimeDeps.now() + backoffMs;
+          nextAllowedOverviewAtMs = Math.max(nextAllowedOverviewAtMs, runtimeDeps.now() + backoffMs);
           lastError = "请求过于频繁，当前展示缓存数据";
           scheduleNextPoll();
         } else if (!res.ok) {
@@ -1321,7 +1417,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             consecutiveFailures,
             rng: runtimeDeps.rng,
           });
-          nextAllowedOverviewAtMs = runtimeDeps.now() + backoffMs;
+          nextAllowedOverviewAtMs = Math.max(nextAllowedOverviewAtMs, runtimeDeps.now() + backoffMs);
           lastError = `同步失败 (${res.status})，当前展示缓存数据`;
           scheduleNextPoll();
         } else {
@@ -1345,7 +1441,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             : [];
 
           const nextConfig = normalizeRemoteConfig(data.config, apiOrigin);
-          const nextLevel = resolveBalanceLevel(Number(data.balanceYuan) || 0, nextConfig.policy);
+          const nextBalanceYuan = Number(data.balanceYuan) || 0;
+          const nextTodayYuan = Number(data.todayYuan) || 0;
+          const moneyChanged =
+            Math.abs(nextBalanceYuan - cache.balanceYuan) > 1e-6 ||
+            Math.abs(nextTodayYuan - cache.todayYuan) > 1e-6;
+          const serverLevel = parseServerBalanceLevel(data.level);
+          const nextLevel = serverLevel ?? resolveBalanceLevel(nextBalanceYuan, nextConfig.policy);
 
           cache = {
             ...cache,
@@ -1353,13 +1455,15 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
               nickname: data.account?.nickname || "",
               maskedEmail: maskEmail(data.account?.maskedEmail || ""),
             },
-            balanceYuan: Number(data.balanceYuan) || 0,
-            todayYuan: Number(data.todayYuan) || 0,
+            balanceYuan: nextBalanceYuan,
+            todayYuan: nextTodayYuan,
             monthYuan: Number(data.monthYuan) || 0,
             dailyAvgYuan: Number(data.dailyAvgYuan) || 0,
             estDays: Math.max(0, Math.floor(Number(data.estDays) || 0)),
+            level: serverLevel,
             models,
             config: nextConfig,
+            summaryEtag: moneyChanged ? null : cache.summaryEtag,
             overviewEtag: nextEtag ?? cache.overviewEtag,
             lastOverviewAtMs: runtimeDeps.now(),
           };
@@ -1375,7 +1479,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             consecutiveFailures,
             rng: runtimeDeps.rng,
           });
-          nextAllowedOverviewAtMs = runtimeDeps.now() + backoffMs;
+          nextAllowedOverviewAtMs = Math.max(nextAllowedOverviewAtMs, runtimeDeps.now() + backoffMs);
           lastError = "网络异常，当前展示上次同步数据";
           scheduleNextPoll();
         }
@@ -1630,35 +1734,95 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     updatingPlugin = true;
     orca.panels.post("wallet:update", buildSummary() as unknown as JsonValue);
     try {
+      interface ListedPlugin {
+        pluginKey?: string;
+        version?: string;
+        isDev?: boolean;
+        source?: { kind?: string };
+      }
+      const parseListedPlugins = (stdout: string): ListedPlugin[] => {
+        try {
+          const parsed = JSON.parse(stdout) as {
+            result?: { plugins?: ListedPlugin[] };
+            plugins?: ListedPlugin[];
+          };
+          return parsed.result?.plugins ?? parsed.plugins ?? [];
+        } catch {
+          return [];
+        }
+      };
+
+      const safeFallbackDownloadUrl =
+        upd.downloadUrl && isAllowedExternalUrl(upd.downloadUrl, apiOrigin)
+          ? upd.downloadUrl
+          : DEFAULT_DOWNLOAD_URL;
+
       // Discover our installed pluginKey first so we only update this plugin (never `--all`).
       let targetKey: string | null = null;
-      const listRes = await runOrcaCliJson(["plugin", "list", "--json"]);
+      let isLocalFolderInstall = false;
+      const listRes = await runtimeDeps.runOrcaCliJson(["plugin", "list", "--json"]);
       if (listRes.ok && listRes.stdout) {
-        try {
-          const parsed = JSON.parse(listRes.stdout) as {
-            result?: { plugins?: Array<{ pluginKey?: string; isDev?: boolean }> };
-          };
-          const match = parsed.result?.plugins?.find(
-            (p) => !p.isDev && typeof p.pluginKey === "string" && p.pluginKey.endsWith(".wallet"),
-          );
-          targetKey = match?.pluginKey ?? null;
-        } catch {
-          targetKey = null;
-        }
+        const plugins = parseListedPlugins(listRes.stdout);
+        const match = plugins.find(
+          (p) => !p.isDev && typeof p.pluginKey === "string" && p.pluginKey.endsWith(".wallet"),
+        );
+        targetKey = match?.pluginKey ?? null;
+        const sourceKind = match?.source?.kind?.toLowerCase() ?? "";
+        isLocalFolderInstall =
+          targetKey === "local.wallet" ||
+          sourceKind === "local" ||
+          sourceKind === "folder" ||
+          sourceKind === "local-path";
       }
 
       if (targetKey) {
-        const updRes = await runOrcaCliJson(["plugin", "update", targetKey, "--json"]);
+        const updRes = await runtimeDeps.runOrcaCliJson(["plugin", "update", targetKey, "--json"]);
         if (updRes.ok && updRes.stdout) {
+          let updateCmdOk = false;
           try {
             const parsed = JSON.parse(updRes.stdout) as { ok?: boolean };
-            if (parsed.ok) {
-              return { ok: true, updated: true, message: `已更新至 v${upd.version}` };
-            }
+            updateCmdOk = Boolean(parsed.ok);
           } catch {
-            // fall through to fallback
+            updateCmdOk = false;
+          }
+
+          if (updateCmdOk) {
+            // Re-query installed plugin list and verify version actually advanced to >= upd.version.
+            // Folder installs (`local.wallet`) re-copy the same local directory and return ok:true
+            // without upgrading, which would otherwise trap the UI in a fake-update loop.
+            const verifyRes = await runtimeDeps.runOrcaCliJson(["plugin", "list", "--json"]);
+            if (verifyRes.ok && verifyRes.stdout) {
+              const postPlugins = parseListedPlugins(verifyRes.stdout);
+              const postMatch = postPlugins.find(
+                (p) => !p.isDev && p.pluginKey === targetKey,
+              );
+              const postVersion = typeof postMatch?.version === "string" ? postMatch.version.trim() : "";
+              if (postVersion && isSemverAtLeast(postVersion, upd.version)) {
+                return { ok: true, updated: true, message: `已更新至 v${postVersion}` };
+              }
+            }
+            if (isLocalFolderInstall) {
+              return {
+                ok: false,
+                fallbackUrl: safeFallbackDownloadUrl,
+                message: "当前为安装包内置版本，请更新 Token Matrix 安装助手获取最新版钱包插件",
+              };
+            }
+            return {
+              ok: false,
+              fallbackUrl: safeFallbackDownloadUrl,
+              message: "自动更新未检测到新版本，请前往官网或 Orca 插件设置手动更新",
+            };
           }
         }
+      }
+
+      if (isLocalFolderInstall) {
+        return {
+          ok: false,
+          fallbackUrl: safeFallbackDownloadUrl,
+          message: "当前为安装包内置版本，请更新 Token Matrix 安装助手获取最新版钱包插件",
+        };
       }
 
       return {
@@ -1788,6 +1952,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         lastManualRefreshCompletedAt = { summary: null, overview: null };
         cache = {
           ...cache,
+          level: null,
           config: null,
           summaryEtag: null,
           overviewEtag: null,

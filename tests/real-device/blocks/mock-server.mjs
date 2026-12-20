@@ -147,6 +147,8 @@ export function resetMockGatewayTelemetry(mockGateway) {
   st.reports = [];
   st.feedbacks = [];
   st.downloadsCheckCount = 0;
+  st.balanceCheckCount = 0;
+  st.pluginTokenExchanges = [];
 }
 
 function appendLoopbackNoProxy(existingValue) {
@@ -745,6 +747,8 @@ export const startMockGatewayBlock = {
       reports: [],
       feedbacks: [],
       downloadsCheckCount: 0,
+      balanceCheckCount: 0,
+      pluginTokenExchanges: [],
     };
 
     const { server, close } = createClosableServer(
@@ -874,6 +878,48 @@ export const startMockGatewayBlock = {
               ? { ...MOCK_SITE_CONFIG, clientConstraints }
               : MOCK_SITE_CONFIG;
             sendJson(res, 200, payload);
+            return;
+          }
+          if (method === "GET" && pathname === "/api/installer/balance") {
+            state.balanceCheckCount += 1;
+            if (accountProfile === "no-balance") {
+              sendJson(res, 200, {
+                balanceFen: 0,
+                balanceE4: 0,
+                minInstallFen: 1_000,
+                minInstallE4: 100_000,
+                eligible: false,
+                stale: false,
+              });
+              return;
+            }
+            sendJson(res, 200, {
+              balanceFen: 5_000,
+              balanceE4: 500_000,
+              minInstallFen: 1_000,
+              minInstallE4: 100_000,
+              eligible: true,
+              stale: false,
+            });
+            return;
+          }
+          if (method === "POST" && pathname === "/api/plugin/oauth/exchange-installer") {
+            const seq = state.pluginTokenExchanges.length + 1;
+            state.pluginTokenExchanges.push({
+              clientId:
+                typeof parsedBody?.clientId === "string" ? parsedBody.clientId.trim() : "",
+              deviceLabel:
+                typeof parsedBody?.deviceLabel === "string"
+                  ? parsedBody.deviceLabel.trim()
+                  : "",
+              at: new Date().toISOString(),
+            });
+            sendJson(res, 200, {
+              accessToken: `tmo_mock_wallet_readonly_${String(seq).padStart(4, "0")}_1234567890abcdef`,
+              tokenType: "Bearer",
+              scope: "wallet:read",
+              expiresAt: new Date(Date.now() + 30 * 86_400_000).toISOString(),
+            });
             return;
           }
           if (method === "POST" && pathname === "/api/installer/probe/start") {
@@ -1735,6 +1781,19 @@ export const mockGatewayAssertBlock = {
       errors.push("minDownloadsChecks 必须为非负整数");
     }
     if (
+      params.minBalanceChecks !== undefined &&
+      (!Number.isInteger(params.minBalanceChecks) || params.minBalanceChecks < 0)
+    ) {
+      errors.push("minBalanceChecks 必须为非负整数");
+    }
+    if (
+      params.minPluginTokenExchanges !== undefined &&
+      (!Number.isInteger(params.minPluginTokenExchanges) ||
+        params.minPluginTokenExchanges < 0)
+    ) {
+      errors.push("minPluginTokenExchanges 必须为非负整数");
+    }
+    if (
       params.minDoctorImageRequests !== undefined &&
       (!Number.isInteger(params.minDoctorImageRequests) ||
         params.minDoctorImageRequests < 0)
@@ -2062,6 +2121,28 @@ export const mockGatewayAssertBlock = {
     ) {
       failures.push(
         `GET /api/downloads 版本检查调用次数=${state.downloadsCheckCount || 0}，低于预期下限 ${params.minDownloadsChecks}`
+      );
+    }
+
+    if (
+      params.minBalanceChecks !== undefined &&
+      (state.balanceCheckCount || 0) < params.minBalanceChecks
+    ) {
+      failures.push(
+        `GET /api/installer/balance 余额校验调用次数=${state.balanceCheckCount || 0}，低于预期下限 ${params.minBalanceChecks}`
+      );
+    }
+
+    if (
+      params.minPluginTokenExchanges !== undefined &&
+      (Array.isArray(state.pluginTokenExchanges) ? state.pluginTokenExchanges.length : 0) <
+        params.minPluginTokenExchanges
+    ) {
+      const actual = Array.isArray(state.pluginTokenExchanges)
+        ? state.pluginTokenExchanges.length
+        : 0;
+      failures.push(
+        `POST /api/plugin/oauth/exchange-installer 换发调用次数=${actual}，低于预期下限 ${params.minPluginTokenExchanges}`
       );
     }
 

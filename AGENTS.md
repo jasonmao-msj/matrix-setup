@@ -5,14 +5,14 @@
 - 项目定位为 Token Matrix 桌面安装助手，当前保障目标平台为 **Windows（最高优先级）** 与 **macOS**；Linux 暂不纳入 CI 与发版构建（保留 `scripts/bundle-catalog.json` 中的 Linux 条目以便未来恢复，勿随意在 workflow 中重新启用 Linux 矩阵）。
 - 核心架构原则：
   1. **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：面向 5 大官方原生制品（`CC Switch`、强制必装 `Orca`、`Codex CLI`、`Claude Code`、`Antigravity CLI`），默认以约 10MB 瘦安装器按需拉取预压缩组件并做双重 SHA-256 校验与本地缓存，同时保留全量离线单文件打包模式。
-  2. **确定性引擎优先**：常规安装、环境变量与 PATH 注入、CC Switch 供应商静默落盘（SQLite `cc-switch.db` + Live 配置同步 + 自定义目录覆写）及 6 档多模型并发探针验证（含首次免用量探针补贴窗口），全部由 Rust 确定性状态机完成，全程无需用户点击导入确认弹窗。
+  2. **确定性引擎优先**：常规安装、环境变量与 PATH 注入、CC Switch 供应商静默落盘（SQLite `cc-switch.db` + Live 配置同步 + 自定义目录覆写）、内嵌 Orca 钱包插件离线去重安装与绑定 `keyFingerprint` 的只读凭据交接（`orca_plugin.rs`），以及 6 档多模型并发探针验证（含首次网关直免扣探针窗口与 `consumer_payg_probe_logs` 审计隔离，余额与 C 端用量零变动），全部由 Rust 确定性状态机完成，全程无需用户点击导入确认弹窗。
   3. **多 CLI 顺位 AI 兜底与常驻「AI 修复」**：仅在确定性引擎遭遇环境异常或用户主动发起常驻「AI 修复」时，按 `Codex → Claude Code → Antigravity` 顺位在隔离沙箱中结合服务端 SKILL 靶向排障（最多 3 轮），结束后必须由确定性验证器独立复验，绝不采信模型口头成功。
 - 优先使用 Tauri 官方 API 和插件；系统权限按实际功能最小化配置。
 - 前端修改运行 `npm run build`；Rust 修改运行 `cargo check --manifest-path src-tauri/Cargo.toml`。
 - 按改动的影响范围选择测试，具体遵循 [测试规则](./TESTING.md)。
 - 发版上线、多会话协调一起发、回退止损遵循 [发版协议](./.claude/skills/release/SKILL.md)（先拿 `.claude/skills/release/lease.sh` 租约，同一时间只允许一个会话发版）。
 - 更新依赖时维护 `package-lock.json` 和 `src-tauri/Cargo.lock`，禁止提交 `node_modules`、`dist`、`target`、离线大体积 `payload`、`tests/real-device/reports/` 或密钥。
-- **内嵌 Orca 钱包插件轮询抗压红线（`src-tauri/resources/orca-wallet-plugin/`）**：与独立仓 `token-matrix-orca-wallet` 保持运行产物逐字节同步并同步更新 `EMBEDDED_WALLET_PLUGIN_VERSION`，任何改动严禁破坏抗压四件套——（1）冷启动零 `/overview` + 1.5s–15s 启动抖动 + `±15%` 轮询抖动；（2）HTTP `429` 严格遵守 `Retry-After`（5s–1800s 夹紧 + 正向抖动）及 `5xx`/网络超时指数退避（上限 1800s，200/304 立即清零）；（3）侧栏收起连续 `304` 降频（300s → 600s → 900s 上限，打开/刷新/余额变动立即恢复）与系统休眠唤醒漂移保护（超 60s 延迟 3s–30s 错峰）；（4）`summaryEtag`/`overviewEtag` 持久化跨重启命中 `304` + 手动刷新按作用域 5s 防抖 + 状态栏转圈 IPC 降频至 200ms。
+- **内嵌 Orca 钱包插件轮询抗压与同步红线（`src-tauri/resources/orca-wallet-plugin/` 与 `src-tauri/src/installer/orca_plugin.rs`）**：仅保留 8 个运行文件与独立仓 `token-matrix-orca-wallet` 逐字节同步，并保持 `EMBEDDED_WALLET_PLUGIN_VERSION`（当前 `1.1.1`）、`orca-plugin.json` 与 `src/worker.ts` 三方锁步；离线释放固定落盘 `~/.token-matrix/orca-wallet-plugin/current` 并去重卸载旧版/共存 `jasonmao-msj.wallet`，退登/切号必须清理 `~/.token-matrix/orca-wallet-handoff.json` 且绑定 `keyFingerprint`。任何改动严禁破坏抗压四件套——（1）冷启动零 `/overview` + 1.5s–15s 启动抖动 + `±15%` 轮询抖动；（2）HTTP `429` 严格遵守 `Retry-After`（5s–1800s 夹紧 + 正向抖动）及 `5xx`/网络超时指数退避（上限 1800s，200/304 立即清零，且 `/summary` 与 `/overview` 退避同步更新 `nextAllowedOverviewAtMs`）；（3）侧栏收起连续 `304` 降频（300s → 600s → 900s 上限，打开/刷新/余额变动立即恢复）与系统休眠唤醒漂移保护（超 60s 延迟 3s–30s 错峰）；（4）`summaryEtag`/`overviewEtag` 持久化跨重启命中 `304` + 跨端点余额变更 ABA ETag 失效 + 手动刷新按作用域 5s 防抖 + 状态栏转圈 IPC 降频至 200ms。
 
 ## 真机测试集与用户反馈防回归（必守规范）
 

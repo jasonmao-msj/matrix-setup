@@ -1672,3 +1672,66 @@ test("COS 302 禁 HEAD 断流模拟下载源与 AI 二进制重解析 Mock 积�
     await cleanup();
   }
 });
+
+test("Mock 官网路由：/api/installer/balance（含 no-balance 分流）与 /api/plugin/oauth/exchange-installer 换发与断言", async () => {
+  const { ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    // 1. 达标账号（full）：balance eligible=true，exchange-installer 返回合法 tmo_mock_ 只读凭据
+    const startFull = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      accountProfile: "full",
+    }, ctx);
+    assert.equal(startFull.ok, true, startFull.detail);
+    const base = ctx.childEnv.TOKEN_MATRIX_SITE_URL;
+
+    const balRes = await fetch(`${base}/api/installer/balance`, {
+      headers: { authorization: "Bearer sk-mock-test-key-0001" },
+    });
+    assert.equal(balRes.status, 200);
+    const balJson = await balRes.json();
+    assert.equal(balJson.eligible, true);
+    assert.ok(balJson.balanceE4 >= balJson.minInstallE4);
+
+    const exRes = await fetch(`${base}/api/plugin/oauth/exchange-installer`, {
+      method: "POST",
+      headers: {
+        authorization: "Bearer sk-mock-test-key-0001",
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ clientId: "orca-wallet", deviceLabel: "darwin-arm64" }),
+    });
+    assert.equal(exRes.status, 200);
+    const exJson = await exRes.json();
+    assert.match(exJson.accessToken, /^tmo_mock_/);
+    assert.equal(exJson.scope, "wallet:read");
+    assert.equal(exJson.tokenType, "Bearer");
+
+    const okAssert = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      minBalanceChecks: 1,
+      minPluginTokenExchanges: 1,
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(okAssert.ok, true, okAssert.detail);
+
+    // 2. 无余额账号（no-balance）：balance 返回 eligible=false
+    const startNoBal = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      accountProfile: "no-balance",
+    }, ctx);
+    assert.equal(startNoBal.ok, true, startNoBal.detail);
+    const noBalRes = await fetch(`${ctx.childEnv.TOKEN_MATRIX_SITE_URL}/api/installer/balance`);
+    assert.equal(noBalRes.status, 200);
+    const noBalJson = await noBalRes.json();
+    assert.equal(noBalJson.eligible, false);
+    assert.equal(noBalJson.balanceE4, 0);
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});

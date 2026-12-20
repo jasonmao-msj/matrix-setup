@@ -30,7 +30,7 @@ tests/
     │   ├── setup-files.mjs        # 脏文件、损坏配置、只读权限、目录冲突、失效软链
     │   ├── setup-env.mjs          # 失效代理、冲突环境变量、旧版 PATH 遮蔽（含用户 Shell 持久化）、组件缓存损坏注入
     │   ├── setup-runtime.mjs      # CC Switch 脏库/PROXY_MANAGED/自定义目录覆写、Windows 原生 PE 运行锁
-    │   ├── mock-server.mjs        # 本地 0 元回环网关 & 模拟官网（/api/downloads、/api/installer/*、/v1/feedback、多引擎 AI 响应）与组件下载源
+    │   ├── mock-server.mjs        # 本地 0 元回环网关 & 模拟官网（/api/downloads、/api/installer/{config,balance,probe/*,reports}、/api/plugin/oauth/exchange-installer、/v1/feedback、多引擎 AI 响应）与组件下载源
     │   └── verify-auto.mjs        # 文件/JSON/TOML/SQLite/CLI 启动/真实登录 Shell 与注册表 PATH 顺位/日志脱敏/Mock 请求与回执断言
     ├── run-plan.mjs               # 点将台（plan）与云端/真机执行器（run）
     └── reports/                   # 运行生成的 Markdown 验收报告（.gitignore 忽略）
@@ -53,7 +53,7 @@ tests/
 - **真实 AI 与发版必跑硬上限（`npm test` 强制校验）**：
   - 全库 `alwaysRunOnRelease: true` 启用案例 **≤ 10 条**；
   - 全库 `aiMode: "live"` 且 `liveSelected: true` 启用案例 **≤ 3 条**（默认跳过，仅显式传 `--include-ai-live` 时运行）；
-  - 探针免扣窗口核验：首次达标新号（`fresh-subsidy`，未退款实充 ≥ ¥10 且未领补贴，单号最多 `PROBE_MAX_ATTEMPTS = 5` 次开窗，30 分钟 TTL 可续期至 60 分钟）零消费记录并静默发放上限 ¥5 `平台红包`；已补贴老号与未充够 ¥10 号静默降级为单轻量模型探测；常驻手动「AI 修复」绝不调用 `/api/installer/probe/start`。
+  - 探针免扣窗口核验：首次达标新号（`fresh-subsidy`，未退款实充 ≥ ¥10 且未耗尽终身预算，单号终身预算上限 ¥5 / 120 次 / 最多 `PROBE_MAX_ATTEMPTS = 5` 次开窗，30 分钟 TTL 可续期至 60 分钟）由网关直免扣且零扣费不入账（`consumer_payg_usage_daily`/`consumer_payg_usage_hourly`、零钱/平台红包与 Orca 钱包显示均零变动，仅独立探针审计表 `consumer_payg_probe_logs` 与 `installer_subsidies` 记录成本）；已耗尽老号与未充够 ¥10 号静默降级为单轻量模型探测；常驻手动「AI 修复」绝不调用 `/api/installer/probe/start`。
 
 ### 2.2 云端自动验收（`cloudAuto: true`）与真机专属（`device-only`）边界
 
@@ -61,7 +61,7 @@ tests/
 - **`device-only`（`cloudAuto` 未开启且非 `aiMode: "live"`，必须在物理真机或桌面 VM 人工确认）**：
   1. 系统级安全弹窗与签名体验（Windows SmartScreen / Defender、macOS Gatekeeper 去隔离零二次弹窗：`A02`）；
   2. 浏览器 `tokenmatrix://connect` 冷热启动单实例唤起（`A03`）；
-  3. 线上真实账本免扣探针三态分流与红包结算（`A05`）；
+  3. 线上真实账本免扣探针三态分流、独立 `consumer_payg_probe_logs` 隔离与 Orca 钱包零变动（`A05`）；
   4. 本机真实桌面软件（Orca / CC Switch）跨版本覆盖升级与温和退出 UI 交互（`B05`、`B14`）；
   5. 国内真实坏代理网络直连回退（`C01`）、Windows 中文空格用户名与非管理员权限（`C02`）、Microsoft SDK 同名 `Orca.exe` 与 MSI `1618` 锁（`C03`）、macOS 非管理员 `~/Applications` 降级（`C04`）；
   6. 全界面真实点击遍历与 Tauri ACL 交互（`E01`）、线上 `token2api` 真实客户端 UA 白名单对话（`E03`）。

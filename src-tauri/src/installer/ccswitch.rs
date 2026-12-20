@@ -2479,7 +2479,11 @@ pub fn build_codex_config_toml_for_sandbox(
     }
 }
 
-/// 向 Codex `config.toml` 当前激活的 `model_providers.<provider>.http_headers` 注入安装探针标识头。
+/// 向隔离探针/自愈沙箱的 Codex `config.toml` 注入安装探针标识头（绝不改动用户真实 Live 配置）：
+/// 1. 清理 `http_headers` / `env_http_headers` 中大小写冲突的 `x-tm-install-probe`，写入唯一权威 `X-TM-Install-Probe`
+///    （HTTP 与 WebSocket 握手均会携带）；
+/// 2. 仅在探针会话期间于隔离配置内设置 `supports_websockets = false` 作为纵深兜底，确保即便对端网关尚未开启 WS 探针豁免
+///    或处于 HTTP 本地 Mock 网关下，探针与自愈流量也能稳定走 HTTP `POST /v1/responses` 免扣通道。
 pub fn inject_codex_probe_header_toml(raw_toml: &str, nonce: &str) -> Result<String, String> {
     let clean = nonce.trim();
     if clean.is_empty() {
@@ -2502,11 +2506,52 @@ pub fn inject_codex_probe_header_toml(raw_toml: &str, nonce: &str) -> Result<Str
         .and_then(|m| m.get_mut(&provider_key))
         .and_then(|v| v.as_table_like_mut())
     {
+        // 移除可能覆写或重复发送 X-TM-Install-Probe 的 env_http_headers 冲突项
+        match provider_tbl.get_mut("env_http_headers") {
+            Some(Item::Value(TomlValue::InlineTable(tbl))) => {
+                let dup_keys: Vec<String> = tbl
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("x-tm-install-probe"))
+                    .map(|(k, _)| k.to_owned())
+                    .collect();
+                for k in dup_keys {
+                    tbl.remove(&k);
+                }
+            }
+            Some(Item::Table(tbl)) => {
+                let dup_keys: Vec<String> = tbl
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("x-tm-install-probe"))
+                    .map(|(k, _)| k.to_owned())
+                    .collect();
+                for k in dup_keys {
+                    tbl.remove(&k);
+                }
+            }
+            _ => {}
+        }
+
         match provider_tbl.get_mut("http_headers") {
             Some(Item::Value(TomlValue::InlineTable(tbl))) => {
+                let dup_keys: Vec<String> = tbl
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("x-tm-install-probe"))
+                    .map(|(k, _)| k.to_owned())
+                    .collect();
+                for k in dup_keys {
+                    tbl.remove(&k);
+                }
                 tbl.insert("X-TM-Install-Probe", TomlValue::from(clean));
             }
             Some(Item::Table(tbl)) => {
+                let dup_keys: Vec<String> = tbl
+                    .iter()
+                    .filter(|(k, _)| k.eq_ignore_ascii_case("x-tm-install-probe"))
+                    .map(|(k, _)| k.to_owned())
+                    .collect();
+                for k in dup_keys {
+                    tbl.remove(&k);
+                }
                 tbl["X-TM-Install-Probe"] = value(clean);
             }
             _ => {
@@ -2515,6 +2560,8 @@ pub fn inject_codex_probe_header_toml(raw_toml: &str, nonce: &str) -> Result<Str
                 provider_tbl.insert("http_headers", value(headers));
             }
         }
+
+        provider_tbl.insert("supports_websockets", value(false));
     }
     Ok(doc.to_string())
 }

@@ -21,7 +21,7 @@
   ├─ lib.rs         : Tauri 命令入口、单实例锁、tokenmatrix:// Deep Link 导入、CI 无头 autorun 通道
   ├─ auth.rs        : 官网邮箱密码 + 2FA 登录、异常系统代理自动切直连回退
   ├─ credential.rs  : Windows Credential Manager / macOS Keychain 凭据存取
-  ├─ site_config.rs : 拉取 GET /api/installer/config（精选模型/版本下限/REPAIR_SKILL）、探针免扣窗生命周期与量化报告上报
+  ├─ site_config.rs : 拉取 GET /api/installer/config（精选模型/版本下限/REPAIR_SKILL）、GET /api/installer/balance 余额门槛校验、POST /api/plugin/oauth/exchange-installer 只读凭据换发、探针免扣窗生命周期与量化报告上报
   ├─ state.rs       : 本地安装状态持久化与升级后延迟收敛记录
   └─ update.rs      : GET /api/downloads 版本检查、后台静默下载验签、Windows NSIS / macOS 原子交换原地升级与健康握手
 
@@ -36,6 +36,7 @@
   ├─ desktop.rs     : Windows 注册表+PE 版本检测、MSI 1618 锁轮询与 NSIS 静默安装；macOS .app.tar.zst 解包去隔离与 ~/Applications 降级
   ├─ env.rs         : Windows HKCU\Environment\Path（严格保留 REG_EXPAND_SZ + WM_SETTINGCHANGE）与 Unix 登录 Shell PATH 置顶
   ├─ ccswitch.rs    : 零弹窗单事务写入 cc-switch.db + 三端 Live 配置（支持自定义目录覆写、PROXY_MANAGED 拦截与孤儿代理自愈）
+  ├─ orca_plugin.rs : 内嵌 8 文件离线 Orca 钱包插件释放至 ~/.token-matrix/orca-wallet-plugin/current、双实例去重升级、fail-closed 审批与绑定 keyFingerprint 的一次性只读交接
   └─ verify.rs      : 确定性四关验收（入口一致 → 制品完整 → 配置清洁 → 隔离沙箱多模型并发探针）
 
 AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, feedback.rs)
@@ -78,9 +79,15 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
 - **关 1（入口一致）**：在真实登录 Shell（macOS）或合并注册表 `PATH`（Windows）中解析命令，确认第一顺位命中目标可执行文件而非 npm/Homebrew 旧版遮蔽。
 - **关 2（制品完整）**：独立进程执行 `--version`（显式禁用 Claude/Agy 后台自动更新器），核验二进制可启动、伴随文件齐全且版本满足下限。
 - **关 3（配置清洁）**：校验 Live 配置文件语法有效、指向 Token Matrix 网关且无冲突旧键或残留环境变量。
-- **关 4（隔离连通探针）**：构造临时隔离沙箱目录（仅复制本次核心网关配置，剥离用户第三方损坏 MCP/插件/旧 `auth.json`），并发探测已授权模型（注入 `X-TM-Install-Probe` 免扣会话头）。免扣窗口延迟至首次实际模型调用前才向 `POST /api/installer/probe/start` 开启并支持自动续期，无免扣资格账号自动静默降级为每端单轻量主力模型探测。
+- **关 4（隔离连通探针）**：构造临时隔离沙箱目录（仅复制本次核心网关配置，剥离用户第三方损坏 MCP/插件/旧 `auth.json`），并发探测已授权模型（注入唯一权威 `X-TM-Install-Probe` 免扣会话头，Codex 隔离探针/自愈沙箱在探针期额外设置 `supports_websockets = false` 作为纵深兜底而不修改用户真实配置）。免扣窗口延迟至首次实际模型调用前才向 `POST /api/installer/probe/start` 开启并支持自动续期，网关对命中探针直接零扣费豁免并隔离写入独立 `consumer_payg_probe_logs`（不入 C 端 `consumer_payg_usage_daily`/`hourly` 流水，模型钱包与 Orca 钱包零变动），无免扣资格账号自动静默降级为每端单轻量主力模型探测。
 
 ### 3.5 零信任多 CLI AI 自愈与在线静默升级
 
 - **多引擎顺位与零信任复验**：自动自愈与常驻「AI 修复」共享 `doctor` 沙箱执行器，按健康已装 CLI 顺位（`Codex CLI → Claude Code → Antigravity CLI`，优先避开故障组件自身）在一次性隔离目录中运行，多模态截图参数与提示词之间严格以 `--` 分隔；常驻手动修复绝不开启免费探针窗口。任何一轮 AI 返回后必须重新通过上述确定性验证器复验，模型口头声称成功但复验不过一律判败。
 - **应用内在线静默升级**：`update.rs` 从官网 `GET /api/downloads` 获取生效版本与 `sha256`（严格只升不降，遵循后台 `pinned` 控版锁定），后台下载并校验 SHA-256 与系统代码签名后进入 `readyToRestart`。用户确认重启后，Windows 通过静默 NSIS `/S` + `nsis/hooks.nsh` 借 `explorer.exe` 降权自拉起，macOS 在可写且签名合规时执行同目录原子交换与 10 秒启动健康签收（崩溃自动回退旧版）。
+
+### 3.6 内嵌 Orca 钱包插件离线安装与零登录只读交接
+
+- **离线内嵌与稳定目录**：二进制直接内嵌 `token-matrix-orca-wallet` 精简 8 个运行文件（位于 `src-tauri/resources/orca-wallet-plugin/`，与 `EMBEDDED_WALLET_PLUGIN_VERSION`、`orca-plugin.json`、`src/worker.ts` 三方锁步校验），安装/升级 Orca 时幂等释放至稳定目录 `~/.token-matrix/orca-wallet-plugin/current` 并自动清理历史 `v1.0.0`/`v1.1.0` 目录，零 GitHub 外网依赖。
+- **双实例去重与 fail-closed 审批**：通过 `orca plugin list --json` 识别全部钱包实例；若存在旧版或共存 `jasonmao-msj.wallet`，先行卸载去重避免双钱包并存；对已装 `local.wallet` 优先原地 `update`（源目录变更或失败时确保写入交接凭据并卸载重装），任何 `exit=3` 审批挑战均严格校验 `execution == "trusted-worker"`、4 项只读能力白名单与合法 `pluginKey`。
+- **指纹绑定与跨账号零残留交接**：通过 `POST /api/plugin/oauth/exchange-installer` 换发仅具 `wallet:read` 权限的 `tmo_...` 只读凭据，绑定当前 API Key 非敏感 `keyFingerprint` 原子写入 `~/.token-matrix/orca-wallet-handoff.json`（Unix `0600`）；`disconnect_key` / 登录 / 切换账号时立即清理磁盘交接文件，插件启动时无论是否已登录均检查并销毁该文件（切号时清空旧账号缓存并覆写钥匙串）。
