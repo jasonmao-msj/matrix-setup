@@ -1347,7 +1347,7 @@
       if (document.hidden) {
         void window.orca.plugin.request("wallet:panelHidden").catch(() => {});
       } else {
-        void window.orca.plugin.request("wallet:panelOpened").then(render);
+        void window.orca.plugin.request("wallet:panelOpened").then(render).catch(() => {});
       }
     });
     window.addEventListener("pagehide", () => {

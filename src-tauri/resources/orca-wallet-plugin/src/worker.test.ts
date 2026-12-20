@@ -961,3 +961,48 @@ test("manual refresh debounces within 5s cooldown per scope and spinner IPC runs
     mock.close();
   }
 });
+
+test("handlePanelOpened respects 429 Retry-After backoff and rejects negative Retry-After values", async () => {
+  assert.equal(workerMod.parseRetryAfterMs("-10"), null);
+
+  const mock = startMockMatrixServer();
+  const origin = await mock.listen();
+  mock.queueOverviewOverrides({ status: 429, retryAfter: "120" });
+  const scheduler = createFakeScheduler(1_760_000_000_000, 0.0);
+  workerMod.setWorkerRuntimeForTest(scheduler.overrides);
+
+  const worker = await mountWorker(workerMod, {
+    host: mockHost({
+      settings: { apiOrigin: origin },
+      secrets: { "wallet.readToken": mock.token },
+    }),
+  });
+
+  try {
+    const delaysBefore = scheduler.scheduledDelays.length;
+    await worker.request("wallet:panelOpened");
+    await waitFor(() => mock.getStats().overviewCalls === 1, "initial overview 429 call");
+    await waitFor(
+      () => scheduler.scheduledDelays.length > delaysBefore,
+      "429 backoff poll scheduled",
+    );
+    const after429 = (await worker.request("wallet:getState")) as unknown as WalletSummary;
+    assert.ok((after429.lastError ?? "").includes("频繁"), "expected 429 notice in state");
+
+    // Toggling visibility repeatedly during the 120s Retry-After window must NOT hammer /overview.
+    scheduler.advance(30_000);
+    await worker.request("wallet:panelHidden");
+    await worker.request("wallet:panelOpened");
+    assert.equal(mock.getStats().overviewCalls, 1, "panelOpened must honor 429 Retry-After deadline");
+
+    // Once past Retry-After deadline, panelOpened resumes normal fetch.
+    scheduler.advance(100_000);
+    await worker.request("wallet:panelOpened");
+    await waitFor(() => mock.getStats().overviewCalls === 2, "overview resumes after Retry-After");
+    assert.deepEqual(worker.refusals, []);
+  } finally {
+    await worker.deactivate();
+    workerMod.setWorkerRuntimeForTest(null);
+    mock.close();
+  }
+});

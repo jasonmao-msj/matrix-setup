@@ -398,9 +398,9 @@ export function parseRetryAfterMs(
   const trimmed = headerValue.trim();
   if (!trimmed) return null;
 
-  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+  if (/^-?\d+(?:\.\d+)?$/.test(trimmed)) {
     const sec = Number(trimmed);
-    if (!Number.isFinite(sec)) return null;
+    if (!Number.isFinite(sec) || sec < 0) return null;
     const clampedSec = Math.max(RETRY_AFTER_MIN_SEC, Math.min(RETRY_AFTER_MAX_SEC, sec));
     return Math.round(clampedSec * 1000);
   }
@@ -839,11 +839,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   let panelVisible = false;
   let consecutiveFailures = 0;
   let pendingRetryAfterMs: number | null = null;
+  let nextAllowedOverviewAtMs = 0;
   let consecutiveUnchanged304 = 0;
   let lastManualRefreshCompletedAt: { summary: number | null; overview: number | null } = {
     summary: null,
     overview: null,
   };
+  let spinnerCount = 0;
   let refreshing = false;
   let updatingPlugin = false;
   let manualCodeInFlight = false;
@@ -965,12 +967,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
-  const startSpinner = (): void => {
-    stopSpinner();
+  const beginSpinner = (): void => {
+    spinnerCount += 1;
+    refreshing = true;
+    if (cancelSpinTimer) return;
     let frameIdx = 0;
     const clearFn = runtimeDeps.clearSpinnerInterval;
     const handle = runtimeDeps.setSpinnerInterval(() => {
-      if (workerDeactivated || !accessToken || !refreshing) {
+      if (workerDeactivated || !accessToken || spinnerCount <= 0) {
         stopSpinner();
         return;
       }
@@ -986,14 +990,24 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     cancelSpinTimer = () => clearFn(handle);
   };
 
+  const endSpinner = (): void => {
+    spinnerCount = Math.max(0, spinnerCount - 1);
+    if (spinnerCount === 0) {
+      stopSpinner();
+      refreshing = false;
+    }
+  };
+
   const clearAuthLocal = async (errorNotice: string | null = null): Promise<WalletSummary> => {
     stopPolling();
+    spinnerCount = 0;
     stopSpinner();
     teardownPendingAuth();
     refreshing = false;
     accessToken = null;
     consecutiveFailures = 0;
     pendingRetryAfterMs = null;
+    nextAllowedOverviewAtMs = 0;
     consecutiveUnchanged304 = 0;
     lastManualRefreshCompletedAt = { summary: null, overview: null };
     lastError = errorNotice;
@@ -1083,12 +1097,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const tokenAtStart = accessToken;
     const showSpinner = Boolean(options.showSpinner);
     const promise = (async (): Promise<WalletSummary> => {
+      if (workerDeactivated) return buildSummary();
+      let spinnerAcquired = false;
       if (showSpinner) {
-        refreshing = true;
+        beginSpinner();
+        spinnerAcquired = true;
         const pendingSummary = buildSummary();
         orca.panels.post("wallet:update", pendingSummary as unknown as JsonValue);
         await syncStatusBar(pendingSummary, SPINNER_FRAMES[0]);
-        startSpinner();
       }
 
       let signedOutDuringFetch = false;
@@ -1105,6 +1121,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
 
         const res = await fetchJsonWithTimeout(url, { method: "GET", headers });
+        if (workerDeactivated) return buildSummary();
         if (accessToken !== tokenAtStart) {
           signedOutDuringFetch = true;
           return buildSummary();
@@ -1116,6 +1133,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (res.status === 304) {
           consecutiveFailures = 0;
           pendingRetryAfterMs = null;
+          nextAllowedOverviewAtMs = 0;
           if (!panelVisible && !forceRefresh) {
             consecutiveUnchanged304 += 1;
           } else {
@@ -1148,9 +1166,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
         consecutiveFailures = 0;
         pendingRetryAfterMs = null;
+        nextAllowedOverviewAtMs = 0;
         consecutiveUnchanged304 = 0;
         const nextEtag = res.headers.get("etag")?.trim() || null;
         const data = (await res.json()) as ServerSummaryResponse;
+        if (workerDeactivated || accessToken !== tokenAtStart) return buildSummary();
         const cfg = currentConfig();
         const nextPolicy = {
           ...cfg.policy,
@@ -1173,15 +1193,16 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         };
         lastError = null;
         await maybeNotifyBalanceThreshold(nextLevel, cache.balanceYuan);
-        if (showSpinner) {
-          stopSpinner();
-          refreshing = false;
+        if (spinnerAcquired) {
+          endSpinner();
+          spinnerAcquired = false;
         }
+        if (workerDeactivated) return buildSummary();
         emitted = true;
         return emitCurrent(true);
       } catch {
-        // Keep last cached balance on transient network hiccups.
-        if (accessToken === tokenAtStart) {
+        // Keep last cached balance on transient network hiccups; never mutate state after deactivate.
+        if (!workerDeactivated && accessToken === tokenAtStart) {
           consecutiveFailures += 1;
           pendingRetryAfterMs = null;
           if (forceRefresh) {
@@ -1190,14 +1211,26 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         return buildSummary();
       } finally {
-        if (showSpinner) {
-          stopSpinner();
-          refreshing = false;
+        if (spinnerAcquired) {
+          endSpinner();
+          spinnerAcquired = false;
         }
-        if (options.reschedulePoll && !signedOutDuringFetch && accessToken === tokenAtStart && accessToken) {
+        if (
+          !workerDeactivated &&
+          options.reschedulePoll &&
+          !signedOutDuringFetch &&
+          accessToken === tokenAtStart &&
+          accessToken
+        ) {
           scheduleNextPoll();
         }
-        if (showSpinner && !emitted && !signedOutDuringFetch && accessToken === tokenAtStart) {
+        if (
+          !workerDeactivated &&
+          showSpinner &&
+          !emitted &&
+          !signedOutDuringFetch &&
+          accessToken === tokenAtStart
+        ) {
           await emitCurrent(false);
         }
       }
@@ -1226,12 +1259,13 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
     const tokenAtStart = accessToken;
     const promise = (async (): Promise<WalletSummary> => {
-      refreshing = true;
+      if (workerDeactivated) return buildSummary();
+      beginSpinner();
+      let spinnerAcquired = true;
       const pendingSummary = buildSummary();
       orca.panels.post("wallet:update", pendingSummary as unknown as JsonValue);
 
       await syncStatusBar(pendingSummary, SPINNER_FRAMES[0]);
-      startSpinner();
 
       let signedOutDuringFetch = false;
       try {
@@ -1246,6 +1280,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
 
         const res = await fetchJsonWithTimeout(url, { method: "GET", headers });
+        if (workerDeactivated) return buildSummary();
         if (accessToken !== tokenAtStart) {
           signedOutDuringFetch = true;
           return buildSummary();
@@ -1257,6 +1292,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         if (res.status === 304) {
           consecutiveFailures = 0;
           pendingRetryAfterMs = null;
+          nextAllowedOverviewAtMs = 0;
           consecutiveUnchanged304 = 0;
           const nextEtag = res.headers.get("etag")?.trim() || null;
           cache = {
@@ -1268,21 +1304,35 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           scheduleNextPoll();
         } else if (res.status === 429) {
           consecutiveFailures += 1;
-          pendingRetryAfterMs = parseRetryAfterMs(res.headers.get("retry-after"), runtimeDeps.now());
+          const retryMs = parseRetryAfterMs(res.headers.get("retry-after"), runtimeDeps.now());
+          pendingRetryAfterMs = retryMs;
+          const backoffMs = computePollDelayMs(currentConfig().policy.summaryPollSec || 300, {
+            consecutiveFailures,
+            retryAfterMs: retryMs,
+            rng: runtimeDeps.rng,
+          });
+          nextAllowedOverviewAtMs = runtimeDeps.now() + backoffMs;
           lastError = "请求过于频繁，当前展示缓存数据";
           scheduleNextPoll();
         } else if (!res.ok) {
           consecutiveFailures += 1;
           pendingRetryAfterMs = null;
+          const backoffMs = computePollDelayMs(currentConfig().policy.summaryPollSec || 300, {
+            consecutiveFailures,
+            rng: runtimeDeps.rng,
+          });
+          nextAllowedOverviewAtMs = runtimeDeps.now() + backoffMs;
           lastError = `同步失败 (${res.status})，当前展示缓存数据`;
           scheduleNextPoll();
         } else {
           consecutiveFailures = 0;
           pendingRetryAfterMs = null;
+          nextAllowedOverviewAtMs = 0;
           consecutiveUnchanged304 = 0;
           const nextEtag = res.headers.get("etag")?.trim() || null;
 
           const data = (await res.json()) as ServerOverviewResponse;
+          if (workerDeactivated || accessToken !== tokenAtStart) return buildSummary();
           const models: ModelShare[] = Array.isArray(data.models)
             ? data.models.map((m, idx) => ({
                 id: String(m.id || ""),
@@ -1318,17 +1368,25 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           scheduleNextPoll();
         }
       } catch {
-        if (accessToken === tokenAtStart) {
+        if (!workerDeactivated && accessToken === tokenAtStart) {
           consecutiveFailures += 1;
           pendingRetryAfterMs = null;
+          const backoffMs = computePollDelayMs(currentConfig().policy.summaryPollSec || 300, {
+            consecutiveFailures,
+            rng: runtimeDeps.rng,
+          });
+          nextAllowedOverviewAtMs = runtimeDeps.now() + backoffMs;
           lastError = "网络异常，当前展示上次同步数据";
           scheduleNextPoll();
         }
       } finally {
-        stopSpinner();
-        refreshing = false;
+        if (spinnerAcquired) {
+          endSpinner();
+          spinnerAcquired = false;
+        }
       }
 
+      if (workerDeactivated) return buildSummary();
       return signedOutDuringFetch ? buildSummary() : emitCurrent(true);
     })();
 
@@ -1399,9 +1457,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       }
       await orca.secrets.set(SECRET_TOKEN_KEY, body.accessToken);
       accessToken = body.accessToken;
-      panelVisible = true;
       consecutiveFailures = 0;
       pendingRetryAfterMs = null;
+      nextAllowedOverviewAtMs = 0;
       consecutiveUnchanged304 = 0;
       lastManualRefreshCompletedAt = { summary: null, overview: null };
       cache = { ...cache, summaryEtag: null, overviewEtag: null };
@@ -1464,6 +1522,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
             clearTimeout(sessionRef.timer);
             sessionRef.timer = setTimeout(() => {
+              if (workerDeactivated) return;
               if (activeAuthSession === sessionRef) {
                 teardownPendingAuth();
                 if (!accessToken) void emitCurrent(false);
@@ -1620,9 +1679,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const wasSteppedDown = !panelVisible && consecutiveUnchanged304 >= IDLE_STEP_DOWN_THRESHOLD;
     panelVisible = true;
     consecutiveUnchanged304 = 0;
-    if (!accessToken) return buildSummary() as unknown as JsonValue;
+    if (workerDeactivated || !accessToken) return buildSummary() as unknown as JsonValue;
+    const nowMs = runtimeDeps.now();
     const ttlMs = Math.max(30, currentConfig().policy.overviewCacheSec || 300) * 1000;
-    if (cache.lastOverviewAtMs === 0 || runtimeDeps.now() - cache.lastOverviewAtMs > ttlMs) {
+    // Respect active 429 Retry-After / 5xx exponential backoff deadlines even when toggling visibility.
+    if (
+      nowMs >= nextAllowedOverviewAtMs &&
+      (cache.lastOverviewAtMs === 0 || nowMs - cache.lastOverviewAtMs > ttlMs)
+    ) {
       void fetchOverviewRemote(false);
     } else if (wasSteppedDown && consecutiveFailures === 0) {
       scheduleNextPoll();
@@ -1712,11 +1776,14 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   });
 
   orca.settings.onDidChange((change) => {
+    if (workerDeactivated) return;
     if (change.key === "apiOrigin") {
       void readEffectiveApiOrigin().then((nextOrigin) => {
+        if (workerDeactivated) return;
         apiOrigin = nextOrigin;
         consecutiveFailures = 0;
         pendingRetryAfterMs = null;
+        nextAllowedOverviewAtMs = 0;
         consecutiveUnchanged304 = 0;
         lastManualRefreshCompletedAt = { summary: null, overview: null };
         cache = {
@@ -1741,7 +1808,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Render cached balance immediately (0ms perceived startup).
   // Never call /overview on cold startup while panel is closed; schedule jittered /summary
   // (bypassed only when a fresh installer handoff credential just arrived).
+  if (workerDeactivated) return;
   await syncStatusBar(buildSummary());
+  if (workerDeactivated) return;
   if (accessToken) {
     if (claimedFreshHandoff) {
       void fetchSummaryRemote(false).finally(() => {
