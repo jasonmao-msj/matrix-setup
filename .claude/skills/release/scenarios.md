@@ -16,7 +16,7 @@
 
 **`cargo check --locked` 或 `tauri build -- --locked` 报 `Cargo.lock needs to be updated`。**
 - 原因：升版时改了 `src-tauri/Cargo.toml` 却漏改 `src-tauri/Cargo.lock`（或改了 `package.json` 漏改 `package-lock.json`）。
-- 处理：跑 `cargo check --manifest-path src-tauri/Cargo.toml` 更新 `Cargo.lock`，再用 `cargo check --locked --manifest-path src-tauri/Cargo.toml` 验证通过后提交 PR。
+- 处理：统一运行 `node scripts/sync-version.mjs --version X.Y.Z` 原子同步全部 5 处版本号与 `Cargo.lock`（或单独运行 `cargo update -p matrix-setup --offline --manifest-path src-tauri/Cargo.toml`），再用 `cargo check --locked --manifest-path src-tauri/Cargo.toml` 验证通过后提交 PR。
 
 **客户端启动后不断提示“发现新版本”，即使装的已经是最新版。**
 - 原因：`src-tauri/tauri.conf.json` 里的 `version` 忘记随 `v*` 标签一起升级，导致客户端自报旧版本号，与官网返回的最新 Release 版本永远不一致。

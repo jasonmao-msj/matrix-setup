@@ -10,7 +10,7 @@
 通过 **「标准化案例库（`cases/*.json`）+ 跨平台积木库（`blocks/*.mjs`）+ 点将与执行引擎（`run-plan.mjs`）」** 解决三个核心问题：
 1. **防假阳性**：框架与 `npm test` 静态契约强制要求所有自动验收 Case 具备真实可执行程序、显式终态断言（`autorun_result_assert`）与干净快照隔离，禁止静默跳过或仅凭进程退出码 `0` 判绿。
 2. **防复发**：每一条真实用户线上异常反馈都沉淀为独立 JSON Case，绑定源码 `watchPaths`，后续改动相关文件自动触发点将。
-3. **控成本**：公开仓 GitHub Actions 云端 VM 配合本地 0 元回环 Mock 网关自动覆盖全部无 GUI/提权依赖的核心、脏电脑与 AI 排障控制流（Windows 21 条 / macOS 20 条）；真机只跑物理不可替代的 `device-only` 项；真实大模型付费项默认关闭。
+3. **控成本**：公开仓 GitHub Actions 云端 VM 配合本地 0 元回环 Mock 网关自动覆盖全部无 GUI/提权依赖的核心、脏电脑与 AI 排障控制流（当前 Windows 25 条 / macOS 24 条，实时数量以 `npm run test:plan -- --preset cloud` 为准）；真机只跑物理不可替代的 `device-only` 项；真实大模型付费项默认关闭。
 
 ```text
 tests/
@@ -30,6 +30,7 @@ tests/
     │   ├── setup-files.mjs        # 脏文件、损坏配置、只读权限、目录冲突、失效软链
     │   ├── setup-env.mjs          # 失效代理、冲突环境变量、旧版 PATH 遮蔽（含用户 Shell 持久化）、组件缓存损坏注入
     │   ├── setup-runtime.mjs      # CC Switch 脏库/PROXY_MANAGED/自定义目录覆写、Windows 原生 PE 运行锁
+    │   ├── sqlite-helper.mjs      # 跨平台 SQLite 读写封装（优先 Node 内置 node:sqlite，旧版回退 python3 sqlite3）
     │   ├── mock-server.mjs        # 本地 0 元回环网关 & 模拟官网（/api/downloads、/api/installer/{config,balance,probe/*,reports}、/api/plugin/oauth/exchange-installer、/v1/feedback、多引擎 AI 响应）与组件下载源
     │   └── verify-auto.mjs        # 文件/JSON/TOML/SQLite/CLI 启动/真实登录 Shell 与注册表 PATH 顺位/日志脱敏/Mock 请求与回执断言
     ├── run-plan.mjs               # 点将台（plan）与云端/真机执行器（run）
@@ -57,7 +58,7 @@ tests/
 
 ### 2.2 云端自动验收（`cloudAuto: true`）与真机专属（`device-only`）边界
 
-- **`cloudAuto: true`（由 `.github/workflows/cloud-e2e.yml` 全自动执行）**：覆盖后端状态机、瘦包下载与缓存、配置清洗与往返切换、注册表/Shell `PATH` 置顶、Windows 原生 PE 进程锁热替换（`.old.<ts>.exe`）、多 CLI 顺位 AI 自愈、常驻「AI 修复」会话（含截图透传）、更新检测、量化报告与 `/v1/feedback` 回执校验。
+- **`cloudAuto: true`（由 `.github/workflows/cloud-e2e.yml` 全自动执行）**：覆盖后端状态机、瘦包下载/COS Range 断点续传与缓存校验（`C05`/`C06`）、配置清洗与往返切换、内嵌 Orca 钱包插件只读交接指纹绑定与去重升级（`B16`）、注册表/Shell `PATH` 置顶、Windows 原生 PE 进程锁热替换（`.old.<ts>.exe`）、多 CLI 顺位 AI 自愈与探针路径重解析（`D01`/`D07`）、常驻「AI 修复」会话（含截图透传）、更新检测、量化报告与 `/v1/feedback` 回执校验。
 - **`device-only`（`cloudAuto` 未开启且非 `aiMode: "live"`，必须在物理真机或桌面 VM 人工确认）**：
   1. 系统级安全弹窗与签名体验（Windows SmartScreen / Defender、macOS Gatekeeper 去隔离零二次弹窗：`A02`）；
   2. 浏览器 `tokenmatrix://connect` 冷热启动单实例唤起（`A03`）；
@@ -73,7 +74,7 @@ tests/
 ### 3.1 跨平台路径占位符（`blocks/paths.mjs`）
 
 严禁在 Case 或夹具中硬编码个人绝对路径，统一使用以下占位符：
-- `~`：用户主目录（Windows `USERPROFILE` / macOS `HOME`）
+- `~` / `$HOME`：用户主目录（Windows `USERPROFILE` / macOS `HOME`）
 - `$MANAGED_BIN_DIR`：跨平台官方标准用户级 CLI 目录 `~/.local/bin`（Claude Code、Antigravity CLI 及 macOS Codex 入口）
 - `$CODEX_BIN_DIR`：Codex CLI 官方可见目录（Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` / macOS `~/.local/bin`；快照 `~/.codex` 或 `$MANAGED_BIN_DIR` 时在 Windows 上自动联动保护 `$CODEX_BIN_DIR`）
 - `$APP_LOG_FILE`：Windows `%APPDATA%\com.tokenmatrix.setup\logs\setup.log` / macOS `~/Library/Application Support/com.tokenmatrix.setup/logs/setup.log`
@@ -89,7 +90,7 @@ tests/
   - `install`（默认完整安装）、`connect_only`（仅鉴权规划）、`install_then_restore`（安装后一键恢复原配置）；
   - `install_then_switch:<codex|claude|agy>` 与 `install_then_switch_roundtrip:<codex|claude|agy>`（安装后单向或 `TM -> 原配置 -> TM` 往返切换 CLI 配置）；
   - `install_then_repair:<component>` 与 `repair:<component>`（走生产前端一致的 `start_ai_repair_session` 交互式修复会话，支持 `preInstall` + `postPreInstallSetup` 先干净安装再注入脏现场，并支持 `repairIssueIds`、`repairDescription`、`repairImages`）；
-  - 可选附加开关：`checkUpdate: true`（核验启动 `check_for_updates` 结果）、`testFeedback: true`（核验 `submit_feedback` 36 位 UUID 回执）。
+  - 可选附加开关：`checkUpdate: true`（核验启动 `check_for_updates` 结果）、`testFeedback: true`（核验 `submit_feedback` 36 位 UUID 回执）、`repeatRuns` / `repeatResetPaths`（多轮幂等/缓存复用核验，如 `C05`）。
 
 **防假阳性硬性规则（由 `case-loader.mjs` 与 `run-plan.mjs` 双重强制）**：
 1. `status: "active"` 且 `cloudAuto: true` 的 Case 必须为 `action.mode === "autorun"`，且 `verifyAuto` 必须包含显式声明了 `expectOutcome` 或 `expectReady` 的 `autorun_result_assert`（严禁仅校验 `expectAction`）；
