@@ -453,7 +453,7 @@ fn is_private_or_reserved_v6(v6: Ipv6Addr) -> bool {
         || (seg0 & 0xffc0) == 0xfe80
 }
 
-async fn validate_host_ips_not_private(url_str: &str, allow_loopback: bool) -> Result<(), String> {
+pub async fn validate_host_ips_not_private(url_str: &str, allow_loopback: bool) -> Result<(), String> {
     let parsed = reqwest::Url::parse(url_str).map_err(|e| format!("更新地址格式无效: {e}"))?;
     let host = parsed
         .host_str()

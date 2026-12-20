@@ -17,8 +17,8 @@
       --green-fg: #ffffff;
       --warn: #f59e0b;
       --danger: #ef4444;
-      --tm-bezel-bg: radial-gradient(circle at 78% 18%, #1e6b43 0%, #0d3a23 42%, #06180f 100%);
-      --tm-bezel-shadow: 0 2px 6px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.16);
+      --tm-bezel-bg: radial-gradient(circle at 82% 17%, rgba(60, 212, 137, 0.54) 0%, rgba(18, 122, 75, 0.18) 46%, transparent 72%), linear-gradient(135deg, #1e6f48 0%, #113f29 52%, #071e14 100%);
+      --tm-bezel-shadow: 0 2px 6px rgba(0, 0, 0, 0.42), inset 0 0 0 1px rgba(255, 255, 255, 0.16);
       --tm-wm: linear-gradient(102deg, #ffffff 0%, #f1fcf6 38%, #c5f7dd 64%, #76ebb0 84%, #10b981 100%);
       --font-sans: var(--orca-font-sans, -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif);
       --font-mono: var(--orca-font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
@@ -31,7 +31,7 @@
       --border: var(--orca-border-subtle, rgba(17, 24, 39, 0.09));
       --hover: var(--orca-bg-hover, rgba(17, 24, 39, 0.045));
       --surface-subtle: var(--orca-bg-elevated, rgba(17, 24, 39, 0.035));
-      --tm-bezel-shadow: 0 2px 6px rgba(3, 23, 14, 0.16), inset 0 1px 0 rgba(255, 255, 255, 0.18);
+      --tm-bezel-shadow: 0 2px 6px rgba(3, 23, 14, 0.18), inset 0 0 0 1px rgba(255, 255, 255, 0.18);
       --tm-wm: linear-gradient(102deg, #03170e 0%, #08482c 30%, #088f4c 58%, #07c160 80%, #44e391 100%);
     }
 
@@ -211,6 +211,14 @@
       color: var(--muted);
       line-height: 1.4;
     }
+    .upd-blocked {
+      display: none;
+      margin: -3px 0 8px;
+      font-size: 11px;
+      color: var(--warn);
+      line-height: 1.4;
+    }
+    .upd-blocked.show { display: block; }
     .upd-actions {
       display: flex;
       align-items: center;
@@ -809,10 +817,10 @@
       <div class="brand-lockup">
         <span class="brand-bezel" aria-hidden="true">
           <svg width="13" height="13" viewBox="0 0 18 18" fill="none">
-            <circle cx="5.2" cy="5.2" r="2.1" fill="#3de08c" />
-            <circle cx="12.8" cy="5.2" r="2.1" fill="#e6faef" fill-opacity="0.92" />
-            <circle cx="5.2" cy="12.8" r="2.1" fill="#e6faef" fill-opacity="0.92" />
-            <circle cx="12.8" cy="12.8" r="2.1" fill="#07c160" />
+            <circle cx="5.2" cy="5.2" r="2.15" fill="#52d994" />
+            <circle cx="12.8" cy="5.2" r="2.15" fill="#ebf5ef" />
+            <circle cx="5.2" cy="12.8" r="2.15" fill="#ebf5ef" />
+            <circle cx="12.8" cy="12.8" r="2.15" fill="#10c56a" />
           </svg>
         </span>
         <div class="brand-meta">
@@ -850,6 +858,7 @@
           <span id="upd-ver" class="upd-ver"></span>
         </div>
         <p id="upd-desc" class="upd-desc"></p>
+        <p id="upd-blocked" class="upd-blocked"></p>
         <div class="upd-actions">
           <button id="btn-upd-now" class="upd-btn primary" type="button">立即更新</button>
           <button id="btn-upd-later" class="upd-btn" type="button">稍后</button>
@@ -947,10 +956,10 @@
       <div class="auth-body">
         <div class="auth-logo" aria-hidden="true">
           <svg width="20" height="20" viewBox="0 0 18 18" fill="none">
-            <circle cx="5.2" cy="5.2" r="2.1" fill="#3de08c" />
-            <circle cx="12.8" cy="5.2" r="2.1" fill="#e6faef" fill-opacity="0.92" />
-            <circle cx="5.2" cy="12.8" r="2.1" fill="#e6faef" fill-opacity="0.92" />
-            <circle cx="12.8" cy="12.8" r="2.1" fill="#07c160" />
+            <circle cx="5.2" cy="5.2" r="2.15" fill="#52d994" />
+            <circle cx="12.8" cy="5.2" r="2.15" fill="#ebf5ef" />
+            <circle cx="5.2" cy="12.8" r="2.15" fill="#ebf5ef" />
+            <circle cx="12.8" cy="12.8" r="2.15" fill="#10c56a" />
           </svg>
         </div>
         <h2 class="auth-title">Token Matrix</h2>
@@ -992,6 +1001,8 @@
     let current = null;
     let toastTimer = null;
     let manualExpanded = false;
+    let applyingUpdateLocal = false;
+    let lastToastedUpdatedVersion = null;
 
     const $ = (id) => document.getElementById(id);
 
@@ -1011,6 +1022,89 @@
 
     function fmtMoney(v) {
       return "¥" + Number(v || 0).toFixed(2);
+    }
+
+    function isSemverAtLeast(installed, target) {
+      const re = /^\s*v?(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/i;
+      const mi = re.exec(String(installed || ""));
+      const mt = re.exec(String(target || ""));
+      if (!mi || !mt) return false;
+      const a = [Number(mi[1]), Number(mi[2]), Number(mi[3] || 0)];
+      const b = [Number(mt[1]), Number(mt[2]), Number(mt[3] || 0)];
+      for (let i = 0; i < 3; i++) {
+        if (a[i] > b[i]) return true;
+        if (a[i] < b[i]) return false;
+      }
+      return true;
+    }
+
+    function isWorkerUnavailableError(err) {
+      const text = String((err && (err.message || err.code)) || err || "").toLowerCase();
+      return (
+        text.includes("unavailable") ||
+        text.includes("closed") ||
+        text.includes("exited") ||
+        text.includes("disconnected") ||
+        text.includes("terminated") ||
+        text.includes("reset") ||
+        text.includes("aborted") ||
+        text.includes("not running")
+      );
+    }
+
+    function setUpdateButtonsDisabled(disabled, label) {
+      const nowBtn = $("btn-upd-now");
+      nowBtn.disabled = disabled;
+      if (label) nowBtn.textContent = label;
+      $("btn-upd-later").disabled = disabled;
+      $("btn-upd-ignore").disabled = disabled;
+    }
+
+    async function waitForPluginUpdateCompletion(targetVersion) {
+      applyingUpdateLocal = true;
+      $("sync-bar").classList.add("active");
+      setUpdateButtonsDisabled(true, "正在应用更新并重启插件…");
+      showToast("正在应用更新并重启插件…");
+
+      const deadline = Date.now() + 15_000;
+      while (Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 500));
+        if (!window.orca) break;
+        try {
+          const st = await window.orca.plugin.request("wallet:getState");
+          if (st && targetVersion && isSemverAtLeast(st.pluginVersion, targetVersion)) {
+            applyingUpdateLocal = false;
+            lastToastedUpdatedVersion = st.pluginVersion;
+            render(st);
+            showToast("已更新至 v" + st.pluginVersion);
+            return true;
+          }
+        } catch (err) {
+          if (!isWorkerUnavailableError(err)) {
+            // Keep polling briefly even on transient IPC errors while Orca reloads the worker.
+          }
+        }
+      }
+
+      applyingUpdateLocal = false;
+      try {
+        if (window.orca) {
+          const latest = await window.orca.plugin.request("wallet:getState");
+          if (latest) {
+            render(latest);
+            if (targetVersion && isSemverAtLeast(latest.pluginVersion, targetVersion)) {
+              lastToastedUpdatedVersion = latest.pluginVersion;
+              showToast("已更新至 v" + latest.pluginVersion);
+              return true;
+            }
+          }
+        }
+      } catch {
+        // ignore final refresh failure
+      }
+      if (current) render(current);
+      showToast("更新重启耗时较长，请稍后刷新查看");
+      return false;
     }
 
     function escapeHtml(text) {
@@ -1076,7 +1170,7 @@
       const prevStatus = current ? current.authStatus : null;
       current = s;
       const cfg = s.config;
-      const busy = Boolean(s.refreshing || s.updatingPlugin);
+      const busy = Boolean(s.refreshing || s.updatingPlugin || applyingUpdateLocal);
       $("sync-bar").classList.toggle("active", busy);
 
       $("recharge-link").href = cfg.links.walletUrl;
@@ -1109,6 +1203,10 @@
         manualExpanded = false;
         showToast("已授权登录");
       }
+      if (s.justUpdatedVersion && s.justUpdatedVersion !== lastToastedUpdatedVersion) {
+        lastToastedUpdatedVersion = s.justUpdatedVersion;
+        showToast("已更新至 v" + s.justUpdatedVersion);
+      }
 
       const acctLabel = formatAccountDisplay(s.account);
       const acctEl = $("brand-account");
@@ -1122,11 +1220,23 @@
         updBar.classList.add("show");
         $("upd-ver").textContent = "v" + cfg.update.version;
         $("upd-desc").textContent = cfg.update.summary;
+        const blockedEl = $("upd-blocked");
+        const blockedReason = s.updateBlockedReason || "";
+        blockedEl.textContent = blockedReason;
+        blockedEl.classList.toggle("show", Boolean(blockedReason));
+
+        const updatingNow = Boolean(s.updatingPlugin || applyingUpdateLocal);
         const nowBtn = $("btn-upd-now");
-        nowBtn.disabled = Boolean(s.updatingPlugin);
-        nowBtn.textContent = s.updatingPlugin ? "更新中…" : "立即更新";
-        $("btn-upd-later").disabled = Boolean(s.updatingPlugin);
-        $("btn-upd-ignore").disabled = Boolean(s.updatingPlugin);
+        nowBtn.disabled = updatingNow || Boolean(blockedReason);
+        nowBtn.textContent = applyingUpdateLocal
+          ? "正在应用更新并重启插件…"
+          : s.updatingPlugin
+            ? "更新中…"
+            : blockedReason
+              ? "需升级 Orca"
+              : "立即更新";
+        $("btn-upd-later").disabled = updatingNow;
+        $("btn-upd-ignore").disabled = updatingNow;
       } else {
         updBar.classList.remove("show");
       }
@@ -1246,9 +1356,37 @@
     });
 
     $("btn-upd-now").addEventListener("click", async () => {
-      if (!window.orca) return;
-      const res = await window.orca.plugin.request("wallet:applyUpdate");
+      if (!window.orca || applyingUpdateLocal) return;
+      const targetVersion =
+        current && current.config && current.config.update ? current.config.update.version : "";
+      applyingUpdateLocal = true;
+      $("sync-bar").classList.add("active");
+      setUpdateButtonsDisabled(true, "更新中…");
+
+      let res = null;
+      try {
+        res = await window.orca.plugin.request("wallet:applyUpdate");
+      } catch (err) {
+        if (isWorkerUnavailableError(err)) {
+          await waitForPluginUpdateCompletion(targetVersion);
+          return;
+        }
+        applyingUpdateLocal = false;
+        if (current) render(current);
+        showToast("更新请求失败，请稍后重试");
+        return;
+      }
+
+      if (res && res.status === "applying") {
+        await waitForPluginUpdateCompletion(res.targetVersion || targetVersion);
+        return;
+      }
+
+      applyingUpdateLocal = false;
+      if (current) render(current);
+
       if (res && res.ok) {
+        if (res.targetVersion) lastToastedUpdatedVersion = res.targetVersion;
         showToast(res.message || "插件已更新");
       } else if (res && res.fallbackUrl) {
         if (res.message) showToast(res.message);

@@ -1316,15 +1316,21 @@ impl SetupCoordinator {
             }
         }
 
-        // 阶段 2B：升级收敛后同步核验并安装/补装 Token Matrix Orca 钱包插件（支持离线内嵌安装与打开 Orca 后自动补装）
+        // 阶段 2B：升级收敛后同步核验并安装/补装 Token Matrix Orca 钱包插件（支持 COS 优先离线兜底与打开 Orca 后自动补装）
         let orca_floor = self.effective_desktop_floor(ComponentId::Orca);
         if let DesktopInspection::Satisfied(orca_app) =
             desktop::inspect_installed_desktop(ComponentId::Orca, &orca_floor)
         {
+            let orca_ver = orca_app
+                .version
+                .as_ref()
+                .map(ToString::to_string)
+                .or_else(|| orca_app.raw_version.clone());
             match self
                 .setup_orca_wallet_plugin_and_watch(
                     home,
                     Some(orca_app.executable.as_path()),
+                    orca_ver.as_deref(),
                     &api_key,
                 )
                 .await
@@ -2547,11 +2553,22 @@ impl SetupCoordinator {
                 credential::load_api_key().ok().flatten(),
             ) {
                 let site_root = auth::effective_website_root();
+                let orca_floor = self.effective_desktop_floor(ComponentId::Orca);
+                let orca_ver = match desktop::inspect_installed_desktop(ComponentId::Orca, &orca_floor)
+                {
+                    DesktopInspection::Satisfied(app)
+                    | DesktopInspection::NeedsUpgrade { app, .. } => {
+                        app.version.map(|v| v.to_string()).or(app.raw_version)
+                    }
+                    DesktopInspection::Missing => None,
+                };
                 self.arm_orca_wallet_plugin_watcher(
                     home,
                     Some(path),
+                    orca_ver,
                     site_root,
                     api_key,
+                    true,
                     true,
                 );
             }
@@ -2563,23 +2580,33 @@ impl SetupCoordinator {
         &self,
         home: &std::path::Path,
         installed_orca_exe: Option<&std::path::Path>,
+        installed_orca_version: Option<&str>,
         api_key: &str,
     ) -> orca_plugin::OrcaWalletPluginOutcome {
         let site_root = auth::effective_website_root();
+        let options = orca_plugin::OrcaWalletPluginSetupOptions {
+            installed_orca_version,
+            bundle_mode: self.bundle.manifest.mode,
+            allow_remote_fetch: true,
+        };
         let outcome = orca_plugin::setup_orca_wallet_plugin_best_effort(
             home,
             installed_orca_exe,
             &site_root,
             api_key,
+            options,
             &self.log,
         )
         .await;
         if outcome == orca_plugin::OrcaWalletPluginOutcome::HostNotReady {
+            // 主流程已预落盘验证后的 current/ 目录，后台 watcher 轮询期间不再重复请求远端 /latest
             self.arm_orca_wallet_plugin_watcher(
                 home.to_path_buf(),
                 installed_orca_exe.map(std::path::Path::to_path_buf),
+                installed_orca_version.map(str::to_owned),
                 site_root,
                 zeroize::Zeroizing::new(api_key.to_owned()),
+                false,
                 false,
             );
         }
@@ -2587,14 +2614,17 @@ impl SetupCoordinator {
     }
 
     /// 当安装或升级结束时 Orca 尚未打开，或者用户刚点击「打开 Orca」时，在后台轻量监听 Orca 宿主就绪后
-    /// 自动静默完成钱包插件离线安装与审批（全局单飞原子锁，未启动时不拉任何子进程）。
+    /// 自动静默完成钱包插件安装与审批（全局单飞原子锁，未启动时不拉任何子进程，且绝不在轮询中重复拉远端接口）。
+    #[allow(clippy::too_many_arguments)]
     fn arm_orca_wallet_plugin_watcher(
         &self,
         home: PathBuf,
         orca_exe: Option<PathBuf>,
+        installed_orca_version: Option<String>,
         site_root: String,
         api_key: zeroize::Zeroizing<String>,
         launched_now: bool,
+        allow_remote_fetch_once: bool,
     ) {
         use std::sync::atomic::Ordering;
         if cfg!(test)
@@ -2613,6 +2643,7 @@ impl SetupCoordinator {
 
         let active_flag = Arc::clone(&self.orca_plugin_watch_active);
         let log = self.log.clone();
+        let bundle_mode = self.bundle.manifest.mode;
         tauri::async_runtime::spawn(async move {
             struct ClearOnDrop(Arc<std::sync::atomic::AtomicBool>);
             impl Drop for ClearOnDrop {
@@ -2640,11 +2671,17 @@ impl SetupCoordinator {
             // Orca 刚拉起后给 Electron 主进程与本地 IPC 套接字预热 2 秒，随后最多重试 12 次（~32s）
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
             for attempt in 0..12 {
+                let options = orca_plugin::OrcaWalletPluginSetupOptions {
+                    installed_orca_version: installed_orca_version.as_deref(),
+                    bundle_mode,
+                    allow_remote_fetch: allow_remote_fetch_once && attempt == 0,
+                };
                 let outcome = orca_plugin::setup_orca_wallet_plugin_best_effort(
                     &home,
                     orca_exe.as_deref(),
                     &site_root,
                     &api_key,
+                    options,
                     &log,
                 )
                 .await;
@@ -5836,8 +5873,26 @@ impl SetupCoordinator {
 
         // 阶段 4B：Orca 就绪后顺手安装 Token Matrix 钱包插件并落盘一次性只读交接凭据（静默 best-effort，不阻断装机）
         if let Some(exe_path) = &orca_exe {
+            let orca_floor = self.effective_desktop_floor(ComponentId::Orca);
+            let orca_ver = match desktop::inspect_installed_desktop(ComponentId::Orca, &orca_floor) {
+                DesktopInspection::Satisfied(app)
+                | DesktopInspection::NeedsUpgrade { app, .. } => {
+                    app.version.map(|v| v.to_string()).or(app.raw_version)
+                }
+                DesktopInspection::Missing => self
+                    .bundle
+                    .manifest
+                    .components
+                    .get(&ComponentId::Orca)
+                    .map(|c| c.version.clone()),
+            };
             let _ = self
-                .setup_orca_wallet_plugin_and_watch(&home, Some(exe_path.as_path()), api_key)
+                .setup_orca_wallet_plugin_and_watch(
+                    &home,
+                    Some(exe_path.as_path()),
+                    orca_ver.as_deref(),
+                    api_key,
+                )
                 .await;
         }
 

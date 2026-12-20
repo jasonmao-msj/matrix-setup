@@ -3,7 +3,7 @@
   "execution": "trusted-worker",
   "id": "wallet",
   "name": "Token Matrix 钱包",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "在 Orca 状态栏与右侧边栏实时查看 Token Matrix 可用余额与本月模型用量分布（纯金额视图，零 Token 指标）。",
   "icon": "assets/icon.png",
   "author": {
@@ -27,7 +27,7 @@
         "id": "wallet",
         "title": "Token Matrix 钱包",
         "icon": {
-          "path": "M7 19a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0ZM34 19a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0ZM7 45a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0ZM34 45a11.5 11.5 0 1 0 23 0a11.5 11.5 0 1 0 -23 0Z",
+          "path": "M18 4H46A14 14 0 0 1 60 18V46A14 14 0 0 1 46 60H18A14 14 0 0 1 4 46V18A14 14 0 0 1 18 4ZM16.3 22.5A6.2 6.2 0 1 0 28.7 22.5A6.2 6.2 0 1 0 16.3 22.5ZM35.3 22.5A6.2 6.2 0 1 0 47.7 22.5A6.2 6.2 0 1 0 35.3 22.5ZM16.3 41.5A6.2 6.2 0 1 0 28.7 41.5A6.2 6.2 0 1 0 16.3 41.5ZM35.3 41.5A6.2 6.2 0 1 0 47.7 41.5A6.2 6.2 0 1 0 35.3 41.5Z",
           "viewBox": "0 0 64 64",
           "mode": "fill"
         },
@@ -43,14 +43,6 @@
         "alignment": "right",
         "tooltip": "Token Matrix 钱包",
         "command": "wallet.toggleSidebar"
-      },
-      {
-        "id": "tm-refresh",
-        "text": "↻",
-        "tone": "neutral",
-        "alignment": "right",
-        "tooltip": "刷新",
-        "command": "wallet.refresh"
       }
     ],
     "commands": [

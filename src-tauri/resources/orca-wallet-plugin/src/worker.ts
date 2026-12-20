@@ -1,9 +1,6 @@
-import { execFile } from "node:child_process";
 import crypto from "node:crypto";
-import fs from "node:fs";
 import http, { type IncomingMessage, type Server } from "node:http";
 import os from "node:os";
-import path from "node:path";
 import type { JsonValue } from "orca/host";
 import type { OrcaWorkerApi } from "orca/worker";
 import { readInstallerHandoff } from "./handoff";
@@ -21,8 +18,26 @@ import type {
   StartAuthResult,
   WalletSummary,
 } from "./types";
+import {
+  downloadVerifiedBundle,
+  getEffectiveUpdateOrigin,
+  getPluginCurrentDir,
+  isAllowedBundleUrl,
+  isStrictNewerSemver,
+  MAX_BUNDLE_COMPRESSED_BYTES,
+  normalizeMinOrca,
+  parseOrcaCliVersion,
+  pathsPointToSameLocation,
+  runOrcaCliJson,
+  satisfiesOrcaEngineRange,
+  spawnDetachedOrcaUpdate,
+  stageAndSwapPluginDir,
+} from "./updater";
 
-const PLUGIN_VERSION = "1.1.1";
+const PLUGIN_VERSION = "1.2.0";
+const PENDING_UPDATE_TTL_MS = 5 * 60 * 1000;
+const APPLYING_UPDATE_FALLBACK_RESET_MS = 20_000;
+const DETACHED_RELOAD_DELAY_MS = 60;
 const PLUGIN_CLIENT_ID = "orca-wallet";
 const DEFAULT_API_ORIGIN = "https://www.token-matrix.com";
 const DEFAULT_DOWNLOAD_URL = "https://www.token-matrix.com/#download";
@@ -46,8 +61,6 @@ const SLEEP_DRIFT_THRESHOLD_MS = 60_000;
 const SLEEP_RECOVERY_MIN_MS = 3_000;
 const SLEEP_RECOVERY_MAX_MS = 30_000;
 const MANUAL_REFRESH_COOLDOWN_MS = 5_000;
-const SPINNER_INTERVAL_MS = 200;
-const SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 
 export interface PollDelayOptions {
   consecutiveFailures?: number;
@@ -61,33 +74,49 @@ export interface WorkerRuntimeOverrides {
   now?: () => number;
   rng?: () => number;
   getTimezone?: () => string;
-  runOrcaCliJson?: (args: readonly string[]) => Promise<{ ok: boolean; stdout: string }>;
+  runOrcaCliJson?: (
+    args: readonly string[],
+    options?: { timeoutMs?: number },
+  ) => Promise<{ ok: boolean; stdout: string }>;
+  spawnDetachedOrcaUpdate?: (pluginKey: string) => boolean;
+  scheduleDetachedReload?: (fn: () => void, delayMs: number) => void;
   setPollTimeout?: (fn: () => void, delayMs: number) => unknown;
   clearPollTimeout?: (handle: unknown) => void;
-  setSpinnerInterval?: (fn: () => void, intervalMs: number) => unknown;
-  clearSpinnerInterval?: (handle: unknown) => void;
 }
 
 interface WorkerRuntimeDeps {
   now: () => number;
   rng: () => number;
   getTimezone: () => string;
-  runOrcaCliJson: (args: readonly string[]) => Promise<{ ok: boolean; stdout: string }>;
+  runOrcaCliJson: (
+    args: readonly string[],
+    options?: { timeoutMs?: number },
+  ) => Promise<{ ok: boolean; stdout: string }>;
+  spawnDetachedOrcaUpdate: (pluginKey: string) => boolean;
+  scheduleDetachedReload: (fn: () => void, delayMs: number) => void;
   setPollTimeout: (fn: () => void, delayMs: number) => unknown;
   clearPollTimeout: (handle: unknown) => void;
-  setSpinnerInterval: (fn: () => void, intervalMs: number) => unknown;
-  clearSpinnerInterval: (handle: unknown) => void;
+}
+
+const activeAuxTimers = new Set<ReturnType<typeof setTimeout>>();
+
+function scheduleAuxTimer(fn: () => void, delayMs: number): void {
+  const timer = setTimeout(() => {
+    activeAuxTimers.delete(timer);
+    fn();
+  }, delayMs);
+  activeAuxTimers.add(timer);
 }
 
 const DEFAULT_RUNTIME_DEPS: WorkerRuntimeDeps = {
   now: () => Date.now(),
   rng: () => Math.random(),
   getTimezone: () => resolveTimezone(),
-  runOrcaCliJson: (args) => runOrcaCliJson(args),
+  runOrcaCliJson: (args, options) => runOrcaCliJson(args, options),
+  spawnDetachedOrcaUpdate: (pluginKey) => spawnDetachedOrcaUpdate(pluginKey),
+  scheduleDetachedReload: (fn, delayMs) => scheduleAuxTimer(fn, delayMs),
   setPollTimeout: (fn, delayMs) => setTimeout(fn, delayMs),
   clearPollTimeout: (handle) => clearTimeout(handle as number),
-  setSpinnerInterval: (fn, intervalMs) => setInterval(fn, intervalMs),
-  clearSpinnerInterval: (handle) => clearInterval(handle as number),
 };
 
 let runtimeDeps: WorkerRuntimeDeps = { ...DEFAULT_RUNTIME_DEPS };
@@ -102,10 +131,12 @@ export function setWorkerRuntimeForTest(overrides: WorkerRuntimeOverrides | null
     rng: overrides.rng ?? DEFAULT_RUNTIME_DEPS.rng,
     getTimezone: overrides.getTimezone ?? DEFAULT_RUNTIME_DEPS.getTimezone,
     runOrcaCliJson: overrides.runOrcaCliJson ?? DEFAULT_RUNTIME_DEPS.runOrcaCliJson,
+    spawnDetachedOrcaUpdate:
+      overrides.spawnDetachedOrcaUpdate ?? DEFAULT_RUNTIME_DEPS.spawnDetachedOrcaUpdate,
+    scheduleDetachedReload:
+      overrides.scheduleDetachedReload ?? DEFAULT_RUNTIME_DEPS.scheduleDetachedReload,
     setPollTimeout: overrides.setPollTimeout ?? DEFAULT_RUNTIME_DEPS.setPollTimeout,
     clearPollTimeout: overrides.clearPollTimeout ?? DEFAULT_RUNTIME_DEPS.clearPollTimeout,
-    setSpinnerInterval: overrides.setSpinnerInterval ?? DEFAULT_RUNTIME_DEPS.setSpinnerInterval,
-    clearSpinnerInterval: overrides.clearSpinnerInterval ?? DEFAULT_RUNTIME_DEPS.clearSpinnerInterval,
   };
 }
 
@@ -129,6 +160,12 @@ const SECURITY_HEADERS: Record<string, string> = {
   "x-content-type-options": "nosniff",
 };
 
+interface PendingUpdateRecord {
+  fromVersion: string;
+  targetVersion: string;
+  startedAtMs: number;
+}
+
 interface CachedState {
   account: AccountIdentity;
   balanceYuan: number;
@@ -147,6 +184,7 @@ interface CachedState {
   snoozedUntilMs: number;
   lastOverviewAtMs: number;
   lastAlertLevel: BalanceLevel;
+  pendingUpdate: PendingUpdateRecord | null;
 }
 
 interface PendingAuthSession {
@@ -179,6 +217,7 @@ const DEFAULT_CACHE: CachedState = {
   snoozedUntilMs: 0,
   lastOverviewAtMs: 0,
   lastAlertLevel: "normal",
+  pendingUpdate: null,
 };
 
 export function defaultRemoteConfig(apiOrigin: string): RemoteConfig {
@@ -186,7 +225,7 @@ export function defaultRemoteConfig(apiOrigin: string): RemoteConfig {
   return {
     version: "default",
     labels: {
-      statusPrefix: "可用",
+      statusPrefix: "",
       balanceTitle: "可用余额",
       rechargeCta: "去充值",
       todayLabel: "今日已用",
@@ -296,21 +335,64 @@ export function normalizeRemoteConfig(raw: unknown, apiOrigin: string): RemoteCo
 
   let update: RemoteConfig["update"] = null;
   if (obj.update && typeof obj.update === "object" && typeof obj.update.version === "string" && obj.update.version.trim()) {
+    const rawUpd = obj.update;
     const dl =
-      typeof obj.update.downloadUrl === "string" && isAllowedExternalUrl(obj.update.downloadUrl.trim(), apiOrigin)
-        ? obj.update.downloadUrl.trim()
+      typeof rawUpd.downloadUrl === "string" && isAllowedExternalUrl(rawUpd.downloadUrl.trim(), apiOrigin)
+        ? rawUpd.downloadUrl.trim()
         : undefined;
+    const bundleUrl =
+      typeof rawUpd.bundleUrl === "string" && isAllowedBundleUrl(rawUpd.bundleUrl.trim())
+        ? rawUpd.bundleUrl.trim()
+        : undefined;
+    const bundleUrls = Array.isArray(rawUpd.bundleUrls)
+      ? Array.from(
+          new Set(
+            rawUpd.bundleUrls
+              .filter((u): u is string => typeof u === "string" && isAllowedBundleUrl(u.trim()))
+              .map((u) => u.trim()),
+          ),
+        ).slice(0, 4)
+      : [];
+    const bundleSha256 =
+      typeof rawUpd.bundleSha256 === "string" && /^[0-9a-f]{64}$/i.test(rawUpd.bundleSha256.trim())
+        ? rawUpd.bundleSha256.trim().toLowerCase()
+        : undefined;
+    const rawSize = Number(rawUpd.bundleSize);
+    const bundleSize =
+      Number.isSafeInteger(rawSize) && rawSize > 0 && rawSize <= MAX_BUNDLE_COMPRESSED_BYTES
+        ? rawSize
+        : undefined;
+    const signatureKeyId =
+      typeof rawUpd.signatureKeyId === "string" && rawUpd.signatureKeyId.trim()
+        ? rawUpd.signatureKeyId.trim().slice(0, 32)
+        : undefined;
+    const signature =
+      typeof rawUpd.signature === "string" && /^[A-Za-z0-9+/]{80,128}={0,2}$/.test(rawUpd.signature.trim())
+        ? rawUpd.signature.trim()
+        : undefined;
+    const minOrca = normalizeMinOrca(rawUpd.minOrca) ?? undefined;
+    const requiresReconsent =
+      typeof rawUpd.requiresReconsent === "boolean" ? rawUpd.requiresReconsent : undefined;
+
     update = {
-      version: obj.update.version.trim().slice(0, 32),
-      summary: nonEmptyString(obj.update.summary, "优化性能与稳定性", 140),
+      version: rawUpd.version.trim().slice(0, 32),
+      summary: nonEmptyString(rawUpd.summary, "优化性能与稳定性", 140),
       ...(dl ? { downloadUrl: dl } : {}),
+      ...(bundleUrl ? { bundleUrl } : {}),
+      ...(bundleUrls.length > 0 ? { bundleUrls } : {}),
+      ...(bundleSha256 ? { bundleSha256 } : {}),
+      ...(bundleSize !== undefined ? { bundleSize } : {}),
+      ...(signatureKeyId ? { signatureKeyId } : {}),
+      ...(signature ? { signature } : {}),
+      ...(minOrca ? { minOrca } : {}),
+      ...(requiresReconsent !== undefined ? { requiresReconsent } : {}),
     };
   }
 
   return {
     version: nonEmptyString(obj.version, base.version, 48),
     labels: {
-      statusPrefix: nonEmptyString(labels.statusPrefix, base.labels.statusPrefix, 16),
+      statusPrefix: typeof labels.statusPrefix === "string" ? labels.statusPrefix.trim().slice(0, 16) : base.labels.statusPrefix,
       balanceTitle: nonEmptyString(labels.balanceTitle, base.labels.balanceTitle, 24),
       rechargeCta: nonEmptyString(labels.rechargeCta, base.labels.rechargeCta, 16),
       todayLabel: nonEmptyString(labels.todayLabel, base.labels.todayLabel, 20),
@@ -384,19 +466,7 @@ export function parseServerBalanceLevel(raw: unknown): BalanceLevel | null {
 }
 
 export function isNewerSemver(remote: string, current: string): boolean {
-  const parse = (v: string) =>
-    v
-      .replace(/^v/i, "")
-      .split(".")
-      .slice(0, 3)
-      .map((n) => Number.parseInt(n, 10) || 0);
-  const r = parse(remote);
-  const c = parse(current);
-  for (let i = 0; i < 3; i++) {
-    if ((r[i] ?? 0) > (c[i] ?? 0)) return true;
-    if ((r[i] ?? 0) < (c[i] ?? 0)) return false;
-  }
-  return false;
+  return isStrictNewerSemver(remote, current);
 }
 
 export function isSemverAtLeast(installed: string, target: string): boolean {
@@ -700,17 +770,8 @@ function shouldShowUpdate(cache: CachedState, config: RemoteConfig, authStatus: 
 
 let activeAuthSession: PendingAuthSession | null = null;
 let cancelPollTimer: (() => void) | null = null;
-let cancelSpinTimer: (() => void) | null = null;
 let workerDeactivated = false;
 const activeControllers = new Set<AbortController>();
-
-function stopSpinner(): void {
-  if (cancelSpinTimer) {
-    const cancel = cancelSpinTimer;
-    cancelSpinTimer = null;
-    cancel();
-  }
-}
 
 function abortActiveRequests(): void {
   for (const ctrl of activeControllers) {
@@ -745,69 +806,17 @@ function stopPolling(): void {
 export function deactivate(): void {
   workerDeactivated = true;
   stopPolling();
-  stopSpinner();
+  for (const timer of activeAuxTimers) {
+    clearTimeout(timer);
+  }
+  activeAuxTimers.clear();
   abortActiveRequests();
   teardownPendingAuth();
-}
-
-function resolveLocalOrcaCli(): { command: string; prefixArgs: string[] } | null {
-  const plat = os.platform();
-  const home = os.homedir();
-  const candidates: string[] = [];
-
-  if (plat === "darwin") {
-    candidates.push(
-      "/Applications/Orca.app/Contents/Resources/bin/orca",
-      path.join(home, "Applications", "Orca.app", "Contents", "Resources", "bin", "orca"),
-      "/opt/homebrew/bin/orca",
-      "/usr/local/bin/orca",
-      path.join(home, ".local", "bin", "orca"),
-    );
-  } else if (plat === "win32") {
-    const lad = process.env.LOCALAPPDATA || path.join(home, "AppData", "Local");
-    const pf = process.env.ProgramFiles || "C:\\Program Files";
-    candidates.push(
-      path.join(lad, "Programs", "Orca", "resources", "bin", "orca.exe"),
-      path.join(lad, "Programs", "Orca", "resources", "bin", "orca.cmd"),
-      path.join(lad, "Orca", "resources", "bin", "orca.exe"),
-      path.join(pf, "Orca", "resources", "bin", "orca.exe"),
-      path.join(pf, "Orca", "resources", "bin", "orca.cmd"),
-      path.join(home, ".local", "bin", "orca.exe"),
-    );
-  } else {
-    candidates.push(path.join(home, ".local", "bin", "orca"), "/usr/local/bin/orca");
-  }
-
-  for (const cand of candidates) {
-    if (fs.existsSync(cand)) {
-      if (plat === "win32" && cand.toLowerCase().endsWith(".cmd")) {
-        return { command: process.env.ComSpec || "cmd.exe", prefixArgs: ["/d", "/s", "/c", cand] };
-      }
-      return { command: cand, prefixArgs: [] };
-    }
-  }
-  return null;
-}
-
-function runOrcaCliJson(args: readonly string[]): Promise<{ ok: boolean; stdout: string }> {
-  const cli = resolveLocalOrcaCli();
-  if (!cli) return Promise.resolve({ ok: false, stdout: "" });
-  return new Promise((resolve) => {
-    execFile(
-      cli.command,
-      [...cli.prefixArgs, ...args],
-      { timeout: 25_000, windowsHide: true },
-      (err, stdout) => {
-        resolve({ ok: !err, stdout: stdout || "" });
-      },
-    );
-  });
 }
 
 export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   workerDeactivated = false;
   stopPolling();
-  stopSpinner();
 
   const saved = await orca.storage.get(STORAGE_STATE_KEY);
   const parsed =
@@ -831,7 +840,40 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       typeof parsed.overviewEtag === "string" && parsed.overviewEtag.trim()
         ? parsed.overviewEtag.trim()
         : null,
+    pendingUpdate:
+      parsed.pendingUpdate &&
+      typeof parsed.pendingUpdate === "object" &&
+      typeof parsed.pendingUpdate.fromVersion === "string" &&
+      typeof parsed.pendingUpdate.targetVersion === "string" &&
+      typeof parsed.pendingUpdate.startedAtMs === "number" &&
+      Number.isFinite(parsed.pendingUpdate.startedAtMs)
+        ? {
+            fromVersion: parsed.pendingUpdate.fromVersion,
+            targetVersion: parsed.pendingUpdate.targetVersion,
+            startedAtMs: parsed.pendingUpdate.startedAtMs,
+          }
+        : null,
   };
+
+  let justUpdatedVersion: string | null = null;
+  if (cache.pendingUpdate) {
+    const ageMs = runtimeDeps.now() - cache.pendingUpdate.startedAtMs;
+    if (
+      ageMs >= 0 &&
+      ageMs <= PENDING_UPDATE_TTL_MS &&
+      isSemverAtLeast(PLUGIN_VERSION, cache.pendingUpdate.targetVersion)
+    ) {
+      justUpdatedVersion = PLUGIN_VERSION;
+      cache = { ...cache, pendingUpdate: null };
+      await orca.storage.set(STORAGE_STATE_KEY, cache as unknown as JsonValue);
+    } else if (ageMs > PENDING_UPDATE_TTL_MS || ageMs < 0) {
+      cache = { ...cache, pendingUpdate: null };
+      await orca.storage.set(STORAGE_STATE_KEY, cache as unknown as JsonValue);
+    }
+  }
+
+  let cachedHostOrcaVersion: string | null | undefined = undefined;
+  let probingHostOrcaVersion: Promise<string | null> | null = null;
 
   const readEffectiveApiOrigin = async (): Promise<string> => {
     const configured = await orca.settings.get("apiOrigin");
@@ -908,7 +950,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     summary: null,
     overview: null,
   };
-  let spinnerCount = 0;
+  let refreshingCount = 0;
   let refreshing = false;
   let updatingPlugin = false;
   let manualCodeInFlight = false;
@@ -923,6 +965,20 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     activeAuthSession && !activeAuthSession.consumed ? activeAuthSession.authorizeUrl : null;
   const currentConfig = (): RemoteConfig =>
     cache.config ? normalizeRemoteConfig(cache.config, apiOrigin) : defaultRemoteConfig(apiOrigin);
+
+  const computeUpdateBlockedReason = (config: RemoteConfig): string | null => {
+    const upd = config.update;
+    if (!upd || !upd.minOrca || !isNewerSemver(upd.version, PLUGIN_VERSION)) {
+      return null;
+    }
+    if (
+      typeof cachedHostOrcaVersion === "string" &&
+      !satisfiesOrcaEngineRange(cachedHostOrcaVersion, upd.minOrca)
+    ) {
+      return `需先将 Orca 升级至 v${upd.minOrca} 或更高版本（当前 v${cachedHostOrcaVersion}）`;
+    }
+    return null;
+  };
 
   const buildSummary = (): WalletSummary => {
     const authStatus = currentAuthStatus();
@@ -950,13 +1006,53 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
       refreshing,
       updatingPlugin,
       updateVisible: shouldShowUpdate(cache, config, authStatus, runtimeDeps.now()),
+      justUpdatedVersion,
+      updateBlockedReason: computeUpdateBlockedReason(config),
       lastError,
     };
   };
 
-  const syncStatusBar = async (summary: WalletSummary, refreshGlyph = "↻"): Promise<void> => {
-    const prefix = summary.config.labels.statusPrefix || "可用";
+  const ensureHostOrcaVersion = async (): Promise<string | null> => {
+    if (cachedHostOrcaVersion !== undefined) {
+      return cachedHostOrcaVersion;
+    }
+    if (probingHostOrcaVersion) {
+      return probingHostOrcaVersion;
+    }
+    const prevBlocked = computeUpdateBlockedReason(currentConfig());
+    probingHostOrcaVersion = (async () => {
+      try {
+        const res = await runtimeDeps.runOrcaCliJson(["--version"], { timeoutMs: 5_000 });
+        cachedHostOrcaVersion = res.ok ? parseOrcaCliVersion(res.stdout) : null;
+      } catch {
+        cachedHostOrcaVersion = null;
+      } finally {
+        probingHostOrcaVersion = null;
+      }
+      if (!workerDeactivated) {
+        const nextBlocked = computeUpdateBlockedReason(currentConfig());
+        if (nextBlocked !== prevBlocked) {
+          orca.panels.post("wallet:update", buildSummary() as unknown as JsonValue);
+        }
+      }
+      return cachedHostOrcaVersion;
+    })();
+    return probingHostOrcaVersion;
+  };
 
+  const maybeProbeHostVersionForUpdate = (config: RemoteConfig): void => {
+    const upd = config.update;
+    if (
+      cachedHostOrcaVersion === undefined &&
+      upd &&
+      upd.minOrca &&
+      isNewerSemver(upd.version, PLUGIN_VERSION)
+    ) {
+      void ensureHostOrcaVersion();
+    }
+  };
+
+  const syncStatusBar = async (summary: WalletSummary): Promise<void> => {
     if (summary.authStatus !== "signed_in") {
       await orca.host.call("statusBar.update", {
         id: "tm-balance",
@@ -964,10 +1060,6 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         tooltip: "Token Matrix 钱包",
         tone: "neutral",
         visible: true,
-      });
-      await orca.host.call("statusBar.update", {
-        id: "tm-refresh",
-        visible: false,
       });
       return;
     }
@@ -983,18 +1075,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     await orca.host.call("statusBar.update", {
       id: "tm-balance",
       text: summary.masked
-        ? `⠶ ${prefix} ****`
-        : `⠶ ${prefix} ${formatStatusBalance(summary.balanceYuan)}`,
+        ? "⠶ ****"
+        : `⠶ ${formatStatusBalance(summary.balanceYuan)}`,
       tooltip: "Token Matrix 钱包",
       tone,
-      visible: true,
-    });
-
-    await orca.host.call("statusBar.update", {
-      id: "tm-refresh",
-      text: refreshGlyph,
-      tooltip: summary.refreshing ? "正在刷新余额…" : "刷新",
-      tone: "neutral",
       visible: true,
     });
   };
@@ -1030,41 +1114,21 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     }
   };
 
-  const beginSpinner = (): void => {
-    spinnerCount += 1;
+  const beginRefreshing = (): void => {
+    refreshingCount += 1;
     refreshing = true;
-    if (cancelSpinTimer) return;
-    let frameIdx = 0;
-    const clearFn = runtimeDeps.clearSpinnerInterval;
-    const handle = runtimeDeps.setSpinnerInterval(() => {
-      if (workerDeactivated || !accessToken || spinnerCount <= 0) {
-        stopSpinner();
-        return;
-      }
-      frameIdx = (frameIdx + 1) % SPINNER_FRAMES.length;
-      void orca.host.call("statusBar.update", {
-        id: "tm-refresh",
-        text: SPINNER_FRAMES[frameIdx],
-        tooltip: "正在刷新余额…",
-        tone: "neutral",
-        visible: true,
-      });
-    }, SPINNER_INTERVAL_MS);
-    cancelSpinTimer = () => clearFn(handle);
   };
 
-  const endSpinner = (): void => {
-    spinnerCount = Math.max(0, spinnerCount - 1);
-    if (spinnerCount === 0) {
-      stopSpinner();
+  const endRefreshing = (): void => {
+    refreshingCount = Math.max(0, refreshingCount - 1);
+    if (refreshingCount === 0) {
       refreshing = false;
     }
   };
 
   const clearAuthLocal = async (errorNotice: string | null = null): Promise<WalletSummary> => {
     stopPolling();
-    spinnerCount = 0;
-    stopSpinner();
+    refreshingCount = 0;
     teardownPendingAuth();
     refreshing = false;
     accessToken = null;
@@ -1161,13 +1225,12 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const showSpinner = Boolean(options.showSpinner);
     const promise = (async (): Promise<WalletSummary> => {
       if (workerDeactivated) return buildSummary();
-      let spinnerAcquired = false;
+      let refreshingAcquired = false;
       if (showSpinner) {
-        beginSpinner();
-        spinnerAcquired = true;
+        beginRefreshing();
+        refreshingAcquired = true;
         const pendingSummary = buildSummary();
         orca.panels.post("wallet:update", pendingSummary as unknown as JsonValue);
-        await syncStatusBar(pendingSummary, SPINNER_FRAMES[0]);
       }
 
       let signedOutDuringFetch = false;
@@ -1179,6 +1242,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const headers: Record<string, string> = {
           authorization: `Bearer ${tokenAtStart}`,
           accept: "application/json",
+          "x-plugin-version": PLUGIN_VERSION,
         };
         if (!forceRefresh && cache.summaryEtag) {
           headers["if-none-match"] = cache.summaryEtag;
@@ -1283,9 +1347,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         };
         lastError = null;
         await maybeNotifyBalanceThreshold(nextLevel, cache.balanceYuan);
-        if (spinnerAcquired) {
-          endSpinner();
-          spinnerAcquired = false;
+        if (refreshingAcquired) {
+          endRefreshing();
+          refreshingAcquired = false;
         }
         if (workerDeactivated) return buildSummary();
         emitted = true;
@@ -1307,9 +1371,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         }
         return buildSummary();
       } finally {
-        if (spinnerAcquired) {
-          endSpinner();
-          spinnerAcquired = false;
+        if (refreshingAcquired) {
+          endRefreshing();
+          refreshingAcquired = false;
         }
         if (
           !workerDeactivated &&
@@ -1356,12 +1420,10 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const tokenAtStart = accessToken;
     const promise = (async (): Promise<WalletSummary> => {
       if (workerDeactivated) return buildSummary();
-      beginSpinner();
-      let spinnerAcquired = true;
+      beginRefreshing();
+      let refreshingAcquired = true;
       const pendingSummary = buildSummary();
       orca.panels.post("wallet:update", pendingSummary as unknown as JsonValue);
-
-      await syncStatusBar(pendingSummary, SPINNER_FRAMES[0]);
 
       let signedOutDuringFetch = false;
       try {
@@ -1370,6 +1432,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
         const headers: Record<string, string> = {
           authorization: `Bearer ${tokenAtStart}`,
           accept: "application/json",
+          "x-plugin-version": PLUGIN_VERSION,
         };
         if (!forceRefresh && cache.overviewEtag) {
           headers["if-none-match"] = cache.overviewEtag;
@@ -1468,6 +1531,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
             lastOverviewAtMs: runtimeDeps.now(),
           };
           lastError = null;
+          maybeProbeHostVersionForUpdate(nextConfig);
           await maybeNotifyBalanceThreshold(nextLevel, cache.balanceYuan);
           scheduleNextPoll();
         }
@@ -1484,9 +1548,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
           scheduleNextPoll();
         }
       } finally {
-        if (spinnerAcquired) {
-          endSpinner();
-          spinnerAcquired = false;
+        if (refreshingAcquired) {
+          endRefreshing();
+          refreshingAcquired = false;
         }
       }
 
@@ -1728,114 +1792,295 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
 
   const applyPluginUpdate = async (): Promise<ApplyUpdateResult> => {
     const upd = currentConfig().update;
-    if (!upd || updatingPlugin) {
-      return { ok: false, message: "当前已是最新版本" };
+    if (updatingPlugin) {
+      return {
+        ok: true,
+        status: "applying",
+        ...(upd ? { targetVersion: upd.version } : {}),
+        message: "正在更新中，请稍候…",
+      };
     }
+    if (!upd || !isNewerSemver(upd.version, PLUGIN_VERSION)) {
+      return { ok: false, status: "error", message: "当前已是最新版本" };
+    }
+
+    const safeFallbackDownloadUrl =
+      upd.downloadUrl && isAllowedExternalUrl(upd.downloadUrl, apiOrigin)
+        ? upd.downloadUrl
+        : DEFAULT_DOWNLOAD_URL;
+
+    if (upd.requiresReconsent) {
+      return {
+        ok: false,
+        status: "reconsent_required",
+        targetVersion: upd.version,
+        fallbackUrl: safeFallbackDownloadUrl,
+        message: "新版本包含新增权限或命令，请在「Orca 设置 → 插件」确认授权或运行安装助手更新",
+      };
+    }
+
+    if (upd.minOrca) {
+      const hostVer = await ensureHostOrcaVersion();
+      if (hostVer && !satisfiesOrcaEngineRange(hostVer, upd.minOrca)) {
+        orca.panels.post("wallet:update", buildSummary() as unknown as JsonValue);
+        return {
+          ok: false,
+          status: "orca_upgrade_required",
+          targetVersion: upd.version,
+          fallbackUrl: safeFallbackDownloadUrl,
+          message: `需先将 Orca 升级至 v${upd.minOrca} 或更高版本（当前 v${hostVer}）`,
+        };
+      }
+    }
+
     updatingPlugin = true;
+    let keepUpdatingFlagForReload = false;
     orca.panels.post("wallet:update", buildSummary() as unknown as JsonValue);
+
     try {
       interface ListedPlugin {
         pluginKey?: string;
+        id?: string;
         version?: string;
         isDev?: boolean;
-        source?: { kind?: string };
+        source?: { kind?: string; reference?: string; path?: string };
       }
       const parseListedPlugins = (stdout: string): ListedPlugin[] => {
         try {
-          const parsed = JSON.parse(stdout) as {
+          const parsedList = JSON.parse(stdout) as {
             result?: { plugins?: ListedPlugin[] };
             plugins?: ListedPlugin[];
           };
-          return parsed.result?.plugins ?? parsed.plugins ?? [];
+          return parsedList.result?.plugins ?? parsedList.plugins ?? [];
         } catch {
           return [];
         }
       };
 
-      const safeFallbackDownloadUrl =
-        upd.downloadUrl && isAllowedExternalUrl(upd.downloadUrl, apiOrigin)
-          ? upd.downloadUrl
-          : DEFAULT_DOWNLOAD_URL;
-
-      // Discover our installed pluginKey first so we only update this plugin (never `--all`).
-      let targetKey: string | null = null;
-      let isLocalFolderInstall = false;
       const listRes = await runtimeDeps.runOrcaCliJson(["plugin", "list", "--json"]);
-      if (listRes.ok && listRes.stdout) {
-        const plugins = parseListedPlugins(listRes.stdout);
-        const match = plugins.find(
-          (p) => !p.isDev && typeof p.pluginKey === "string" && p.pluginKey.endsWith(".wallet"),
-        );
-        targetKey = match?.pluginKey ?? null;
-        const sourceKind = match?.source?.kind?.toLowerCase() ?? "";
-        isLocalFolderInstall =
-          targetKey === "local.wallet" ||
-          sourceKind === "local" ||
-          sourceKind === "folder" ||
-          sourceKind === "local-path";
+      if (!listRes.ok || !listRes.stdout) {
+        return {
+          ok: false,
+          status: "fallback",
+          targetVersion: upd.version,
+          fallbackUrl: safeFallbackDownloadUrl,
+          message: "未能定位本地插件安装信息，请在 Orca 插件设置中更新或运行安装助手",
+        };
       }
 
-      if (targetKey) {
-        const updRes = await runtimeDeps.runOrcaCliJson(["plugin", "update", targetKey, "--json"]);
-        if (updRes.ok && updRes.stdout) {
-          let updateCmdOk = false;
-          try {
-            const parsed = JSON.parse(updRes.stdout) as { ok?: boolean };
-            updateCmdOk = Boolean(parsed.ok);
-          } catch {
-            updateCmdOk = false;
-          }
+      const plugins = parseListedPlugins(listRes.stdout);
+      const nonDevMatch = plugins.find(
+        (p) => !p.isDev && typeof p.pluginKey === "string" && p.pluginKey.endsWith(".wallet"),
+      );
+      const devMatch = !nonDevMatch
+        ? plugins.find(
+            (p) =>
+              p.isDev &&
+              ((typeof p.pluginKey === "string" && p.pluginKey.endsWith(".wallet")) ||
+                p.id === "wallet"),
+          )
+        : undefined;
 
-          if (updateCmdOk) {
-            // Re-query installed plugin list and verify version actually advanced to >= upd.version.
-            // Folder installs (`local.wallet`) re-copy the same local directory and return ok:true
-            // without upgrading, which would otherwise trap the UI in a fake-update loop.
-            const verifyRes = await runtimeDeps.runOrcaCliJson(["plugin", "list", "--json"]);
-            if (verifyRes.ok && verifyRes.stdout) {
-              const postPlugins = parseListedPlugins(verifyRes.stdout);
-              const postMatch = postPlugins.find(
-                (p) => !p.isDev && p.pluginKey === targetKey,
-              );
-              const postVersion = typeof postMatch?.version === "string" ? postMatch.version.trim() : "";
-              if (postVersion && isSemverAtLeast(postVersion, upd.version)) {
-                return { ok: true, updated: true, message: `已更新至 v${postVersion}` };
-              }
-            }
-            if (isLocalFolderInstall) {
-              return {
-                ok: false,
-                fallbackUrl: safeFallbackDownloadUrl,
-                message: "当前为安装包内置版本，请更新 Token Matrix 安装助手获取最新版钱包插件",
-              };
-            }
+      if (devMatch) {
+        return {
+          ok: false,
+          status: "fallback",
+          targetVersion: upd.version,
+          message: "当前为本地开发模式插件，请在源码目录手动更新",
+        };
+      }
+
+      if (!nonDevMatch || !nonDevMatch.pluginKey) {
+        return {
+          ok: false,
+          status: "fallback",
+          targetVersion: upd.version,
+          fallbackUrl: safeFallbackDownloadUrl,
+          message: "未能定位已安装的钱包插件，请运行 Token Matrix 安装助手完成更新",
+        };
+      }
+
+      const targetKey = nonDevMatch.pluginKey;
+      const sourceKind = (nonDevMatch.source?.kind ?? "").toLowerCase();
+      const sourceRef = (nonDevMatch.source?.reference ?? nonDevMatch.source?.path ?? "").trim();
+      const isLocalFolderInstall =
+        targetKey === "local.wallet" ||
+        sourceKind === "local-path" ||
+        sourceKind === "local" ||
+        sourceKind === "folder";
+
+      // Cohort A & B: local-path `local.wallet`
+      if (isLocalFolderInstall) {
+        const currentDir = getPluginCurrentDir();
+        const isManagedCurrentDir =
+          targetKey === "local.wallet" &&
+          (sourceKind === "local-path" || sourceKind === "local" || sourceKind === "folder") &&
+          pathsPointToSameLocation(sourceRef, currentDir);
+
+        // Cohort B: Legacy non-`current/` local.wallet — NEVER self-uninstall or overwrite old path
+        if (!isManagedCurrentDir) {
+          return {
+            ok: false,
+            status: "fallback",
+            targetVersion: upd.version,
+            fallbackUrl: safeFallbackDownloadUrl,
+            message: "当前为旧版内置目录安装，请运行 Token Matrix 安装助手升级至独立更新通道",
+          };
+        }
+
+        // Hard-pinned self-update origin check before any download
+        if (apiOrigin !== getEffectiveUpdateOrigin()) {
+          return {
+            ok: false,
+            status: "fallback",
+            targetVersion: upd.version,
+            fallbackUrl: safeFallbackDownloadUrl,
+            message: "当前连接非官方地址，已禁用自动代码更新，请手动更新",
+          };
+        }
+
+        if (!upd.bundleSha256 || !upd.signatureKeyId || !upd.signature) {
+          return {
+            ok: false,
+            status: "fallback",
+            targetVersion: upd.version,
+            fallbackUrl: safeFallbackDownloadUrl,
+            message: "当前未获取到有效签名更新包，请通过 Token Matrix 安装助手更新",
+          };
+        }
+
+        const fallbackUrls: string[] = [];
+        if (upd.bundleUrl) fallbackUrls.push(upd.bundleUrl);
+        if (Array.isArray(upd.bundleUrls)) fallbackUrls.push(...upd.bundleUrls);
+
+        let verifiedBundle;
+        try {
+          verifiedBundle = await downloadVerifiedBundle({
+            expectedVersion: upd.version,
+            expectedSha256: upd.bundleSha256,
+            expectedSize: upd.bundleSize,
+            signatureKeyId: upd.signatureKeyId,
+            signature: upd.signature,
+            fallbackUrls,
+            apiOrigin,
+          });
+        } catch (err) {
+          orca.log(`COS bundle download/verify failed: ${(err as Error).message}`);
+          return {
+            ok: false,
+            status: "fallback",
+            targetVersion: upd.version,
+            fallbackUrl: safeFallbackDownloadUrl,
+            message: "更新包下载或签名校验失败，请通过 Token Matrix 安装助手更新",
+          };
+        }
+
+        // Defense in depth: re-check signed bundle's minOrca before touching current/
+        if (verifiedBundle.minOrca) {
+          const hostVer = await ensureHostOrcaVersion();
+          if (hostVer && !satisfiesOrcaEngineRange(hostVer, verifiedBundle.minOrca)) {
             return {
               ok: false,
+              status: "orca_upgrade_required",
+              targetVersion: upd.version,
               fallbackUrl: safeFallbackDownloadUrl,
-              message: "自动更新未检测到新版本，请前往官网或 Orca 插件设置手动更新",
+              message: `需先将 Orca 升级至 v${verifiedBundle.minOrca} 或更高版本（当前 v${hostVer}）`,
             };
+          }
+        }
+
+        try {
+          await stageAndSwapPluginDir(verifiedBundle);
+        } catch (err) {
+          orca.log(`COS atomic swap failed: ${(err as Error).message}`);
+          const msg =
+            (err as Error).message === "update_lock_busy"
+              ? "另一进程正在更新钱包插件，请稍候重试"
+              : "本地更新目录写入失败，请关闭占用后重试或运行安装助手";
+          return {
+            ok: false,
+            status: "error",
+            targetVersion: upd.version,
+            fallbackUrl: safeFallbackDownloadUrl,
+            message: msg,
+          };
+        }
+
+        // Persist pendingUpdate BEFORE scheduling detached Orca reload so next activate()
+        // can detect successful version advancement and display one-time completion toast.
+        cache = {
+          ...cache,
+          pendingUpdate: {
+            fromVersion: PLUGIN_VERSION,
+            targetVersion: upd.version,
+            startedAtMs: runtimeDeps.now(),
+          },
+        };
+        await orca.storage.set(STORAGE_STATE_KEY, cache as unknown as JsonValue);
+
+        keepUpdatingFlagForReload = true;
+        runtimeDeps.scheduleDetachedReload(() => {
+          runtimeDeps.spawnDetachedOrcaUpdate("local.wallet");
+        }, DETACHED_RELOAD_DELAY_MS);
+        scheduleAuxTimer(() => {
+          if (!workerDeactivated && updatingPlugin) {
+            updatingPlugin = false;
+            orca.panels.post("wallet:update", buildSummary() as unknown as JsonValue);
+          }
+        }, APPLYING_UPDATE_FALLBACK_RESET_MS);
+
+        return {
+          ok: true,
+          status: "applying",
+          targetVersion: upd.version,
+          message: "正在应用更新并重启插件…",
+        };
+      }
+
+      // Cohort C: git / marketplace install (e.g. `jasonmao-msj.wallet`)
+      const updRes = await runtimeDeps.runOrcaCliJson(["plugin", "update", targetKey, "--json"], {
+        timeoutMs: 15_000,
+      });
+      if (updRes.ok && updRes.stdout) {
+        let updateCmdOk = false;
+        try {
+          const parsedUpd = JSON.parse(updRes.stdout) as { ok?: boolean };
+          updateCmdOk = Boolean(parsedUpd.ok);
+        } catch {
+          updateCmdOk = false;
+        }
+
+        if (updateCmdOk) {
+          const verifyRes = await runtimeDeps.runOrcaCliJson(["plugin", "list", "--json"]);
+          if (verifyRes.ok && verifyRes.stdout) {
+            const postPlugins = parseListedPlugins(verifyRes.stdout);
+            const postMatch = postPlugins.find((p) => !p.isDev && p.pluginKey === targetKey);
+            const postVersion = typeof postMatch?.version === "string" ? postMatch.version.trim() : "";
+            if (postVersion && isSemverAtLeast(postVersion, upd.version)) {
+              return {
+                ok: true,
+                status: "updated",
+                updated: true,
+                targetVersion: postVersion,
+                message: `已更新至 v${postVersion}`,
+              };
+            }
           }
         }
       }
 
-      if (isLocalFolderInstall) {
-        return {
-          ok: false,
-          fallbackUrl: safeFallbackDownloadUrl,
-          message: "当前为安装包内置版本，请更新 Token Matrix 安装助手获取最新版钱包插件",
-        };
-      }
-
       return {
         ok: false,
-        fallbackUrl:
-          upd.downloadUrl && isAllowedExternalUrl(upd.downloadUrl, apiOrigin)
-            ? upd.downloadUrl
-            : undefined,
-        message: "自动更新未完成，请在 Orca 插件设置中更新",
+        status: "fallback",
+        targetVersion: upd.version,
+        fallbackUrl: safeFallbackDownloadUrl,
+        message: "自动更新失败或网络超时，推荐运行 Token Matrix 安装助手切换国内加速镜像更新",
       };
     } finally {
-      updatingPlugin = false;
-      orca.panels.post("wallet:update", buildSummary() as unknown as JsonValue);
+      if (!keepUpdatingFlagForReload) {
+        updatingPlugin = false;
+        orca.panels.post("wallet:update", buildSummary() as unknown as JsonValue);
+      }
     }
   };
 
@@ -1843,7 +2088,11 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     const wasSteppedDown = !panelVisible && consecutiveUnchanged304 >= IDLE_STEP_DOWN_THRESHOLD;
     panelVisible = true;
     consecutiveUnchanged304 = 0;
-    if (workerDeactivated || !accessToken) return buildSummary() as unknown as JsonValue;
+    if (workerDeactivated || !accessToken) {
+      const summary = buildSummary();
+      justUpdatedVersion = null;
+      return summary as unknown as JsonValue;
+    }
     const nowMs = runtimeDeps.now();
     const ttlMs = Math.max(30, currentConfig().policy.overviewCacheSec || 300) * 1000;
     // Respect active 429 Retry-After / 5xx exponential backoff deadlines even when toggling visibility.
@@ -1855,7 +2104,9 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
     } else if (wasSteppedDown && consecutiveFailures === 0) {
       scheduleNextPoll();
     }
-    return buildSummary() as unknown as JsonValue;
+    const summary = buildSummary();
+    justUpdatedVersion = null;
+    return summary as unknown as JsonValue;
   };
 
   // Panel RPC handlers
@@ -1974,6 +2225,7 @@ export default async function activate(orca: OrcaWorkerApi): Promise<void> {
   // Never call /overview on cold startup while panel is closed; schedule jittered /summary
   // (bypassed only when a fresh installer handoff credential just arrived).
   if (workerDeactivated) return;
+  maybeProbeHostVersionForUpdate(currentConfig());
   await syncStatusBar(buildSummary());
   if (workerDeactivated) return;
   if (accessToken) {

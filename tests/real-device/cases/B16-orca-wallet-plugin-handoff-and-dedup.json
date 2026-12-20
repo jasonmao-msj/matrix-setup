@@ -60,7 +60,7 @@
     { "block": "log_no_secret_leak" }
   ],
   "verifyManual": [
-    "在桌面环境打开 Orca，确认仅存在单一 local.wallet（v1.1.1）且旧版或共存 jasonmao-msj.wallet 已卸载去重；~/.token-matrix/orca-wallet-plugin/current 含完整 8 运行文件且旧 v1.0.0/v1.1.0 目录已清理；插件首次启动认领后立即删除 ~/.token-matrix/orca-wallet-handoff.json",
+    "在桌面环境打开 Orca，确认仅存在单一 local.wallet（v1.2.0 或更高 COS 镜像版本）且旧版或共存 jasonmao-msj.wallet 已平滑迁移去重；~/.token-matrix/orca-wallet-plugin/current 含完整 9 运行文件且旧 v1.0.0/v1.1.0 目录已清理；插件首次启动认领后立即删除 ~/.token-matrix/orca-wallet-handoff.json，后续版本可在插件侧栏内直连 COS 一键原地更新",
     "在安装助手执行退出账号或切换账号后，确认 ~/.token-matrix/orca-wallet-handoff.json 被立即清理，且切换账号重启 Orca 后钱包插件自动切换至新账号并彻底清空旧账号余额缓存"
   ],
   "cleanup": [

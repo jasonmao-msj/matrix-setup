@@ -29,6 +29,8 @@ tempfile = "3"
 dirs = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tar = "0.4"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+base64 = "0.22"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
