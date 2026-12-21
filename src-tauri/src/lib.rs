@@ -727,10 +727,12 @@ pub fn run() {
     {
         builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
             if let Some(window) = app.get_webview_window("main") {
+                let _ = window.show();
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
             if let Some(coord) = app.try_state::<Arc<SetupCoordinator>>() {
+                coord.cancel_deferred_exit_flag();
                 try_ingest_deeplink_urls(argv, &coord, Some(app));
             }
         }));
@@ -794,6 +796,9 @@ pub fn run() {
                     coord_initial_plan
                         .handle_post_upgrade_startup(upgrade_handoff)
                         .await;
+                    coord_initial_plan
+                        .reconcile_pending_orca_wallet_plugin_on_startup()
+                        .await;
                 });
 
                 let coord_update_check = Arc::clone(&coordinator);
@@ -804,6 +809,33 @@ pub fn run() {
 
             app.manage(coordinator);
             Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                if let Some(coord) = window.app_handle().try_state::<Arc<SetupCoordinator>>() {
+                    if coord.should_defer_exit_for_orca_plugin() {
+                        api.prevent_close();
+                        let _ = window.hide();
+                        let app_handle = window.app_handle().clone();
+                        let coord_bg = Arc::clone(&coord);
+                        tauri::async_runtime::spawn(async move {
+                            coord_bg
+                                .wait_orca_plugin_drain_or_timeout(std::time::Duration::from_secs(20))
+                                .await;
+                            let still_hidden = app_handle
+                                .get_webview_window("main")
+                                .and_then(|w| w.is_visible().ok())
+                                .map(|vis| !vis)
+                                .unwrap_or(true);
+                            if still_hidden {
+                                app_handle.exit(0);
+                            } else {
+                                coord_bg.cancel_deferred_exit_flag();
+                            }
+                        });
+                    }
+                }
+            }
         })
         .invoke_handler(tauri::generate_handler![
             setup_snapshot,
@@ -1042,7 +1074,7 @@ mod acl_consistency_tests {
         use super::*;
         use crate::bundle::BundleMode;
         use crate::installer::ccswitch::CliProviderOption;
-        use crate::installer::ComponentRow;
+        use crate::installer::{ComponentRow, OrcaWalletPluginUiStatus};
         use crate::repair::{
             AiRepairState, RepairPendingQuestion, RepairQuestionOption, RepairStep, RepairStepKind,
         };
@@ -1186,6 +1218,7 @@ mod acl_consistency_tests {
             bundle_mode: BundleMode::Thin,
             install_orca: true,
             has_installed: true,
+            orca_wallet_plugin_status: OrcaWalletPluginUiStatus::Pending,
             ai_repair: sample_repair_state.clone(),
             install_dir: Some("~/.local/bin".into()),
             stub_bundle: false,

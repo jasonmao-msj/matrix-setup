@@ -21,6 +21,7 @@ use crate::repair::{
 use crate::site_config::{
     self, InstallGateReport, InstallReportAiTask, InstallReportComponent, InstallReportDevice,
     InstallReportPayload, InstallerRepairConfig, InstallerSiteConfig, ModelProbeResult,
+    WalletPluginReport, WalletPluginStatusUpdatePayload,
 };
 use crate::state::{self, ManagedLifecycle, SetupStateFile, CURRENT_CONFIG_REVISION};
 use preflight::LegacyMigrationReport;
@@ -104,6 +105,20 @@ pub struct ComponentRow {
     pub model_probes: Vec<ModelProbeResult>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum OrcaWalletPluginUiStatus {
+    /// 无需展示引导（未装 Orca、已早已激活或未登录）
+    #[default]
+    None,
+    /// 插件文件与只读交接凭据已预置，待用户打开 Orca 时自动同步开启钱包
+    Pending,
+    /// 已检测到 Orca 启动，正在后台完成钱包插件注册与只读凭据交接
+    Activating,
+    /// 本次刚刚完成同步开启（前端短暂提示“钱包已就绪”后淡出）
+    Ready,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetupSnapshot {
@@ -123,6 +138,7 @@ pub struct SetupSnapshot {
     pub bundle_mode: BundleMode,
     pub install_orca: bool,
     pub has_installed: bool,
+    pub orca_wallet_plugin_status: OrcaWalletPluginUiStatus,
     pub ai_repair: AiRepairState,
     pub install_dir: Option<String>,
     pub stub_bundle: bool,
@@ -163,6 +179,9 @@ struct InnerState {
     installed_paths: BTreeMap<ComponentId, PathBuf>,
     telemetry: BTreeMap<ComponentId, ComponentTelemetry>,
     legacy_migration: Option<LegacyMigrationReport>,
+    orca_wallet_plugin_status: OrcaWalletPluginUiStatus,
+    last_wallet_plugin_report: Option<WalletPluginReport>,
+    current_run_report_key: Option<String>,
 }
 
 struct ActiveRepairSession {
@@ -207,6 +226,10 @@ pub struct SetupCoordinator {
     auto_doctor_gate: Arc<tokio::sync::Mutex<()>>,
     probe_window_mgr: tokio::sync::Mutex<Option<ProbeWindowGuardState>>,
     orca_plugin_watch_active: Arc<std::sync::atomic::AtomicBool>,
+    orca_plugin_launch_tx: tokio::sync::watch::Sender<u64>,
+    orca_plugin_activating_now: Arc<std::sync::atomic::AtomicBool>,
+    orca_plugin_finish_notify: Arc<tokio::sync::Notify>,
+    closing_deferred_exit: Arc<std::sync::atomic::AtomicBool>,
     state: Arc<Mutex<InnerState>>,
     repair_session: Arc<Mutex<Option<ActiveRepairSession>>>,
 }
@@ -226,6 +249,25 @@ impl SetupCoordinator {
         app_data_dir: Option<PathBuf>,
     ) -> Self {
         let (rows, installed_paths) = Self::initial_rows_and_paths(&bundle);
+        let initial_wallet_status = if !bundle.manifest.stub {
+            let state_dir = app_data_dir
+                .clone()
+                .or_else(|| dirs::data_local_dir().map(|d| d.join("com.tokenmatrix.setup")));
+            let pending = state_dir
+                .as_deref()
+                .and_then(state::load_state)
+                .is_some_and(|st| {
+                    st.managed_lifecycle == ManagedLifecycle::Active && st.pending_orca_wallet_plugin
+                });
+            if pending {
+                OrcaWalletPluginUiStatus::Pending
+            } else {
+                OrcaWalletPluginUiStatus::None
+            }
+        } else {
+            OrcaWalletPluginUiStatus::None
+        };
+        let (orca_plugin_launch_tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             bundle,
             log,
@@ -238,6 +280,10 @@ impl SetupCoordinator {
             auto_doctor_gate: Arc::new(tokio::sync::Mutex::new(())),
             probe_window_mgr: tokio::sync::Mutex::new(None),
             orca_plugin_watch_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            orca_plugin_launch_tx,
+            orca_plugin_activating_now: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            orca_plugin_finish_notify: Arc::new(tokio::sync::Notify::new()),
+            closing_deferred_exit: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             state: Arc::new(Mutex::new(InnerState {
                 running: false,
                 needs_recharge: false,
@@ -257,6 +303,9 @@ impl SetupCoordinator {
                 installed_paths,
                 telemetry: BTreeMap::new(),
                 legacy_migration: None,
+                orca_wallet_plugin_status: initial_wallet_status,
+                last_wallet_plugin_report: None,
+                current_run_report_key: None,
             })),
             repair_session: Arc::new(Mutex::new(None)),
         }
@@ -553,6 +602,11 @@ impl SetupCoordinator {
             bundle_mode: self.bundle.manifest.mode,
             install_orca: true,
             has_installed,
+            orca_wallet_plugin_status: if key_opt.is_some() {
+                guard.orca_wallet_plugin_status
+            } else {
+                OrcaWalletPluginUiStatus::None
+            },
             ai_repair,
             install_dir,
             stub_bundle: self.bundle.manifest.stub,
@@ -892,6 +946,135 @@ impl SetupCoordinator {
         }
         st.pending_reconcile = pending_reconcile;
         let _ = state::save_state(&state_dir, &st);
+    }
+
+    fn persist_orca_wallet_plugin_state(
+        state_dir: Option<&std::path::Path>,
+        pending: bool,
+        version: Option<&str>,
+        report_key: Option<Option<&str>>,
+    ) {
+        let Some(dir) = state_dir else {
+            return;
+        };
+        let mut st = state::load_state(dir).unwrap_or_default();
+        st.pending_orca_wallet_plugin = pending;
+        if let Some(v) = version.map(str::trim).filter(|s| !s.is_empty()) {
+            st.last_wallet_plugin_version = Some(v.to_owned());
+        }
+        if let Some(rk_opt) = report_key {
+            st.last_install_report_key = rk_opt
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        let _ = state::save_state(dir, &st);
+    }
+
+    fn load_persisted_wallet_plugin_pending(&self) -> (bool, Option<String>) {
+        if cfg!(test) && self.app_data_dir.is_none() {
+            return (false, None);
+        }
+        let Some(dir) = self.effective_state_dir() else {
+            return (false, None);
+        };
+        match state::load_state(&dir) {
+            Some(st) => (st.pending_orca_wallet_plugin, st.last_install_report_key),
+            None => (false, None),
+        }
+    }
+
+    /// 每次启动安装助手（不依赖版本升级）独立自检持久化待补装标志：
+    /// 若上次装机时用户提前关窗未完成 Orca 钱包插件注册，此时只要 Orca 正在运行立即秒级补齐并回传覆盖率；
+    /// 若 Orca 仍未打开，则恢复主屏「同步开启钱包」提示气泡并挂起后台监听。
+    pub async fn reconcile_pending_orca_wallet_plugin_on_startup(&self) {
+        if self.bundle.manifest.stub || std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some() {
+            return;
+        }
+        let Some(state_dir) = self.effective_state_dir() else {
+            return;
+        };
+        let Some(persisted) = state::load_state(&state_dir) else {
+            return;
+        };
+        if persisted.managed_lifecycle != ManagedLifecycle::Active
+            || !persisted.pending_orca_wallet_plugin
+        {
+            return;
+        }
+        let Some(home) = dirs::home_dir() else {
+            return;
+        };
+        let Some(api_key) = credential::load_api_key().ok().flatten() else {
+            return;
+        };
+        let orca_floor = self.effective_desktop_floor(ComponentId::Orca);
+        let orca_app = match desktop::inspect_installed_desktop(ComponentId::Orca, &orca_floor) {
+            DesktopInspection::Satisfied(app) | DesktopInspection::NeedsUpgrade { app, .. } => app,
+            DesktopInspection::Missing => {
+                Self::persist_orca_wallet_plugin_state(
+                    Some(&state_dir),
+                    false,
+                    None,
+                    Some(None),
+                );
+                self.state.lock().unwrap().orca_wallet_plugin_status =
+                    OrcaWalletPluginUiStatus::None;
+                return;
+            }
+        };
+        let orca_ver = orca_app
+            .version
+            .as_ref()
+            .map(ToString::to_string)
+            .or_else(|| orca_app.raw_version.clone());
+        let _ = self
+            .setup_orca_wallet_plugin_and_watch(
+                &home,
+                Some(orca_app.executable.as_path()),
+                orca_ver.as_deref(),
+                &api_key,
+                true,
+            )
+            .await;
+    }
+
+    /// 窗口收到关闭请求时判断：仅当用户刚点了「打开 Orca」或后台监听已检测到 Orca 启动并正在执行
+    /// 钱包插件注册收尾时，返回 `true` 让主窗口先 `hide()` 隐身完成剩余数秒的收尾再退出；
+    /// 若 Orca 根本未启动，直接返回 `false` 立即退出，绝不在后台常驻。
+    pub fn should_defer_exit_for_orca_plugin(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        if !self.orca_plugin_activating_now.load(Ordering::SeqCst) {
+            return false;
+        }
+        self.closing_deferred_exit
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+
+    pub fn cancel_deferred_exit_flag(&self) {
+        self.closing_deferred_exit
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 等待当前正在执行的 Orca 钱包插件收尾完成（或最多等待 `max_wait` 超时），供关窗隐身退出路径调用。
+    pub async fn wait_orca_plugin_drain_or_timeout(&self, max_wait: std::time::Duration) {
+        use std::sync::atomic::Ordering;
+        let deadline = tokio::time::Instant::now() + max_wait;
+        while self.orca_plugin_activating_now.load(Ordering::SeqCst) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let notified = self.orca_plugin_finish_notify.notified();
+            if !self.orca_plugin_activating_now.load(Ordering::SeqCst) {
+                break;
+            }
+            if tokio::time::timeout(remaining, notified).await.is_err() {
+                break;
+            }
+        }
     }
 
     /// 新版启动后执行升级收敛入口：
@@ -1326,15 +1509,16 @@ impl SetupCoordinator {
                 .as_ref()
                 .map(ToString::to_string)
                 .or_else(|| orca_app.raw_version.clone());
-            match self
+            let wallet_res = self
                 .setup_orca_wallet_plugin_and_watch(
                     home,
                     Some(orca_app.executable.as_path()),
                     orca_ver.as_deref(),
                     &api_key,
+                    true,
                 )
-                .await
-            {
+                .await;
+            match wallet_res.outcome {
                 orca_plugin::OrcaWalletPluginOutcome::Installed => {
                     actions_done.push("已安装 Token Matrix Orca 钱包插件".into());
                 }
@@ -1351,6 +1535,11 @@ impl SetupCoordinator {
         }
 
         let still_pending = !deferred_reasons.is_empty() || !pending_components.is_empty();
+        if let Some(latest_disk) = state::load_state(state_dir) {
+            persisted.pending_orca_wallet_plugin = latest_disk.pending_orca_wallet_plugin;
+            persisted.last_wallet_plugin_version = latest_disk.last_wallet_plugin_version;
+            persisted.last_install_report_key = latest_disk.last_install_report_key;
+        }
         persisted.last_app_version = Some(cur_ver.to_owned());
         persisted.pending_reconcile = still_pending;
         if !authorized_clis.is_empty() {
@@ -1982,6 +2171,13 @@ impl SetupCoordinator {
             if let Some(home) = dirs::home_dir() {
                 orca_plugin::remove_handoff_file(&home);
             }
+            Self::persist_orca_wallet_plugin_state(
+                self.effective_state_dir().as_deref(),
+                false,
+                None,
+                Some(None),
+            );
+            self.state.lock().unwrap().orca_wallet_plugin_status = OrcaWalletPluginUiStatus::None;
         }
         self.set_needs_recharge(false);
         self.refresh_local_inspection_with_config(&site_cfg).await;
@@ -2015,6 +2211,13 @@ impl SetupCoordinator {
             if let Some(home) = dirs::home_dir() {
                 orca_plugin::remove_handoff_file(&home);
             }
+            Self::persist_orca_wallet_plugin_state(
+                self.effective_state_dir().as_deref(),
+                false,
+                None,
+                Some(None),
+            );
+            self.state.lock().unwrap().orca_wallet_plugin_status = OrcaWalletPluginUiStatus::None;
         }
         self.set_needs_recharge(false);
         self.refresh_local_inspection_with_config(&site_cfg).await;
@@ -2189,6 +2392,14 @@ impl SetupCoordinator {
         }
         self.log.clear_models_and_tasks();
         let (rows, installed_paths) = Self::initial_rows_and_paths(&self.bundle);
+        if !self.bundle.manifest.stub && !(cfg!(test) && self.app_data_dir.is_none()) {
+            Self::persist_orca_wallet_plugin_state(
+                self.effective_state_dir().as_deref(),
+                false,
+                None,
+                Some(None),
+            );
+        }
         {
             let mut guard = self.state.lock().unwrap();
             guard.needs_recharge = false;
@@ -2198,6 +2409,9 @@ impl SetupCoordinator {
             guard.finished_at = 0;
             guard.rows = rows;
             guard.installed_paths = installed_paths;
+            guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::None;
+            guard.last_wallet_plugin_report = None;
+            guard.current_run_report_key = None;
         }
         self.log.record("已从系统凭据存储移除当前密钥并重置激活计划", None);
         Ok(self.snapshot())
@@ -2548,10 +2762,26 @@ impl SetupCoordinator {
         }
 
         if id == ComponentId::Orca {
+            let (persisted_pending, _) = self.load_persisted_wallet_plugin_pending();
+            let should_highlight_activating = {
+                let mut guard = self.state.lock().unwrap();
+                let was_pending = guard.orca_wallet_plugin_status
+                    == OrcaWalletPluginUiStatus::Pending
+                    || guard.orca_wallet_plugin_status == OrcaWalletPluginUiStatus::Activating
+                    || persisted_pending;
+                if was_pending {
+                    guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::Activating;
+                }
+                was_pending
+            };
             if let (Some(home), Some(api_key)) = (
                 dirs::home_dir(),
                 credential::load_api_key().ok().flatten(),
             ) {
+                if should_highlight_activating {
+                    self.orca_plugin_activating_now
+                        .store(true, std::sync::atomic::Ordering::SeqCst);
+                }
                 let site_root = auth::effective_website_root();
                 let orca_floor = self.effective_desktop_floor(ComponentId::Orca);
                 let orca_ver = match desktop::inspect_installed_desktop(ComponentId::Orca, &orca_floor)
@@ -2570,6 +2800,7 @@ impl SetupCoordinator {
                     api_key,
                     true,
                     true,
+                    should_highlight_activating,
                 );
             }
         }
@@ -2582,14 +2813,15 @@ impl SetupCoordinator {
         installed_orca_exe: Option<&std::path::Path>,
         installed_orca_version: Option<&str>,
         api_key: &str,
-    ) -> orca_plugin::OrcaWalletPluginOutcome {
+        is_deferred_reconcile: bool,
+    ) -> orca_plugin::OrcaWalletPluginSetupResult {
         let site_root = auth::effective_website_root();
         let options = orca_plugin::OrcaWalletPluginSetupOptions {
             installed_orca_version,
             bundle_mode: self.bundle.manifest.mode,
             allow_remote_fetch: true,
         };
-        let outcome = orca_plugin::setup_orca_wallet_plugin_best_effort(
+        let result = orca_plugin::setup_orca_wallet_plugin_detailed(
             home,
             installed_orca_exe,
             &site_root,
@@ -2598,23 +2830,116 @@ impl SetupCoordinator {
             &self.log,
         )
         .await;
-        if outcome == orca_plugin::OrcaWalletPluginOutcome::HostNotReady {
-            // 主流程已预落盘验证后的 current/ 目录，后台 watcher 轮询期间不再重复请求远端 /latest
-            self.arm_orca_wallet_plugin_watcher(
-                home.to_path_buf(),
-                installed_orca_exe.map(std::path::Path::to_path_buf),
-                installed_orca_version.map(str::to_owned),
-                site_root,
-                zeroize::Zeroizing::new(api_key.to_owned()),
-                false,
-                false,
-            );
+
+        let state_dir = if cfg!(test) && self.app_data_dir.is_none() {
+            None
+        } else {
+            self.effective_state_dir()
+        };
+
+        let (run_report_key, prev_ui_status) = {
+            let mut guard = self.state.lock().unwrap();
+            let prev = guard.orca_wallet_plugin_status;
+            guard.last_wallet_plugin_report = Some(result.report.clone());
+            match result.outcome {
+                orca_plugin::OrcaWalletPluginOutcome::HostNotReady => {
+                    guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::Pending;
+                }
+                orca_plugin::OrcaWalletPluginOutcome::Installed => {
+                    guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::Ready;
+                }
+                orca_plugin::OrcaWalletPluginOutcome::AlreadyReady => {
+                    guard.orca_wallet_plugin_status = if matches!(
+                        prev,
+                        OrcaWalletPluginUiStatus::Pending | OrcaWalletPluginUiStatus::Activating
+                    ) {
+                        OrcaWalletPluginUiStatus::Ready
+                    } else {
+                        OrcaWalletPluginUiStatus::None
+                    };
+                }
+                orca_plugin::OrcaWalletPluginOutcome::Skipped => {
+                    if !is_deferred_reconcile {
+                        guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::None;
+                    }
+                }
+            }
+            (guard.current_run_report_key.clone(), prev)
+        };
+
+        match result.outcome {
+            orca_plugin::OrcaWalletPluginOutcome::HostNotReady => {
+                let persisted_key_update = if !is_deferred_reconcile {
+                    Some(run_report_key.as_deref())
+                } else {
+                    None
+                };
+                Self::persist_orca_wallet_plugin_state(
+                    state_dir.as_deref(),
+                    true,
+                    result.report.version.as_deref(),
+                    persisted_key_update,
+                );
+                // 主流程已预落盘验证后的 current/ 目录，后台 watcher 轮询期间不再重复请求远端 /latest
+                self.arm_orca_wallet_plugin_watcher(
+                    home.to_path_buf(),
+                    installed_orca_exe.map(std::path::Path::to_path_buf),
+                    installed_orca_version.map(str::to_owned),
+                    site_root,
+                    zeroize::Zeroizing::new(api_key.to_owned()),
+                    false,
+                    false,
+                    true,
+                );
+            }
+            orca_plugin::OrcaWalletPluginOutcome::Installed
+            | orca_plugin::OrcaWalletPluginOutcome::AlreadyReady => {
+                let (_, saved_report_key) = self.load_persisted_wallet_plugin_pending();
+                Self::persist_orca_wallet_plugin_state(
+                    state_dir.as_deref(),
+                    false,
+                    result.report.version.as_deref(),
+                    Some(None),
+                );
+                // 若是后续启动/延迟自愈完成，按原装机 reportKey 回传最终插件覆盖状态
+                if is_deferred_reconcile
+                    || matches!(
+                        prev_ui_status,
+                        OrcaWalletPluginUiStatus::Pending | OrcaWalletPluginUiStatus::Activating
+                    )
+                {
+                    if let Some(rk) = saved_report_key.or(run_report_key) {
+                        if !(self.bundle.manifest.stub
+                            && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none())
+                        {
+                            let mut deferred_report = result.report.clone();
+                            deferred_report.deferred = true;
+                            let update_payload = WalletPluginStatusUpdatePayload {
+                                report_key: rk,
+                                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                wallet_plugin: deferred_report,
+                            };
+                            let _ = tokio::time::timeout(
+                                std::time::Duration::from_secs(5),
+                                site_config::submit_wallet_plugin_status_update(
+                                    &site_root,
+                                    api_key,
+                                    &update_payload,
+                                ),
+                            )
+                            .await;
+                        }
+                    }
+                }
+            }
+            orca_plugin::OrcaWalletPluginOutcome::Skipped => {}
         }
-        outcome
+
+        result
     }
 
     /// 当安装或升级结束时 Orca 尚未打开，或者用户刚点击「打开 Orca」时，在后台轻量监听 Orca 宿主就绪后
-    /// 自动静默完成钱包插件安装与审批（全局单飞原子锁，未启动时不拉任何子进程，且绝不在轮询中重复拉远端接口）。
+    /// 自动静默完成钱包插件安装与审批（全局单飞原子锁 + `watch` 0ms 瞬时唤醒 + 关窗隐身收尾保护）。
     #[allow(clippy::too_many_arguments)]
     fn arm_orca_wallet_plugin_watcher(
         &self,
@@ -2625,12 +2950,16 @@ impl SetupCoordinator {
         api_key: zeroize::Zeroizing<String>,
         launched_now: bool,
         allow_remote_fetch_once: bool,
+        track_ui_activation: bool,
     ) {
         use std::sync::atomic::Ordering;
         if cfg!(test)
             || self.bundle.manifest.stub
             || std::env::var_os("MATRIX_SETUP_AUTORUN_RESULT").is_some()
         {
+            if !self.orca_plugin_watch_active.load(Ordering::SeqCst) {
+                self.orca_plugin_activating_now.store(false, Ordering::SeqCst);
+            }
             return;
         }
         if self
@@ -2638,45 +2967,87 @@ impl SetupCoordinator {
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
+            // 已有后台监听任务正在 2s 轮询睡眠中：用户点击「打开 Orca」时立即 0ms 唤醒，消除轮询空窗
+            if launched_now {
+                self.orca_plugin_launch_tx.send_modify(|n| *n = n.wrapping_add(1));
+            }
             return;
         }
 
         let active_flag = Arc::clone(&self.orca_plugin_watch_active);
+        let activating_flag = Arc::clone(&self.orca_plugin_activating_now);
+        let finish_notify = Arc::clone(&self.orca_plugin_finish_notify);
+        let mut launch_rx = self.orca_plugin_launch_tx.subscribe();
+        let state_arc = Arc::clone(&self.state);
+        let state_dir = self.effective_state_dir();
         let log = self.log.clone();
         let bundle_mode = self.bundle.manifest.mode;
+        let stub_bundle = self.bundle.manifest.stub;
+
         tauri::async_runtime::spawn(async move {
-            struct ClearOnDrop(Arc<std::sync::atomic::AtomicBool>);
+            struct ClearOnDrop {
+                active: Arc<std::sync::atomic::AtomicBool>,
+                activating: Arc<std::sync::atomic::AtomicBool>,
+                finish_notify: Arc<tokio::sync::Notify>,
+            }
             impl Drop for ClearOnDrop {
                 fn drop(&mut self) {
-                    self.0.store(false, Ordering::SeqCst);
+                    self.activating.store(false, Ordering::SeqCst);
+                    self.active.store(false, Ordering::SeqCst);
+                    self.finish_notify.notify_waiters();
                 }
             }
-            let _guard = ClearOnDrop(active_flag);
+            let _guard = ClearOnDrop {
+                active: active_flag,
+                activating: Arc::clone(&activating_flag),
+                finish_notify,
+            };
 
-            if !launched_now {
-                // 等待用户从任意入口（桌面快捷方式/开始菜单/安装助手）打开 Orca，最多守候 5 分钟
-                let mut detected = false;
+            let mut launched_or_detected = launched_now;
+            if !launched_or_detected {
+                // 等待用户从任意入口（桌面快捷方式/开始菜单/安装助手「打开 Orca」按钮）打开 Orca，最多守候 5 分钟
+                let initial_seq = *launch_rx.borrow();
                 for _ in 0..150 {
                     if desktop::is_desktop_process_running(ComponentId::Orca) {
-                        detected = true;
+                        launched_or_detected = true;
                         break;
                     }
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    tokio::select! {
+                        changed = launch_rx.changed() => {
+                            if changed.is_ok() && *launch_rx.borrow() != initial_seq {
+                                launched_or_detected = true;
+                                break;
+                            }
+                        }
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
+                    }
                 }
-                if !detected {
+                if !launched_or_detected {
                     return;
                 }
             }
 
-            // Orca 刚拉起后给 Electron 主进程与本地 IPC 套接字预热 2 秒，随后最多重试 12 次（~32s）
-            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            if track_ui_activation {
+                activating_flag.store(true, Ordering::SeqCst);
+                let mut guard = state_arc.lock().unwrap();
+                if matches!(
+                    guard.orca_wallet_plugin_status,
+                    OrcaWalletPluginUiStatus::Pending | OrcaWalletPluginUiStatus::Activating
+                ) {
+                    guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::Activating;
+                }
+            }
+
+            // Orca 刚拉起后给 Electron 主进程与本地 IPC 套接字预热 1.5 秒，随后最多重试 12 次（~25s）
+            tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+            let mut final_result: Option<orca_plugin::OrcaWalletPluginSetupResult> = None;
             for attempt in 0..12 {
                 let options = orca_plugin::OrcaWalletPluginSetupOptions {
                     installed_orca_version: installed_orca_version.as_deref(),
                     bundle_mode,
                     allow_remote_fetch: allow_remote_fetch_once && attempt == 0,
                 };
-                let outcome = orca_plugin::setup_orca_wallet_plugin_best_effort(
+                let res = orca_plugin::setup_orca_wallet_plugin_detailed(
                     &home,
                     orca_exe.as_deref(),
                     &site_root,
@@ -2685,11 +3056,96 @@ impl SetupCoordinator {
                     &log,
                 )
                 .await;
-                if outcome != orca_plugin::OrcaWalletPluginOutcome::HostNotReady {
+                if res.outcome != orca_plugin::OrcaWalletPluginOutcome::HostNotReady {
+                    final_result = Some(res);
                     break;
                 }
                 if attempt < 11 {
-                    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                }
+            }
+
+            if let Some(res) = final_result {
+                match res.outcome {
+                    orca_plugin::OrcaWalletPluginOutcome::Installed
+                    | orca_plugin::OrcaWalletPluginOutcome::AlreadyReady => {
+                        let report_key = {
+                            let mut guard = state_arc.lock().unwrap();
+                            let prev = guard.orca_wallet_plugin_status;
+                            guard.last_wallet_plugin_report = Some(res.report.clone());
+                            if matches!(
+                                prev,
+                                OrcaWalletPluginUiStatus::Pending
+                                    | OrcaWalletPluginUiStatus::Activating
+                            ) || res.outcome == orca_plugin::OrcaWalletPluginOutcome::Installed
+                            {
+                                guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::Ready;
+                            }
+                            guard.current_run_report_key.clone()
+                        };
+                        let persisted_key = state_dir
+                            .as_deref()
+                            .and_then(state::load_state)
+                            .and_then(|st| st.last_install_report_key);
+                        Self::persist_orca_wallet_plugin_state(
+                            state_dir.as_deref(),
+                            false,
+                            res.report.version.as_deref(),
+                            Some(None),
+                        );
+
+                        if let Some(rk) = persisted_key.or(report_key) {
+                            if !(stub_bundle && std::env::var_os("TOKEN_MATRIX_SITE_URL").is_none())
+                            {
+                                let mut deferred_report = res.report.clone();
+                                deferred_report.deferred = true;
+                                let payload = WalletPluginStatusUpdatePayload {
+                                    report_key: rk,
+                                    app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                                    wallet_plugin: deferred_report,
+                                };
+                                match tokio::time::timeout(
+                                    std::time::Duration::from_secs(5),
+                                    site_config::submit_wallet_plugin_status_update(
+                                        &site_root, &api_key, &payload,
+                                    ),
+                                )
+                                .await
+                                {
+                                    Ok(Ok(())) => {
+                                        log.write_stage(
+                                            "INFO",
+                                            "orca.plugin",
+                                            "已向后台回传 Orca 钱包插件延迟激活状态",
+                                            Some(&api_key),
+                                        );
+                                    }
+                                    Ok(Err(err)) => {
+                                        log.write_stage(
+                                            "INFO",
+                                            "orca.plugin",
+                                            format!("回传 Orca 钱包插件延迟激活状态跳过: {err}"),
+                                            Some(&api_key),
+                                        );
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                        }
+                    }
+                    orca_plugin::OrcaWalletPluginOutcome::Skipped
+                    | orca_plugin::OrcaWalletPluginOutcome::HostNotReady => {
+                        let mut guard = state_arc.lock().unwrap();
+                        if guard.orca_wallet_plugin_status == OrcaWalletPluginUiStatus::Activating {
+                            guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::Pending;
+                        }
+                    }
+                }
+            } else {
+                // 全部重试窗口结束仍未等到 Orca 就绪：回退为 Pending，下次打开再续接
+                let mut guard = state_arc.lock().unwrap();
+                if guard.orca_wallet_plugin_status == OrcaWalletPluginUiStatus::Activating {
+                    guard.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::Pending;
                 }
             }
         });
@@ -2810,6 +3266,7 @@ impl SetupCoordinator {
         let api_key = credential::load_api_key()?
             .ok_or_else(|| "请先登录 Token Matrix 账号".to_string())?;
 
+        let run_report_key = site_config::generate_report_uuid();
         self.log.clear_run_tasks();
         {
             let mut s = self.state.lock().unwrap();
@@ -2818,6 +3275,9 @@ impl SetupCoordinator {
             s.finished_at = 0;
             s.telemetry.clear();
             s.legacy_migration = None;
+            s.orca_wallet_plugin_status = OrcaWalletPluginUiStatus::None;
+            s.last_wallet_plugin_report = None;
+            s.current_run_report_key = Some(run_report_key);
             for row in s.rows.values_mut() {
                 row.model_probes.clear();
             }
@@ -2952,9 +3412,14 @@ impl SetupCoordinator {
             ai_triggered_tasks.iter().any(|t| t.outcome == "healed")
         };
 
-        let (telemetry_map, legacy_migration) = {
+        let (telemetry_map, legacy_migration, wallet_plugin_report, current_run_report_key) = {
             let guard = self.state.lock().unwrap();
-            (guard.telemetry.clone(), guard.legacy_migration.clone())
+            (
+                guard.telemetry.clone(),
+                guard.legacy_migration.clone(),
+                guard.last_wallet_plugin_report.clone(),
+                guard.current_run_report_key.clone(),
+            )
         };
 
         let components: Vec<InstallReportComponent> = snap
@@ -3056,8 +3521,19 @@ impl SetupCoordinator {
         }
         .to_owned();
 
+        let report_key = if force_ai_fallback {
+            site_config::generate_report_uuid()
+        } else {
+            current_run_report_key.unwrap_or_else(site_config::generate_report_uuid)
+        };
+        let wallet_plugin = if force_ai_fallback {
+            None
+        } else {
+            wallet_plugin_report
+        };
+
         InstallReportPayload {
-            report_key: site_config::generate_report_uuid(),
+            report_key,
             app_version: snap.app_version.clone(),
             outcome,
             ai_fallback,
@@ -3067,6 +3543,7 @@ impl SetupCoordinator {
             trigger_mode,
             primary_failure_code,
             legacy_migration,
+            wallet_plugin,
             device: InstallReportDevice {
                 os: std::env::consts::OS.to_owned(),
                 arch: std::env::consts::ARCH.to_owned(),
@@ -5892,6 +6369,7 @@ impl SetupCoordinator {
                     Some(exe_path.as_path()),
                     orca_ver.as_deref(),
                     api_key,
+                    false,
                 )
                 .await;
         }
@@ -8173,6 +8651,95 @@ mod tests {
         assert!(
             !handoff_path.exists(),
             "disconnect_key must proactively remove ~/.token-matrix/orca-wallet-handoff.json"
+        );
+    }
+
+    #[tokio::test]
+    async fn deferred_close_drain_only_engages_while_activating_and_wakes_immediately() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": "macos-arm64",
+            "mode": "thin",
+            "stub": true,
+            "components": {}
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = Arc::new(SetupCoordinator::with_diagnostics_and_state_dir(
+            bundle,
+            Diagnostics::in_memory(),
+            Some(tmp.path().join("state")),
+        ));
+
+        // 未处于激活收尾态时直接允许立即退出
+        assert!(!coord.should_defer_exit_for_orca_plugin());
+
+        // 进入激活收尾态后仅首次拦截关窗，并在完成通知到来时立即唤醒（绝不死等 5s 超时）
+        coord
+            .orca_plugin_activating_now
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(coord.should_defer_exit_for_orca_plugin());
+        assert!(!coord.should_defer_exit_for_orca_plugin());
+
+        let coord_wake = Arc::clone(&coord);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            coord_wake
+                .orca_plugin_activating_now
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            coord_wake.orca_plugin_finish_notify.notify_waiters();
+        });
+
+        let started = Instant::now();
+        coord
+            .wait_orca_plugin_drain_or_timeout(std::time::Duration::from_secs(5))
+            .await;
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "expected immediate wake on finish notify, elapsed={:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn coordinator_restores_pending_wallet_plugin_ui_status_from_persisted_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state_dir = tmp.path().join("state");
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": "macos-arm64",
+            "mode": "thin",
+            "stub": false,
+            "components": {}
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let st = SetupStateFile {
+            managed_lifecycle: ManagedLifecycle::Active,
+            pending_orca_wallet_plugin: true,
+            last_wallet_plugin_version: Some("1.2.1".into()),
+            last_install_report_key: Some("11111111-2222-4333-8444-555555555555".into()),
+            ..SetupStateFile::default()
+        };
+        state::save_state(&state_dir, &st).unwrap();
+
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::with_diagnostics_and_state_dir(
+            bundle,
+            Diagnostics::in_memory(),
+            Some(state_dir),
+        );
+        assert_eq!(
+            coord.state.lock().unwrap().orca_wallet_plugin_status,
+            OrcaWalletPluginUiStatus::Pending
         );
     }
 }

@@ -22,6 +22,7 @@ import {
   type ComponentRow,
   type FeedbackImageAttachment,
   type InstallerRepairConfig,
+  type OrcaWalletPluginUiStatus,
   type RepairImageAttachment,
   type RepairQuestionOption,
   type PostUpgradeNotice,
@@ -118,6 +119,8 @@ const activeFeedbackPreviewImage = computed<LocalFeedbackImage | null>(() => {
 const copiedHint = ref("");
 const confirmingRestore = ref(false);
 const switchingCli = ref<CliComponentId | null>(null);
+const walletReadyDismissed = ref(false);
+let walletReadyFadeTimer: ReturnType<typeof setTimeout> | undefined;
 
 // 水球弹跳状态与安装轮播心跳
 const bouncingMap = reactive<Record<string, boolean>>({});
@@ -439,6 +442,44 @@ const primaryLaunchApp = computed<"orca" | "ccswitch" | null>(() => {
   if (orcaAvailable.value) return "orca";
   if (ccswitchAvailable.value) return "ccswitch";
   return null;
+});
+
+const rawOrcaWalletStatus = computed<OrcaWalletPluginUiStatus>(
+  () => state.value?.orcaWalletPluginStatus ?? "none"
+);
+
+const orcaWalletBadgeMode = computed<OrcaWalletPluginUiStatus>(() => {
+  if (primaryLaunchApp.value !== "orca") return "none";
+  const st = rawOrcaWalletStatus.value;
+  if (st === "ready" && walletReadyDismissed.value) return "none";
+  return st;
+});
+
+const showOrcaWalletHighlight = computed(
+  () =>
+    primaryLaunchApp.value === "orca" &&
+    (orcaWalletBadgeMode.value === "pending" || orcaWalletBadgeMode.value === "activating")
+);
+
+const orcaWalletBadgeText = computed(() => {
+  if (orcaWalletBadgeMode.value === "pending") return "最后一步 · 开启 AI 对话";
+  if (orcaWalletBadgeMode.value === "activating") return "正在接入 AI 工作台…";
+  if (orcaWalletBadgeMode.value === "ready") return "已全部就绪";
+  return "";
+});
+
+const orcaWalletTooltip = computed(() => {
+  if (primaryLaunchApp.value !== "orca") return undefined;
+  if (orcaWalletBadgeMode.value === "pending") {
+    return "打开 Orca 即可开始 AI 对话，并自动接入余额看板";
+  }
+  if (orcaWalletBadgeMode.value === "activating") {
+    return "正在为 Orca 完成首次接入，马上即可开始 AI 对话";
+  }
+  if (orcaWalletBadgeMode.value === "ready") {
+    return "Orca 与 Token Matrix 余额看板已全部就绪";
+  }
+  return undefined;
 });
 
 // 安装进行中的动态轮播步骤计数与活泼播报短句
@@ -1052,6 +1093,7 @@ function observeRowTransitions(snap: SetupSnapshot) {
 
 function nextPollDelayMs(): number {
   if (state.value?.running) return 350;
+  if (state.value?.orcaWalletPluginStatus === "activating") return 450;
   const updPhase = state.value?.updateState?.phase;
   if (updPhase === "downloading" || updPhase === "verifying" || updPhase === "applying") {
     return 350;
@@ -1275,6 +1317,31 @@ watch(
 );
 
 watch(
+  rawOrcaWalletStatus,
+  (next, prev) => {
+    if (walletReadyFadeTimer) {
+      clearTimeout(walletReadyFadeTimer);
+      walletReadyFadeTimer = undefined;
+    }
+    if (next === "pending" || next === "activating") {
+      walletReadyDismissed.value = false;
+      return;
+    }
+    if (next === "ready") {
+      if (prev === "pending" || prev === "activating" || prev === undefined) {
+        walletReadyDismissed.value = false;
+        walletReadyFadeTimer = setTimeout(() => {
+          walletReadyDismissed.value = true;
+        }, 2600);
+      }
+      return;
+    }
+    walletReadyDismissed.value = false;
+  },
+  { immediate: true }
+);
+
+watch(
   isLoggedIn,
   async (loggedIn) => {
     errorText.value = "";
@@ -1376,6 +1443,7 @@ onUnmounted(() => {
   if (tickerTimer) clearInterval(tickerTimer);
   if (repairClockTimer) clearInterval(repairClockTimer);
   if (repairPulseTimer) clearTimeout(repairPulseTimer);
+  if (walletReadyFadeTimer) clearTimeout(walletReadyFadeTimer);
   for (const t of bounceTimers.values()) clearTimeout(t);
   clearFeedbackImages();
 });
@@ -1895,6 +1963,10 @@ async function openTarget(app: "orca" | "ccswitch") {
   errorText.value = "";
   try {
     await api.openApp(app);
+    if (app === "orca" && rawOrcaWalletStatus.value === "pending") {
+      void refresh();
+      reschedulePoll(450);
+    }
   } catch (err) {
     errorText.value = formatError(err);
   }
@@ -3187,13 +3259,60 @@ async function copyText(text: string, label: string) {
                 </template>
 
                 <template v-else-if="visualStage === 'ready' && primaryLaunchApp">
-                  <button
-                    type="button"
-                    class="liquid-cta"
-                    @click="openTarget(primaryLaunchApp)"
+                  <div
+                    class="cta-orbit-anchor"
+                    :class="{ 'has-wallet-cta': showOrcaWalletHighlight }"
                   >
-                    {{ primaryLaunchApp === "orca" ? "打开 Orca" : "打开 CC Switch" }}
-                  </button>
+                    <button
+                      type="button"
+                      class="liquid-cta"
+                      :class="{
+                        'is-orca-shimmer': showOrcaWalletHighlight,
+                        'is-orca-activating': orcaWalletBadgeMode === 'activating',
+                      }"
+                      :title="orcaWalletTooltip"
+                      @click="openTarget(primaryLaunchApp)"
+                    >
+                      <span
+                        v-if="showOrcaWalletHighlight"
+                        class="cta-shimmer-track"
+                        aria-hidden="true"
+                      />
+                      <span class="cta-label">
+                        {{ primaryLaunchApp === "orca" ? "打开 Orca" : "打开 CC Switch" }}
+                      </span>
+                    </button>
+
+                    <Transition name="wallet-bubble">
+                      <span
+                        v-if="primaryLaunchApp === 'orca' && orcaWalletBadgeMode !== 'none'"
+                        class="wallet-sync-bubble"
+                        :class="[`is-${orcaWalletBadgeMode}`]"
+                        role="status"
+                        aria-live="polite"
+                        :title="orcaWalletTooltip"
+                        @click="openTarget('orca')"
+                      >
+                        <svg
+                          v-if="orcaWalletBadgeMode === 'ready'"
+                          class="wallet-bubble-check"
+                          width="11"
+                          height="11"
+                          viewBox="0 0 16 16"
+                          fill="none"
+                          stroke="currentColor"
+                          stroke-width="2.6"
+                          stroke-linecap="round"
+                          stroke-linejoin="round"
+                          aria-hidden="true"
+                        >
+                          <path d="M3.5 8.5 6.8 11.8 12.8 4.8" />
+                        </svg>
+                        <span v-else class="wallet-bubble-dot" aria-hidden="true" />
+                        <span class="wallet-bubble-text">{{ orcaWalletBadgeText }}</span>
+                      </span>
+                    </Transition>
+                  </div>
                 </template>
 
                 <template v-else-if="visualStage === 'failed'">

@@ -283,6 +283,34 @@ pub struct InstallReportAiTask {
     pub summary: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletPluginReport {
+    /// "installed" | "already_ready" | "pending_host" | "skipped" | "failed"
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    /// "cos" | "embedded" | "existing" | "custom"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    pub handoff_written: bool,
+    #[serde(default)]
+    pub deferred: bool,
+    /// "host_not_ready" | "cli_missing" | "stage_failed" | "approval_rejected" | "install_failed"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletPluginStatusUpdatePayload {
+    pub report_key: String,
+    pub app_version: String,
+    pub wallet_plugin: WalletPluginReport,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallReportPayload {
@@ -298,6 +326,8 @@ pub struct InstallReportPayload {
     pub primary_failure_code: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub legacy_migration: Option<LegacyMigrationReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub wallet_plugin: Option<WalletPluginReport>,
     pub device: InstallReportDevice,
     pub components: Vec<InstallReportComponent>,
     pub ai_tasks: Vec<InstallReportAiTask>,
@@ -990,6 +1020,30 @@ pub async fn submit_install_report(
     Ok(bounded.report_key)
 }
 
+/// 延迟补装完成后，按原装机 `reportKey` 向官网回传 Orca 钱包插件最终激活状态（best-effort，兼容旧版服务端 404）。
+pub async fn submit_wallet_plugin_status_update(
+    site_root: &str,
+    api_key: &str,
+    payload: &WalletPluginStatusUpdatePayload,
+) -> Result<(), String> {
+    let serialized =
+        serde_json::to_vec(payload).map_err(|e| format!("序列化钱包插件状态回传失败: {e}"))?;
+    let base = site_root.trim().trim_end_matches('/');
+    let url = format!("{base}/api/installer/reports/plugin-status");
+    let resp = send_with_direct_fallback(&url, |c| {
+        c.post(&url)
+            .bearer_auth(api_key)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .body(serialized.clone())
+    })
+    .await?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {}", status.as_u16()));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1107,6 +1161,15 @@ mod tests {
                 trigger_mode: "auto_install".into(),
                 primary_failure_code: None,
                 legacy_migration: None,
+                wallet_plugin: Some(WalletPluginReport {
+                    status: "installed".into(),
+                    version: Some("1.2.1".into()),
+                    source: Some("cos".into()),
+                    handoff_written: true,
+                    deferred: false,
+                    reason_code: None,
+                    elapsed_ms: Some(120),
+                }),
                 device: InstallReportDevice {
                     os: "macos".into(),
                     arch: "aarch64".into(),
@@ -1183,5 +1246,49 @@ mod tests {
         }
 
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn submits_deferred_wallet_plugin_status_update_to_plugin_status_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}";
+            sock.write_all(resp.as_bytes()).await.unwrap();
+            req
+        });
+
+        let payload = WalletPluginStatusUpdatePayload {
+            report_key: "11111111-2222-4333-8444-555555555555".into(),
+            app_version: "0.5.17".into(),
+            wallet_plugin: WalletPluginReport {
+                status: "installed".into(),
+                version: Some("1.2.1".into()),
+                source: Some("cos".into()),
+                handoff_written: true,
+                deferred: true,
+                reason_code: None,
+                elapsed_ms: Some(320),
+            },
+        };
+        submit_wallet_plugin_status_update(&root, "sk-wallet-upd-key", &payload)
+            .await
+            .unwrap();
+
+        let captured = server.await.unwrap();
+        assert!(captured.starts_with("POST /api/installer/reports/plugin-status "));
+        assert!(
+            captured.contains("Authorization: Bearer sk-wallet-upd-key")
+                || captured.contains("authorization: Bearer sk-wallet-upd-key")
+        );
+        assert!(captured.contains("\"reportKey\":\"11111111-2222-4333-8444-555555555555\""));
+        assert!(captured.contains("\"deferred\":true"));
+        assert!(captured.contains("\"status\":\"installed\""));
     }
 }

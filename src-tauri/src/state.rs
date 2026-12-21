@@ -49,6 +49,12 @@ pub struct SetupStateFile {
     pub last_authorized_agents: Vec<ComponentId>,
     #[serde(default)]
     pub pending_reconcile: bool,
+    #[serde(default)]
+    pub pending_orca_wallet_plugin: bool,
+    #[serde(default)]
+    pub last_wallet_plugin_version: Option<String>,
+    #[serde(default)]
+    pub last_install_report_key: Option<String>,
 }
 
 fn default_schema_version() -> u32 {
@@ -65,6 +71,9 @@ impl Default for SetupStateFile {
             key_fingerprint: None,
             last_authorized_agents: Vec::new(),
             pending_reconcile: false,
+            pending_orca_wallet_plugin: false,
+            last_wallet_plugin_version: None,
+            last_install_report_key: None,
         }
     }
 }
@@ -229,6 +238,9 @@ pub fn load_or_initialize_state(
         key_fingerprint: key_fingerprint.map(str::to_owned),
         last_authorized_agents: inferred_agents,
         pending_reconcile: false,
+        pending_orca_wallet_plugin: false,
+        last_wallet_plugin_version: None,
+        last_install_report_key: None,
     };
     let _ = save_state(app_data_dir, &inferred);
     inferred
@@ -250,10 +262,24 @@ mod tests {
             key_fingerprint: Some("deadbeef".into()),
             last_authorized_agents: vec![ComponentId::Codex, ComponentId::Claude],
             pending_reconcile: false,
+            pending_orca_wallet_plugin: true,
+            last_wallet_plugin_version: Some("1.2.1".into()),
+            last_install_report_key: Some("11111111-2222-4333-8444-555555555555".into()),
         };
         save_state(dir.path(), &state).unwrap();
         let loaded = load_state(dir.path()).unwrap();
         assert_eq!(loaded, state);
+
+        // 向后兼容：旧版 setup-state.json 缺少新字段时平滑默认反序列化
+        fs::write(
+            state_file_path(dir.path()),
+            r#"{"schemaVersion":1,"managedLifecycle":"active","appliedConfigRevision":1}"#,
+        )
+        .unwrap();
+        let legacy = load_state(dir.path()).unwrap();
+        assert!(!legacy.pending_orca_wallet_plugin);
+        assert!(legacy.last_wallet_plugin_version.is_none());
+        assert!(legacy.last_install_report_key.is_none());
     }
 
     #[test]
