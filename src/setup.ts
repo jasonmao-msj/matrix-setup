@@ -4,6 +4,7 @@ export type ComponentId = "ccswitch" | "orca" | "codex" | "claude" | "agy";
 export type CliComponentId = "codex" | "claude" | "agy";
 export type CliConfigMode = "tokenMatrix" | "original" | "external";
 export type BundleMode = "offline" | "thin";
+export type OrcaWalletPluginUiStatus = "none" | "pending" | "activating" | "ready";
 
 export interface CliProviderOption {
   id: string;
@@ -226,6 +227,7 @@ export interface SetupSnapshot {
   bundleMode: BundleMode;
   installOrca: boolean;
   hasInstalled?: boolean;
+  orcaWalletPluginStatus?: OrcaWalletPluginUiStatus;
   aiRepair?: AiRepairState | null;
   installDir?: string | null;
   stubBundle: boolean;

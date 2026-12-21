@@ -17,7 +17,7 @@
 
 use crate::bundle::BundleMode;
 use crate::diagnostics::Diagnostics;
-use crate::site_config::{self, InstallerPluginToken};
+use crate::site_config::{self, InstallerPluginToken, WalletPluginReport};
 use crate::update::{parse_semver, validate_host_ips_not_private};
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use base64::Engine as _;
@@ -35,7 +35,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 
 pub const DEFAULT_ORCA_WALLET_PLUGIN_SOURCE: &str = "jasonmao-msj/token-matrix-orca-wallet";
@@ -160,6 +160,12 @@ pub enum OrcaWalletPluginOutcome {
     HostNotReady,
     /// 无法定位 orca CLI 或执行异常（已记录脱敏日志，不阻断主流程）
     Skipped,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrcaWalletPluginSetupResult {
+    pub outcome: OrcaWalletPluginOutcome,
+    pub report: WalletPluginReport,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,6 +301,7 @@ struct StagedCurrentPlugin {
     dir: PathBuf,
     version: String,
     source_label: String,
+    source_kind: &'static str,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -2031,6 +2038,7 @@ async fn prepare_wallet_plugin_current_dir(
                     return Ok(StagedCurrentPlugin {
                         dir,
                         source_label: format!("cos-v{}", remote_bundle.version),
+                        source_kind: "cos",
                         version: remote_bundle.version,
                     });
                 }
@@ -2054,6 +2062,7 @@ async fn prepare_wallet_plugin_current_dir(
             return Ok(StagedCurrentPlugin {
                 dir: current_dir,
                 source_label: format!("existing-local-v{ex_ver}"),
+                source_kind: "existing",
                 version: ex_ver,
             });
         }
@@ -2068,6 +2077,7 @@ async fn prepare_wallet_plugin_current_dir(
         dir,
         version: EMBEDDED_WALLET_PLUGIN_VERSION.to_owned(),
         source_label: format!("embedded-local-v{EMBEDDED_WALLET_PLUGIN_VERSION}"),
+        source_kind: "embedded",
     })
 }
 
@@ -2664,6 +2674,18 @@ fn preferred_cli_detail(stdout: &str, stderr: &str, api_key: &str) -> String {
     Diagnostics::excerpt(raw, Some(api_key), 200)
 }
 
+/// 识别 `orca plugin system on` 因 Orca 桌面主进程尚未启动（缺失 `orca-runtime.json`）而返回的常规未就绪输出，
+/// 避免把大段 `"ok": false` 原始 JSON 倾倒进装机报告造成误报。
+pub fn is_orca_host_not_running_output(stdout: &str, stderr: &str) -> bool {
+    let combined = format!("{stdout}\n{stderr}").to_ascii_lowercase();
+    combined.contains("orca-runtime.json")
+        || combined.contains("could not read orca runtime metadata")
+        || combined.contains("orca runtime metadata")
+        || combined.contains("runtime_not_running")
+        || combined.contains("host_not_running")
+        || combined.contains("orca is not running")
+}
+
 async fn run_orca_plugin_cmd(
     orca_bin: &Path,
     args: &[OsString],
@@ -2717,10 +2739,10 @@ async fn ensure_handoff_file_best_effort(
     site_root: &str,
     api_key: &str,
     log: &Diagnostics,
-) {
+) -> bool {
     let key_fp = crate::credential::key_fingerprint(api_key);
     if has_fresh_handoff_file(home, &key_fp) {
-        return;
+        return true;
     }
     if let Some(token) = site_config::exchange_installer_plugin_token(site_root, api_key, log).await
     {
@@ -2732,6 +2754,7 @@ async fn ensure_handoff_file_best_effort(
                     "已落盘 Orca 钱包插件一次性只读交接凭据（首次启动后自动转存系统钥匙串并销毁）",
                     Some(api_key),
                 );
+                return true;
             }
             Err(err) => {
                 log.write_stage(
@@ -2743,6 +2766,7 @@ async fn ensure_handoff_file_best_effort(
             }
         }
     }
+    false
 }
 
 async fn uninstall_wallet_plugin_best_effort(
@@ -2801,10 +2825,50 @@ enum InstallAttemptOutcome {
 }
 
 impl InstallAttemptOutcome {
-    fn into_public_outcome(self) -> OrcaWalletPluginOutcome {
+    fn into_setup_result(
+        self,
+        version: Option<String>,
+        source: Option<String>,
+        handoff_written: bool,
+        elapsed_ms: u64,
+    ) -> OrcaWalletPluginSetupResult {
         match self {
-            Self::Installed => OrcaWalletPluginOutcome::Installed,
-            Self::SecurityRejected | Self::Failed => OrcaWalletPluginOutcome::Skipped,
+            Self::Installed => OrcaWalletPluginSetupResult {
+                outcome: OrcaWalletPluginOutcome::Installed,
+                report: WalletPluginReport {
+                    status: "installed".into(),
+                    version,
+                    source,
+                    handoff_written,
+                    deferred: false,
+                    reason_code: None,
+                    elapsed_ms: Some(elapsed_ms),
+                },
+            },
+            Self::SecurityRejected => OrcaWalletPluginSetupResult {
+                outcome: OrcaWalletPluginOutcome::Skipped,
+                report: WalletPluginReport {
+                    status: "failed".into(),
+                    version,
+                    source,
+                    handoff_written,
+                    deferred: false,
+                    reason_code: Some("approval_rejected".into()),
+                    elapsed_ms: Some(elapsed_ms),
+                },
+            },
+            Self::Failed => OrcaWalletPluginSetupResult {
+                outcome: OrcaWalletPluginOutcome::Skipped,
+                report: WalletPluginReport {
+                    status: "failed".into(),
+                    version,
+                    source,
+                    handoff_written,
+                    deferred: false,
+                    reason_code: Some("install_failed".into()),
+                    elapsed_ms: Some(elapsed_ms),
+                },
+            },
         }
     }
 }
@@ -3033,6 +3097,21 @@ pub async fn setup_orca_wallet_plugin_best_effort(
     options: OrcaWalletPluginSetupOptions<'_>,
     log: &Diagnostics,
 ) -> OrcaWalletPluginOutcome {
+    setup_orca_wallet_plugin_detailed(home, installed_orca_exe, site_root, api_key, options, log)
+        .await
+        .outcome
+}
+
+pub async fn setup_orca_wallet_plugin_detailed(
+    home: &Path,
+    installed_orca_exe: Option<&Path>,
+    site_root: &str,
+    api_key: &str,
+    options: OrcaWalletPluginSetupOptions<'_>,
+    log: &Diagnostics,
+) -> OrcaWalletPluginSetupResult {
+    let started = Instant::now();
+    let elapsed = || started.elapsed().as_millis() as u64;
     let env_override = std::env::var("TOKEN_MATRIX_ORCA_PLUGIN_SOURCE")
         .ok()
         .map(|s| s.trim().to_owned())
@@ -3056,15 +3135,29 @@ pub async fn setup_orca_wallet_plugin_best_effort(
         None
     };
 
+    let staged_ver = staged.as_ref().map(|s| s.version.clone());
+    let staged_src = staged.as_ref().map(|s| s.source_kind.to_owned());
+
     let Some(orca_bin) = resolve_orca_cli_binary(home, installed_orca_exe) else {
-        ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
+        let handoff_ok = ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
         log.write_stage(
             "INFO",
             "orca.plugin",
             "未检测到独立的 orca CLI 入口，跳过自动安装钱包插件",
             Some(api_key),
         );
-        return OrcaWalletPluginOutcome::Skipped;
+        return OrcaWalletPluginSetupResult {
+            outcome: OrcaWalletPluginOutcome::Skipped,
+            report: WalletPluginReport {
+                status: "skipped".into(),
+                version: staged_ver,
+                source: staged_src,
+                handoff_written: handoff_ok,
+                deferred: false,
+                reason_code: Some("cli_missing".into()),
+                elapsed_ms: Some(elapsed()),
+            },
+        };
     };
 
     let sys_args: Vec<OsString> = ["plugin", "system", "on", "--json"]
@@ -3074,38 +3167,84 @@ pub async fn setup_orca_wallet_plugin_best_effort(
     match run_orca_plugin_cmd(&orca_bin, &sys_args, ORCA_CLI_FAST_TIMEOUT).await {
         Ok((0, _, _)) => {}
         Ok((code, stdout, stderr)) => {
-            ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
-            let detail = preferred_cli_detail(&stdout, &stderr, api_key);
-            log.write_stage(
-                "INFO",
-                "orca.plugin",
-                format!("Orca 尚未启动或插件宿主未就绪（system on exit={code}, detail={detail}），待打开 Orca 后自动补装钱包插件"),
-                Some(api_key),
-            );
-            return OrcaWalletPluginOutcome::HostNotReady;
+            let handoff_ok = ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
+            if is_orca_host_not_running_output(&stdout, &stderr) {
+                let ver_label = staged_ver
+                    .as_deref()
+                    .map(|v| format!(" v{v}"))
+                    .unwrap_or_default();
+                log.write_stage(
+                    "INFO",
+                    "orca.plugin",
+                    format!("Orca 尚未启动，已预置钱包插件{ver_label}与只读交接凭据，待打开 Orca 后自动启用"),
+                    Some(api_key),
+                );
+            } else {
+                let detail = preferred_cli_detail(&stdout, &stderr, api_key);
+                log.write_stage(
+                    "INFO",
+                    "orca.plugin",
+                    format!("Orca 插件宿主暂未就绪（system on exit={code}, detail={detail}），待打开 Orca 后自动补装钱包插件"),
+                    Some(api_key),
+                );
+            }
+            return OrcaWalletPluginSetupResult {
+                outcome: OrcaWalletPluginOutcome::HostNotReady,
+                report: WalletPluginReport {
+                    status: "pending_host".into(),
+                    version: staged_ver,
+                    source: staged_src,
+                    handoff_written: handoff_ok,
+                    deferred: false,
+                    reason_code: Some("host_not_ready".into()),
+                    elapsed_ms: Some(elapsed()),
+                },
+            };
         }
         Err(err) => {
-            ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
+            let handoff_ok = ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
             log.write_stage(
                 "INFO",
                 "orca.plugin",
                 format!("调用 Orca 插件宿主暂未就绪: {err}"),
                 Some(api_key),
             );
-            return OrcaWalletPluginOutcome::HostNotReady;
+            return OrcaWalletPluginSetupResult {
+                outcome: OrcaWalletPluginOutcome::HostNotReady,
+                report: WalletPluginReport {
+                    status: "pending_host".into(),
+                    version: staged_ver,
+                    source: staged_src,
+                    handoff_written: handoff_ok,
+                    deferred: false,
+                    reason_code: Some("host_not_ready".into()),
+                    elapsed_ms: Some(elapsed()),
+                },
+            };
         }
     }
 
     if let Some(custom) = env_override {
-        ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
+        let handoff_ok = ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
         let source_arg = OsString::from(&custom);
         return run_install_with_approval(&orca_bin, &source_arg, &custom, false, api_key, log)
             .await
-            .into_public_outcome();
+            .into_setup_result(None, Some("custom".into()), handoff_ok, elapsed());
     }
 
     let Some(staged) = staged else {
-        return OrcaWalletPluginOutcome::Skipped;
+        return OrcaWalletPluginSetupResult {
+            outcome: OrcaWalletPluginOutcome::Skipped,
+            report: WalletPluginReport {
+                status: "failed".into(),
+                version: None,
+                source: None,
+                handoff_written: false,
+                deferred: false,
+                reason_code: Some("stage_failed".into()),
+                elapsed_ms: Some(elapsed()),
+            },
+        };
     };
 
     let list_args: Vec<OsString> = ["plugin", "list", "--json"]
@@ -3121,9 +3260,11 @@ pub async fn setup_orca_wallet_plugin_best_effort(
     // 卸载旧版或迁移 `jasonmao-msj.wallet` 之前先确保一次性只读交接凭据已就绪，实现无感无缝切换
     let will_mutate = !plan.uninstall_before.is_empty()
         || !matches!(plan.action, WalletPluginInstallAction::AlreadySatisfied { .. });
-    if will_mutate {
-        ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
-    }
+    let mut handoff_ok = if will_mutate {
+        ensure_handoff_file_best_effort(home, site_root, api_key, log).await
+    } else {
+        has_fresh_handoff_file(home, &crate::credential::key_fingerprint(api_key))
+    };
 
     for legacy_key in &plan.uninstall_before {
         uninstall_wallet_plugin_best_effort(&orca_bin, legacy_key, api_key, log).await;
@@ -3140,25 +3281,62 @@ pub async fn setup_orca_wallet_plugin_best_effort(
             format!("已检测到 Orca 钱包插件就绪（{plugin_key} v{version}），无需重复安装"),
             Some(api_key),
         );
-        return OrcaWalletPluginOutcome::AlreadyReady;
+        return OrcaWalletPluginSetupResult {
+            outcome: OrcaWalletPluginOutcome::AlreadyReady,
+            report: WalletPluginReport {
+                status: "already_ready".into(),
+                version: Some(version),
+                source: Some(staged.source_kind.to_owned()),
+                handoff_written: handoff_ok,
+                deferred: false,
+                reason_code: None,
+                elapsed_ms: Some(elapsed()),
+            },
+        };
     }
 
     let source_arg = staged.dir.as_os_str().to_os_string();
     let source_label = staged.source_label.as_str();
+    let ver_opt = Some(staged.version.clone());
+    let src_opt = Some(staged.source_kind.to_owned());
 
     match plan.action {
         WalletPluginInstallAction::UpdateLocalInPlace => {
             match run_local_wallet_update_with_approval(&orca_bin, source_label, api_key, log).await
             {
-                LocalUpdateOutcome::Updated => OrcaWalletPluginOutcome::Installed,
-                LocalUpdateOutcome::SecurityRejected => OrcaWalletPluginOutcome::Skipped,
+                LocalUpdateOutcome::Updated => OrcaWalletPluginSetupResult {
+                    outcome: OrcaWalletPluginOutcome::Installed,
+                    report: WalletPluginReport {
+                        status: "installed".into(),
+                        version: ver_opt,
+                        source: src_opt,
+                        handoff_written: handoff_ok,
+                        deferred: false,
+                        reason_code: None,
+                        elapsed_ms: Some(elapsed()),
+                    },
+                },
+                LocalUpdateOutcome::SecurityRejected => OrcaWalletPluginSetupResult {
+                    outcome: OrcaWalletPluginOutcome::Skipped,
+                    report: WalletPluginReport {
+                        status: "failed".into(),
+                        version: ver_opt,
+                        source: src_opt,
+                        handoff_written: handoff_ok,
+                        deferred: false,
+                        reason_code: Some("approval_rejected".into()),
+                        elapsed_ms: Some(elapsed()),
+                    },
+                },
                 LocalUpdateOutcome::FailedFallbackReinstall => {
-                    ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
+                    handoff_ok =
+                        ensure_handoff_file_best_effort(home, site_root, api_key, log).await
+                            || handoff_ok;
                     uninstall_wallet_plugin_best_effort(&orca_bin, "local.wallet", api_key, log)
                         .await;
                     run_install_with_approval(&orca_bin, &source_arg, source_label, true, api_key, log)
                         .await
-                        .into_public_outcome()
+                        .into_setup_result(ver_opt, src_opt, handoff_ok, elapsed())
                 }
             }
         }
@@ -3167,8 +3345,10 @@ pub async fn setup_orca_wallet_plugin_best_effort(
             match run_install_with_approval(&orca_bin, &source_arg, source_label, true, api_key, log)
                 .await
             {
-                InstallAttemptOutcome::Installed => OrcaWalletPluginOutcome::Installed,
-                InstallAttemptOutcome::SecurityRejected => OrcaWalletPluginOutcome::Skipped,
+                InstallAttemptOutcome::Installed => InstallAttemptOutcome::Installed
+                    .into_setup_result(ver_opt, src_opt, handoff_ok, elapsed()),
+                InstallAttemptOutcome::SecurityRejected => InstallAttemptOutcome::SecurityRejected
+                    .into_setup_result(ver_opt, src_opt, handoff_ok, elapsed()),
                 InstallAttemptOutcome::Failed => {
                     log.write_stage(
                         "INFO",
@@ -3176,7 +3356,9 @@ pub async fn setup_orca_wallet_plugin_best_effort(
                         "原地迁移 local.wallet 至 current/ 未直接生效，回退先卸载后重装",
                         Some(api_key),
                     );
-                    ensure_handoff_file_best_effort(home, site_root, api_key, log).await;
+                    handoff_ok =
+                        ensure_handoff_file_best_effort(home, site_root, api_key, log).await
+                            || handoff_ok;
                     uninstall_wallet_plugin_best_effort(&orca_bin, "local.wallet", api_key, log)
                         .await;
                     run_install_with_approval(
@@ -3188,16 +3370,27 @@ pub async fn setup_orca_wallet_plugin_best_effort(
                         log,
                     )
                     .await
-                    .into_public_outcome()
+                    .into_setup_result(ver_opt, src_opt, handoff_ok, elapsed())
                 }
             }
         }
         WalletPluginInstallAction::FreshInstallLocalFromCurrent => {
             run_install_with_approval(&orca_bin, &source_arg, source_label, true, api_key, log)
                 .await
-                .into_public_outcome()
+                .into_setup_result(ver_opt, src_opt, handoff_ok, elapsed())
         }
-        WalletPluginInstallAction::AlreadySatisfied { .. } => OrcaWalletPluginOutcome::AlreadyReady,
+        WalletPluginInstallAction::AlreadySatisfied { version, .. } => OrcaWalletPluginSetupResult {
+            outcome: OrcaWalletPluginOutcome::AlreadyReady,
+            report: WalletPluginReport {
+                status: "already_ready".into(),
+                version: Some(version),
+                source: src_opt,
+                handoff_written: handoff_ok,
+                deferred: false,
+                reason_code: None,
+                elapsed_ms: Some(elapsed()),
+            },
+        },
     }
 }
 
@@ -4347,5 +4540,27 @@ mod tests {
         }
 
         server.abort();
+    }
+
+    #[test]
+    fn recognizes_orca_host_not_running_runtime_metadata_error_cleanly() {
+        let win_runtime_err = r#"{
+  "id": "local",
+  "ok": false,
+  "error": {
+    "code": "runtime_unavailable",
+    "message": "Could not read Orca runtime metadata at C:\\Users\\demo\\AppData\\Roaming\\orca\\orca-runtime.json."
+  },
+  "_meta": { "runtimeId": null }
+}"#;
+        assert!(is_orca_host_not_running_output(win_runtime_err, ""));
+        assert!(is_orca_host_not_running_output(
+            "",
+            "Failed: could not read orca-runtime.json"
+        ));
+        assert!(!is_orca_host_not_running_output(
+            r#"{"ok":false,"error":{"code":"permission_denied","message":"EACCES writing plugin dir"}}"#,
+            ""
+        ));
     }
 }

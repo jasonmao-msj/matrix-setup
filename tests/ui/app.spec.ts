@@ -1903,3 +1903,109 @@ test("余额不足自然跳转充值与切回自动续接：登录页充值续�
     recheckCalls: 1,
   });
 });
+
+test("打开 Orca 钱包引导：待激活展示「最后一步 · 开启 AI 对话」呼吸气泡与流光按钮 -> 点击接入 -> 就绪后自然淡出", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.5.16",
+      connected: true,
+      accountEmail: "wallet@example.com",
+      accountNickname: "WalletUser",
+      maskedKey: "sk-t••••9988",
+      planReady: true,
+      needsRecharge: false,
+      rechargeNotice: null as string | null,
+      authorizedAgentCount: 3,
+      target: "windows-x64",
+      bundleMode: "thin" as const,
+      installOrca: true,
+      hasInstalled: true,
+      orcaWalletPluginStatus: "pending" as "none" | "pending" | "activating" | "ready",
+      aiRepair: {
+        running: false,
+        phase: "idle" as const,
+        component: null,
+        engine: null,
+        round: 0,
+        maxRounds: 3,
+        startedAt: 0,
+        elapsedMs: 0,
+        message: "",
+        steps: [],
+        touchedFiles: [],
+        pendingQuestion: null,
+        hasPendingNote: false,
+        lastResult: null,
+      },
+      installDir: "C:\\Users\\demo\\.local\\bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: Date.now() - 40000,
+      elapsedMs: 40000,
+      rows: [
+        { id: "codex", title: "Codex CLI", kind: "cli", status: "ready", installed: true, version: "0.177.4", selectedModel: "gpt-6.3-astra", detail: "已就绪", modelProbes: [] },
+        { id: "claude", title: "Claude Code", kind: "cli", status: "ready", installed: true, version: "2.1.334", selectedModel: "claude-sonnet-5-5", detail: "已就绪", modelProbes: [] },
+        { id: "agy", title: "Antigravity CLI", kind: "cli", status: "ready", installed: true, version: "1.5.30", selectedModel: "gemini-4-carbon", detail: "已就绪", modelProbes: [] },
+        { id: "ccswitch", title: "CC Switch", kind: "desktop", status: "ready", installed: true, version: "4.0.54", selectedModel: null, detail: "已就绪", modelProbes: [] },
+        { id: "orca", title: "Orca", kind: "desktop", status: "ready", installed: true, version: "1.4.316", selectedModel: null, detail: "已就绪", modelProbes: [] },
+      ],
+      events: [],
+    };
+
+    const openedApps: string[] = [];
+    const w = window as unknown as Record<string, unknown>;
+    w.__OPENED_APPS__ = openedApps;
+    w.__SET_WALLET_STATUS__ = (st: "none" | "pending" | "activating" | "ready") => {
+      mockState.orcaWalletPluginStatus = st;
+    };
+    w.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return null;
+        if (cmd === "setup_open_app") {
+          const app = String(args.app ?? "");
+          openedApps.push(app);
+          if (app === "orca" && mockState.orcaWalletPluginStatus === "pending") {
+            mockState.orcaWalletPluginStatus = "activating";
+          }
+          return null;
+        }
+        return null;
+      },
+    };
+  });
+
+  await page.goto("/");
+
+  // 1. 待激活态：打开 Orca 按钮带流光溢彩类，右上角悬浮「最后一步 · 开启 AI 对话」呼吸气泡
+  const openBtn = page.getByRole("button", { name: "打开 Orca" });
+  await expect(openBtn).toBeVisible();
+  await expect(openBtn).toHaveClass(/is-orca-shimmer/);
+  await expect(openBtn.locator(".cta-shimmer-track")).toBeVisible();
+
+  const bubble = page.locator(".wallet-sync-bubble");
+  await expect(bubble).toBeVisible();
+  await expect(bubble).toHaveClass(/is-pending/);
+  await expect(bubble).toHaveText("最后一步 · 开启 AI 对话");
+
+  // 2. 点击打开 Orca -> 立即切换为「正在接入 AI 工作台…」
+  await openBtn.click();
+  await expect(bubble).toHaveClass(/is-activating/);
+  await expect(bubble).toHaveText("正在接入 AI 工作台…");
+
+  // 3. 后台完成安装 -> 短暂展示「已全部就绪」，随后自然淡出并关闭按钮流光
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__SET_WALLET_STATUS__");
+    if (typeof fn === "function") fn("ready");
+  });
+  await expect(bubble).toHaveClass(/is-ready/, { timeout: 3000 });
+  await expect(bubble).toHaveText("已全部就绪");
+  await expect(openBtn).not.toHaveClass(/is-orca-shimmer/);
+
+  await expect(bubble).toBeHidden({ timeout: 4500 });
+});
