@@ -2456,6 +2456,29 @@ fn write_claude_live(
     Ok(())
 }
 
+fn humanize_codex_slug(slug: &str) -> String {
+    let trimmed = slug.trim();
+    if let Some(rest) = trimmed.strip_prefix("gpt-").or_else(|| trimmed.strip_prefix("GPT-")) {
+        let parts: Vec<&str> = rest.split('-').collect();
+        if let Some((first, tail)) = parts.split_first() {
+            let mut out = format!("GPT-{first}");
+            for part in tail {
+                if part.is_empty() {
+                    continue;
+                }
+                let mut chars = part.chars();
+                if let Some(c) = chars.next() {
+                    out.push(' ');
+                    out.extend(c.to_uppercase());
+                    out.push_str(chars.as_str());
+                }
+            }
+            return out;
+        }
+    }
+    trimmed.to_owned()
+}
+
 /// 生成 Codex CLI `model_catalog_json` 文件内容，使固定稳定版 Codex CLI 与 Orca
 /// 能立即在模型选择器中展示并调用网关最新上线的全部模型（如 `gpt-6.3-astra`）。
 pub fn build_codex_model_catalog_json(primary_model: &str, candidate_models: &[String]) -> Value {
@@ -2482,6 +2505,7 @@ pub fn build_codex_model_catalog_json(primary_model: &str, candidate_models: &[S
         .into_iter()
         .enumerate()
         .map(|(idx, slug)| {
+            let display_name = humanize_codex_slug(&slug);
             json!({
                 "additional_speed_tiers": [],
                 "availability_nux": null,
@@ -2489,8 +2513,8 @@ pub fn build_codex_model_catalog_json(primary_model: &str, candidate_models: &[S
                 "context_window": DEFAULT_CODEX_CONTEXT_WINDOW,
                 "default_reasoning_level": "high",
                 "default_reasoning_summary": "none",
-                "description": slug,
-                "display_name": slug,
+                "description": display_name,
+                "display_name": display_name,
                 "effective_context_window_percent": 95,
                 "experimental_supported_tools": [],
                 "input_modalities": ["text", "image"],

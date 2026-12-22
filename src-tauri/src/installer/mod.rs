@@ -1632,36 +1632,52 @@ impl SetupCoordinator {
     ) -> InstallerSiteConfig {
         let site_root = auth::effective_website_root();
         let gw_root = models::effective_gateway_root();
-        let (cfg_res, codex_catalog_url, claude_discovery_enabled) = tokio::join!(
-            site_config::fetch_installer_config(&site_root),
-            site_config::probe_codex_remote_catalog(&site_root),
-            site_config::probe_claude_gateway_discovery(&gw_root, api_key),
-        );
-        match cfg_res {
-            Ok(mut cfg) => {
-                cfg.codex_remote_catalog_url = codex_catalog_url;
-                cfg.claude_gateway_discovery_enabled = claude_discovery_enabled;
-                let mut guard = self.state.lock().unwrap();
-                guard.site_config = Some(cfg.clone());
-                cfg
-            }
+        let gw_v1 = models::effective_gateway_openai_v1();
+        let cfg_res = site_config::fetch_installer_config(&site_root).await;
+        let (mut cfg, fetch_err) = match cfg_res {
+            Ok(c) => (c, None),
             Err(err) => {
-                self.log.write_stage(
-                    "INFO",
-                    "site_config",
-                    format!("拉取官网安装器配置未连通，使用内置默认配置: {err}"),
-                    None,
-                );
-                let mut guard = self.state.lock().unwrap();
-                let mut fallback = guard.site_config.clone().unwrap_or_default();
-                if codex_catalog_url.is_some() {
-                    fallback.codex_remote_catalog_url = codex_catalog_url;
-                }
-                fallback.claude_gateway_discovery_enabled = claude_discovery_enabled;
-                guard.site_config = Some(fallback.clone());
-                fallback
+                let fallback = self
+                    .state
+                    .lock()
+                    .unwrap()
+                    .site_config
+                    .clone()
+                    .unwrap_or_default();
+                (fallback, Some(err))
             }
+        };
+        if let Some(err) = fetch_err {
+            self.log.write_stage(
+                "INFO",
+                "site_config",
+                format!("拉取官网安装器配置未连通，使用内置默认配置: {err}"),
+                None,
+            );
         }
+        let expected_codex: Vec<String> = cfg
+            .probe_models
+            .gpt
+            .iter()
+            .map(|m| m.id.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let expected_claude: Vec<String> = cfg
+            .probe_models
+            .claude
+            .iter()
+            .map(|m| m.id.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let (codex_catalog_url, claude_discovery_enabled) = tokio::join!(
+            site_config::probe_codex_gateway_discovery(&gw_v1, api_key, &expected_codex),
+            site_config::probe_claude_gateway_discovery(&gw_root, api_key, &expected_claude),
+        );
+        cfg.codex_remote_catalog_url = codex_catalog_url;
+        cfg.claude_gateway_discovery_enabled = claude_discovery_enabled;
+        let mut guard = self.state.lock().unwrap();
+        guard.site_config = Some(cfg.clone());
+        cfg
     }
 
     /// 解析指定组件当前生效的版本区间 `[min_version, max_version]`：

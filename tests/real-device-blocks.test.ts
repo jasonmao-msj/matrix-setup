@@ -256,15 +256,17 @@ test("0 元本地 Mock HTTP 网关与 Mock 瘦包下载源：验证引擎 401 �
     const cfgDoc = await cfgRes.json();
     assert.equal(cfgDoc.probeModels.claude.length, 4);
 
-    // 验证三端在线只读模型目录接口与 Claude Code header 路由隔离
-    const codexCatRes = await fetch(`${base}/api/catalog/codex`);
+    // 验证网关原生三端模型发现接口（Codex ?client_version=、Claude anthropic-version 头）
+    const codexCatRes = await fetch(`${base}/v1/models?client_version=0.178.0`, {
+      headers: { "User-Agent": "codex_cli_rs/0.178.0" },
+    });
     assert.equal(codexCatRes.status, 200);
     const codexCatDoc = await codexCatRes.json();
     assert.ok(Array.isArray(codexCatDoc.models) && codexCatDoc.models.length === 2);
     assert.equal(codexCatDoc.models[0].slug, "gpt-6.3-astra");
 
     const claudeDiscRes = await fetch(`${base}/v1/models?limit=1000`, {
-      headers: { "anthropic-version": "2023-06-01" },
+      headers: { "anthropic-version": "2023-06-01", "User-Agent": "claude-cli/2.1.334" },
     });
     assert.equal(claudeDiscRes.status, 200);
     const claudeDiscDoc = await claudeDiscRes.json();

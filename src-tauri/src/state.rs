@@ -19,9 +19,10 @@ use std::path::{Path, PathBuf};
 /// 每当配置写入结构、环境变量块模板或 CC Switch 供应商落盘规则发生向后兼容升级时递增此常量，
 /// 新版重启后会自动对处于 `Active` 态的机器执行一次非破坏性增量收敛。
 /// - Rev 2：开启 Claude Code 原生网关模型发现（`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` + 友好档位名 +
-///   预热 `cache/gateway-models.json`）与 Codex 在线目录发现（`model_catalog_url = .../api/catalog/codex`，
-///   移除静态 `model_catalog_json` 屏蔽）。
-pub const CURRENT_CONFIG_REVISION: u32 = 2;
+///   预热 `cache/gateway-models.json`）与 Codex 在线目录发现。
+/// - Rev 3：统一三端网关动态模型发现（Codex 切换至网关原生 `model_catalog_url = {gateway_v1}/models` 并校验精简主推门控，
+///   Claude 校验精简主推门控防未配置 `client_models` 前倒灌历史模型）。
+pub const CURRENT_CONFIG_REVISION: u32 = 3;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "setup-state.json";
