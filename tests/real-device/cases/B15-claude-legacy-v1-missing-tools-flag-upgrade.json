@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "B15-claude-legacy-v1-missing-tools-flag-upgrade",
-  "title": "无远端版本约束时拒绝复用旧版 Claude v1.0.x 并强制升级为受管标准版",
+  "title": "无远端版本约束时拒绝复用低于底线的旧版 Claude（v1.0.x / v2.1.126）并强制升级为受管标准版",
   "scene": "B-老用户脏电脑",
   "tier": "device-core",
   "status": "active",
@@ -20,7 +20,7 @@
     "os": "macos/windows",
     "appVersion": "0.5.9",
     "symptom": "网关未下发 clientConstraints 时，本机旧版 Claude Code v1.0.103 被直接复用，随后关 4 探针传入 --tools 参数全部报 unknown option '--tools'",
-    "rootCause": "effective_version_bounds_with_cfg 与 evaluate_cli_reuse 对 Claude 的内置兜底下限过低（1.0.0），低于探针自身所需 CLI 参数最低版本 2.1.0",
+    "rootCause": "effective_version_bounds_with_cfg 与 evaluate_cli_reuse 对 Claude 的内置兜底下限过低，未能拦截不支持新模型（>=2.1.290）或缺少 --tools 参数的旧版外部 Claude",
     "fixedIn": "PR #50 (v0.5.11)"
   },
   "setup": [
@@ -49,7 +49,7 @@
     "mode": "autorun",
     "steps": [
       "在用户 Shell PATH 放置旧版 claude v1.0.103 且 Mock 站点返回空的 clientConstraints",
-      "自动执行完整安装流，确认安装器触发内置探针最低下限 2.1.0 拒绝复用旧版，安装受管标准版并通过全部模型探针（0 次 AI 自愈）"
+      "自动执行完整安装流，确认安装器触发内置最低下限 2.1.290 拒绝复用旧版，安装受管标准版并通过全部模型探针（0 次 AI 自愈）"
     ]
   },
   "verifyAuto": [
@@ -67,8 +67,9 @@
     },
     {
       "block": "log_contains",
-      "patterns": ["低于最低要求 v2.1.0"]
+      "patterns": ["低于最低要求 v2.1.290"]
     },
+
     {
       "block": "mock_gateway_assert",
       "maxDoctorCalls": 0,

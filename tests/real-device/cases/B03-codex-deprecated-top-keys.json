@@ -48,15 +48,19 @@
       "absentTopKeys": [
         "disable_response_storage",
         "network_access",
-        "windows_wsl_setup_acknowledged"
+        "windows_wsl_setup_acknowledged",
+        "model_catalog_json"
       ],
-      "presentKeys": ["model_provider", "model_catalog_json"],
+      "presentKeys": [
+        "model_provider",
+        "model_providers.OpenAI.model_catalog_url",
+        "features.api_key_model_discovery"
+      ],
       "equals": {
         "model_provider": "OpenAI",
-        "model_catalog_json": "token-matrix-model-catalog.json"
+        "features.api_key_model_discovery": true
       }
     },
-    { "block": "file_exists", "path": "~/.codex/token-matrix-model-catalog.json" },
     { "block": "cli_version_ok", "binary": "codex" },
     {
       "block": "autorun_result_assert",

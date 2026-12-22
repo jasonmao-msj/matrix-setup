@@ -413,11 +413,76 @@ fn friendly_probe_error_hint(id: ComponentId, raw_err: &str) -> Option<String> {
 }
 
 /// 判断探针失败是否为超时类的瞬时抖动（适合先执行一次确定性重试再决定是否触发 AI 自愈）。
+/// 注意：若明确输出 `Authentication required`（例如旧版 `agy` 弹出 OAuth 等待 60s），不属于瞬态网络超时。
 pub fn is_transient_probe_timeout(failure: &ProbeFailure) -> bool {
+    let combined_lower = format!(
+        "{}\n{}",
+        failure.user_message.to_ascii_lowercase(),
+        failure.diagnostic_detail.to_ascii_lowercase()
+    );
+    if combined_lower.contains("authentication required")
+        || combined_lower.contains("authentication failed or timed out")
+    {
+        return false;
+    }
     let detail_lower = failure.diagnostic_detail.to_ascii_lowercase();
     detail_lower.contains("timeout=")
         || failure.user_message.contains("验证超时")
         || detail_lower.contains("timed out")
+}
+
+/// 解析探针失败文本是否明确指向「当前复用的本机 CLI 版本过旧，不支持本次模型或必需参数」。
+/// 返回 `Some(Some(required_ver))` 表示上游已给出精确最低版本号（例如 Anthropic 400 返回
+/// `Claude Code 2.1.126 does not support this model; version 2.1.290 or newer is required`）；
+/// 返回 `Some(None)` 表示确定性命中旧版 CLI 特征（如 `--tools` 未知参数、旧版 `agy` 仅认极少模型或卡 OAuth）。
+/// 命中后调用方可在唤醒 AI 自愈前直接确定性升级至受管官方新版并复验，把 5 分钟 AI 排障降为 ~10 秒零 AI 升级。
+pub fn detect_cli_version_too_old_probe_error(
+    id: ComponentId,
+    err_text: &str,
+) -> Option<Option<String>> {
+    let lower = err_text.to_ascii_lowercase();
+
+    // 1. 通用上游模型版本拒绝："... does not support this model; version X.Y.Z or newer is required"
+    if lower.contains("does not support this model")
+        || lower.contains("or newer is required")
+        || lower.contains("run 'claude update'")
+    {
+        if let Some(idx) = lower.find("version ") {
+            let tail = &err_text[idx + "version ".len()..];
+            if let Some(ver) = cli::extract_semver_from_version_output(tail) {
+                return Some(Some(ver));
+            }
+        }
+        return Some(None);
+    }
+
+    match id {
+        ComponentId::Claude => {
+            if lower.contains("unknown option '--tools'")
+                || lower.contains("unknown option '--no-session-persistence'")
+            {
+                return Some(Some(cli::CLAUDE_PROBE_MIN_VERSION.to_owned()));
+            }
+        }
+        ComponentId::Agy => {
+            if (lower.contains("invalid model selection") && lower.contains("available models:"))
+                || lower.contains("authentication required")
+                || lower.contains("authentication failed or timed out")
+            {
+                return Some(None);
+            }
+        }
+        ComponentId::Codex => {
+            if (lower.contains("unknown field") || lower.contains("unrecognized"))
+                && (lower.contains("model_catalog_url") || lower.contains("api_key_model_discovery"))
+            {
+                return Some(None);
+            }
+        }
+        _ => {}
+    }
+
+    None
 }
 
 /// 判断报错文本是否明确指向云端网关/上游渠道或账号额度异常（非本机配置/环境故障，禁止无意义触发本机 AI 自愈）。
@@ -521,6 +586,8 @@ pub fn verify_orca_cli_readiness(
     resolved_bins: &[(ComponentId, PathBuf)],
     expected_codex_models: &[String],
     expected_claude_tiers: &ccswitch::ClaudeTierModels,
+    codex_remote_catalog_url: Option<&str>,
+    claude_gateway_discovery_enabled: bool,
 ) -> Result<Vec<String>, String> {
     let mut errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
@@ -665,6 +732,69 @@ pub fn verify_orca_cli_readiness(
                                 ));
                             }
                         }
+                        if claude_gateway_discovery_enabled
+                            && env_map
+                                .get("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY")
+                                .and_then(Value::as_str)
+                                != Some("1")
+                        {
+                            errors.push(
+                                "Claude Code settings.json 缺少 CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = \"1\""
+                                    .into(),
+                            );
+                        }
+                        // 检查优先级高于 settings.json 的 ~/.claude/settings.local.json 是否残留冲突供应商/模型键
+                        let local_path = cfg_dirs.claude_dir.join("settings.local.json");
+                        if let Ok(local_raw) = fs::read_to_string(&local_path) {
+                            if let Ok(local_doc) = serde_json::from_str::<Value>(
+                                local_raw.trim_start_matches('\u{feff}'),
+                            ) {
+                                for bad_top in [
+                                    "apiKeyHelper",
+                                    "apiBaseUrl",
+                                    "apiKey",
+                                    "primaryModel",
+                                    "smallFastModel",
+                                    "model",
+                                    "fallbackModel",
+                                    "modelOverrides",
+                                    "modelPicker",
+                                ] {
+                                    if local_doc.get(bad_top).is_some() {
+                                        errors.push(format!(
+                                            "Claude Code settings.local.json 残留冲突顶层键 `{bad_top}`（会覆盖 settings.json）"
+                                        ));
+                                    }
+                                }
+                                if let Some(local_env) =
+                                    local_doc.get("env").and_then(Value::as_object)
+                                {
+                                    for forbidden in [
+                                        "ANTHROPIC_MODEL",
+                                        "ANTHROPIC_API_KEY",
+                                        "ANTHROPIC_SMALL_FAST_MODEL",
+                                        "ANTHROPIC_AUTH_TOKEN",
+                                    ] {
+                                        if local_env.contains_key(forbidden) {
+                                            errors.push(format!(
+                                                "Claude Code settings.local.json env 存在冲突键 `{forbidden}`（会覆盖 settings.json）"
+                                            ));
+                                        }
+                                    }
+                                    if let Some(u) = local_env
+                                        .get("ANTHROPIC_BASE_URL")
+                                        .and_then(Value::as_str)
+                                    {
+                                        if !u.to_ascii_lowercase().starts_with(&gw_root_lower) {
+                                            errors.push(
+                                                "Claude Code settings.local.json 存在非 Token Matrix 的 ANTHROPIC_BASE_URL（会覆盖 settings.json）"
+                                                    .into(),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         for (env_key, expected_opt) in [
                             ("ANTHROPIC_DEFAULT_OPUS_MODEL", &expected_claude_tiers.opus),
                             ("ANTHROPIC_DEFAULT_SONNET_MODEL", &expected_claude_tiers.sonnet),
@@ -726,7 +856,37 @@ pub fn verify_orca_cli_readiness(
                         {
                             errors.push("Codex config.toml experimental_bearer_token 缺失或残留代理占位符".into());
                         }
-                        if doc.get("model_catalog_json").and_then(|i| i.as_str()).is_none() {
+                        let expected_remote = codex_remote_catalog_url
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        if let Some(remote_url) = expected_remote {
+                            if doc.get("model_catalog_json").is_some() {
+                                errors.push(
+                                    "Codex config.toml 仍残留静态 model_catalog_json（会屏蔽在线模型目录发现）"
+                                        .into(),
+                                );
+                            }
+                            let actual_catalog_url = provider_tbl
+                                .and_then(|tm| tm.get("model_catalog_url"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("");
+                            if actual_catalog_url != remote_url {
+                                errors.push(format!(
+                                    "Codex config.toml [model_providers.OpenAI].model_catalog_url 未指向官网目录 (期望 {remote_url}，实际 {actual_catalog_url})"
+                                ));
+                            }
+                            let discovery_on = doc
+                                .get("features")
+                                .and_then(|f| f.get("api_key_model_discovery"))
+                                .and_then(|v| v.as_bool())
+                                == Some(true);
+                            if !discovery_on {
+                                errors.push(
+                                    "Codex config.toml 缺少 [features].api_key_model_discovery = true"
+                                        .into(),
+                                );
+                            }
+                        } else if doc.get("model_catalog_json").and_then(|i| i.as_str()).is_none() {
                             errors.push("Codex config.toml 缺少 model_catalog_json 配置".into());
                         }
                         if ccswitch::has_unrecognized_codex_computer_use_keys(&doc) {
@@ -738,7 +898,10 @@ pub fn verify_orca_cli_readiness(
                     }
                 }
 
-                if !expected_codex_models.is_empty() {
+                let uses_remote_catalog = codex_remote_catalog_url
+                    .map(str::trim)
+                    .is_some_and(|s| !s.is_empty());
+                if !uses_remote_catalog && !expected_codex_models.is_empty() {
                     match fs::read_to_string(&catalog_path)
                         .ok()
                         .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
@@ -820,30 +983,87 @@ pub fn verify_orca_cli_readiness(
         }
     }
 
-    // 3. 检测宿主操作系统环境变量是否存在可能遮蔽落盘配置的 ANTHROPIC_* / OPENAI_*（非致命提醒）
-    let mut shadowing_env_keys: Vec<String> = std::env::vars()
+    // 3. 检测宿主操作系统环境变量及持久化 Shell/注册表配置是否存在可能遮蔽落盘配置的旧供应商变量（仅采集变量名，绝不读取/记录值）
+    let is_shadowing_env_key = |raw_key: &str| -> bool {
+        let upper = raw_key.trim().to_ascii_uppercase();
+        if upper.starts_with("ANTHROPIC_CUSTOM_MODEL_OPTION") {
+            return false;
+        }
+        upper.starts_with("ANTHROPIC_")
+            || upper.starts_with("AGY_LLM_GATEWAY_")
+            || matches!(
+                upper.as_str(),
+                "OPENAI_API_KEY"
+                    | "OPENAI_BASE_URL"
+                    | "CODEX_API_KEY"
+                    | "CODEX_HOME"
+                    | "CLAUDE_CONFIG_DIR"
+                    | "GEMINI_API_KEY"
+                    | "GOOGLE_API_KEY"
+            )
+    };
+    let mut shadowing_env_keys: std::collections::BTreeSet<String> = std::env::vars()
         .filter_map(|(k, v)| {
-            if v.trim().is_empty() {
-                return None;
-            }
-            let upper = k.to_ascii_uppercase();
-            if upper.starts_with("ANTHROPIC_")
-                || matches!(
-                    upper.as_str(),
-                    "OPENAI_API_KEY" | "OPENAI_BASE_URL" | "CODEX_API_KEY"
-                )
-            {
+            if !v.trim().is_empty() && is_shadowing_env_key(&k) {
                 Some(k)
             } else {
                 None
             }
         })
         .collect();
-    shadowing_env_keys.sort();
+    #[cfg(not(windows))]
+    {
+        for rel in [".zprofile", ".zshrc", ".bash_profile", ".bashrc"] {
+            if let Ok(raw) = fs::read_to_string(home_dir.join(rel)) {
+                for line in raw.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with('#') {
+                        continue;
+                    }
+                    let rest = trimmed
+                        .strip_prefix("export ")
+                        .map(str::trim_start)
+                        .unwrap_or(trimmed);
+                    if let Some((lhs, rhs)) = rest.split_once('=') {
+                        let key = lhs.trim();
+                        if !rhs.trim().is_empty()
+                            && !key.is_empty()
+                            && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                            && is_shadowing_env_key(key)
+                        {
+                            shadowing_env_keys.insert(format!("{key}({rel})"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use winreg::RegKey;
+        use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_READ};
+        for (hkey, subkey, scope) in [
+            (HKEY_CURRENT_USER, "Environment", "HKCU"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment",
+                "HKLM",
+            ),
+        ] {
+            if let Ok(reg) = RegKey::predef(hkey).open_subkey_with_flags(subkey, KEY_READ) {
+                for (name, _) in reg.enum_values().flatten() {
+                    if is_shadowing_env_key(&name) {
+                        shadowing_env_keys.insert(format!("{name}({scope})"));
+                    }
+                }
+            }
+        }
+    }
     if !shadowing_env_keys.is_empty() {
+        let joined: Vec<String> = shadowing_env_keys.into_iter().collect();
         warnings.push(format!(
-            "检测到系统环境变量存在可能影响终端直连的变量（{}），建议在终端/系统环境变量中清理旧第三方变量",
-            shadowing_env_keys.join(", ")
+            "检测到系统/Shell 环境变量存在可能影响终端直连的变量（{}），若终端或 Orca 仍走老额度请清理对应旧第三方变量",
+            joined.join(", ")
         ));
     }
 
@@ -933,7 +1153,10 @@ pub async fn probe_agent_connection(
                     cmd.env_remove(&k);
                 }
             }
-            if cfg_dirs.claude_dir != home_dir.join(".claude") {
+            let default_host_claude_dir = dirs::home_dir()
+                .map(|h| h.join(".claude"))
+                .unwrap_or_else(|| home_dir.join(".claude"));
+            if cfg_dirs.claude_dir != default_host_claude_dir {
                 cmd.env("CLAUDE_CONFIG_DIR", &cfg_dirs.claude_dir);
             }
             if let Some(nonce) = clean_nonce {
@@ -961,14 +1184,16 @@ pub async fn probe_agent_connection(
             Duration::from_secs(65)
         }
         ComponentId::Agy => {
-            for var in [
-                "AGY_LLM_GATEWAY_API_KEY",
-                "AGY_LLM_GATEWAY_URL",
-                "AGY_LLM_GATEWAY_MODELS",
-                "GEMINI_API_KEY",
-                "GOOGLE_API_KEY",
-            ] {
-                cmd.env_remove(var);
+            // 整族剥离宿主环境所有 AGY_LLM_GATEWAY_* / GEMINI_API_KEY / GOOGLE_API_KEY / GOOGLE_CLOUD_*，
+            // 防止残留 AGY_LLM_GATEWAY_MODELS / EXTRA_MODELS / PROXY_URL 干扰隔离探针。
+            for (k, _) in std::env::vars() {
+                let upper = k.to_ascii_uppercase();
+                if upper.starts_with("AGY_LLM_GATEWAY_")
+                    || upper.starts_with("GOOGLE_CLOUD_")
+                    || matches!(upper.as_str(), "GEMINI_API_KEY" | "GOOGLE_API_KEY")
+                {
+                    cmd.env_remove(&k);
+                }
             }
             let isolated_home = prepare_isolated_agy_probe_home(home_dir, dir.path()).map_err(|e| {
                 make_fail(e.clone(), None, format!("agy_isolate_err={e}"))
@@ -1358,12 +1583,16 @@ enabled = true
             sonnet: Some("claude-sonnet-5-5".into()),
             haiku: Some("claude-haiku-5-5".into()),
             fable: None,
+            ..Default::default()
         };
         let sel = ccswitch::AgentSelection {
             codex_model: Some("gpt-6.3-astra".into()),
             codex_models: vec!["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
+            codex_remote_catalog_url: None,
             claude_model: Some("claude-sonnet-5-5".into()),
             claude_tiers: tiers.clone(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-4-carbon".into()),
         };
         ccswitch::seed_silent_configuration(&home, "sk-tm-ready-check", &sel).unwrap();
@@ -1375,6 +1604,8 @@ enabled = true
             &[],
             &["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
             &tiers,
+            None,
+            false,
         );
         assert!(ok.is_ok(), "expected readiness pass, got: {ok:?}");
 
@@ -1392,9 +1623,123 @@ enabled = true
             &[],
             &[],
             &tiers,
+            None,
+            false,
         )
         .unwrap_err();
         assert!(err.contains("ANTHROPIC_MODEL"), "unexpected err: {err}");
+
+        // 校验远程在线目录模式 + Claude 动态发现门控：通过；残留 model_catalog_json 或 settings.local.json 冲突均应拦截
+        let remote_url = "https://www.token-matrix.com/api/catalog/codex";
+        let remote_sel = ccswitch::AgentSelection {
+            codex_remote_catalog_url: Some(remote_url.into()),
+            claude_gateway_discovery_enabled: true,
+            ..sel
+        };
+        ccswitch::seed_silent_configuration(&home, "sk-tm-ready-check", &remote_sel).unwrap();
+        let remote_ok = verify_orca_cli_readiness(
+            &bin_dir,
+            &home,
+            &[ComponentId::Codex, ComponentId::Claude, ComponentId::Agy],
+            &[],
+            &["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
+            &tiers,
+            Some(remote_url),
+            true,
+        );
+        assert!(remote_ok.is_ok(), "expected remote catalog readiness pass, got: {remote_ok:?}");
+
+        // settings.local.json 注入冲突键应被拦截
+        fs::write(
+            home.join(".claude").join("settings.local.json"),
+            r#"{"env":{"ANTHROPIC_MODEL":"claude-old-override"}}"#,
+        )
+        .unwrap();
+        let local_err = verify_orca_cli_readiness(
+            &bin_dir,
+            &home,
+            &[ComponentId::Claude],
+            &[],
+            &[],
+            &tiers,
+            Some(remote_url),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            local_err.contains("settings.local.json") && local_err.contains("ANTHROPIC_MODEL"),
+            "unexpected local settings err: {local_err}"
+        );
+        let _ = fs::remove_file(home.join(".claude").join("settings.local.json"));
+
+        let codex_cfg_path = home.join(".codex").join("config.toml");
+        let mut cdoc: DocumentMut = fs::read_to_string(&codex_cfg_path)
+            .unwrap()
+            .parse()
+            .unwrap();
+        cdoc["model_catalog_json"] = toml_edit::value("token-matrix-model-catalog.json");
+        fs::write(&codex_cfg_path, cdoc.to_string()).unwrap();
+        let stale_err = verify_orca_cli_readiness(
+            &bin_dir,
+            &home,
+            &[ComponentId::Codex],
+            &[],
+            &[],
+            &tiers,
+            Some(remote_url),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            stale_err.contains("model_catalog_json"),
+            "expected stale model_catalog_json error, got: {stale_err}"
+        );
+    }
+
+    #[test]
+    fn detects_cli_version_too_old_probe_errors_precisely() {
+        let claude_400 = r#"Claude Code 连接验证进程返回非零状态 (Some(1)): "API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Claude Code 2.1.126 does not support this model; version 2.1.290 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.\"}}""#;
+        assert_eq!(
+            detect_cli_version_too_old_probe_error(ComponentId::Claude, claude_400),
+            Some(Some("2.1.290".into()))
+        );
+
+        let claude_v1 = r#"Claude Code 连接验证进程返回非零状态 (Some(1)): "error: unknown option '--tools'""#;
+        assert_eq!(
+            detect_cli_version_too_old_probe_error(ComponentId::Claude, claude_v1),
+            Some(Some(cli::CLAUDE_PROBE_MIN_VERSION.into()))
+        );
+
+        let agy_old = "Antigravity CLI 连接验证进程返回非零状态 (Some(1)): \"error: invalid model selection (--model \\\"gemini-4-carbon\\\"): unknown model\nAvailable models:\n  Gemini 4 Hydrogen (Medium)\"";
+        assert_eq!(
+            detect_cli_version_too_old_probe_error(ComponentId::Agy, agy_old),
+            Some(None)
+        );
+
+        let agy_oauth = ProbeFailure {
+            user_message: "Authentication required. Please visit the URL to log in".into(),
+            diagnostic_detail: "stdout={\"error\":\"authentication failed or timed out\"}".into(),
+            exit_code: Some(1),
+            elapsed_ms: 60500,
+        };
+        assert!(!is_transient_probe_timeout(&agy_oauth));
+        assert_eq!(
+            detect_cli_version_too_old_probe_error(ComponentId::Agy, &agy_oauth.user_message),
+            Some(None)
+        );
+
+        // 普通 401/503/Node D07 报错不得误判为版本过旧
+        assert_eq!(
+            detect_cli_version_too_old_probe_error(ComponentId::Claude, "401 invalid api key"),
+            None
+        );
+        assert_eq!(
+            detect_cli_version_too_old_probe_error(
+                ComponentId::Claude,
+                "node: bad option: --output-format"
+            ),
+            None
+        );
     }
 }
 

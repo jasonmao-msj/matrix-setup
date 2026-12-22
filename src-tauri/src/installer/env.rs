@@ -311,7 +311,28 @@ pub fn detect_shadowed_clis_in_dirs(
     found
 }
 
-/// 扫描当前系统 PATH（Windows 下含 HKLM 系统 PATH 在前的真实解析顺序），检测可能遮蔽受管目录的外部旧版 CLI。
+/// 纯函数：按每个 CLI 各自期望的官方目录检测排在其之前的阴影旧版 CLI，
+/// 避免 Windows 上将 Codex 自己的官方目录 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` 误报为遮蔽 `~/.local/bin` 的旧版。
+pub fn detect_shadowed_clis_by_expected_dir(
+    targets: &[(&str, &Path)],
+    search_dirs: &[PathBuf],
+    case_insensitive: bool,
+) -> Vec<ShadowedCli> {
+    let mut found = Vec::new();
+    for &(binary_name, expected_dir) in targets {
+        let mut hits = detect_shadowed_clis_in_dirs(
+            expected_dir,
+            search_dirs,
+            &[binary_name],
+            case_insensitive,
+        );
+        found.append(&mut hits);
+    }
+    found
+}
+
+/// 扫描当前系统 PATH（Windows 下含 HKLM 系统 PATH 在前的真实解析顺序），
+/// 按每个 CLI 各自的官方标准目录检测可能遮蔽它们的外部旧版 CLI。
 pub fn detect_shadowed_cli_binaries(bin_dir: &Path) -> Vec<ShadowedCli> {
     #[cfg(windows)]
     let search_dirs = {
@@ -329,10 +350,20 @@ pub fn detect_shadowed_cli_binaries(bin_dir: &Path) -> Vec<ShadowedCli> {
         .map(|raw| std::env::split_paths(&raw).collect())
         .unwrap_or_default();
 
-    detect_shadowed_clis_in_dirs(
-        bin_dir,
+    let codex_expected_dir = dirs::home_dir()
+        .map(|h| {
+            let local_app = dirs::data_local_dir();
+            crate::installer::preflight::codex_visible_bin_dir(&h, local_app.as_deref())
+        })
+        .unwrap_or_else(|| bin_dir.to_path_buf());
+
+    detect_shadowed_clis_by_expected_dir(
+        &[
+            ("codex", codex_expected_dir.as_path()),
+            ("claude", bin_dir),
+            ("agy", bin_dir),
+        ],
         &search_dirs,
-        &["codex", "claude", "agy"],
         cfg!(windows),
     )
 }
@@ -590,17 +621,11 @@ fn sync_macos_launchctl_path(joined_path: &OsStr) {
 pub fn upsert_posix_profile_block(existing: &str, bin_dir: &Path) -> String {
     let escaped = bin_dir.display().to_string().replace('"', "\\\"");
     let block = format!("{BLOCK_START}\nexport PATH=\"{escaped}:$PATH\"\n{BLOCK_END}");
-    if let (Some(start), Some(end_rel)) = (existing.find(BLOCK_START), existing.find(BLOCK_END)) {
-        if end_rel >= start {
-            let end = end_rel + BLOCK_END.len();
-            let mut updated = String::with_capacity(existing.len() + block.len());
-            updated.push_str(&existing[..start]);
-            updated.push_str(&block);
-            updated.push_str(&existing[end..]);
-            return updated;
-        }
-    }
-    let mut out = existing.trim_end().to_owned();
+    // 总是先移除旧区块再追加至文件末尾：
+    // 若用户后来在 `.zprofile`/`.zshrc` 末尾添加了 `eval "$(/opt/homebrew/bin/brew shellenv)"` 或 `nvm`/`oh-my-zsh`，
+    // 原地替换会导致 `~/.local/bin` 永久被 Homebrew/nvm 反超遮蔽；置尾可确保官方受管目录始终压顶且无需 sudo。
+    let cleaned = remove_posix_profile_block(existing);
+    let mut out = cleaned.trim_end().to_owned();
     if !out.is_empty() {
         out.push_str("\n\n");
     }
@@ -634,7 +659,7 @@ fn remove_unix_shell_profiles() -> Result<(), String> {
     let Some(home) = dirs::home_dir() else {
         return Ok(());
     };
-    for rel in [".zshrc", ".bashrc", ".profile"] {
+    for rel in [".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"] {
         let path = home.join(rel);
         if path.is_file() {
             let current = std::fs::read_to_string(&path).unwrap_or_default();
@@ -721,6 +746,48 @@ mod tests {
         assert_eq!(once, twice);
         assert!(twice.contains("export FOO=1"));
     }
+
+    #[test]
+    fn posix_block_moves_to_end_after_brew_shellenv() {
+        let p = Path::new("/Users/alice/.local/bin");
+        let stale = format!(
+            "{BLOCK_START}\nexport PATH=\"/Users/alice/.local/bin:$PATH\"\n{BLOCK_END}\n\neval \"$(/opt/homebrew/bin/brew shellenv)\"\n"
+        );
+        let updated = upsert_posix_profile_block(&stale, p);
+        let brew_pos = updated.find("brew shellenv").unwrap();
+        let tm_pos = updated.find(BLOCK_START).unwrap();
+        assert!(
+            tm_pos > brew_pos,
+            "token-matrix PATH block must be placed after brew shellenv:\n{updated}"
+        );
+        assert_eq!(updated.matches(BLOCK_START).count(), 1);
+    }
+
+    #[test]
+    fn per_cli_expected_dir_avoids_windows_codex_self_shadow_false_positive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let codex_official = tmp.path().join("OpenAI").join("Codex").join("bin");
+        let local_bin = tmp.path().join(".local").join("bin");
+        std::fs::create_dir_all(&codex_official).unwrap();
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::write(codex_official.join("codex.exe"), b"codex").unwrap();
+        std::fs::write(local_bin.join("claude.exe"), b"claude").unwrap();
+
+        let shadowed = detect_shadowed_clis_by_expected_dir(
+            &[
+                ("codex", codex_official.as_path()),
+                ("claude", local_bin.as_path()),
+                ("agy", local_bin.as_path()),
+            ],
+            &[codex_official.clone(), local_bin.clone()],
+            true,
+        );
+        assert!(
+            shadowed.is_empty(),
+            "Codex official dir before ~/.local/bin must NOT trigger false shadow warning: {shadowed:?}"
+        );
+    }
+
 
     #[test]
     fn detects_shadowed_cli_binaries_before_managed_dir_only() {

@@ -9,9 +9,9 @@ use crate::bundle::ComponentId;
 use crate::credential::{key_fingerprint, validate_api_key};
 use crate::diagnostics::Diagnostics;
 use crate::installer::ccswitch::{
-    AgentSelection, ClaudeTierModels, GATEWAY_OPENAI_V1, GATEWAY_ROOT,
+    AgentSelection, ClaudeCatalogItem, ClaudeTierModels, GATEWAY_OPENAI_V1, GATEWAY_ROOT,
 };
-use crate::site_config::{CuratedProbeModel, ProbeModelsByFamily};
+use crate::site_config::{CuratedProbeModel, InstallerSiteConfig, ProbeModelsByFamily};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -87,20 +87,51 @@ pub struct ModelPlan {
     pub claude: AgentModelPlan,
     pub agy: AgentModelPlan,
     pub doctor_model: Option<String>,
+    /// 官网「模型价格」清单与当前账号授权取交集后的 Claude 展示目录，用于安装期预热
+    /// `~/.claude/cache/gateway-models.json` 及生成 `ANTHROPIC_DEFAULT_*_MODEL_NAME` 友好展示名。
+    pub claude_catalog: Vec<ClaudeCatalogItem>,
+    /// 官网「模型价格」清单与当前账号授权取交集后的 Codex 展示模型（仅在在线目录不可达的静态降级模式使用）。
+    pub codex_curated_models: Vec<String>,
 }
 
 impl ModelPlan {
     pub fn to_agent_selection(&self) -> AgentSelection {
+        self.to_agent_selection_with_site(None)
+    }
+
+    pub fn to_agent_selection_with_site(
+        &self,
+        site_cfg: Option<&InstallerSiteConfig>,
+    ) -> AgentSelection {
         let claude_tiers = if self.claude.authorized {
-            select_claude_tier_models(&self.claude.candidate_models)
+            select_claude_tier_models_with_catalog(
+                &self.claude.candidate_models,
+                &self.claude_catalog,
+            )
         } else {
             ClaudeTierModels::default()
         };
+        let claude_catalog = if !self.claude.authorized {
+            Vec::new()
+        } else if !self.claude_catalog.is_empty() {
+            self.claude_catalog.clone()
+        } else {
+            synthesize_claude_catalog_from_tiers(&claude_tiers)
+        };
+        let codex_models = if !self.codex_curated_models.is_empty() {
+            self.codex_curated_models.clone()
+        } else {
+            self.codex.candidate_models.clone()
+        };
         AgentSelection {
             codex_model: self.codex.preferred_model.clone(),
-            codex_models: self.codex.candidate_models.clone(),
+            codex_models,
+            codex_remote_catalog_url: site_cfg.and_then(|c| c.codex_remote_catalog_url.clone()),
             claude_model: self.claude.preferred_model.clone(),
             claude_tiers,
+            claude_catalog,
+            claude_gateway_discovery_enabled: site_cfg
+                .is_some_and(|c| c.claude_gateway_discovery_enabled),
             agy_model: self.agy.preferred_model.clone(),
         }
     }
@@ -476,6 +507,8 @@ pub fn plan_models_from_catalog(doc: &Value) -> Result<ModelPlan, String> {
         claude,
         agy,
         doctor_model,
+        claude_catalog: Vec::new(),
+        codex_curated_models: Vec::new(),
     })
 }
 
@@ -851,11 +884,54 @@ fn apply_curated_to_agent(
 }
 
 /// 将服务端管理员维护的主模型清单（旗舰 / 日常 / 普通）与当前 API Key 实际授权模型取交集，
-/// 同步置顶到 `candidate_models`、更新 `preferred_model` / `probe_models` / `doctor_model`。
+/// 同步置顶到 `candidate_models`、更新 `preferred_model` / `probe_models` / `doctor_model`，
+/// 并沉淀 Claude 预热目录与 Codex 精选展示清单。
 pub fn apply_curated_probe_models(plan: &mut ModelPlan, curated: &ProbeModelsByFamily) {
+    let codex_curated: Vec<String> = if plan.codex.authorized {
+        let mut ids = Vec::new();
+        for item in &curated.gpt {
+            if let Some(auth_id) = find_authorized_match(&plan.codex.candidate_models, &item.id) {
+                if !ids.iter().any(|existing: &String| existing.eq_ignore_ascii_case(&auth_id)) {
+                    ids.push(auth_id);
+                }
+            }
+        }
+        ids
+    } else {
+        Vec::new()
+    };
+
+    let claude_catalog: Vec<ClaudeCatalogItem> = if plan.claude.authorized {
+        let mut items: Vec<ClaudeCatalogItem> = Vec::new();
+        for item in &curated.claude {
+            if let Some(auth_id) = find_authorized_match(&plan.claude.candidate_models, &item.id) {
+                if !items.iter().any(|e| e.id.eq_ignore_ascii_case(&auth_id)) {
+                    let display_name = {
+                        let t = item.name.trim();
+                        if t.is_empty() { None } else { Some(t.to_owned()) }
+                    };
+                    let description = {
+                        let t = item.tier.trim();
+                        if t.is_empty() { None } else { Some(t.to_owned()) }
+                    };
+                    items.push(ClaudeCatalogItem {
+                        id: auth_id,
+                        display_name,
+                        description,
+                    });
+                }
+            }
+        }
+        items
+    } else {
+        Vec::new()
+    };
+
     apply_curated_to_agent(ComponentId::Codex, &mut plan.codex, &curated.gpt);
     apply_curated_to_agent(ComponentId::Claude, &mut plan.claude, &curated.claude);
     apply_curated_to_agent(ComponentId::Agy, &mut plan.agy, &curated.gemini);
+    plan.codex_curated_models = codex_curated;
+    plan.claude_catalog = claude_catalog;
     if plan.codex.authorized {
         if let Some(pref) = &plan.codex.preferred_model {
             plan.doctor_model = Some(pref.clone());
@@ -1105,9 +1181,12 @@ fn parse_strict_digits(part: &str) -> Option<u32> {
     part.parse::<u32>().ok()
 }
 
-/// 严格按家族关键词映射 Claude 各档位默认模型：
+/// 严格按家族关键词映射 Claude 各档位默认模型及友好展示名：
 /// 绝不将 sonnet 回填进 opus/haiku，也绝不将 fable 混入 opus。
-fn select_claude_tier_models(ranked_candidates: &[String]) -> ClaudeTierModels {
+fn select_claude_tier_models_with_catalog(
+    ranked_candidates: &[String],
+    catalog: &[ClaudeCatalogItem],
+) -> ClaudeTierModels {
     let pick = |keywords: &[&str]| -> Option<String> {
         ranked_candidates
             .iter()
@@ -1119,12 +1198,52 @@ fn select_claude_tier_models(ranked_candidates: &[String]) -> ClaudeTierModels {
             })
             .cloned()
     };
+    let lookup_name = |model_id: &Option<String>| -> Option<String> {
+        let id = model_id.as_deref()?;
+        catalog
+            .iter()
+            .find(|item| item.id.eq_ignore_ascii_case(id))
+            .and_then(|item| item.display_name.clone())
+    };
+    let opus = pick(&["opus"]);
+    let sonnet = pick(&["sonnet"]);
+    let haiku = pick(&["haiku"]);
+    let fable = pick(&["fable"]);
+    let opus_name = lookup_name(&opus);
+    let sonnet_name = lookup_name(&sonnet);
+    let haiku_name = lookup_name(&haiku);
+    let fable_name = lookup_name(&fable);
     ClaudeTierModels {
-        opus: pick(&["opus"]),
-        sonnet: pick(&["sonnet"]),
-        haiku: pick(&["haiku"]),
-        fable: pick(&["fable"]),
+        opus,
+        sonnet,
+        haiku,
+        fable,
+        opus_name,
+        sonnet_name,
+        haiku_name,
+        fable_name,
     }
+}
+
+fn synthesize_claude_catalog_from_tiers(tiers: &ClaudeTierModels) -> Vec<ClaudeCatalogItem> {
+    let mut out = Vec::new();
+    for (id_opt, name_opt) in [
+        (&tiers.fable, &tiers.fable_name),
+        (&tiers.opus, &tiers.opus_name),
+        (&tiers.sonnet, &tiers.sonnet_name),
+        (&tiers.haiku, &tiers.haiku_name),
+    ] {
+        if let Some(id) = id_opt.as_deref().filter(|s| !s.trim().is_empty()) {
+            if !out.iter().any(|e: &ClaudeCatalogItem| e.id.eq_ignore_ascii_case(id)) {
+                out.push(ClaudeCatalogItem {
+                    id: id.to_owned(),
+                    display_name: name_opt.clone(),
+                    description: None,
+                });
+            }
+        }
+    }
+    out
 }
 
 fn sanitize_model_for_log<'a>(name: &'a str, key: &str) -> &'a str {
@@ -1302,6 +1421,7 @@ mod tests {
                 sonnet: Some("claude-sonnet-5-5".into()),
                 haiku: Some("claude-haiku-5-5".into()),
                 fable: Some("claude-fable-5-1".into()),
+                ..Default::default()
             }
         );
     }
@@ -1323,6 +1443,7 @@ mod tests {
                 sonnet: Some("claude-sonnet-5-5".into()),
                 haiku: None,
                 fable: Some("claude-fable-5-1".into()),
+                ..Default::default()
             }
         );
     }
@@ -1380,6 +1501,26 @@ mod tests {
             plan.agy.probe_models.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
             vec!["gemini-4-carbon", "gemini-4-neon", "gemini-4-hydrogen"]
         );
+
+        let mut site_cfg = InstallerSiteConfig::default();
+        site_cfg.codex_remote_catalog_url =
+            Some("https://www.token-matrix.com/api/catalog/codex".into());
+        let sel = plan.to_agent_selection_with_site(Some(&site_cfg));
+        assert_eq!(
+            sel.codex_models,
+            vec!["gpt-6.3-astra", "gpt-6.3-sol", "gpt-6.3-luna"]
+        );
+        assert_eq!(
+            sel.codex_remote_catalog_url.as_deref(),
+            Some("https://www.token-matrix.com/api/catalog/codex")
+        );
+        assert_eq!(sel.claude_tiers.opus_name.as_deref(), Some("Opus"));
+        assert_eq!(sel.claude_tiers.sonnet_name.as_deref(), Some("Sonnet"));
+        assert_eq!(sel.claude_tiers.haiku_name.as_deref(), Some("Haiku"));
+        assert_eq!(sel.claude_catalog.len(), 3);
+        assert_eq!(sel.claude_catalog[0].id, "claude-opus-5-5");
+        assert_eq!(sel.claude_catalog[0].display_name.as_deref(), Some("Opus"));
+        assert_eq!(sel.claude_catalog[0].description.as_deref(), Some("旗舰"));
     }
 
 

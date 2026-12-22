@@ -41,31 +41,37 @@
     { "block": "cli_version_ok", "binary": "codex" },
     { "block": "cli_version_ok", "binary": "agy" },
     { "block": "file_exists", "path": "~/.codex/packages/standalone/current/codex-package.json" },
-    { "block": "file_exists", "path": "~/.codex/token-matrix-model-catalog.json" },
+    { "block": "file_exists", "path": "~/.claude/cache/gateway-models.json" },
     {
       "block": "json_keys_present",
       "path": "~/.claude/settings.json",
       "keys": [
         "env.ANTHROPIC_AUTH_TOKEN",
         "env.ANTHROPIC_BASE_URL",
+        "env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
         "env.ANTHROPIC_DEFAULT_FABLE_MODEL",
         "env.ANTHROPIC_DEFAULT_OPUS_MODEL",
         "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
         "env.ANTHROPIC_DEFAULT_HAIKU_MODEL"
-      ]
+      ],
+      "equals": {
+        "env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"
+      }
     },
     {
       "block": "toml_assert",
       "path": "~/.codex/config.toml",
+      "absentTopKeys": ["model_catalog_json"],
       "presentKeys": [
         "model_provider",
-        "model_catalog_json",
         "model_providers.OpenAI.base_url",
-        "model_providers.OpenAI.experimental_bearer_token"
+        "model_providers.OpenAI.model_catalog_url",
+        "model_providers.OpenAI.experimental_bearer_token",
+        "features.api_key_model_discovery"
       ],
       "equals": {
         "model_provider": "OpenAI",
-        "model_catalog_json": "token-matrix-model-catalog.json"
+        "features.api_key_model_discovery": true
       }
     },
     {

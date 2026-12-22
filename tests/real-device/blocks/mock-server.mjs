@@ -109,6 +109,7 @@ function healClaudeSettingsOnDisk(ctx, gatewayUrl, activeModels, headers) {
   const env = {
     ANTHROPIC_AUTH_TOKEN: extractBearerOrMockKey(headers),
     ANTHROPIC_BASE_URL: gatewayUrl,
+    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: "1",
   };
   if (claudeIds.has("claude-fable-5-2")) {
     env.ANTHROPIC_DEFAULT_FABLE_MODEL = "claude-fable-5-2";
@@ -812,7 +813,7 @@ export const startMockGatewayBlock = {
           at: new Date().toISOString(),
         });
 
-        // 1. Model catalogs (OpenAI /v1/models + Gemini/Antigravity /v1beta/models)
+        // 1. Model catalogs (OpenAI /v1/models + Claude Code header-aware /v1/models + Gemini/Antigravity /v1beta/models)
         if (method === "GET" && pathname === "/v1/models") {
           if (accountProfile === "no-balance") {
             sendJson(res, 402, {
@@ -821,6 +822,20 @@ export const startMockGatewayBlock = {
                 type: "insufficient_quota",
               },
             });
+            return;
+          }
+          if (typeof req.headers["anthropic-version"] === "string" && req.headers["anthropic-version"].trim()) {
+            const activeClaudeIds = new Set(
+              activeModels.filter((m) => m.family === "claude").map((m) => m.id)
+            );
+            const claudeCatalog = (MOCK_SITE_CONFIG.probeModels.claude || [])
+              .filter((m) => activeClaudeIds.has(m.id))
+              .map((m) => ({
+                id: m.id,
+                ...(m.name ? { display_name: m.name } : {}),
+                ...(m.tier ? { description: m.tier } : {}),
+              }));
+            sendJson(res, 200, { object: "list", data: claudeCatalog });
             return;
           }
           sendJson(res, 200, { object: "list", data: activeModels });
@@ -889,6 +904,59 @@ export const startMockGatewayBlock = {
               ? { ...MOCK_SITE_CONFIG, clientConstraints }
               : MOCK_SITE_CONFIG;
             sendJson(res, 200, payload);
+            return;
+          }
+          if (method === "GET" && pathname === "/api/catalog/codex") {
+            const codexModels = (MOCK_SITE_CONFIG.probeModels.gpt || []).map((m, idx) => ({
+              slug: m.id,
+              display_name: m.name || m.id,
+              description: m.tier || m.name || m.id,
+              default_reasoning_level: "high",
+              supported_reasoning_levels: [
+                { effort: "low", description: "Fast responses with lighter reasoning" },
+                { effort: "medium", description: "Balances speed and reasoning depth" },
+                { effort: "high", description: "Greater reasoning depth" },
+                { effort: "xhigh", description: "Extra high reasoning depth" },
+              ],
+              shell_type: "shell_command",
+              visibility: "list",
+              supported_in_api: true,
+              priority: idx,
+              base_instructions:
+                "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.",
+              supports_reasoning_summaries: true,
+              default_reasoning_summary: "none",
+              support_verbosity: false,
+              truncation_policy: { mode: "bytes", limit: 10000 },
+              supports_parallel_tool_calls: true,
+              context_window: 272000,
+              experimental_supported_tools: [],
+              input_modalities: ["text", "image"],
+              minimal_client_version: "0.1.0",
+              prefer_websockets: false,
+              supports_search_tool: false,
+            }));
+
+            sendJson(res, 200, { models: codexModels });
+            return;
+          }
+          if (method === "GET" && pathname === "/api/catalog/claude") {
+            const claudeModels = (MOCK_SITE_CONFIG.probeModels.claude || []).map((m) => ({
+              id: m.id,
+              ...(m.name ? { display_name: m.name } : {}),
+              ...(m.tier ? { description: m.tier } : {}),
+            }));
+            sendJson(res, 200, { object: "list", data: claudeModels });
+            return;
+          }
+          if (method === "GET" && pathname === "/api/catalog/antigravity") {
+            const agyModels = (MOCK_SITE_CONFIG.probeModels.gemini || []).map((m) => ({
+              name: `models/${m.id}`,
+              displayName: m.name || m.id,
+              ...(m.tier ? { description: m.tier } : {}),
+              supportedGenerationMethods: ["generateContent", "streamGenerateContent"],
+            }));
+            sendJson(res, 200, { models: agyModels });
             return;
           }
           if (method === "GET" && pathname === "/api/installer/balance") {

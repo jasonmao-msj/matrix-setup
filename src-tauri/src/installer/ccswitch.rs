@@ -33,12 +33,25 @@ const CODEX_ACTOR_AUTH_HEADER: &str = "x-openai-actor-authorization";
 const CODEX_ACTOR_AUTH_VALUE: &str = "local-image-extension";
 const DEFAULT_CODEX_CONTEXT_WINDOW: u64 = 200_000;
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ClaudeCatalogItem {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClaudeTierModels {
     pub opus: Option<String>,
     pub sonnet: Option<String>,
     pub haiku: Option<String>,
     pub fable: Option<String>,
+    pub opus_name: Option<String>,
+    pub sonnet_name: Option<String>,
+    pub haiku_name: Option<String>,
+    pub fable_name: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,8 +121,19 @@ pub fn resolve_ccswitch_config_dir_overrides(home_dir: &Path) -> CcSwitchConfigD
 pub struct AgentSelection {
     pub codex_model: Option<String>,
     pub codex_models: Vec<String>,
+    /// 经探活就绪的 Codex 在线目录地址（如 `https://www.token-matrix.com/api/catalog/codex`）；
+    /// 为 `Some` 时写入 `model_catalog_url` 并移除静态 `model_catalog_json` 以启用原生在线发现；
+    /// 为 `None` 时自动降级写本地 `token-matrix-model-catalog.json`。
+    pub codex_remote_catalog_url: Option<String>,
     pub claude_model: Option<String>,
     pub claude_tiers: ClaudeTierModels,
+    /// 安装/迁移时用于预热 `~/.claude/cache/gateway-models.json` 的官网精选 Claude 目录，
+    /// 避免弱网冷启动首轮异步拉取尚未完成时模型列表滞后。
+    pub claude_catalog: Vec<ClaudeCatalogItem>,
+    /// 是否经探活确认网关入口 `GET /v1/models`（带 `anthropic-version`）已切换至官网精简 Claude 目录。
+    /// 仅在为 `true` 时写入 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"` 与初始缓存，
+    /// 确保服务端尚未切流前绝不把主站几十个历史 Claude 模型倒灌进用户 Orca 下拉列表。
+    pub claude_gateway_discovery_enabled: bool,
     pub agy_model: Option<String>,
 }
 
@@ -118,8 +142,11 @@ impl Default for AgentSelection {
         Self {
             codex_model: Some("gpt-5.2-codex".into()),
             codex_models: vec!["gpt-5.2-codex".into()],
+            codex_remote_catalog_url: None,
             claude_model: Some("claude-sonnet-4-5".into()),
             claude_tiers: ClaudeTierModels::default(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-2.5-pro".into()),
         }
     }
@@ -319,10 +346,14 @@ fn snapshot_live_tm_files_for_cli(
                     cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE),
                 ),
             ] {
+                let tm_snap = backup_dir.join(format!("{label}.tm"));
                 if path.is_file() {
                     if let Ok(bytes) = fs::read(&path) {
-                        atomic_write_bytes(&backup_dir.join(format!("{label}.tm")), &bytes)?;
+                        atomic_write_bytes(&tm_snap, &bytes)?;
                     }
+                } else if label == "codex-model-catalog.json" && tm_snap.is_file() {
+                    // 在线目录模式下不应残留旧的静态 catalog 快照，避免切回时误恢复静态文件
+                    let _ = fs::remove_file(&tm_snap);
                 }
             }
         }
@@ -777,6 +808,8 @@ pub fn seed_silent_configuration_with_state(
             &backup_dir,
             api_key,
             &selection.claude_tiers,
+            &selection.claude_catalog,
+            selection.claude_gateway_discovery_enabled,
             &gateway_root,
         )?;
     }
@@ -788,6 +821,7 @@ pub fn seed_silent_configuration_with_state(
             model,
             &selection.codex_models,
             &gateway_v1,
+            selection.codex_remote_catalog_url.as_deref(),
         )?;
     }
     if let Some(model) = &selection.agy_model {
@@ -845,6 +879,10 @@ pub fn restore_original_configs_with_state(
     let cfg_dirs = resolve_ccswitch_config_dir_overrides(home_dir);
     let pairs = [
         ("claude-settings.json", cfg_dirs.claude_dir.join("settings.json")),
+        (
+            "claude-settings.local.json",
+            cfg_dirs.claude_dir.join("settings.local.json"),
+        ),
         ("codex-config.toml", cfg_dirs.codex_dir.join("config.toml")),
         ("codex-auth.json", cfg_dirs.codex_dir.join("auth.json")),
         (
@@ -1078,6 +1116,14 @@ pub fn cleanup_cli_config_with_state(
             }
         }
         ComponentId::Claude => {
+            let local_settings_path = cfg_dirs.claude_dir.join("settings.local.json");
+            let local_orig_path = backup_dir.join("claude-settings.local.json.orig");
+            if local_orig_path.is_file() {
+                let bytes = fs::read(&local_orig_path)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", local_orig_path.display()))?;
+                atomic_write_bytes(&local_settings_path, &bytes)?;
+                summary.restored_backup = true;
+            }
             let settings_path = cfg_dirs.claude_dir.join("settings.json");
             let orig_path = backup_dir.join("claude-settings.json.orig");
             if orig_path.is_file() {
@@ -1086,6 +1132,7 @@ pub fn cleanup_cli_config_with_state(
                 atomic_write_bytes(&settings_path, &bytes)?;
                 summary.restored_backup = true;
             } else if settings_path.is_file() {
+
                 if let Ok(raw) = fs::read_to_string(&settings_path) {
                     if let Ok(mut doc) = serde_json::from_str::<Value>(&raw) {
                         let points_to_tm = doc
@@ -1101,11 +1148,16 @@ pub fn cleanup_cli_config_with_state(
                                     for k in [
                                         "ANTHROPIC_AUTH_TOKEN",
                                         "ANTHROPIC_BASE_URL",
+                                        "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
                                         "ANTHROPIC_MODEL",
                                         "ANTHROPIC_DEFAULT_OPUS_MODEL",
+                                        "ANTHROPIC_DEFAULT_OPUS_MODEL_NAME",
                                         "ANTHROPIC_DEFAULT_SONNET_MODEL",
+                                        "ANTHROPIC_DEFAULT_SONNET_MODEL_NAME",
                                         "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+                                        "ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME",
                                         "ANTHROPIC_DEFAULT_FABLE_MODEL",
+                                        "ANTHROPIC_DEFAULT_FABLE_MODEL_NAME",
                                         "ANTHROPIC_SMALL_FAST_MODEL",
                                     ] {
                                         env_map.remove(k);
@@ -1456,6 +1508,7 @@ pub fn switch_cli_provider_with_state(
                         model,
                         &selection.codex_models,
                         &gateway_v1,
+                        selection.codex_remote_catalog_url.as_deref(),
                     )?;
                     applied_live = true;
                 }
@@ -1465,6 +1518,8 @@ pub fn switch_cli_provider_with_state(
                         &backup_dir,
                         api_key,
                         &selection.claude_tiers,
+                        &selection.claude_catalog,
+                        selection.claude_gateway_discovery_enabled,
                         &gateway_root,
                     )?;
                     applied_live = true;
@@ -1576,13 +1631,17 @@ fn single_cli_selection(id: ComponentId, selection: &AgentSelection) -> AgentSel
                     .unwrap_or_else(|| "gpt-5.2-codex".into()),
             ),
             codex_models: selection.codex_models.clone(),
+            codex_remote_catalog_url: selection.codex_remote_catalog_url.clone(),
             claude_model: None,
             claude_tiers: ClaudeTierModels::default(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
             agy_model: None,
         },
         ComponentId::Claude => AgentSelection {
             codex_model: None,
             codex_models: Vec::new(),
+            codex_remote_catalog_url: None,
             claude_model: Some(
                 selection
                     .claude_model
@@ -1590,13 +1649,18 @@ fn single_cli_selection(id: ComponentId, selection: &AgentSelection) -> AgentSel
                     .unwrap_or_else(|| "claude-sonnet-4-5".into()),
             ),
             claude_tiers: selection.claude_tiers.clone(),
+            claude_catalog: selection.claude_catalog.clone(),
+            claude_gateway_discovery_enabled: selection.claude_gateway_discovery_enabled,
             agy_model: None,
         },
         ComponentId::Agy => AgentSelection {
             codex_model: None,
             codex_models: Vec::new(),
+            codex_remote_catalog_url: None,
             claude_model: None,
             claude_tiers: ClaudeTierModels::default(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
             agy_model: Some(
                 selection
                     .agy_model
@@ -1989,8 +2053,26 @@ fn restore_tm_snapshot_for_cli(
             let Some(api_key) = cached_key.filter(|k| !k.trim().is_empty()) else {
                 return Ok(false);
             };
-            let sanitized_toml =
-                build_codex_config_toml(&raw_toml, &api_key, &model, &review_model, gateway_v1)?;
+            let preserved_remote_url = parsed.as_ref().and_then(|d| {
+                if d.get("model_catalog_json").is_some() {
+                    return None;
+                }
+                d.get("model_providers")
+                    .and_then(|mp| mp.get(CODEX_PROVIDER_ID))
+                    .and_then(|p| p.get("model_catalog_url"))
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            let sanitized_toml = build_codex_config_toml(
+                &raw_toml,
+                &api_key,
+                &model,
+                &review_model,
+                gateway_v1,
+                preserved_remote_url.as_deref(),
+            )?;
             atomic_write_bytes(
                 &cfg_dirs.codex_dir.join("config.toml"),
                 sanitized_toml.as_bytes(),
@@ -1998,7 +2080,11 @@ fn restore_tm_snapshot_for_cli(
 
             let catalog_tm = backup_dir.join("codex-model-catalog.json.tm");
             let catalog_dst = cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE);
-            if catalog_tm.is_file() {
+            if preserved_remote_url.is_some() {
+                if catalog_dst.is_file() {
+                    let _ = fs::remove_file(&catalog_dst);
+                }
+            } else if catalog_tm.is_file() {
                 if let Ok(bytes) = fs::read(&catalog_tm) {
                     atomic_write_bytes(&catalog_dst, &bytes)?;
                 }
@@ -2134,6 +2220,7 @@ const LEGACY_CLAUDE_TOP_LEVEL_KEYS: &[&str] = &[
 
 const LEGACY_CLAUDE_ENV_EXACT_KEYS: &[&str] = &[
     "CLAUDE_CODE_SUBAGENT_MODEL",
+    "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY",
     "CLOUD_ML_REGION",
     "GOOGLE_APPLICATION_CREDENTIALS",
     "CLAUDE_CODE_OAUTH_TOKEN",
@@ -2150,7 +2237,11 @@ const LEGACY_CLAUDE_ENV_EXACT_KEYS: &[&str] = &[
 ];
 
 /// 判断 `env` 中的键是否属于遗留第三方供应商/鉴权/模型覆写键（对齐 CC Switch v4.0.51 `floor.rs`）。
+/// 显式豁免用户/AI 自行追加的 `ANTHROPIC_CUSTOM_MODEL_OPTION*`，避免升级或重装时覆盖用户自定义模型选项。
 pub fn is_legacy_claude_provider_env_key(key: &str) -> bool {
+    if key.starts_with("ANTHROPIC_CUSTOM_MODEL_OPTION") {
+        return false;
+    }
     key.starts_with("ANTHROPIC_")
         || key.starts_with("AWS_")
         || key.starts_with("VERTEX_REGION_")
@@ -2169,26 +2260,150 @@ fn apply_claude_env_entries(
     api_key: &str,
     tiers: &ClaudeTierModels,
     gateway_root: &str,
+    discovery_enabled: bool,
 ) {
-    // 彻底清理遗留供应商凭据、云厂商协议开关与旧模型覆写键，保留用户自定义 env（如 DISABLE_TELEMETRY / API_TIMEOUT_MS）
+    // 彻底清理遗留供应商凭据、云厂商协议开关与旧模型覆写键，
+    // 保留用户自定义 env（如 DISABLE_TELEMETRY / API_TIMEOUT_MS / ANTHROPIC_CUSTOM_MODEL_OPTION*）
     map.retain(|k, _| !is_legacy_claude_provider_env_key(k));
 
     map.insert("ANTHROPIC_AUTH_TOKEN".into(), json!(api_key));
     map.insert("ANTHROPIC_BASE_URL".into(), json!(gateway_root));
+    // 仅在网关入口探活确认已切流至官网精简 Claude 目录后开启原生网关模型发现，
+    // 避免服务端未切流前将主站数十个历史 Claude 模型倒灌进用户 Orca 下拉列表。
+    if discovery_enabled {
+        map.insert(
+            "CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY".into(),
+            json!("1"),
+        );
+    }
     // 绝不写入 ANTHROPIC_MODEL 或已废弃的 ANTHROPIC_SMALL_FAST_MODEL，
     // 避免锁死 Claude Code `/model` 并在 CC Switch 中引发单模型全档回填。
     if let Some(opus) = tiers.opus.as_deref().filter(|s| !s.trim().is_empty()) {
         map.insert("ANTHROPIC_DEFAULT_OPUS_MODEL".into(), json!(opus));
+        if let Some(name) = tiers.opus_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            map.insert("ANTHROPIC_DEFAULT_OPUS_MODEL_NAME".into(), json!(name));
+        }
     }
     if let Some(sonnet) = tiers.sonnet.as_deref().filter(|s| !s.trim().is_empty()) {
         map.insert("ANTHROPIC_DEFAULT_SONNET_MODEL".into(), json!(sonnet));
+        if let Some(name) = tiers.sonnet_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            map.insert("ANTHROPIC_DEFAULT_SONNET_MODEL_NAME".into(), json!(name));
+        }
     }
     if let Some(haiku) = tiers.haiku.as_deref().filter(|s| !s.trim().is_empty()) {
         map.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL".into(), json!(haiku));
+        if let Some(name) = tiers.haiku_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            map.insert("ANTHROPIC_DEFAULT_HAIKU_MODEL_NAME".into(), json!(name));
+        }
     }
     if let Some(fable) = tiers.fable.as_deref().filter(|s| !s.trim().is_empty()) {
         map.insert("ANTHROPIC_DEFAULT_FABLE_MODEL".into(), json!(fable));
+        if let Some(name) = tiers.fable_name.as_deref().filter(|s| !s.trim().is_empty()) {
+            map.insert("ANTHROPIC_DEFAULT_FABLE_MODEL_NAME".into(), json!(name));
+        }
     }
+}
+
+/// 安装或迁移时预热 `{claude_dir}/cache/gateway-models.json`，严格匹配 Claude Code 原生 Zod Schema：
+/// - `models[].id` 必须含 `claude` 或 `anthropic`（不区分大小写）；
+/// - `display_name` 仅在非空时输出（绝不写 `null`，否则 Claude Code `safeParse` 会整包丢弃）。
+/// 联网后 Claude Code 会自动通过 `GET {ANTHROPIC_BASE_URL}/v1/models?limit=1000` 刷新并覆盖该缓存。
+fn write_claude_gateway_models_cache(
+    claude_dir: &Path,
+    gateway_root: &str,
+    catalog: &[ClaudeCatalogItem],
+) -> Result<(), String> {
+    let models: Vec<Value> = catalog
+        .iter()
+        .filter_map(|item| {
+            let id = item.id.trim();
+            if id.is_empty() {
+                return None;
+            }
+            let lower = id.to_ascii_lowercase();
+            if !lower.contains("claude") && !lower.contains("anthropic") {
+                return None;
+            }
+            let mut obj = serde_json::Map::new();
+            obj.insert("id".into(), json!(id));
+            if let Some(name) = item
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("display_name".into(), json!(name));
+            }
+            if let Some(desc) = item
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                obj.insert("description".into(), json!(desc));
+            }
+            Some(Value::Object(obj))
+        })
+        .collect();
+    if models.is_empty() {
+        return Ok(());
+    }
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let payload = json!({
+        "baseUrl": gateway_root,
+        "fetchedAt": now_ms,
+        "models": models,
+    });
+    let cache_path = claude_dir.join("cache").join("gateway-models.json");
+    let bytes = serde_json::to_vec(&payload)
+        .map_err(|e| format!("序列化 Claude 网关模型缓存失败: {e}"))?;
+    atomic_write_bytes(&cache_path, &bytes)
+}
+
+/// 清理 `~/.claude/settings.local.json` 中会覆盖 `settings.json` 的冲突供应商/模型键：
+/// Claude Code 加载顺序中 `settings.local.json` 优先级高于 `settings.json`，若其中残留旧中转
+/// `ANTHROPIC_BASE_URL` / `ANTHROPIC_API_KEY` / `ANTHROPIC_AUTH_TOKEN` / `ANTHROPIC_MODEL` 或顶层 `model` / `apiKeyHelper`，
+/// 会直接绕过 Token Matrix 配置导致「装完探针通过但实际仍走老额度/老模型」。
+/// 仅剥离冲突供应商键，完整保留用户的 `permissions`、`hooks`、`ANTHROPIC_CUSTOM_MODEL_OPTION*` 等个人配置，修改前先做 `.orig` 备份。
+fn sanitize_claude_settings_local(claude_dir: &Path, backup_dir: &Path) -> Result<(), String> {
+    let local_path = claude_dir.join("settings.local.json");
+    if !local_path.is_file() {
+        return Ok(());
+    }
+    let raw = match fs::read_to_string(&local_path) {
+        Ok(s) => s,
+        Err(_) => return Ok(()),
+    };
+    let Ok(mut doc) = serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}')) else {
+        return Ok(());
+    };
+    let Some(root) = doc.as_object_mut() else {
+        return Ok(());
+    };
+    let has_top_conflict = LEGACY_CLAUDE_TOP_LEVEL_KEYS
+        .iter()
+        .any(|k| root.contains_key(*k));
+    let has_env_conflict = root
+        .get("env")
+        .and_then(Value::as_object)
+        .is_some_and(|m| m.keys().any(|k| is_legacy_claude_provider_env_key(k)));
+    if !has_top_conflict && !has_env_conflict {
+        return Ok(());
+    }
+    backup_once(&local_path, backup_dir, "claude-settings.local.json")?;
+    strip_legacy_claude_provider_keys(root);
+    if let Some(env_map) = root.get_mut("env").and_then(Value::as_object_mut) {
+        env_map.retain(|k, _| !is_legacy_claude_provider_env_key(k));
+        if env_map.is_empty() {
+            root.remove("env");
+        }
+    }
+    let serialized = serde_json::to_vec_pretty(&doc)
+        .map_err(|e| format!("序列化 Claude settings.local.json 失败: {e}"))?;
+    atomic_write_bytes(&local_path, &serialized)
 }
 
 fn write_claude_live(
@@ -2196,6 +2411,8 @@ fn write_claude_live(
     backup_dir: &Path,
     api_key: &str,
     tiers: &ClaudeTierModels,
+    claude_catalog: &[ClaudeCatalogItem],
+    discovery_enabled: bool,
     gateway_root: &str,
 ) -> Result<(), String> {
     let settings_path = claude_dir.join("settings.json");
@@ -2225,11 +2442,18 @@ fn write_claude_live(
         *env_obj = json!({});
     }
     let map = env_obj.as_object_mut().unwrap();
-    apply_claude_env_entries(map, api_key, tiers, gateway_root);
+    apply_claude_env_entries(map, api_key, tiers, gateway_root, discovery_enabled);
 
     let serialized = serde_json::to_vec_pretty(&doc)
         .map_err(|e| format!("序列化 Claude 配置失败: {e}"))?;
-    atomic_write_bytes(&settings_path, &serialized)
+    atomic_write_bytes(&settings_path, &serialized)?;
+    // 同步清理优先级更高的 ~/.claude/settings.local.json 中的冲突供应商/模型键（先备份，保留用户 permissions/hooks）
+    sanitize_claude_settings_local(claude_dir, backup_dir)?;
+    // 仅在网关发现已启用时预热初始缓存，消除弱网冷启动窗口期
+    if discovery_enabled {
+        let _ = write_claude_gateway_models_cache(claude_dir, gateway_root, claude_catalog);
+    }
+    Ok(())
 }
 
 /// 生成 Codex CLI `model_catalog_json` 文件内容，使固定稳定版 Codex CLI 与 Orca
@@ -2472,7 +2696,8 @@ pub fn build_codex_config_toml_for_sandbox(
     probe_nonce: Option<&str>,
 ) -> Result<String, String> {
     let review_model = pick_codex_review_model(model, candidate_models);
-    let raw = build_codex_config_toml("", api_key, model, &review_model, gateway_v1)?;
+    // 自愈沙箱保持自包含离线静态目录（不依赖外部在线目录接口可用性）
+    let raw = build_codex_config_toml("", api_key, model, &review_model, gateway_v1, None)?;
     match probe_nonce.map(str::trim).filter(|s| !s.is_empty()) {
         Some(nonce) => inject_codex_probe_header_toml(&raw, nonce),
         None => Ok(raw),
@@ -2572,6 +2797,7 @@ fn build_codex_config_toml(
     model: &str,
     review_model: &str,
     gateway_v1: &str,
+    remote_catalog_url: Option<&str>,
 ) -> Result<String, String> {
     let mut doc: DocumentMut = if existing_raw.trim().is_empty() {
         DocumentMut::new()
@@ -2604,7 +2830,16 @@ fn build_codex_config_toml(
         doc["review_model"] = value(review_model.trim());
     }
     doc["web_search"] = value("live");
-    doc["model_catalog_json"] = value(CODEX_MODEL_CATALOG_FILE);
+    let clean_remote_catalog = remote_catalog_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if clean_remote_catalog.is_some() {
+        // Codex 一旦存在 model_catalog_json 即切入 StaticModelsManager（0 次 HTTP 请求）；
+        // 启用在线目录时必须显式移除 model_catalog_json 以解锁原生动态模型发现。
+        doc.remove("model_catalog_json");
+    } else {
+        doc["model_catalog_json"] = value(CODEX_MODEL_CATALOG_FILE);
+    }
 
     if !doc.contains_table("sandbox_workspace_write") {
         doc["sandbox_workspace_write"] = Item::Table(Table::new());
@@ -2619,7 +2854,10 @@ fn build_codex_config_toml(
     if let Some(providers) = doc["model_providers"].as_table_mut() {
         // 清理旧版安装器遗留的 token_matrix 供应商表，避免配置冗余
         providers.remove("token_matrix");
-        let model_catalog_url = format!("{}/models", gateway_v1.trim_end_matches('/'));
+        let model_catalog_url = match clean_remote_catalog {
+            Some(url) => url.to_owned(),
+            None => format!("{}/models", gateway_v1.trim_end_matches('/')),
+        };
         let mut headers = InlineTable::new();
         headers.insert(
             CODEX_ACTOR_AUTH_HEADER,
@@ -2656,6 +2894,7 @@ fn write_codex_live(
     model: &str,
     candidate_models: &[String],
     gateway_v1: &str,
+    remote_catalog_url: Option<&str>,
 ) -> Result<(), String> {
     let config_path = codex_dir.join("config.toml");
     let catalog_path = codex_dir.join(CODEX_MODEL_CATALOG_FILE);
@@ -2668,10 +2907,20 @@ fn write_codex_live(
         backup_once(&catalog_path, backup_dir, "codex-model-catalog.json")?;
     }
 
-    let catalog_doc = build_codex_model_catalog_json(model, candidate_models);
-    let catalog_bytes = serde_json::to_vec_pretty(&catalog_doc)
-        .map_err(|e| format!("序列化 Codex 模型目录失败: {e}"))?;
-    atomic_write_bytes(&catalog_path, &catalog_bytes)?;
+    let clean_remote = remote_catalog_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if clean_remote.is_some() {
+        // 切换至在线动态发现时移除旧版遗留静态目录文件，保持目录整洁
+        if catalog_path.is_file() {
+            let _ = fs::remove_file(&catalog_path);
+        }
+    } else {
+        let catalog_doc = build_codex_model_catalog_json(model, candidate_models);
+        let catalog_bytes = serde_json::to_vec_pretty(&catalog_doc)
+            .map_err(|e| format!("序列化 Codex 模型目录失败: {e}"))?;
+        atomic_write_bytes(&catalog_path, &catalog_bytes)?;
+    }
 
     let review_model = pick_codex_review_model(model, candidate_models);
     let updated_toml = build_codex_config_toml(
@@ -2680,6 +2929,7 @@ fn write_codex_live(
         model,
         &review_model,
         gateway_v1,
+        clean_remote,
     )?;
     // 采用 requires_openai_auth = false + experimental_bearer_token，全程不触碰、不清空用户原有 auth.json（保留 ChatGPT OAuth / 官方凭据）
     atomic_write_bytes(&config_path, updated_toml.as_bytes())
@@ -2979,6 +3229,7 @@ fn sync_existing_ccswitch_db(
                 api_key,
                 &selection.claude_tiers,
                 gateway_root,
+                selection.claude_gateway_discovery_enabled,
             );
             let cfg = json!({ "env": Value::Object(env_map) });
             upsert_provider_row(&conn, "claude", &cfg.to_string(), gateway_root, gateway_root, now_ms)?;
@@ -2988,16 +3239,35 @@ fn sync_existing_ccswitch_db(
                 preserve_prior_provider_if_untracked(&conn, "codex", prior_codex, now_ms);
             }
             let review_model = pick_codex_review_model(model, &selection.codex_models);
-            let toml_str =
-                build_codex_config_toml("", api_key, model, &review_model, gateway_v1)
-                    .unwrap_or_default();
-            let catalog_doc = build_codex_model_catalog_json(model, &selection.codex_models);
-            // auth 保留空对象：切入 Token Matrix 时不破坏用户原有 ~/.codex/auth.json（含 ChatGPT OAuth）
-            let cfg = json!({
-                "auth": {},
-                "config": toml_str,
-                "modelCatalog": catalog_doc,
-            });
+            let remote_url = selection
+                .codex_remote_catalog_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let toml_str = build_codex_config_toml(
+                "",
+                api_key,
+                model,
+                &review_model,
+                gateway_v1,
+                remote_url,
+            )
+            .unwrap_or_default();
+            // auth 保留空对象：切入 Token Matrix 时不破坏用户原有 ~/.codex/auth.json（含 ChatGPT OAuth）；
+            // 在线目录模式下不写入 modelCatalog，确保在 CC Switch 切走再切回后仍走 model_catalog_url 在线发现。
+            let cfg = if remote_url.is_some() {
+                json!({
+                    "auth": {},
+                    "config": toml_str,
+                })
+            } else {
+                let catalog_doc = build_codex_model_catalog_json(model, &selection.codex_models);
+                json!({
+                    "auth": {},
+                    "config": toml_str,
+                    "modelCatalog": catalog_doc,
+                })
+            };
             upsert_provider_row(&conn, "codex", &cfg.to_string(), gateway_v1, gateway_root, now_ms)?;
         }
         if let Some(model) = &selection.agy_model {
@@ -3236,8 +3506,11 @@ mod tests {
             &AgentSelection {
                 codex_model: None,
                 codex_models: Vec::new(),
+                codex_remote_catalog_url: None,
                 claude_model: Some("claude-sonnet-4-6".into()),
                 claude_tiers: ClaudeTierModels::default(),
+                claude_catalog: Vec::new(),
+                claude_gateway_discovery_enabled: false,
                 agy_model: None,
             },
             false,
@@ -3495,13 +3768,17 @@ mod tests {
                 "gpt-6.3-sol".into(),
                 "gpt-6.2-astra".into(),
             ],
+            codex_remote_catalog_url: None,
             claude_model: Some("claude-sonnet-5-5".into()),
             claude_tiers: ClaudeTierModels {
                 opus: Some("claude-opus-5-5".into()),
                 sonnet: Some("claude-sonnet-5-5".into()),
                 haiku: Some("claude-haiku-5-5".into()),
                 fable: Some("claude-fable-5-1".into()),
+                ..Default::default()
             },
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-4-carbon".into()),
         };
 
@@ -3637,13 +3914,17 @@ mod tests {
         let selection = AgentSelection {
             codex_model: None,
             codex_models: Vec::new(),
+            codex_remote_catalog_url: None,
             claude_model: Some("claude-sonnet-5-5".into()),
             claude_tiers: ClaudeTierModels {
                 opus: None,
                 sonnet: Some("claude-sonnet-5-5".into()),
                 haiku: None,
                 fable: None,
+                ..Default::default()
             },
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-4-carbon".into()),
         };
 
@@ -3722,6 +4003,7 @@ trust_level = "trusted"
             "gpt-6.3-astra",
             "gpt-6.2-sol",
             GATEWAY_OPENAI_V1,
+            None,
         )
         .unwrap();
         let parsed: DocumentMut = out.parse().unwrap();
@@ -3901,6 +4183,7 @@ approval_policy = "on-request"
             "gpt-6.3-astra",
             "gpt-6.2-sol",
             GATEWAY_OPENAI_V1,
+            None,
         )
         .unwrap();
         let parsed_table: DocumentMut = out_table.parse().unwrap();
@@ -3930,6 +4213,7 @@ always_allowed_app_ids = ["msedge.exe"]
             "gpt-6.3-astra",
             "gpt-6.2-sol",
             GATEWAY_OPENAI_V1,
+            None,
         )
         .unwrap();
         let parsed_mixed: DocumentMut = out_mixed.parse().unwrap();
@@ -3965,6 +4249,7 @@ command = "npx"
             "gpt-6.3-astra",
             "gpt-6.2-sol",
             GATEWAY_OPENAI_V1,
+            None,
         )
         .unwrap();
         let parsed_salvaged: DocumentMut = out_salvaged.parse().unwrap();
@@ -4161,5 +4446,217 @@ command = "npx"
             fs::read_to_string(home.join(".codex/auth.json")).unwrap(),
             orig_oauth
         );
+    }
+
+    #[test]
+    fn enables_claude_gateway_discovery_preserves_custom_model_and_switches_codex_to_remote_catalog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        fs::create_dir_all(home.join(".cc-switch")).unwrap();
+        fs::create_dir_all(home.join(".claude")).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+        let db_path = home.join(".cc-switch/cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+
+        // 模拟老用户（Rev 1）：已有旧静态 token-matrix-model-catalog.json，且 Claude 手动添加了自定义模型选项
+        fs::write(
+            home.join(".claude/settings.json"),
+            serde_json::to_vec_pretty(&json!({
+                "theme": "dark",
+                "env": {
+                    "ANTHROPIC_AUTH_TOKEN": "sk-tm-old",
+                    "ANTHROPIC_BASE_URL": GATEWAY_ROOT,
+                    "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5",
+                    "ANTHROPIC_CUSTOM_MODEL_OPTION": "claude-user-extra",
+                    "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME": "User Extra",
+                    "ANTHROPIC_API_KEY": "sk-stale-third-party"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex/config.toml"),
+            format!(
+                "model_provider = \"OpenAI\"\nmodel = \"gpt-6.2-sol\"\nmodel_catalog_json = \"{CODEX_MODEL_CATALOG_FILE}\"\n\n[model_providers.OpenAI]\nname = \"OpenAI\"\nbase_url = \"{GATEWAY_OPENAI_V1}\"\nmodel_catalog_url = \"{GATEWAY_OPENAI_V1}/models\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nexperimental_bearer_token = \"sk-tm-old\"\n"
+            ),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".codex").join(CODEX_MODEL_CATALOG_FILE),
+            r#"{"models":[{"slug":"gpt-6.2-sol"}]}"#,
+        )
+        .unwrap();
+
+        let remote_url = "https://www.token-matrix.com/api/catalog/codex";
+        let selection = AgentSelection {
+            codex_model: Some("gpt-6.3-astra".into()),
+            codex_models: vec!["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
+            codex_remote_catalog_url: Some(remote_url.into()),
+            claude_model: Some("claude-sonnet-5-6".into()),
+            claude_tiers: ClaudeTierModels {
+                opus: Some("claude-opus-5-6".into()),
+                sonnet: Some("claude-sonnet-5-6".into()),
+                haiku: Some("claude-haiku-5-5".into()),
+                fable: Some("claude-fable-5-2".into()),
+                opus_name: Some("Claude Opus 5.6".into()),
+                sonnet_name: Some("Claude Sonnet 5.6".into()),
+                haiku_name: Some("Claude Haiku 5.5".into()),
+                fable_name: Some("Claude Fable 5.2".into()),
+            },
+            claude_catalog: vec![
+                ClaudeCatalogItem {
+                    id: "claude-fable-5-2".into(),
+                    display_name: Some("Claude Fable 5.2".into()),
+                    description: Some("旗舰".into()),
+                },
+                ClaudeCatalogItem {
+                    id: "claude-opus-5-6".into(),
+                    display_name: Some("Claude Opus 5.6".into()),
+                    description: Some("主力 · 推荐".into()),
+                },
+                ClaudeCatalogItem {
+                    id: "claude-sonnet-5-6".into(),
+                    display_name: None,
+                    description: Some("日常".into()),
+                },
+            ],
+            claude_gateway_discovery_enabled: true,
+            agy_model: Some("gemini-4-carbon".into()),
+        };
+
+        // 额外写入含冲突供应商键与用户 permissions 的 settings.local.json，验证会被备份清洗且不丢用户权限
+        fs::write(
+            home.join(".claude/settings.local.json"),
+            r#"{"model":"claude-old-local","permissions":{"allow":["Read"]},"env":{"ANTHROPIC_BASE_URL":"https://old-relay.invalid","ANTHROPIC_MODEL":"claude-old-local","ANTHROPIC_CUSTOM_MODEL_OPTION":"claude-local-extra"}}"#,
+        )
+        .unwrap();
+
+        seed_silent_configuration(home, "sk-tm-rev2", &selection).unwrap();
+
+        let local_after: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".claude/settings.local.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(local_after.get("model").is_none());
+        assert_eq!(local_after["permissions"]["allow"][0], "Read");
+        assert!(local_after["env"].get("ANTHROPIC_BASE_URL").is_none());
+        assert!(local_after["env"].get("ANTHROPIC_MODEL").is_none());
+        assert_eq!(
+            local_after["env"]["ANTHROPIC_CUSTOM_MODEL_OPTION"],
+            "claude-local-extra"
+        );
+        assert!(
+            home.join(".cc-switch/matrix-setup-backups/claude-settings.local.json.orig")
+                .is_file()
+        );
+
+
+        // 1. Claude 开启网关发现 + 写入友好展示名 + 完整保留用户自加模型 + 清理遗留冲突键
+        let claude_live: Value =
+            serde_json::from_str(&fs::read_to_string(home.join(".claude/settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(claude_live["theme"], "dark");
+        assert_eq!(
+            claude_live["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"],
+            "1"
+        );
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL"],
+            "claude-opus-5-6"
+        );
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"],
+            "Claude Opus 5.6"
+        );
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_CUSTOM_MODEL_OPTION"],
+            "claude-user-extra"
+        );
+        assert_eq!(
+            claude_live["env"]["ANTHROPIC_CUSTOM_MODEL_OPTION_NAME"],
+            "User Extra"
+        );
+        assert!(claude_live["env"].get("ANTHROPIC_API_KEY").is_none());
+
+        // 2. Claude 初始缓存 gateway-models.json 严格满足 Zod Schema（空 display_name 省略而非 null）
+        let cache_doc: Value = serde_json::from_str(
+            &fs::read_to_string(home.join(".claude/cache/gateway-models.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cache_doc["baseUrl"], GATEWAY_ROOT);
+        let cache_models = cache_doc["models"].as_array().unwrap();
+        assert_eq!(cache_models.len(), 3);
+        assert_eq!(cache_models[1]["id"], "claude-opus-5-6");
+        assert_eq!(cache_models[1]["display_name"], "Claude Opus 5.6");
+        assert!(cache_models[2].get("display_name").is_none());
+
+        // 3. Codex 移除静态 model_catalog_json 并指向在线 catalog URL，清理旧静态文件
+        let codex_raw = fs::read_to_string(home.join(".codex/config.toml")).unwrap();
+        let codex_doc: DocumentMut = codex_raw.parse().unwrap();
+        assert!(codex_doc.get("model_catalog_json").is_none());
+        assert_eq!(
+            codex_doc["model_providers"]["OpenAI"]["model_catalog_url"].as_str(),
+            Some(remote_url)
+        );
+        assert_eq!(
+            codex_doc["features"]["api_key_model_discovery"].as_bool(),
+            Some(true)
+        );
+        assert!(!home.join(".codex").join(CODEX_MODEL_CATALOG_FILE).exists());
+
+        // 4. CC Switch DB 卡片同样为无 modelCatalog 的在线目录形态，切去其他供应商再切回仍保持在线发现
+        let conn = Connection::open(&db_path).unwrap();
+        let codex_db_cfg: String = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id = 'token-matrix' AND app_type = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let codex_db_val: Value = serde_json::from_str(&codex_db_cfg).unwrap();
+        assert!(codex_db_val.get("modelCatalog").is_none());
+        let db_toml: DocumentMut = codex_db_val["config"].as_str().unwrap().parse().unwrap();
+        assert!(db_toml.get("model_catalog_json").is_none());
+        assert_eq!(
+            db_toml["model_providers"]["OpenAI"]["model_catalog_url"].as_str(),
+            Some(remote_url)
+        );
+
+        let claude_db_cfg: String = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id = 'token-matrix' AND app_type = 'claude'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let claude_db_val: Value = serde_json::from_str(&claude_db_cfg).unwrap();
+        assert_eq!(
+            claude_db_val["env"]["CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"],
+            "1"
+        );
+
+        // 插入第三方 Codex 卡片，切换过去再切回 Token Matrix，确认不会复活 model_catalog_json
+        conn.execute(
+            "INSERT INTO providers (id, app_type, name, settings_config, is_current, created_at) VALUES ('other-codex', 'codex', 'Other', ?1, 0, 1)",
+            params![json!({"auth": {}, "config": "model_provider = \"custom\"\nmodel = \"gpt-old\"\n"}).to_string()],
+        )
+        .unwrap();
+        drop(conn);
+
+        switch_cli_provider_with_state(home, ComponentId::Codex, Some("other-codex"), None, false)
+            .unwrap();
+        switch_cli_provider_with_state(home, ComponentId::Codex, Some(PROVIDER_ID), None, false)
+            .unwrap();
+        let after_roundtrip: DocumentMut = fs::read_to_string(home.join(".codex/config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(after_roundtrip.get("model_catalog_json").is_none());
+        assert_eq!(
+            after_roundtrip["model_providers"]["OpenAI"]["model_catalog_url"].as_str(),
+            Some(remote_url)
+        );
+        assert!(!home.join(".codex").join(CODEX_MODEL_CATALOG_FILE).exists());
     }
 }

@@ -1218,7 +1218,9 @@ impl SetupCoordinator {
         }
 
         let api_key = key_opt.unwrap();
-        let site_cfg = self.fetch_and_cache_site_config().await;
+        let site_cfg = self
+            .fetch_and_cache_site_config_with_key(Some(&api_key))
+            .await;
         self.refresh_local_inspection_with_config(&site_cfg).await;
 
         let mut actions_done: Vec<String> = Vec::new();
@@ -1252,21 +1254,31 @@ impl SetupCoordinator {
                 deferred_reasons
                     .push("检测到 CC Switch 本地代理正在运行，请先退出 CC Switch 后一键同步新版配置".into());
                 pending_components.push("CC Switch 配置".into());
+            } else if active_plan_opt.is_none() {
+                // 离线或网关鉴权暂未返回模型规划时，严禁用默认空规划跑空写入并提前推进 applied_config_revision，
+                // 挂起待下次联网自动完成无感迁移。
+                deferred_reasons.push("网络未连通，暂缓同步新版模型目录配置，下次联网自动补迁".into());
+                pending_components.push("模型目录配置".into());
             } else if !authorized_clis.is_empty() {
                 let base_selection = active_plan_opt
                     .as_ref()
-                    .map(|p| p.to_agent_selection())
+                    .map(|p| p.to_agent_selection_with_site(Some(&site_cfg)))
                     .unwrap_or_default();
 
                 // 严格尊重用户在 CC Switch 中切走的其他供应商：仅对当前仍处于 TokenMatrix 模式的 CLI 做增量同步
                 let mut selective = ccswitch::AgentSelection {
                     codex_model: None,
                     codex_models: Vec::new(),
+                    codex_remote_catalog_url: None,
                     claude_model: None,
                     claude_tiers: ccswitch::ClaudeTierModels::default(),
+                    claude_catalog: Vec::new(),
+                    claude_gateway_discovery_enabled: false,
                     agy_model: None,
                 };
                 let mut any_active_tm = false;
+                let mut codex_active_tm = false;
+                let mut claude_active_tm = false;
                 for &cid in &authorized_clis {
                     let cfg_state = ccswitch::inspect_cli_config_state(home, cid);
                     // 仅当真实检测到 Live 指向 Token Matrix（active_provider_id 有值）时才做增量刷新，
@@ -1277,12 +1289,19 @@ impl SetupCoordinator {
                         any_active_tm = true;
                         match cid {
                             ComponentId::Codex => {
+                                codex_active_tm = true;
                                 selective.codex_model = base_selection.codex_model.clone();
                                 selective.codex_models = base_selection.codex_models.clone();
+                                selective.codex_remote_catalog_url =
+                                    base_selection.codex_remote_catalog_url.clone();
                             }
                             ComponentId::Claude => {
+                                claude_active_tm = true;
                                 selective.claude_model = base_selection.claude_model.clone();
                                 selective.claude_tiers = base_selection.claude_tiers.clone();
+                                selective.claude_catalog = base_selection.claude_catalog.clone();
+                                selective.claude_gateway_discovery_enabled =
+                                    base_selection.claude_gateway_discovery_enabled;
                             }
                             ComponentId::Agy => {
                                 selective.agy_model = base_selection.agy_model.clone();
@@ -1311,15 +1330,32 @@ impl SetupCoordinator {
                         effective_running,
                     ) {
                         Ok(_) => {
-                            persisted.applied_config_revision = CURRENT_CONFIG_REVISION;
-                            actions_done.push("已无感同步最新配置规则".into());
-                            self.log.record(
-                                format!(
-                                    "[升级收敛] 已完成配置修订 v{} 非破坏性增量同步",
-                                    CURRENT_CONFIG_REVISION
-                                ),
-                                Some(&api_key),
-                            );
+                            // 若当前账号启用了 Codex/Claude 且对应在线目录服务端尚未切流就绪，
+                            // 先完成其余配置同步（友好名、settings.local.json 清洗等）但暂缓推进修订号，
+                            // 待官网 /api/catalog/* 与网关入口上线后下次启动自动补完动态发现切换。
+                            let codex_remote_pending =
+                                codex_active_tm && selective.codex_remote_catalog_url.is_none();
+                            let claude_discovery_pending =
+                                claude_active_tm && !selective.claude_gateway_discovery_enabled;
+                            if codex_remote_pending || claude_discovery_pending {
+                                actions_done.push("已同步最新模型配置（待在线模型目录就绪后自动开启实时发现）".into());
+                                self.log.record(
+                                    format!(
+                                        "[升级收敛] 基础配置已同步；在线目录尚未全部就绪 (codex_pending={codex_remote_pending}, claude_pending={claude_discovery_pending})，暂缓推进配置修订号以便上线后自动补迁"
+                                    ),
+                                    Some(&api_key),
+                                );
+                            } else {
+                                persisted.applied_config_revision = CURRENT_CONFIG_REVISION;
+                                actions_done.push("已无感同步最新配置规则".into());
+                                self.log.record(
+                                    format!(
+                                        "[升级收敛] 已完成配置修订 v{} 非破坏性增量同步",
+                                        CURRENT_CONFIG_REVISION
+                                    ),
+                                    Some(&api_key),
+                                );
+                            }
                         }
                         Err(e) => {
                             has_error = true;
@@ -1584,11 +1620,27 @@ impl SetupCoordinator {
     }
 
 
-    /// 拉取官网最新安装器动态配置（精选主模型清单 + AI 修复 SKILL），离线或异常时回退缓存/内置默认值。
+    /// 拉取官网最新安装器动态配置（精选主模型清单 + AI 修复 SKILL）并并发探活 Codex/Claude 在线目录，
+    /// 离线或异常时回退缓存/内置默认值。
     async fn fetch_and_cache_site_config(&self) -> InstallerSiteConfig {
+        self.fetch_and_cache_site_config_with_key(None).await
+    }
+
+    async fn fetch_and_cache_site_config_with_key(
+        &self,
+        api_key: Option<&str>,
+    ) -> InstallerSiteConfig {
         let site_root = auth::effective_website_root();
-        match site_config::fetch_installer_config(&site_root).await {
-            Ok(cfg) => {
+        let gw_root = models::effective_gateway_root();
+        let (cfg_res, codex_catalog_url, claude_discovery_enabled) = tokio::join!(
+            site_config::fetch_installer_config(&site_root),
+            site_config::probe_codex_remote_catalog(&site_root),
+            site_config::probe_claude_gateway_discovery(&gw_root, api_key),
+        );
+        match cfg_res {
+            Ok(mut cfg) => {
+                cfg.codex_remote_catalog_url = codex_catalog_url;
+                cfg.claude_gateway_discovery_enabled = claude_discovery_enabled;
                 let mut guard = self.state.lock().unwrap();
                 guard.site_config = Some(cfg.clone());
                 cfg
@@ -1600,8 +1652,14 @@ impl SetupCoordinator {
                     format!("拉取官网安装器配置未连通，使用内置默认配置: {err}"),
                     None,
                 );
-                let guard = self.state.lock().unwrap();
-                guard.site_config.clone().unwrap_or_default()
+                let mut guard = self.state.lock().unwrap();
+                let mut fallback = guard.site_config.clone().unwrap_or_default();
+                if codex_catalog_url.is_some() {
+                    fallback.codex_remote_catalog_url = codex_catalog_url;
+                }
+                fallback.claude_gateway_discovery_enabled = claude_discovery_enabled;
+                guard.site_config = Some(fallback.clone());
+                fallback
             }
         }
     }
@@ -3227,10 +3285,11 @@ impl SetupCoordinator {
         let key_opt = credential::load_api_key().ok().flatten();
         let selection_opt = {
             let guard = self.state.lock().unwrap();
+            let site_cfg = guard.site_config.as_ref();
             guard
                 .active_plan
                 .as_ref()
-                .map(|p| p.to_agent_selection())
+                .map(|p| p.to_agent_selection_with_site(site_cfg))
         };
         let fallback_sel = selection_opt.unwrap_or_default();
         let key_str = key_opt.as_deref().map(String::as_str);
@@ -4658,7 +4717,8 @@ impl SetupCoordinator {
         api_key: &str,
         plan: &ModelPlan,
     ) -> Result<String, String> {
-        let selection = plan.to_agent_selection();
+        let site_cfg = self.state.lock().unwrap().site_config.clone();
+        let selection = plan.to_agent_selection_with_site(site_cfg.as_ref());
         let expected_codex_models = Self::probe_model_ids(&plan.codex);
 
         match component_key {
@@ -4689,6 +4749,8 @@ impl SetupCoordinator {
                         &[]
                     },
                     &selection.claude_tiers,
+                    selection.codex_remote_catalog_url.as_deref(),
+                    selection.claude_gateway_discovery_enabled,
                 )?;
                 let specs = Self::effective_probe_specs(agent_plan);
                 // 注意：手动 AI 修复绝不开启一次性免用量探针窗口（nonce = None）
@@ -4773,6 +4835,8 @@ impl SetupCoordinator {
                         &resolved_bins,
                         &expected_codex_models,
                         &selection.claude_tiers,
+                        selection.codex_remote_catalog_url.as_deref(),
+                        selection.claude_gateway_discovery_enabled,
                     )?;
                 }
                 self.update_row(id, StepStatus::Ready, "已完成，可直接使用");
@@ -4802,6 +4866,8 @@ impl SetupCoordinator {
                     &resolved_bins,
                     &expected_codex_models,
                     &selection.claude_tiers,
+                    selection.codex_remote_catalog_url.as_deref(),
+                    selection.claude_gateway_discovery_enabled,
                 )?;
                 let mut verified_titles = Vec::new();
                 for cid in installed_auth {
@@ -4879,7 +4945,9 @@ impl SetupCoordinator {
 
         match models::verify_key_and_plan(api_key, &self.log).await {
             Ok(mut plan) => {
-                let site_cfg = self.fetch_and_cache_site_config().await;
+                let site_cfg = self
+                    .fetch_and_cache_site_config_with_key(Some(api_key))
+                    .await;
                 models::apply_curated_probe_models(&mut plan, &site_cfg.probe_models);
                 self.set_needs_recharge(false);
                 self.clear_quota_failed_rows();
@@ -4932,6 +5000,8 @@ impl SetupCoordinator {
                         }],
                     },
                     doctor_model: Some("gpt-5.2-codex".into()),
+                    claude_catalog: Vec::new(),
+                    codex_curated_models: Vec::new(),
                 };
                 self.apply_model_plan(fallback.clone());
                 Ok(fallback)
@@ -5432,7 +5502,8 @@ impl SetupCoordinator {
             )
             .await;
 
-        let selection = plan.to_agent_selection();
+        let site_cfg_cached = self.state.lock().unwrap().site_config.clone();
+        let selection = plan.to_agent_selection_with_site(site_cfg_cached.as_ref());
         // 若 CC Switch 正在后台托盘运行且未启用本地代理接管，先温和退出旧进程再同步 DB 与 settings.json，
         // 避免运行中托盘进程的内存旧态覆盖新激活的 token-matrix 配置。
         let mut ccswitch_running_now = desktop::is_desktop_process_running(ComponentId::Ccswitch);
@@ -5798,6 +5869,8 @@ impl SetupCoordinator {
                     &resolved_cli_bins,
                     &expected_codex_models,
                     &selection.claude_tiers,
+                    selection.codex_remote_catalog_url.as_deref(),
+                    selection.claude_gateway_discovery_enabled,
                 ) {
                     Ok(warnings) => {
                         let has_env_warn = !warnings.is_empty();
@@ -5854,6 +5927,8 @@ impl SetupCoordinator {
                             let resolved_c = resolved_cli_bins.clone();
                             let codex_m_c = expected_codex_models.clone();
                             let tiers_c = selection.claude_tiers.clone();
+                            let remote_cat_c = selection.codex_remote_catalog_url.clone();
+                            let claude_disc_c = selection.claude_gateway_discovery_enabled;
                             if let Ok(warnings) = doctor::repair_with_ai_loop(
                                 &self.bundle,
                                 fault,
@@ -5876,9 +5951,17 @@ impl SetupCoordinator {
                                     let rb_i = resolved_c.clone();
                                     let cm_i = codex_m_c.clone();
                                     let t_i = tiers_c.clone();
+                                    let rc_i = remote_cat_c.clone();
                                     async move {
                                         verify::verify_orca_cli_readiness(
-                                            &bd_i, &home_i, &clis_i, &rb_i, &cm_i, &t_i,
+                                            &bd_i,
+                                            &home_i,
+                                            &clis_i,
+                                            &rb_i,
+                                            &cm_i,
+                                            &t_i,
+                                            rc_i.as_deref(),
+                                            claude_disc_c,
                                         )
                                     }
                                 },
@@ -6030,7 +6113,8 @@ impl SetupCoordinator {
                 let Some(mut results) = maybe_results else {
                     continue;
                 };
-                let failed_specs: Vec<ProbeModelSpec> = specs
+                let mut active_bin_opt: Option<PathBuf> = bin_opt.map(std::path::Path::to_path_buf);
+                let mut failed_specs: Vec<ProbeModelSpec> = specs
                     .iter()
                     .filter(|sp| {
                         results
@@ -6061,8 +6145,89 @@ impl SetupCoordinator {
                     );
                 }
 
+                // 3D-0. 确定性自升级快速通道：若复用旧版 CLI 被上游模型接口明确拒收（如 Claude 400
+                // "does not support this model; version X.Y.Z or newer is required" 或旧版 agy 缺模型/卡 OAuth），
+                // 且内置清单版本满足要求，跳过数分钟的 AI 兜底直接下载安装受管官方新版并复测失败模型（0 AI 消耗）。
+                let mut healed_deterministically = false;
+                if !failed_specs.is_empty() && !all_upstream_non_local {
+                    if let Some(cur_bin) = active_bin_opt.as_deref() {
+                        if let Some(upgraded) = self
+                            .try_deterministic_cli_upgrade_on_probe_failure(
+                                id,
+                                cur_bin,
+                                &failed_results,
+                                &home,
+                                api_key,
+                            )
+                            .await
+                        {
+                            let reprobed = self
+                                .probe_cli_models_seq(
+                                    id,
+                                    &upgraded.binary_path,
+                                    api_key,
+                                    &failed_specs,
+                                    &home,
+                                    probe_nonce,
+                                )
+                                .await;
+                            for fixed in reprobed {
+                                if let Some(slot) = results
+                                    .iter_mut()
+                                    .find(|r| r.model.eq_ignore_ascii_case(&fixed.model))
+                                {
+                                    *slot = fixed;
+                                } else {
+                                    results.push(fixed);
+                                }
+                            }
+                            active_bin_opt = Some(upgraded.binary_path.clone());
+                            self.record_path(id, upgraded.binary_path.clone());
+                            self.set_component_telemetry(
+                                id,
+                                Some("upgraded"),
+                                Some(upgraded.install_method),
+                                Some(upgraded.binary_path.display().to_string()),
+                                None,
+                            );
+                            let (g1, _) = verify::verify_gate1_shell_entry(
+                                id,
+                                &upgraded.binary_path,
+                                &home,
+                            );
+                            self.record_component_gate(id, g1);
+                            let g2 = verify::verify_gate2_integrity_and_daemon(
+                                id,
+                                &upgraded.binary_path,
+                            )
+                            .await;
+                            self.record_component_gate(id, g2);
+                            self.update_row_with_version(
+                                id,
+                                StepStatus::Verifying,
+                                Some(upgraded.version),
+                                "已自动升级新版，汇总验收结果...",
+                            );
+                            failed_specs = specs
+                                .iter()
+                                .filter(|sp| {
+                                    results
+                                        .iter()
+                                        .find(|r| r.model.eq_ignore_ascii_case(&sp.id))
+                                        .is_none_or(|r| !r.ok)
+                                })
+                                .cloned()
+                                .collect();
+                            if failed_specs.is_empty() {
+                                healed_deterministically = true;
+                            }
+                        }
+                    }
+                }
+
+                let mut ai_healed_probe = false;
                 if !failed_specs.is_empty() && has_doctor && !all_upstream_non_local {
-                    if let Some(bin_path) = bin_opt {
+                    if let Some(bin_path) = active_bin_opt.as_deref() {
                         let cfg_dirs = ccswitch::resolve_ccswitch_config_dir_overrides(&home);
                         let cfg_hint = match id {
                             ComponentId::Codex => cfg_dirs.codex_dir.join("config.toml"),
@@ -6205,6 +6370,7 @@ impl SetupCoordinator {
                                     results.push(fixed);
                                 }
                             }
+                            ai_healed_probe = true;
                             if let Some(resolved) = resolved_opt {
                                 if !Self::same_binary_path(&resolved.binary_path, &bin_owned) {
                                     self.log.record(
@@ -6248,7 +6414,8 @@ impl SetupCoordinator {
                 self.update_row_probes(id, results.clone());
                 let total = results.len();
                 let ok_count = results.iter().filter(|r| r.ok).count();
-                let probe_healed = !failed_specs.is_empty() && total > 0 && ok_count == total;
+                let probe_healed =
+                    ai_healed_probe && !healed_deterministically && total > 0 && ok_count == total;
                 self.record_component_gate(
                     id,
                     InstallGateReport {
@@ -7226,8 +7393,31 @@ impl SetupCoordinator {
                 .ensure_artifact_with_meta(id, &effective_meta, self.make_progress_cb(id))
                 .await;
 
-            // 若 Orca 远端最新版下载受阻但安装包有内置版本，平滑回退到内置版本兜底
-            match first {
+            // 瞬态网络流中断时先做一次 2s 退避确定性断点续传重试（复用 .part 进度，0 AI 消耗），
+            // 再按需对 Orca 回退至内置稳定版本兜底。
+            let after_retry = match first {
+                Ok(src) => Ok(src),
+                Err(err)
+                    if crate::bundle::downloader::is_transient_network_download_error(&err) =>
+                {
+                    self.log.write_stage(
+                        "WARN",
+                        "download.retry",
+                        format!(
+                            "{} 下载流瞬态中断，2 秒后自动断点续传重试: {err}",
+                            id.title()
+                        ),
+                        Some(api_key),
+                    );
+                    self.update_row(id, StepStatus::Downloading, "网络波动，正在断点续传重试...");
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    self.bundle
+                        .ensure_artifact_with_meta(id, &effective_meta, self.make_progress_cb(id))
+                        .await
+                }
+                Err(err) => Err(err),
+            };
+            match after_retry {
                 Ok(src) => Ok(src),
                 Err(err)
                     if id == ComponentId::Orca
@@ -7349,6 +7539,104 @@ impl SetupCoordinator {
                 PreloadedDesktop::Failed
             }
         }
+    }
+
+    /// 当复用旧版 CLI 在关 4 探针命中上游明确的「版本过旧拒收」信号时，
+    /// 直接确定性下载并安装受管官方新版 + 置尾刷新用户 PATH（0 AI 消耗），避免触发数分钟 AI 兜底。
+    async fn try_deterministic_cli_upgrade_on_probe_failure(
+        &self,
+        id: ComponentId,
+        current_bin: &std::path::Path,
+        failed_results: &[&ModelProbeResult],
+        home: &std::path::Path,
+        api_key: &str,
+    ) -> Option<cli::InstalledCli> {
+        let mut matched = false;
+        let mut required_ver: Option<semver::Version> = None;
+        for res in failed_results {
+            let Some(err_text) = res.error.as_deref() else {
+                continue;
+            };
+            if let Some(req_opt) = verify::detect_cli_version_too_old_probe_error(id, err_text) {
+                matched = true;
+                if let Some(req_str) = req_opt {
+                    if let Some(parsed) = desktop::parse_normalized_semver(&req_str) {
+                        if required_ver
+                            .as_ref()
+                            .is_none_or(|cur| parsed.cmp_precedence(cur).is_gt())
+                        {
+                            required_ver = Some(parsed);
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            return None;
+        }
+        let meta = self.bundle.manifest.components.get(&id)?;
+        let bundled_semver = desktop::parse_normalized_semver(&meta.version)?;
+        if let Some(req) = &required_ver {
+            if bundled_semver.cmp_precedence(req).is_lt() {
+                // 内置版本本身尚低于上游新要求，交由后续 AI/更新逻辑处理
+                return None;
+            }
+        }
+        let local_app = dirs::data_local_dir();
+        let official_bin = cli::official_cli_binary_path(id, home, local_app.as_deref());
+        let already_official = Self::same_binary_path(current_bin, &official_bin);
+        let current_ver_str = verify::verify_cli_version(id, current_bin)
+            .await
+            .ok()
+            .and_then(|out| cli::extract_semver_from_version_output(&out));
+        let current_is_older = current_ver_str
+            .as_deref()
+            .and_then(desktop::parse_normalized_semver)
+            .is_none_or(|cur| cur.cmp_precedence(&bundled_semver).is_lt());
+        if already_official && !current_is_older {
+            // 当前已经是受管官方同版本或更新版本，不重复重装
+            return None;
+        }
+
+        self.log.write_stage(
+            "INFO",
+            "verify.auto_upgrade",
+            format!(
+                "[确定性自升级] {} ({} v{}) 命中旧版模型拒收信号，跳过 AI 兜底直接升级为官方标准版 v{}",
+                id.title(),
+                current_bin.display(),
+                current_ver_str.as_deref().unwrap_or("unknown"),
+                meta.version
+            ),
+            Some(api_key),
+        );
+        self.update_row(
+            id,
+            StepStatus::Installing,
+            format!("检测到旧版不兼容新模型，正在自动升级至 v{}...", meta.version),
+        );
+
+        let src = self
+            .bundle
+            .ensure_artifact(id, self.make_progress_cb(id))
+            .await
+            .ok()?;
+        let installed = cli::install_cli_official(
+            id,
+            &src,
+            &meta.format,
+            &meta.version,
+            &self.bundle.manifest.target,
+            home,
+            local_app.as_deref(),
+        )
+        .ok()?;
+        verify::verify_cli_version(id, &installed.binary_path)
+            .await
+            .ok()?;
+        let official_dirs = preflight::official_cli_path_dirs(home, local_app.as_deref());
+        let _ = env::ensure_user_paths(&official_dirs);
+        Some(installed)
     }
 
     fn record_component_failure(
@@ -8184,14 +8472,14 @@ mod tests {
         let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
         let coord = SetupCoordinator::with_diagnostics(bundle, Diagnostics::in_memory());
 
-        // 默认无网关限制时：Codex/Agy 不被写死的最新版卡死，Claude 保底满足探针所需 2.1.0，桌面端仍保留兼容下限
+        // 默认无网关限制时：Codex/Agy 不被写死的最新版卡死，Claude 保底满足新模型与探针底线 2.1.290，桌面端仍保留兼容下限
         assert_eq!(
             coord.effective_version_bounds(ComponentId::Codex),
             (Some("0.1.0".into()), None)
         );
         assert_eq!(
             coord.effective_version_bounds(ComponentId::Claude),
-            (Some("2.1.0".into()), None)
+            (Some("2.1.290".into()), None)
         );
         assert_eq!(
             coord.effective_version_bounds(ComponentId::Ccswitch),
@@ -8202,7 +8490,7 @@ mod tests {
             (Some("1.4.298".into()), None)
         );
 
-        // 远端下发低于 Claude 探针底线的 minVersion 时仍自动抬升至 2.1.0
+        // 远端下发低于 Claude 探针底线的 minVersion 时仍自动抬升至 2.1.290
         {
             let mut st = coord.state.lock().unwrap();
             st.site_config = Some(InstallerSiteConfig {
@@ -8218,8 +8506,9 @@ mod tests {
         }
         assert_eq!(
             coord.effective_version_bounds(ComponentId::Claude),
-            (Some("2.1.0".into()), None)
+            (Some("2.1.290".into()), None)
         );
+
 
         // 网关下发 clientConstraints 后，按服务端区间生效
         {
