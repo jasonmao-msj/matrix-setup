@@ -238,9 +238,12 @@ export const placeShadowCliOnPathBlock = {
       const safeVer = params.fakeVersion.replace(/[\r\n]+/g, " ");
       if (params.probeErrorText) {
         const safeErr = params.probeErrorText.replace(/[\r\n]+/g, " ");
+        // 用旁路文本文件 + type 输出，彻底避开 cmd.exe 对括号/引号/管道符的语法截断
+        fs.writeFileSync(path.join(shadowDir, `${base}.ver`), `${safeVer}\r\n`, "utf8");
+        fs.writeFileSync(path.join(shadowDir, `${base}.err`), `${safeErr}\r\n`, "utf8");
         fs.writeFileSync(
           scriptPath,
-          `@echo off\r\nif "%~1"=="--version" (\r\n  echo ${safeVer}\r\n  exit /b 0\r\n)\r\necho ${safeErr} 1>&2\r\nexit /b 1\r\n`,
+          `@echo off\r\nif "%~1"=="--version" goto :ver\r\nif "%~1"=="-V" goto :ver\r\nif "%~1"=="-v" goto :ver\r\ntype "%~dp0${base}.err" 1>&2\r\nexit /b 1\r\n:ver\r\ntype "%~dp0${base}.ver"\r\nexit /b 0\r\n`,
           "utf8"
         );
       } else {
