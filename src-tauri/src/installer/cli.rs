@@ -243,9 +243,10 @@ pub fn extract_semver_from_version_output(output: &str) -> Option<String> {
     None
 }
 
-/// Claude Code 探针强依赖 `--tools ""`、`--no-session-persistence`、`--strict-mcp-config` 等 2.1+ 参数；
-/// 远古 v1.x（如 v1.0.103）复用后会在关 4 探针报 `unknown option '--tools'`，故内置硬下限 2.1.0。
-pub const CLAUDE_PROBE_MIN_VERSION: &str = "2.1.0";
+/// Claude Code 探针及新一代主推模型（`claude-fable-5-2` / `claude-opus-5-6` / `claude-sonnet-5-6`）
+/// 与网关动态发现均要求现代版 Claude Code（Anthropic 上游已对新模型硬性要求 >= 2.1.290）；
+/// 复用低于该底线的旧版（如 v1.0.103 或 Homebrew v2.1.126）会在关 4 探针直接 400/参数报错，故内置硬下限 2.1.290。
+pub const CLAUDE_PROBE_MIN_VERSION: &str = "2.1.290";
 
 /// 计算 Claude Code 生效最低版本下限：不得低于探针自身依赖的 `CLAUDE_PROBE_MIN_VERSION`。
 pub fn clamp_claude_min_version(remote_min: Option<&str>) -> String {
@@ -286,7 +287,17 @@ pub fn evaluate_cli_reuse(
         };
     };
 
-    if let Some(min_raw) = min_version.map(str::trim).filter(|s| !s.is_empty()) {
+    if id == ComponentId::Claude {
+        let effective_min_str = clamp_claude_min_version(min_version);
+        if let Some(effective_min) = parse_normalized_semver(&effective_min_str) {
+            if actual_ver.cmp_precedence(&effective_min).is_lt() {
+                return CliReuseDecision::NeedsInstall {
+                    existing_version: Some(parsed_str.clone()),
+                    reason: format!("本机版本 v{parsed_str} 低于最低要求 v{effective_min_str}"),
+                };
+            }
+        }
+    } else if let Some(min_raw) = min_version.map(str::trim).filter(|s| !s.is_empty()) {
         let Some(min_ver) = parse_normalized_semver(min_raw) else {
             return CliReuseDecision::NeedsInstall {
                 existing_version: Some(parsed_str),
@@ -298,19 +309,6 @@ pub fn evaluate_cli_reuse(
                 existing_version: Some(parsed_str.clone()),
                 reason: format!("本机版本 v{parsed_str} 低于最低要求 v{min_raw}"),
             };
-        }
-    }
-
-    if id == ComponentId::Claude {
-        if let Some(probe_floor) = parse_normalized_semver(CLAUDE_PROBE_MIN_VERSION) {
-            if actual_ver.cmp_precedence(&probe_floor).is_lt() {
-                return CliReuseDecision::NeedsInstall {
-                    existing_version: Some(parsed_str.clone()),
-                    reason: format!(
-                        "本机版本 v{parsed_str} 低于最低要求 v{CLAUDE_PROBE_MIN_VERSION}（不支持 --tools 等探针必需参数）"
-                    ),
-                };
-            }
         }
     }
 
@@ -1047,42 +1045,48 @@ mod tests {
         let claude_bin = tmp.path().join(binary_filename(ComponentId::Claude));
         fs::write(&claude_bin, b"legacy-claude-binary").unwrap();
 
-        assert_eq!(clamp_claude_min_version(None), "2.1.0");
-        assert_eq!(clamp_claude_min_version(Some("")), "2.1.0");
-        assert_eq!(clamp_claude_min_version(Some("1.0.0")), "2.1.0");
-        assert_eq!(clamp_claude_min_version(Some("2.0.99")), "2.1.0");
+        assert_eq!(clamp_claude_min_version(None), "2.1.290");
+        assert_eq!(clamp_claude_min_version(Some("")), "2.1.290");
+        assert_eq!(clamp_claude_min_version(Some("1.0.0")), "2.1.290");
+        assert_eq!(clamp_claude_min_version(Some("2.1.0")), "2.1.290");
+        assert_eq!(clamp_claude_min_version(Some("2.1.126")), "2.1.290");
         assert_eq!(clamp_claude_min_version(Some("2.1.300")), "2.1.300");
 
-        for min_opt in [None, Some("1.0.0"), Some("2.1.0")] {
-            let dec = evaluate_cli_reuse(
-                ComponentId::Claude,
-                &claude_bin,
-                "1.0.103 (Claude Code)",
-                min_opt,
-                None,
-                "external_brew",
-            );
-            assert!(
-                matches!(dec, CliReuseDecision::NeedsInstall { ref existing_version, ref reason }
-                    if existing_version.as_deref() == Some("1.0.103") && reason.contains("2.1.0")),
-                "legacy v1.0.103 must never be reused (min={min_opt:?}): {dec:?}"
-            );
+        for (ver_out, expected_ver) in [
+            ("1.0.103 (Claude Code)", "1.0.103"),
+            ("2.1.126 (Claude Code)", "2.1.126"),
+        ] {
+            for min_opt in [None, Some("1.0.0"), Some("2.1.0")] {
+                let dec = evaluate_cli_reuse(
+                    ComponentId::Claude,
+                    &claude_bin,
+                    ver_out,
+                    min_opt,
+                    None,
+                    "external_brew",
+                );
+                assert!(
+                    matches!(dec, CliReuseDecision::NeedsInstall { ref existing_version, ref reason }
+                        if existing_version.as_deref() == Some(expected_ver) && reason.contains("2.1.290")),
+                    "legacy {expected_ver} must never be reused (min={min_opt:?}): {dec:?}"
+                );
+            }
         }
 
-        let ok_2_1 = evaluate_cli_reuse(
+        let ok_2_1_290 = evaluate_cli_reuse(
             ComponentId::Claude,
             &claude_bin,
-            "2.1.100 (Claude Code)",
+            "2.1.290 (Claude Code)",
             None,
             None,
             "external_brew",
         );
-        assert!(matches!(ok_2_1, CliReuseDecision::Reuse { ref version, .. } if version == "2.1.100"));
+        assert!(matches!(ok_2_1_290, CliReuseDecision::Reuse { ref version, .. } if version == "2.1.290"));
 
         let rejected_by_remote = evaluate_cli_reuse(
             ComponentId::Claude,
             &claude_bin,
-            "2.1.100 (Claude Code)",
+            "2.1.295 (Claude Code)",
             Some("2.1.300"),
             None,
             "external_brew",
@@ -1090,5 +1094,6 @@ mod tests {
         assert!(
             matches!(rejected_by_remote, CliReuseDecision::NeedsInstall { ref reason, .. } if reason.contains("低于最低要求 v2.1.300"))
         );
+
     }
 }

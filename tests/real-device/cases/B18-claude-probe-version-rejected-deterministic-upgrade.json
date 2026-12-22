@@ -1,0 +1,89 @@
+{
+  "schemaVersion": 1,
+  "id": "B18-claude-probe-version-rejected-deterministic-upgrade",
+  "title": "外部复用 Claude 探针触发上游 version X.Y.Z or newer is required 时零 AI 确定性自升级",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/installer/env.rs",
+    "src-tauri/src/installer/cli.rs"
+  ],
+  "tags": ["upgrade", "claude", "path", "zero-cost"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-22",
+    "os": "macos",
+    "appVersion": "0.5.17",
+    "symptom": "复用外部旧版 Claude 在关 4 探针命中上游 400 报错（Claude Code X.Y.Z does not support this model; version A.B.C or newer is required），旧安装器耗时 5 分钟拉起 Codex AI 排障并撞 300s 超时",
+    "rootCause": "关 4 探针未识别上游明确的客户端版本过旧拒收信号，未能跳过 AI 兜底直接用受管新版确定性升级并置尾刷新 Shell PATH",
+    "fixedIn": "feat/dynamic-model-catalog (v0.5.18)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"],
+      "includeUserPath": true
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    },
+    {
+      "block": "place_shadow_cli_on_path",
+      "binaryName": "claude",
+      "fakeVersion": "2.1.295 (Claude Code)",
+      "probeErrorText": "API Error: 400 {\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"Claude Code 2.1.295 does not support this model; version 2.1.330 or newer is required. Run 'claude update', or update the Claude desktop app, then try again.\"}}",
+      "persistInUserShell": true
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在外部 PATH 放置版本略高于本地底线 2.1.290（2.1.295）但在探针调用时返回上游 400 version 2.1.330 or newer is required 的占位 claude",
+      "自动执行完整安装流，验证安装器复用后在关 4 探针识别版本拒收信号，直接触发确定性自升级至内置官方新版（>=2.1.334）并置尾刷新 PATH，零 AI 自愈全部通过"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/claude$EXE" },
+    { "block": "path_precedence_ok", "binaryName": "claude" },
+    { "block": "cli_version_ok", "binary": "claude" },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["[确定性自升级]", "Claude Code"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "maxDoctorCalls": 0,
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认当未来新模型要求比客户端内置底线更高的 Claude Code 版本时，关 4 探针命中 version X.Y.Z or newer is required 后可零 AI 确定性升级到受管新版并复验通过"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}

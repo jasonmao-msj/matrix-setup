@@ -18,7 +18,10 @@ use std::path::{Path, PathBuf};
 /// 当前安装器二进制内置的受管配置规则修订号。
 /// 每当配置写入结构、环境变量块模板或 CC Switch 供应商落盘规则发生向后兼容升级时递增此常量，
 /// 新版重启后会自动对处于 `Active` 态的机器执行一次非破坏性增量收敛。
-pub const CURRENT_CONFIG_REVISION: u32 = 1;
+/// - Rev 2：开启 Claude Code 原生网关模型发现（`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` + 友好档位名 +
+///   预热 `cache/gateway-models.json`）与 Codex 在线目录发现（`model_catalog_url = .../api/catalog/codex`，
+///   移除静态 `model_catalog_json` 屏蔽）。
+pub const CURRENT_CONFIG_REVISION: u32 = 2;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "setup-state.json";

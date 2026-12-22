@@ -17,7 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
+const CATALOG_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
+pub const CODEX_CATALOG_PATH: &str = "/api/catalog/codex";
 const MAX_REPORT_PAYLOAD_BYTES: usize = 250 * 1024;
 
 static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -152,6 +154,15 @@ pub struct InstallerSiteConfig {
     pub repair: InstallerRepairConfig,
     #[serde(default, alias = "client_constraints")]
     pub client_constraints: ClientConstraintsConfig,
+    /// 经启动探活验证可用的 Codex 在线目录地址（`{site_root}/api/catalog/codex`）；
+    /// 服务端尚未上线或离线不可达时为 `None`，自动安全降级至本地 `token-matrix-model-catalog.json`。
+    #[serde(skip)]
+    pub codex_remote_catalog_url: Option<String>,
+    /// 经启动探活验证网关入口 `GET {gateway_root}/v1/models`（携带 `anthropic-version` 头）
+    /// 已切换至官网精简 Claude 目录（全量含非空 `display_name` 且仅含 Claude 模型，无重定向）；
+    /// 服务端尚未切流时保持 `false`，避免把主站数十个旧 Claude 模型倒灌进用户 Orca 下拉列表。
+    #[serde(skip)]
+    pub claude_gateway_discovery_enabled: bool,
 }
 
 impl Default for InstallerSiteConfig {
@@ -160,6 +171,8 @@ impl Default for InstallerSiteConfig {
             probe_models: ProbeModelsByFamily::default(),
             repair: default_repair_config(),
             client_constraints: ClientConstraintsConfig::default(),
+            codex_remote_catalog_url: None,
+            claude_gateway_discovery_enabled: false,
         }
     }
 }
@@ -395,13 +408,13 @@ pub fn default_repair_config() -> InstallerRepairConfig {
 ### Claude Code (`~/.claude/settings.json`)
 - **严禁写入 `ANTHROPIC_MODEL` 或 `ANTHROPIC_SMALL_FAST_MODEL`**（会锁死 `/model` 选择器并导致 CC Switch 把所有档位回填成同一个模型）。
 - 清除遗留第三方供应商冲突键：顶层 `apiKeyHelper` / `apiBaseUrl` / `apiKey` / `primaryModel` / `smallFastModel` / `model` / `fallbackModel` / `modelOverrides` / `modelPicker` / `advisorModel` / `awsAuthRefresh` / `awsCredentialExport` / `gcpAuthRefresh`；`env` 下第三方 `ANTHROPIC_API_KEY`、`AWS_*`、`VERTEX_REGION_*`、`CLAUDE_CODE_USE_*`、`CLAUDE_CODE_OAUTH_*` 等。
-- 仅保留 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`（指向 `https://token-matrix.com`）以及对应档位的 `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_DEFAULT_FABLE_MODEL`（只写对应家族，绝不跨档位回填）。
+- 仅保留 `ANTHROPIC_AUTH_TOKEN`、`ANTHROPIC_BASE_URL`（指向 `https://token-matrix.com`）、`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY = "1"`（开启网关动态模型发现）以及对应档位的 `ANTHROPIC_DEFAULT_OPUS_MODEL` / `ANTHROPIC_DEFAULT_SONNET_MODEL` / `ANTHROPIC_DEFAULT_HAIKU_MODEL` / `ANTHROPIC_DEFAULT_FABLE_MODEL`（只写对应家族，绝不跨档位回填），并保留用户自行添加的 `ANTHROPIC_CUSTOM_MODEL_OPTION*`。
 
-### Codex CLI（官方 Standalone 完整包、`~/.codex/config.toml`、`~/.codex/token-matrix-model-catalog.json`）
+### Codex CLI（官方 Standalone 完整包、`~/.codex/config.toml`、在线模型目录）
 - **报错 `this CLI has no complete local package` 或后台 Daemon 失败**：Codex 0.157+ 要求官方完整包布局（`~/.codex/packages/standalone/<version>/` 内含 `codex-package.json`、`codex-resources` 及伴生程序），不能仅凭单个裸 `codex.exe` 运行。用 `where codex` / `which -a codex` 核对第一顺位命中路径，清理旧版私有目录（如 `%LOCALAPPDATA%\TokenMatrix\bin`）残缺单文件并确保 Windows 通过 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`（Junction）、macOS/Linux 通过 `~/.local/bin/codex`（Symlink）命中官方完整包；若存在僵死旧进程占管道，结束旧进程后复验。
-- 确保 `config.toml` 中 `model_provider = "OpenAI"`、`model_catalog_json = "token-matrix-model-catalog.json"`、`web_search = "live"`，且 `[model_providers.OpenAI]` 指向 `https://token-matrix.com/v1`、`model_catalog_url = "https://token-matrix.com/v1/models"`、`wire_api = "responses"`、`requires_openai_auth = false`、`experimental_bearer_token` 非空；移除桌面端遗留且 CLI 未识别的 `computer_use.windows.always_allowed_app_ids` 及顶层废弃键。
+- 确保 `config.toml` 中 `model_provider = "OpenAI"`、`web_search = "live"`、`[features] api_key_model_discovery = true`，且 `[model_providers.OpenAI]` 指向 `https://token-matrix.com/v1`、`wire_api = "responses"`、`requires_openai_auth = false`、`experimental_bearer_token` 非空；移除桌面端遗留且 CLI 未识别的 `computer_use.windows.always_allowed_app_ids` 及顶层废弃键。
+- 优先使用官网在线目录 `model_catalog_url = "https://www.token-matrix.com/api/catalog/codex"` 并**移除静态 `model_catalog_json`**（否则 Codex 会跳过在线发现）；仅当在线目录暂不可用时才降级保留本地 `model_catalog_json = "token-matrix-model-catalog.json"`。
 - **切勿删除或覆写 `~/.codex/auth.json`**（保留用户原有的 ChatGPT OAuth 或官方凭据，便于随时切回原配置）。
-- 确认 `token-matrix-model-catalog.json` 存在且包含当前授权主模型。
 
 ### Antigravity CLI (`~/.gemini/config/config.json`)
 - 确保 `gateway.enabled = true`、`gateway.url = "https://token-matrix.com"`、`gateway.apiKey` 非 `PROXY_MANAGED`。
@@ -457,7 +470,7 @@ pub fn default_repair_config() -> InstallerRepairConfig {
                         id: "codex-model-missing".into(),
                         label: "看不到最新 GPT 模型".into(),
                         description: "Orca 或 Codex 中缺少旗舰/日常模型选项".into(),
-                        symptom_prompt: "用户在 Codex CLI 或 Orca 中看不到最新 GPT 主模型。请检查 ~/.codex/config.toml 是否配置 model_catalog_json = \"token-matrix-model-catalog.json\"，并确认 ~/.codex/token-matrix-model-catalog.json 存在且完整。".into(),
+                        symptom_prompt: "用户在 Codex CLI 或 Orca 中看不到最新 GPT 主模型。请检查 ~/.codex/config.toml 中 [features].api_key_model_discovery = true 且 [model_providers.OpenAI].model_catalog_url 指向官网 /api/catalog/codex（同时不要残留静态 model_catalog_json 屏蔽在线发现）；若在线目录不可达则确认本地 token-matrix-model-catalog.json 完整。".into(),
                     },
                     InstallerRepairOption {
                         id: "codex-auth-401".into(),
@@ -566,10 +579,14 @@ fn is_loopback_url(url: &str) -> bool {
 }
 
 fn build_http_client(force_direct: bool) -> Result<Client, String> {
+    build_http_client_with_timeout(force_direct, REQUEST_TIMEOUT)
+}
+
+fn build_http_client_with_timeout(force_direct: bool, timeout: Duration) -> Result<Client, String> {
     let mut builder = Client::builder()
         .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(CONNECT_TIMEOUT)
-        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
         .user_agent(format!("TokenMatrixSetup/{}", env!("CARGO_PKG_VERSION")));
     if force_direct {
         builder = builder.no_proxy();
@@ -577,6 +594,146 @@ fn build_http_client(force_direct: bool) -> Result<Client, String> {
     builder
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
+}
+
+fn build_no_redirect_http_client(direct: bool, timeout: Duration) -> Result<Client, String> {
+    let mut builder = Client::builder()
+        .connect_timeout(CONNECT_TIMEOUT.min(timeout))
+        .timeout(timeout)
+        .redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("matrix-setup/", env!("CARGO_PKG_VERSION")));
+    if direct {
+        builder = builder.no_proxy();
+    }
+    builder
+        .build()
+        .map_err(|e| format!("初始化无重定向 HTTP 客户端失败: {e}"))
+}
+
+/// 校验 Codex 在线模型目录响应体是否严格满足 Codex `ModelsResponse` 结构（非空 `models[]` 且每项含非空 `slug` 与 `display_name`）。
+pub fn is_valid_codex_remote_catalog_body(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(models) = val.get("models").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    !models.is_empty()
+        && models.iter().all(|m| {
+            m.get("slug")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty())
+                && m.get("display_name")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|s| !s.trim().is_empty())
+        })
+}
+
+/// 校验 Claude 网关发现接口（`GET /v1/models?limit=1000` 带 `anthropic-version` 头）的响应体
+/// 是否严格符合官网精简 Claude 目录契约：
+/// 1. `data` 非空数组；
+/// 2. 每项 `id` 均含 `claude` 或 `anthropic`（拒绝把主站多家族 `/v1/models` 误判为已上线）；
+/// 3. 每项均带非空字符串 `display_name`（拒绝 `null` 或缺字段触发 Claude Code Zod 静默丢弃或主站旧模型倒灌）。
+pub fn is_valid_claude_gateway_catalog_body(body: &[u8]) -> bool {
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return false;
+    };
+    let Some(data) = val.get("data").and_then(serde_json::Value::as_array) else {
+        return false;
+    };
+    !data.is_empty()
+        && data.iter().all(|item| {
+            let id_ok = item
+                .get("id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| {
+                    let lower = s.trim().to_ascii_lowercase();
+                    !lower.is_empty()
+                        && (lower.contains("claude") || lower.contains("anthropic"))
+                });
+            let display_ok = item
+                .get("display_name")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            id_ok && display_ok
+        })
+}
+
+/// 探测 `{site_root}/api/catalog/codex` 是否已上线并返回合法 Codex 模型目录（直出 HTTP 200，禁止重定向）。
+/// 返回 `Some(url)` 表示可安全切换 Codex 至纯在线动态发现；返回 `None` 时自动降级至本地静态 `model_catalog_json`。
+pub async fn probe_codex_remote_catalog(site_root: &str) -> Option<String> {
+    let base = site_root.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return None;
+    }
+    let url = format!("{base}{CODEX_CATALOG_PATH}");
+    let loopback = is_loopback_url(&url);
+    let primary = build_no_redirect_http_client(loopback, CATALOG_PROBE_TIMEOUT).ok()?;
+    let resp = match primary.get(&url).send().await {
+        Ok(r) => r,
+        Err(_) if !loopback => {
+            let direct = build_no_redirect_http_client(true, CATALOG_PROBE_TIMEOUT).ok()?;
+            direct.get(&url).send().await.ok()?
+        }
+        Err(_) => return None,
+    };
+    if resp.status().as_u16() != 200 {
+        return None;
+    }
+    let body = read_bounded(resp).await.ok()?;
+    if is_valid_codex_remote_catalog_body(&body) {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+/// 探测网关入口 `GET {gateway_root}/v1/models?limit=1000`（带 `anthropic-version: 2023-06-01` 头）
+/// 是否已切流至官网精简 Claude 目录（直出 HTTP 200，无 301/302 重定向，全量含非空 `display_name` 且仅含 Claude 模型）。
+/// 返回 `true` 才允许写入 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"`，确保服务端未上线前零模型列表污染。
+pub async fn probe_claude_gateway_discovery(
+    gateway_root: &str,
+    api_key: Option<&str>,
+) -> bool {
+    let base = gateway_root.trim().trim_end_matches('/');
+    if base.is_empty() {
+        return false;
+    }
+    let url = format!("{base}/v1/models?limit=1000");
+    let loopback = is_loopback_url(&url);
+    let make_req = |c: &Client| {
+        let mut req = c
+            .get(&url)
+            .header("anthropic-version", "2023-06-01")
+            .header("User-Agent", "claude-cli/2.1.334");
+        if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        req
+    };
+    let Ok(primary) = build_no_redirect_http_client(loopback, CATALOG_PROBE_TIMEOUT) else {
+        return false;
+    };
+    let resp = match make_req(&primary).send().await {
+        Ok(r) => r,
+        Err(_) if !loopback => {
+            let Ok(direct) = build_no_redirect_http_client(true, CATALOG_PROBE_TIMEOUT) else {
+                return false;
+            };
+            match make_req(&direct).send().await {
+                Ok(r) => r,
+                Err(_) => return false,
+            }
+        }
+        Err(_) => return false,
+    };
+    if resp.status().as_u16() != 200 {
+        return false;
+    }
+    let Ok(body) = read_bounded(resp).await else {
+        return false;
+    };
+    is_valid_claude_gateway_catalog_body(&body)
 }
 
 async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -1291,4 +1448,108 @@ mod tests {
         assert!(captured.contains("\"deferred\":true"));
         assert!(captured.contains("\"status\":\"installed\""));
     }
+
+    #[tokio::test]
+    async fn probes_codex_remote_catalog_and_rejects_invalid_or_missing_endpoints() {
+        assert!(is_valid_codex_remote_catalog_body(
+            br#"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]}"#
+        ));
+        assert!(!is_valid_codex_remote_catalog_body(br#"{"models":[]}"#));
+        assert!(!is_valid_codex_remote_catalog_body(
+            br#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#
+        ));
+        assert!(!is_valid_codex_remote_catalog_body(
+            br#"{"models":[{"slug":""}]}"#
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    200,
+                    r#"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]}"#,
+                ),
+                (404, r#"{"error":"not_found"}"#),
+                (200, r#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#),
+            ];
+            for (code, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /api/catalog/codex "));
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let ok_url = probe_codex_remote_catalog(&root).await;
+        assert_eq!(ok_url.as_deref(), Some(format!("{root}/api/catalog/codex").as_str()));
+        assert!(probe_codex_remote_catalog(&root).await.is_none());
+        assert!(probe_codex_remote_catalog(&root).await.is_none());
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probes_claude_gateway_discovery_and_rejects_raw_multifamily_or_redirects() {
+        assert!(is_valid_claude_gateway_catalog_body(
+            br#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"}]}"#
+        ));
+        // 主站多家族 /v1/models 混入 gpt/gemini 或缺 display_name 时必须拒绝
+        assert!(!is_valid_claude_gateway_catalog_body(
+            br#"{"object":"list","data":[{"id":"claude-opus-5-6"},{"id":"gpt-6.3-astra"}]}"#
+        ));
+        assert!(!is_valid_claude_gateway_catalog_body(
+            br#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":null}]}"#
+        ));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                (
+                    "200 OK",
+                    "",
+                    r#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"}]}"#,
+                ),
+                (
+                    "200 OK",
+                    "",
+                    r#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"},{"id":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]}"#,
+                ),
+                ("302 Found", "Location: https://www.token-matrix.com/api/catalog/claude\r\n", ""),
+                ("404 Not Found", "", r#"{"error":"not_found"}"#),
+            ];
+            for (status, extra_hdr, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /v1/models?limit=1000 "));
+                assert!(req.to_ascii_lowercase().contains("anthropic-version: 2023-06-01"));
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        assert!(probe_claude_gateway_discovery(&root, Some("sk-test")).await);
+        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test")).await);
+        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test")).await);
+        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test")).await);
+
+        server.await.unwrap();
+    }
 }
+

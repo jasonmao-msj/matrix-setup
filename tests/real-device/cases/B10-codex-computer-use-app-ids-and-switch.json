@@ -53,16 +53,18 @@
     {
       "block": "toml_assert",
       "path": "~/.codex/config.toml",
+      "absentTopKeys": ["model_catalog_json"],
       "absentKeys": ["computer_use.windows.always_allowed_app_ids"],
       "presentKeys": [
         "model_provider",
-        "model_catalog_json",
+        "model_providers.OpenAI.model_catalog_url",
         "model_providers.OpenAI.experimental_bearer_token",
+        "features.api_key_model_discovery",
         "computer_use.default_app_access"
       ],
       "equals": {
         "model_provider": "OpenAI",
-        "model_catalog_json": "token-matrix-model-catalog.json",
+        "features.api_key_model_discovery": true,
         "approval_policy": "on-request"
       }
     },

@@ -1,0 +1,16 @@
+{
+  "model": "claude-legacy-local-model",
+  "permissions": {
+    "allow": [
+      "Read",
+      "Bash(git status:*)"
+    ]
+  },
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://legacy-relay.example.invalid",
+    "ANTHROPIC_AUTH_TOKEN": "legacy-local-placeholder-token",
+    "ANTHROPIC_MODEL": "claude-legacy-local-model",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION": "claude-user-custom-local",
+    "ANTHROPIC_CUSTOM_MODEL_OPTION_NAME": "User Local Custom"
+  }
+}

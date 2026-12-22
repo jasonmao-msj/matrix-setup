@@ -184,6 +184,12 @@ export const placeShadowCliOnPathBlock = {
     ) {
       errors.push("persistInUserShell 必须为布尔值");
     }
+    if (
+      params.probeErrorText !== undefined &&
+      (typeof params.probeErrorText !== "string" || !params.probeErrorText.trim())
+    ) {
+      errors.push("probeErrorText 必须为非空字符串");
+    }
     return errors;
   },
   async run(ctx, params) {
@@ -230,17 +236,38 @@ export const placeShadowCliOnPathBlock = {
     } else if (ctx.isWindows) {
       scriptPath = path.join(shadowDir, `${base}.cmd`);
       const safeVer = params.fakeVersion.replace(/[\r\n]+/g, " ");
-      fs.writeFileSync(scriptPath, `@echo off\r\necho ${safeVer}\r\n`, "utf8");
+      if (params.probeErrorText) {
+        const safeErr = params.probeErrorText.replace(/[\r\n]+/g, " ");
+        // 用旁路文本文件 + type 输出，彻底避开 cmd.exe 对括号/引号/管道符的语法截断
+        fs.writeFileSync(path.join(shadowDir, `${base}.ver`), `${safeVer}\r\n`, "utf8");
+        fs.writeFileSync(path.join(shadowDir, `${base}.err`), `${safeErr}\r\n`, "utf8");
+        fs.writeFileSync(
+          scriptPath,
+          `@echo off\r\nif "%~1"=="--version" goto :ver\r\nif "%~1"=="-V" goto :ver\r\nif "%~1"=="-v" goto :ver\r\ntype "%~dp0${base}.err" 1>&2\r\nexit /b 1\r\n:ver\r\ntype "%~dp0${base}.ver"\r\nexit /b 0\r\n`,
+          "utf8"
+        );
+      } else {
+        fs.writeFileSync(scriptPath, `@echo off\r\necho ${safeVer}\r\n`, "utf8");
+      }
       descVersion = params.fakeVersion;
     } else {
       scriptPath = path.join(shadowDir, rawName);
-      const safeVer = escapePosixDoubleQuotes(
-        params.fakeVersion.replace(/[\r\n]+/g, " ")
-      );
-      fs.writeFileSync(scriptPath, `#!/bin/sh\necho "${safeVer}"\n`, "utf8");
+      const escapeSingle = (s) => s.replace(/'/g, "'\\''");
+      const safeVer = escapeSingle(params.fakeVersion.replace(/[\r\n]+/g, " "));
+      if (params.probeErrorText) {
+        const safeErr = escapeSingle(params.probeErrorText.replace(/[\r\n]+/g, " "));
+        fs.writeFileSync(
+          scriptPath,
+          `#!/bin/sh\nif [ "$1" = "--version" ] || [ "$1" = "-V" ] || [ "$1" = "-v" ]; then\n  printf '%s\\n' '${safeVer}'\n  exit 0\nfi\nprintf '%s\\n' '${safeErr}' >&2\nexit 1\n`,
+          "utf8"
+        );
+      } else {
+        fs.writeFileSync(scriptPath, `#!/bin/sh\nprintf '%s\\n' '${safeVer}'\n`, "utf8");
+      }
       fs.chmodSync(scriptPath, 0o755);
       descVersion = params.fakeVersion;
     }
+
 
     if (!ctx.prependPathDirs.includes(shadowDir)) {
       ctx.prependPathDirs.push(shadowDir);

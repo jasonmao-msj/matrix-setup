@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import fs from "node:fs/promises";
@@ -254,6 +255,21 @@ test("0 元本地 Mock HTTP 网关与 Mock 瘦包下载源：验证引擎 401 �
     assert.equal(cfgRes.status, 200);
     const cfgDoc = await cfgRes.json();
     assert.equal(cfgDoc.probeModels.claude.length, 4);
+
+    // 验证三端在线只读模型目录接口与 Claude Code header 路由隔离
+    const codexCatRes = await fetch(`${base}/api/catalog/codex`);
+    assert.equal(codexCatRes.status, 200);
+    const codexCatDoc = await codexCatRes.json();
+    assert.ok(Array.isArray(codexCatDoc.models) && codexCatDoc.models.length === 2);
+    assert.equal(codexCatDoc.models[0].slug, "gpt-6.3-astra");
+
+    const claudeDiscRes = await fetch(`${base}/v1/models?limit=1000`, {
+      headers: { "anthropic-version": "2023-06-01" },
+    });
+    assert.equal(claudeDiscRes.status, 200);
+    const claudeDiscDoc = await claudeDiscRes.json();
+    assert.ok(Array.isArray(claudeDiscDoc.data) && claudeDiscDoc.data.length === 4);
+    assert.ok(claudeDiscDoc.data.every((m: { display_name?: unknown }) => m.display_name !== null));
 
     const codexDocRes = await fetch(`${base}/v1/responses`, {
       method: "POST",
@@ -1535,6 +1551,31 @@ test("COS 302 禁 HEAD 断流模拟下载源与 AI 二进制重解析 Mock 积�
     assert.equal(shadowRes.ok, true, shadowRes.detail);
     assert.equal(existsSync(managedClaude), false, "stashManagedCopy 应先移除受管原文件");
     assert.ok(ctx.stashedManagedBinaries?.claude && existsSync(ctx.stashedManagedBinaries.claude));
+
+    // 1b. 验证 place_shadow_cli_on_path 的 probeErrorText（--version 返回高版本，非 --version 返回上游版本拒收报错）
+    const probeErrShadow = await runBlock("setup", {
+      block: "place_shadow_cli_on_path",
+      binaryName: "claude",
+      fakeVersion: "2.1.295 (Claude Code)",
+      probeErrorText:
+        'API Error: 400 {"type":"error","error":{"type":"invalid_request_error","message":"Claude Code 2.1.295 does not support this model; version 2.1.330 or newer is required."}}',
+      persistInUserShell: false,
+    }, ctx);
+    assert.equal(probeErrShadow.ok, true, probeErrShadow.detail);
+    const probeShadowDir = ctx.prependPathDirs[ctx.prependPathDirs.length - 1];
+    const probeShadowBin = path.join(probeShadowDir, ctx.isWindows ? "claude.cmd" : "claude");
+    const verRun = spawnSync(probeShadowBin, ["--version"], {
+      encoding: "utf8",
+      shell: ctx.isWindows,
+    });
+    assert.equal(verRun.status, 0);
+    assert.ok(verRun.stdout.includes("2.1.295"));
+    const failRun = spawnSync(probeShadowBin, ["-p", "ping"], {
+      encoding: "utf8",
+      shell: ctx.isWindows,
+    });
+    assert.equal(failRun.status, 1);
+    assert.ok(failRun.stderr.includes("version 2.1.330 or newer is required"));
 
     const gwRes = await runBlock("setup", {
       block: "start_mock_gateway",

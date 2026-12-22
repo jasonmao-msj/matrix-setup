@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "id": "B17-claude-local-settings-and-outdated-21x-upgrade",
+  "title": "旧版 Claude v2.1.126 强制升级与 ~/.claude/settings.local.json 冲突键清洗并保留用户自定义模型",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/env.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/site_config.rs"
+  ],
+  "tags": ["upgrade", "claude", "legacy-config", "dynamic-catalog"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-22",
+    "os": "macos/windows",
+    "appVersion": "0.5.17",
+    "symptom": "远端 clientConstraints 仍为 2.1.0 时复用外部旧版 Claude v2.1.126，探针调用 opus-5-6/sonnet-5-6/fable-5-2 均报 400 version 2.1.290 or newer is required 触发长达 5 分钟的 AI 自愈；另部分老用户在 settings.local.json 中残留旧供应商配置导致装完仍走老额度",
+    "rootCause": "Claude 内置最低底线低于新模型门槛 2.1.290 且缺少探针版本拒收确定性自升级；同时未备份清洗优先级高于 settings.json 的 ~/.claude/settings.local.json",
+    "fixedIn": "feat/dynamic-model-catalog (v0.5.18)"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"],
+      "includeUserPath": true
+    },
+    {
+      "block": "delete_file",
+      "path": "$MANAGED_BIN_DIR/claude$EXE"
+    },
+    {
+      "block": "place_shadow_cli_on_path",
+      "binaryName": "claude",
+      "fakeVersion": "2.1.126 (Claude Code)",
+      "persistInUserShell": true
+    },
+    {
+      "block": "write_file",
+      "path": "~/.claude/settings.local.json",
+      "fixture": "claude-settings-local-dirty.json"
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "clientConstraints": {
+        "claude": { "minVersion": "2.1.0" }
+      }
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在外部 PATH 放置旧版 claude v2.1.126、在 ~/.claude/settings.local.json 预置旧中转覆写键与用户 permissions/ANTHROPIC_CUSTOM_MODEL_OPTION，并令 Mock 站点下发偏低的 clientConstraints(2.1.0)",
+      "自动执行完整安装流，确认安装器触发 2.1.290 底线 0 AI 升级至受管原生版，清洗 settings.local.json 冲突键且保留用户权限与自定义模型，并开启网关动态发现"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "file_exists", "path": "$MANAGED_BIN_DIR/claude$EXE" },
+    { "block": "path_precedence_ok", "binaryName": "claude" },
+    { "block": "cli_version_ok", "binary": "claude" },
+    {
+      "block": "json_keys_absent",
+      "path": "~/.claude/settings.local.json",
+      "keys": ["model", "env.ANTHROPIC_BASE_URL", "env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_MODEL"]
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.local.json",
+      "keys": ["permissions.allow", "env.ANTHROPIC_CUSTOM_MODEL_OPTION"],
+      "equals": {
+        "env.ANTHROPIC_CUSTOM_MODEL_OPTION": "claude-user-custom-local"
+      }
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.cc-switch/matrix-setup-backups/claude-settings.local.json.orig"
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "env.ANTHROPIC_DEFAULT_OPUS_MODEL_NAME"],
+      "equals": {
+        "env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY": "1"
+      }
+    },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "log_contains",
+      "patterns": ["低于最低要求 v2.1.290"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "maxDoctorCalls": 0,
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认旧版 Claude v2.1.126 被零 AI 自动升级，settings.local.json 冲突键被备份清理且用户 permissions 与自定义模型完好保留"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}
