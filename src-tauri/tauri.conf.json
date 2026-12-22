@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Token Matrix",
-  "version": "0.5.18",
+  "version": "0.5.19",
   "identifier": "com.tokenmatrix.setup",
   "build": {
     "beforeDevCommand": "npm run bundle:stub && npm run dev",
