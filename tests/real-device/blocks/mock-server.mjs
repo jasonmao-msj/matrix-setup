@@ -824,6 +824,45 @@ export const startMockGatewayBlock = {
             });
             return;
           }
+          const clientVersion = urlObj.searchParams.get("client_version");
+          if (clientVersion && clientVersion.trim()) {
+            const activeCodexIds = new Set(
+              activeModels.filter((m) => m.family === "gpt").map((m) => m.id)
+            );
+            const codexModels = (MOCK_SITE_CONFIG.probeModels.gpt || [])
+              .filter((m) => activeCodexIds.has(m.id))
+              .map((m, idx) => ({
+                slug: m.id,
+                display_name: m.name || m.id,
+                description: m.tier || m.name || m.id,
+                default_reasoning_level: "high",
+                supported_reasoning_levels: [
+                  { effort: "low", description: "Fast responses with lighter reasoning" },
+                  { effort: "medium", description: "Balances speed and reasoning depth" },
+                  { effort: "high", description: "Greater reasoning depth" },
+                  { effort: "xhigh", description: "Extra high reasoning depth" },
+                ],
+                shell_type: "shell_command",
+                visibility: "list",
+                supported_in_api: true,
+                priority: idx,
+                base_instructions:
+                  "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.",
+                supports_reasoning_summaries: true,
+                default_reasoning_summary: "none",
+                support_verbosity: false,
+                truncation_policy: { mode: "bytes", limit: 10000 },
+                supports_parallel_tool_calls: true,
+                context_window: 272000,
+                experimental_supported_tools: [],
+                input_modalities: ["text", "image"],
+                minimal_client_version: "0.1.0",
+                prefer_websockets: false,
+                supports_search_tool: false,
+              }));
+            sendJson(res, 200, { models: codexModels });
+            return;
+          }
           if (typeof req.headers["anthropic-version"] === "string" && req.headers["anthropic-version"].trim()) {
             const activeClaudeIds = new Set(
               activeModels.filter((m) => m.family === "claude").map((m) => m.id)

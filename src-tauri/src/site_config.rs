@@ -19,7 +19,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(12);
 const CATALOG_PROBE_TIMEOUT: Duration = Duration::from_secs(4);
 const MAX_RESPONSE_BYTES: usize = 256 * 1024;
-pub const CODEX_CATALOG_PATH: &str = "/api/catalog/codex";
+/// Codex CLI 原生网关模型目录查询参数（与 `token2api` `GET /v1/models?client_version=...` 对齐）。
+const CODEX_CATALOG_PROBE_QUERY: &str = "client_version=0.178.0";
 const MAX_REPORT_PAYLOAD_BYTES: usize = 250 * 1024;
 
 static REPORT_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -154,13 +155,13 @@ pub struct InstallerSiteConfig {
     pub repair: InstallerRepairConfig,
     #[serde(default, alias = "client_constraints")]
     pub client_constraints: ClientConstraintsConfig,
-    /// 经启动探活验证可用的 Codex 在线目录地址（`{site_root}/api/catalog/codex`）；
-    /// 服务端尚未上线或离线不可达时为 `None`，自动安全降级至本地 `token-matrix-model-catalog.json`。
+    /// 经启动探活验证已开启 C 端精简主推过滤的 Codex 网关在线目录地址（`{gateway_v1}/models`）；
+    /// 服务端尚未同步 `client_models.codex` 或离线不可达时为 `None`，自动安全降级至本地 `token-matrix-model-catalog.json`。
     #[serde(skip)]
     pub codex_remote_catalog_url: Option<String>,
-    /// 经启动探活验证网关入口 `GET {gateway_root}/v1/models`（携带 `anthropic-version` 头）
-    /// 已切换至官网精简 Claude 目录（全量含非空 `display_name` 且仅含 Claude 模型，无重定向）；
-    /// 服务端尚未切流时保持 `false`，避免把主站数十个旧 Claude 模型倒灌进用户 Orca 下拉列表。
+    /// 经启动探活验证网关 `GET {gateway_root}/v1/models?limit=1000`（携带 `anthropic-version` 与 `claude-cli/` UA）
+    /// 已返回精简主推 Claude 目录（全量含非空 `display_name` 且仅含精选 Claude 模型，无重定向）；
+    /// 服务端尚未同步 `client_models.claude_code` 前保持 `false`，避免把主站数十个旧 Claude 模型倒灌进用户 Orca 下拉列表。
     #[serde(skip)]
     pub claude_gateway_discovery_enabled: bool,
 }
@@ -610,70 +611,151 @@ fn build_no_redirect_http_client(direct: bool, timeout: Duration) -> Result<Clie
         .map_err(|e| format!("初始化无重定向 HTTP 客户端失败: {e}"))
 }
 
-/// 校验 Codex 在线模型目录响应体是否严格满足 Codex `ModelsResponse` 结构（非空 `models[]` 且每项含非空 `slug` 与 `display_name`）。
-pub fn is_valid_codex_remote_catalog_body(body: &[u8]) -> bool {
+/// 校验 Codex 在线模型目录响应体是否严格满足 Codex `ModelsResponse` 结构与 C 端精简主推门控：
+/// 1. 非空 `models[]` 且每项含非空 `slug` 与 `display_name`；
+/// 2. 防止未配置 `client_models.codex` 时将主站全量几十个历史 GPT 模型倒灌进 Codex：
+///    - 已知官网精选列表 `expected_ids` 非空时，要求返回条目数 `<= expected_ids.len() + 2` 且至少命中 1 个精选模型；
+///    - 未知精选列表时，要求条目数 `<= 10`。
+pub fn is_valid_codex_curated_catalog_body(body: &[u8], expected_ids: &[String]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
     let Some(models) = val.get("models").and_then(serde_json::Value::as_array) else {
         return false;
     };
-    !models.is_empty()
-        && models.iter().all(|m| {
-            m.get("slug")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty())
-                && m.get("display_name")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|s| !s.trim().is_empty())
-        })
+    if models.is_empty() {
+        return false;
+    }
+    let mut slugs: Vec<&str> = Vec::with_capacity(models.len());
+    for m in models {
+        let Some(slug) = m
+            .get("slug")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let display_ok = m
+            .get("display_name")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        if !display_ok {
+            return false;
+        }
+        slugs.push(slug);
+    }
+    if !expected_ids.is_empty() {
+        let max_allowed = expected_ids.len().saturating_add(2);
+        let hits_expected = slugs.iter().any(|slug| {
+            expected_ids
+                .iter()
+                .any(|exp| exp.trim().eq_ignore_ascii_case(slug))
+        });
+        models.len() <= max_allowed && hits_expected
+    } else {
+        models.len() <= 10
+    }
 }
 
-/// 校验 Claude 网关发现接口（`GET /v1/models?limit=1000` 带 `anthropic-version` 头）的响应体
-/// 是否严格符合官网精简 Claude 目录契约：
+pub fn is_valid_codex_remote_catalog_body(body: &[u8]) -> bool {
+    is_valid_codex_curated_catalog_body(body, &[])
+}
+
+/// 校验 Claude 网关发现接口（`GET /v1/models?limit=1000` 带 `anthropic-version` 与 `claude-cli/` UA）的响应体
+/// 是否严格符合精简主推 Claude 目录契约：
 /// 1. `data` 非空数组；
-/// 2. 每项 `id` 均含 `claude` 或 `anthropic`（拒绝把主站多家族 `/v1/models` 误判为已上线）；
-/// 3. 每项均带非空字符串 `display_name`（拒绝 `null` 或缺字段触发 Claude Code Zod 静默丢弃或主站旧模型倒灌）。
-pub fn is_valid_claude_gateway_catalog_body(body: &[u8]) -> bool {
+/// 2. 每项 `id` 均含 `claude` 或 `anthropic`（拒绝多家族 `/v1/models`）；
+/// 3. 每项均带非空字符串 `display_name`（拒绝 `null` 或缺字段触发 Claude Code Zod 静默丢弃）；
+/// 4. 精简主推门控（防未同步 `client_models.claude_code` 时把主站 20+ 历史模型倒灌进 Orca）：
+///    - `expected_ids` 非空时：条目数 `<= expected_ids.len() + 2` 且至少命中 1 个精选 ID；
+///    - `expected_ids` 为空时：条目数 `<= 10` 且至少有 1 项拥有友好 `display_name`（`display_name != id`）。
+pub fn is_valid_claude_curated_catalog_body(body: &[u8], expected_ids: &[String]) -> bool {
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(body) else {
         return false;
     };
     let Some(data) = val.get("data").and_then(serde_json::Value::as_array) else {
         return false;
     };
-    !data.is_empty()
-        && data.iter().all(|item| {
-            let id_ok = item
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| {
-                    let lower = s.trim().to_ascii_lowercase();
-                    !lower.is_empty()
-                        && (lower.contains("claude") || lower.contains("anthropic"))
-                });
-            let display_ok = item
-                .get("display_name")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            id_ok && display_ok
-        })
+    if data.is_empty() {
+        return false;
+    }
+    let mut ids: Vec<&str> = Vec::with_capacity(data.len());
+    let mut has_friendly_name = false;
+    for item in data {
+        let Some(id) = item
+            .get("id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        let lower = id.to_ascii_lowercase();
+        if !(lower.contains("claude") || lower.contains("anthropic")) {
+            return false;
+        }
+        let Some(display_name) = item
+            .get("display_name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return false;
+        };
+        if !display_name.eq_ignore_ascii_case(id) {
+            has_friendly_name = true;
+        }
+        ids.push(id);
+    }
+    if !expected_ids.is_empty() {
+        let max_allowed = expected_ids.len().saturating_add(2);
+        let hits_expected = ids.iter().any(|id| {
+            expected_ids
+                .iter()
+                .any(|exp| exp.trim().eq_ignore_ascii_case(id))
+        });
+        data.len() <= max_allowed && hits_expected
+    } else {
+        data.len() <= 10 && has_friendly_name
+    }
 }
 
-/// 探测 `{site_root}/api/catalog/codex` 是否已上线并返回合法 Codex 模型目录（直出 HTTP 200，禁止重定向）。
-/// 返回 `Some(url)` 表示可安全切换 Codex 至纯在线动态发现；返回 `None` 时自动降级至本地静态 `model_catalog_json`。
-pub async fn probe_codex_remote_catalog(site_root: &str) -> Option<String> {
-    let base = site_root.trim().trim_end_matches('/');
+pub fn is_valid_claude_gateway_catalog_body(body: &[u8]) -> bool {
+    is_valid_claude_curated_catalog_body(body, &[])
+}
+
+/// 探测网关原生 Codex 目录端点 `GET {gateway_v1}/models?client_version=0.178.0`（携带 `codex_cli_rs/` UA 与 Bearer Key）
+/// 是否已启用 `client_models.codex` 精简主推过滤（直出 HTTP 200，禁止重定向）。
+/// 返回 `Some("{gateway_v1}/models")` 表示可安全切换 Codex 至网关在线动态发现；
+/// 返回 `None` 时自动降级至本地静态 `model_catalog_json`。
+pub async fn probe_codex_gateway_discovery(
+    gateway_v1: &str,
+    api_key: Option<&str>,
+    expected_ids: &[String],
+) -> Option<String> {
+    let base = gateway_v1.trim().trim_end_matches('/');
     if base.is_empty() {
         return None;
     }
-    let url = format!("{base}{CODEX_CATALOG_PATH}");
-    let loopback = is_loopback_url(&url);
+    let catalog_url = format!("{base}/models");
+    let probe_url = format!("{catalog_url}?{CODEX_CATALOG_PROBE_QUERY}");
+    let loopback = is_loopback_url(&probe_url);
+    let make_req = |c: &Client| {
+        let mut req = c
+            .get(&probe_url)
+            .header("User-Agent", "codex_cli_rs/0.178.0 (TokenMatrixSetup)");
+        if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.bearer_auth(key);
+        }
+        req
+    };
     let primary = build_no_redirect_http_client(loopback, CATALOG_PROBE_TIMEOUT).ok()?;
-    let resp = match primary.get(&url).send().await {
+    let resp = match make_req(&primary).send().await {
         Ok(r) => r,
         Err(_) if !loopback => {
             let direct = build_no_redirect_http_client(true, CATALOG_PROBE_TIMEOUT).ok()?;
-            direct.get(&url).send().await.ok()?
+            make_req(&direct).send().await.ok()?
         }
         Err(_) => return None,
     };
@@ -681,19 +763,20 @@ pub async fn probe_codex_remote_catalog(site_root: &str) -> Option<String> {
         return None;
     }
     let body = read_bounded(resp).await.ok()?;
-    if is_valid_codex_remote_catalog_body(&body) {
-        Some(url)
+    if is_valid_codex_curated_catalog_body(&body, expected_ids) {
+        Some(catalog_url)
     } else {
         None
     }
 }
 
-/// 探测网关入口 `GET {gateway_root}/v1/models?limit=1000`（带 `anthropic-version: 2023-06-01` 头）
-/// 是否已切流至官网精简 Claude 目录（直出 HTTP 200，无 301/302 重定向，全量含非空 `display_name` 且仅含 Claude 模型）。
-/// 返回 `true` 才允许写入 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"`，确保服务端未上线前零模型列表污染。
+/// 探测网关入口 `GET {gateway_root}/v1/models?limit=1000`（带 `anthropic-version: 2023-06-01` 与 `claude-cli/` UA）
+/// 是否已启用 `client_models.claude_code` 精简主推过滤（直出 HTTP 200，无重定向，全量含非空 `display_name` 且仅含精选 Claude 模型）。
+/// 返回 `true` 才允许写入 `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY="1"`，确保服务端未配置前零旧模型倒灌。
 pub async fn probe_claude_gateway_discovery(
     gateway_root: &str,
     api_key: Option<&str>,
+    expected_ids: &[String],
 ) -> bool {
     let base = gateway_root.trim().trim_end_matches('/');
     if base.is_empty() {
@@ -705,7 +788,7 @@ pub async fn probe_claude_gateway_discovery(
         let mut req = c
             .get(&url)
             .header("anthropic-version", "2023-06-01")
-            .header("User-Agent", "claude-cli/2.1.334");
+            .header("User-Agent", "claude-cli/2.1.334 (external, sdk-cli)");
         if let Some(key) = api_key.map(str::trim).filter(|s| !s.is_empty()) {
             req = req.bearer_auth(key);
         }
@@ -733,7 +816,7 @@ pub async fn probe_claude_gateway_discovery(
     let Ok(body) = read_bounded(resp).await else {
         return false;
     };
-    is_valid_claude_gateway_catalog_body(&body)
+    is_valid_claude_curated_catalog_body(&body, expected_ids)
 }
 
 async fn read_bounded(mut resp: reqwest::Response) -> Result<Vec<u8>, String> {
@@ -1464,23 +1547,31 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let root = format!("http://127.0.0.1:{}", addr.port());
+        let gw_v1 = format!("http://127.0.0.1:{}/v1", addr.port());
+        let expected_codex = vec!["gpt-6.3-astra".to_owned(), "gpt-6.2-sol".to_owned()];
+
+        let many_models: Vec<serde_json::Value> = (0..15)
+            .map(|i| serde_json::json!({"slug": format!("gpt-5.{i}"), "display_name": format!("GPT-5.{i}")}))
+            .collect();
+        let many_body = serde_json::json!({ "models": many_models }).to_string();
 
         let server = tokio::spawn(async move {
-            let responses = [
+            let responses = vec![
                 (
                     200,
-                    r#"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]}"#,
+                    r#"{"models":[{"slug":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"},{"slug":"gpt-6.2-sol","display_name":"GPT-6.2 Sol"}]}"#.to_owned(),
                 ),
-                (404, r#"{"error":"not_found"}"#),
-                (200, r#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#),
+                (200, many_body),
+                (404, r#"{"error":"not_found"}"#.to_owned()),
+                (200, r#"{"object":"list","data":[{"id":"gpt-6.3-astra"}]}"#.to_owned()),
             ];
             for (code, body) in responses {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let mut buf = vec![0u8; 4096];
                 let n = sock.read(&mut buf).await.unwrap();
                 let req = String::from_utf8_lossy(&buf[..n]);
-                assert!(req.starts_with("GET /api/catalog/codex "));
+                assert!(req.starts_with("GET /v1/models?client_version=0.178.0 "));
+                assert!(req.to_ascii_lowercase().contains("codex_cli_rs/"));
                 let resp = format!(
                     "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1489,18 +1580,22 @@ mod tests {
             }
         });
 
-        let ok_url = probe_codex_remote_catalog(&root).await;
-        assert_eq!(ok_url.as_deref(), Some(format!("{root}/api/catalog/codex").as_str()));
-        assert!(probe_codex_remote_catalog(&root).await.is_none());
-        assert!(probe_codex_remote_catalog(&root).await.is_none());
+        let ok_url = probe_codex_gateway_discovery(&gw_v1, Some("sk-test"), &expected_codex).await;
+        assert_eq!(ok_url.as_deref(), Some(format!("{gw_v1}/models").as_str()));
+        // 未过滤的全量 15 个模型必须拒绝开启，防旧模型倒灌
+        assert!(probe_codex_gateway_discovery(&gw_v1, Some("sk-test"), &expected_codex).await.is_none());
+        assert!(probe_codex_gateway_discovery(&gw_v1, Some("sk-test"), &expected_codex).await.is_none());
+        assert!(probe_codex_gateway_discovery(&gw_v1, Some("sk-test"), &expected_codex).await.is_none());
 
         server.await.unwrap();
     }
 
     #[tokio::test]
-    async fn probes_claude_gateway_discovery_and_rejects_raw_multifamily_or_redirects() {
-        assert!(is_valid_claude_gateway_catalog_body(
-            br#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"}]}"#
+    async fn probes_claude_gateway_discovery_and_rejects_raw_multifamily_or_unfiltered_legacy() {
+        let expected_claude = vec!["claude-opus-5-6".to_owned(), "claude-sonnet-5-6".to_owned()];
+        assert!(is_valid_claude_curated_catalog_body(
+            br#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"}]}"#,
+            &expected_claude,
         ));
         // 主站多家族 /v1/models 混入 gpt/gemini 或缺 display_name 时必须拒绝
         assert!(!is_valid_claude_gateway_catalog_body(
@@ -1509,25 +1604,33 @@ mod tests {
         assert!(!is_valid_claude_gateway_catalog_body(
             br#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":null}]}"#
         ));
+        // 即使全是 claude 家族，若未配置精简白名单导致返回 20+ 历史裸 ID（display_name == id），必须拒绝
+        let legacy_20: Vec<serde_json::Value> = (0..20)
+            .map(|i| serde_json::json!({"id": format!("claude-legacy-{i}"), "display_name": format!("claude-legacy-{i}")}))
+            .collect();
+        let legacy_body = serde_json::json!({"object": "list", "data": legacy_20}).to_string();
+        assert!(!is_valid_claude_curated_catalog_body(legacy_body.as_bytes(), &expected_claude));
+        assert!(!is_valid_claude_curated_catalog_body(legacy_body.as_bytes(), &[]));
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let root = format!("http://127.0.0.1:{}", addr.port());
 
         let server = tokio::spawn(async move {
-            let responses = [
+            let responses = vec![
                 (
                     "200 OK",
                     "",
-                    r#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"}]}"#,
+                    r#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"}]}"#.to_owned(),
                 ),
+                ("200 OK", "", legacy_body),
                 (
                     "200 OK",
                     "",
-                    r#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"},{"id":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]}"#,
+                    r#"{"object":"list","data":[{"id":"claude-opus-5-6","display_name":"Claude Opus 5.6"},{"id":"gpt-6.3-astra","display_name":"GPT-6.3 Astra"}]}"#.to_owned(),
                 ),
-                ("302 Found", "Location: https://www.token-matrix.com/api/catalog/claude\r\n", ""),
-                ("404 Not Found", "", r#"{"error":"not_found"}"#),
+                ("302 Found", "Location: https://www.token-matrix.com/v1/models\r\n", "".to_owned()),
+                ("404 Not Found", "", r#"{"error":"not_found"}"#.to_owned()),
             ];
             for (status, extra_hdr, body) in responses {
                 let (mut sock, _) = listener.accept().await.unwrap();
@@ -1536,6 +1639,7 @@ mod tests {
                 let req = String::from_utf8_lossy(&buf[..n]);
                 assert!(req.starts_with("GET /v1/models?limit=1000 "));
                 assert!(req.to_ascii_lowercase().contains("anthropic-version: 2023-06-01"));
+                assert!(req.to_ascii_lowercase().contains("claude-cli/"));
                 let resp = format!(
                     "HTTP/1.1 {status}\r\nContent-Type: application/json\r\n{extra_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
                     body.len()
@@ -1544,10 +1648,11 @@ mod tests {
             }
         });
 
-        assert!(probe_claude_gateway_discovery(&root, Some("sk-test")).await);
-        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test")).await);
-        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test")).await);
-        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test")).await);
+        assert!(probe_claude_gateway_discovery(&root, Some("sk-test"), &expected_claude).await);
+        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test"), &expected_claude).await);
+        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test"), &expected_claude).await);
+        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test"), &expected_claude).await);
+        assert!(!probe_claude_gateway_discovery(&root, Some("sk-test"), &expected_claude).await);
 
         server.await.unwrap();
     }
