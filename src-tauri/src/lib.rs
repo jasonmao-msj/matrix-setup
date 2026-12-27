@@ -293,7 +293,10 @@ enum AutorunAction {
     ConnectOnly,
     InstallThenRestore,
     InstallThenSwitch(ComponentId),
-    InstallThenSwitchRoundtrip(ComponentId),
+    InstallThenSwitchRoundtrip {
+        component: ComponentId,
+        target_provider_id: Option<String>,
+    },
     InstallThenRepair(String),
     Repair(String),
 }
@@ -319,9 +322,20 @@ fn parse_autorun_action(raw: &str) -> Result<AutorunAction, String> {
         return Ok(AutorunAction::InstallThenRestore);
     }
     if let Some(rest) = trimmed.strip_prefix("install_then_switch_roundtrip:") {
-        return Ok(AutorunAction::InstallThenSwitchRoundtrip(
-            parse_cli_component_arg(rest)?,
-        ));
+        let (comp_part, target_provider_id) = match rest.split_once(':') {
+            Some((c, pid)) => {
+                let clean_pid = pid.trim();
+                if clean_pid.is_empty() {
+                    return Err(format!("无效的目标供应商参数: {trimmed}"));
+                }
+                (c, Some(clean_pid.to_owned()))
+            }
+            None => (rest, None),
+        };
+        return Ok(AutorunAction::InstallThenSwitchRoundtrip {
+            component: parse_cli_component_arg(comp_part)?,
+            target_provider_id,
+        });
     }
     if let Some(rest) = trimmed.strip_prefix("install_then_switch:") {
         return Ok(AutorunAction::InstallThenSwitch(
@@ -527,27 +541,52 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
                         error_msg = Some(format!("switch_cli_config failed: {e}"));
                     }
                 }
-                AutorunAction::InstallThenSwitchRoundtrip(comp) => {
+                AutorunAction::InstallThenSwitchRoundtrip {
+                    component: comp,
+                    target_provider_id,
+                } => {
                     if let Err(e) = coord.run_full_install().await {
                         error_msg = Some(format!("run_full_install failed: {e}"));
                     } else {
-                        match coord.switch_cli_config(*comp, None).await {
+                        match coord
+                            .switch_cli_config(*comp, target_provider_id.clone())
+                            .await
+                        {
                             Err(e) => {
-                                error_msg = Some(format!("switch_cli_config to original failed: {e}"));
+                                error_msg = Some(format!("switch_cli_config to target failed: {e}"));
                             }
-                            Ok(snap_orig) => {
-                                let orig_ok = snap_orig
-                                    .rows
-                                    .iter()
-                                    .find(|r| r.id == *comp)
-                                    .is_some_and(|r| r.config_mode == Some(CliConfigMode::Original));
-                                if !orig_ok {
+                            Ok(snap_switched) => {
+                                let row_after_first =
+                                    snap_switched.rows.iter().find(|r| r.id == *comp);
+                                let first_ok = match target_provider_id.as_deref() {
+                                    Some(pid) => row_after_first.is_some_and(|r| {
+                                        let expected_mode = if pid == "pre-install-backup" {
+                                            Some(CliConfigMode::Original)
+                                        } else {
+                                            Some(CliConfigMode::External)
+                                        };
+                                        r.active_provider_id.as_deref() == Some(pid)
+                                            && r.config_mode == expected_mode
+                                    }),
+                                    None => row_after_first
+                                        .is_some_and(|r| r.config_mode == Some(CliConfigMode::Original)),
+                                };
+                                if !first_ok {
+                                    let got_mode = row_after_first.and_then(|r| r.config_mode);
+                                    let got_pid = row_after_first
+                                        .and_then(|r| r.active_provider_id.as_deref());
                                     error_msg = Some(format!(
-                                        "首次切换后 {} configMode 未进入 original",
-                                        comp.title()
+                                        "首次切换后 {} 状态不匹配 (target={:?}, got_pid={:?}, got_mode={:?})",
+                                        comp.title(),
+                                        target_provider_id,
+                                        got_pid,
+                                        got_mode
                                     ));
                                 } else {
-                                    match coord.switch_cli_config(*comp, None).await {
+                                    match coord
+                                        .switch_cli_config(*comp, Some("token-matrix".into()))
+                                        .await
+                                    {
                                         Err(e) => {
                                             error_msg = Some(format!(
                                                 "switch_cli_config back to tokenMatrix failed: {e}"
@@ -649,7 +688,7 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
             Ok(AutorunAction::ConnectOnly) => error_msg.is_none() && snap.plan_ready,
             Ok(AutorunAction::InstallThenRestore)
             | Ok(AutorunAction::InstallThenSwitch(_))
-            | Ok(AutorunAction::InstallThenSwitchRoundtrip(_)) => {
+            | Ok(AutorunAction::InstallThenSwitchRoundtrip { .. }) => {
                 error_msg.is_none() && rows_all_ready
             }
             Ok(AutorunAction::InstallThenRepair(_)) | Ok(AutorunAction::Repair(_)) => {
@@ -1011,7 +1050,18 @@ mod acl_consistency_tests {
         );
         assert_eq!(
             parse_autorun_action("install_then_switch_roundtrip:codex").unwrap(),
-            AutorunAction::InstallThenSwitchRoundtrip(ComponentId::Codex)
+            AutorunAction::InstallThenSwitchRoundtrip {
+                component: ComponentId::Codex,
+                target_provider_id: None,
+            }
+        );
+        assert_eq!(
+            parse_autorun_action("install_then_switch_roundtrip:agy:antigravity-official")
+                .unwrap(),
+            AutorunAction::InstallThenSwitchRoundtrip {
+                component: ComponentId::Agy,
+                target_provider_id: Some("antigravity-official".into()),
+            }
         );
         assert_eq!(
             parse_autorun_action("repair:claude").unwrap(),

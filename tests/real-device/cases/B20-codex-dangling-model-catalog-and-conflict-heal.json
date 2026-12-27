@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "B20-codex-dangling-model-catalog-and-conflict-heal",
+  "title": "老用户 Codex 悬空 model_catalog_json、顶层冲突 auth 与 15721 孤儿代理确定性自愈",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["codex", "legacy-config", "proxy", "from-feedback"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-25",
+    "os": "macos",
+    "appVersion": "0.5.19",
+    "symptom": "老用户在 Orca 中使用 Codex 发消息报错无法启动（Codex couldn't start），排查发现 config.toml 悬空引用缺失的 token-matrix-model-catalog.json，且残留 requires_openai_auth=true 与指向关闭端口 127.0.0.1:15721 的 [model_providers.custom]",
+    "rootCause": "build_codex_config_toml 未剥离顶层 requires_openai_auth 与指向 127.0.0.1:15721 的孤儿代理表；切换旧卡片时未对缺失的 model_catalog_json 执行不变量自愈，关 3 校验亦未无条件检查目录文件存在性",
+    "fixedIn": "v0.5.20"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.codex", "~/.claude", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/config.toml",
+      "fixture": "codex-dangling-catalog-orphan-proxy.toml"
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.codex/token-matrix-model-catalog.json"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在 ~/.codex/config.toml 预置悬空 model_catalog_json、顶层 requires_openai_auth=true 与失效本地代理 127.0.0.1:15721 [model_providers.custom]，并确保磁盘无 token-matrix-model-catalog.json",
+      "自动执行完整安装，确认失效代理被隔离至 .proxy-managed.bak 不污染 .orig，冲突键与孤儿代理表被确定性清洗且 0 AI 自愈通过全部探针"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready"
+      }
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "absentTopKeys": ["requires_openai_auth", "model_catalog_json"],
+      "absentKeys": ["model_providers.custom"],
+      "presentKeys": [
+        "model_provider",
+        "model_providers.OpenAI.base_url",
+        "model_providers.OpenAI.requires_openai_auth",
+        "model_providers.OpenAI.experimental_bearer_token"
+      ],
+      "equals": {
+        "model_provider": "OpenAI",
+        "model_providers.OpenAI.requires_openai_auth": false
+      }
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.cc-switch/matrix-setup-backups/codex-config.toml.proxy-managed.bak"
+    },
+    {
+      "block": "file_absent",
+      "path": "~/.cc-switch/matrix-setup-backups/codex-config.toml.orig"
+    },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在 Orca 中使用 Codex 发起新对话，确认不再出现 Codex couldn't start 或模型目录缺失报错"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

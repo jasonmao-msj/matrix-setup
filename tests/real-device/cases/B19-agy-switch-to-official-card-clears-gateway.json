@@ -1,0 +1,102 @@
+{
+  "schemaVersion": 1,
+  "id": "B19-agy-switch-to-official-card-clears-gateway",
+  "title": "Antigravity 切向官方空卡片彻底清除 gateway 路由不反弹且冷启动可无损切回",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/lib.rs",
+    "src/App.vue"
+  ],
+  "tags": ["agy", "ccswitch", "restore", "from-feedback"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-26",
+    "os": "macos",
+    "appVersion": "0.5.19",
+    "symptom": "在安装助手中点击将 Antigravity CLI 切换为官方「Antigravity」卡片，日志记录切换成功但顶部提示仍弹出「已切换为 Token Matrix」，开关始终弹回 TM",
+    "rootCause": "apply_ccswitch_provider_settings_to_live(Agy) 仅浅合并目标卡片字段而未先移除受管 gateway 键，切向无 gateway 键的官方空卡片时 Token Matrix 路由残留，且 inspect_cli_config_state 在原配置为空对象时会篡夺 DB 当前激活卡片",
+    "fixedIn": "v0.5.20"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.gemini/config/config.json",
+      "content": "{}\n"
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "antigravity-official",
+        "appType": "agy",
+        "name": "Antigravity",
+        "isCurrent": 1,
+        "settingsConfig": {}
+      }
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install_then_switch_roundtrip:agy:antigravity-official",
+    "steps": [
+      "在 ~/.gemini/config/config.json 预置空对象并在 CC Switch DB 种入官方空卡片「Antigravity」(antigravity-official)",
+      "自动完成安装并执行 Antigravity CLI 往返切换（Token Matrix -> 官方 Antigravity -> Token Matrix）",
+      "断言首次切换后 activeProviderId 精准落到 antigravity-official 且 configMode 进入 external（不反弹 TM、不被空 .orig 篡夺），切回后恢复 Token Matrix"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.gemini/config/config.json",
+      "keys": ["gateway.enabled", "gateway.url", "gateway.apiKey"],
+      "equals": {
+        "gateway.enabled": true
+      }
+    },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "agy",
+      "expectCurrentId": "token-matrix",
+      "expectPreservedIds": ["antigravity-official"],
+      "checkSettingsJsonPointer": true
+    },
+    {
+      "block": "log_contains",
+      "patterns": [
+        "已将 Antigravity CLI 切换为「Antigravity」",
+        "已将 Antigravity CLI 切换为「Token Matrix」"
+      ]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在界面展开详情点击 Antigravity 切换至官方「Antigravity」卡片，确认提示文案与高亮状态一致且不会反弹回 TM"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

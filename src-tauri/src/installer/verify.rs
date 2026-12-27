@@ -830,6 +830,9 @@ pub fn verify_orca_cli_readiness(
                         if doc.get("model_provider").and_then(|i| i.as_str()) != Some("OpenAI") {
                             errors.push("Codex config.toml model_provider 未设置为 OpenAI".into());
                         }
+                        if doc.get("requires_openai_auth").and_then(|v| v.as_bool()) == Some(true) {
+                            errors.push("Codex config.toml 顶层残留冲突的 requires_openai_auth = true".into());
+                        }
                         let provider_tbl = doc
                             .get("model_providers")
                             .and_then(|mp| mp.get("OpenAI"));
@@ -837,7 +840,9 @@ pub fn verify_orca_cli_readiness(
                             .and_then(|tm| tm.get("base_url"))
                             .and_then(|b| b.as_str())
                             .unwrap_or("");
-                        if !base_url.to_ascii_lowercase().starts_with(&gw_v1_lower) {
+                        if ccswitch::contains_ccswitch_local_proxy_url(base_url) {
+                            errors.push("Codex config.toml [model_providers.OpenAI].base_url 仍指向失效本地代理 127.0.0.1:15721".into());
+                        } else if !base_url.to_ascii_lowercase().starts_with(&gw_v1_lower) {
                             errors.push("Codex config.toml [model_providers.OpenAI].base_url 未指向 Token Matrix 网关".into());
                         }
                         if provider_tbl
@@ -894,6 +899,36 @@ pub fn verify_orca_cli_readiness(
                                 "Codex config.toml 残留未识别的桌面端 computer_use 配置项（如 always_allowed_app_ids）"
                                     .into(),
                             );
+                        }
+                        // 无条件校验：只要 config.toml 声明了 model_catalog_json，无论何种模式，对应磁盘文件必须存在且含非空 models 数组，
+                        // 否则 codex app-server 启动即 ENOENT（Orca 报 "Codex couldn't start"）。
+                        if let Some(cat_ref) = doc
+                            .get("model_catalog_json")
+                            .and_then(|i| i.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let ref_path = Path::new(cat_ref);
+                            let resolved_cat = if ref_path.is_absolute() {
+                                ref_path.to_path_buf()
+                            } else {
+                                cfg_dirs.codex_dir.join(ref_path)
+                            };
+                            let valid_cat = fs::read_to_string(&resolved_cat)
+                                .ok()
+                                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                                .and_then(|v| {
+                                    v.get("models")
+                                        .and_then(Value::as_array)
+                                        .map(|arr| !arr.is_empty())
+                                })
+                                .unwrap_or(false);
+                            if !valid_cat {
+                                errors.push(format!(
+                                    "Codex config.toml 引用的 model_catalog_json 文件缺失或 JSON 无效: {}",
+                                    resolved_cat.display()
+                                ));
+                            }
                         }
                     }
                 }
@@ -1693,6 +1728,43 @@ enabled = true
         assert!(
             stale_err.contains("model_catalog_json"),
             "expected stale model_catalog_json error, got: {stale_err}"
+        );
+
+        // 静态模式且 expected_codex_models 为空时，若 config.toml 引用的 model_catalog_json 磁盘文件缺失，也必须拦截
+        let static_err = verify_orca_cli_readiness(
+            &bin_dir,
+            &home,
+            &[ComponentId::Codex],
+            &[],
+            &[],
+            &tiers,
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            static_err.contains("model_catalog_json") && static_err.contains("缺失"),
+            "expected missing model_catalog_json file error, got: {static_err}"
+        );
+
+        // 顶层残留 requires_openai_auth = true 时必须拦截
+        cdoc.remove("model_catalog_json");
+        cdoc["requires_openai_auth"] = toml_edit::value(true);
+        fs::write(&codex_cfg_path, cdoc.to_string()).unwrap();
+        let top_auth_err = verify_orca_cli_readiness(
+            &bin_dir,
+            &home,
+            &[ComponentId::Codex],
+            &[],
+            &[],
+            &tiers,
+            Some(remote_url),
+            true,
+        )
+        .unwrap_err();
+        assert!(
+            top_auth_err.contains("requires_openai_auth"),
+            "expected top-level requires_openai_auth error, got: {top_auth_err}"
         );
     }
 

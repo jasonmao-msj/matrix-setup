@@ -659,14 +659,18 @@ fn remove_unix_shell_profiles() -> Result<(), String> {
     let Some(home) = dirs::home_dir() else {
         return Ok(());
     };
+    let opts = super::fs_ops::WriteOptions::preserve_or_default_with_readonly_backup(
+        0o644,
+        ".tm-orig",
+    );
     for rel in [".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"] {
         let path = home.join(rel);
         if path.is_file() {
             let current = std::fs::read_to_string(&path).unwrap_or_default();
             let next = remove_posix_profile_block(&current);
             if next != current {
-                std::fs::write(&path, next)
-                    .map_err(|e| format!("清理 Shell 配置 {} 失败: {e}", path.display()))?;
+                // 卸载清理阶段若个别历史辅助 Shell 文件受只读外部卷限制，记录忽略而不阻塞清理
+                let _ = super::fs_ops::atomic_write_bytes(&path, next.as_bytes(), opts);
             }
         }
     }
@@ -674,22 +678,80 @@ fn remove_unix_shell_profiles() -> Result<(), String> {
 }
 
 #[cfg(not(windows))]
-fn ensure_unix_shell_profiles(bin_dir: &Path) -> Result<(), String> {
-    let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
-    // macOS 登录 Shell（含 Orca 终端）先读 .zprofile 再读 .zshrc；同时更新确保与官方安装器行为一致
+fn primary_shell_profiles_for_login(login_shell: Option<&str>) -> &'static [&'static str] {
+    let shell_lower = login_shell.unwrap_or_default().to_ascii_lowercase();
+    if shell_lower.contains("bash") {
+        &[".bash_profile", ".bashrc", ".profile"]
+    } else if shell_lower.contains("zsh") || cfg!(target_os = "macos") {
+        &[".zprofile", ".zshrc"]
+    } else {
+        &[".profile"]
+    }
+}
+
+#[cfg(not(windows))]
+fn ensure_unix_shell_profiles_in_home(
+    home: &Path,
+    bin_dir: &Path,
+    login_shell: Option<&str>,
+) -> Result<Vec<String>, String> {
+    let primary_set = primary_shell_profiles_for_login(login_shell);
+    let opts = super::fs_ops::WriteOptions::preserve_or_default_with_readonly_backup(
+        0o644,
+        ".tm-orig",
+    );
+    let mut primary_ok = false;
+    let mut primary_errors: Vec<String> = Vec::new();
+    let mut warnings: Vec<String> = Vec::new();
+
+    // macOS 登录 Shell（含 Orca 终端）先读 .zprofile 再读 .zshrc；全部经由 fs_ops 原子替换
+    // （支持在父目录 ~ 可写时自动保留 .tm-orig 备份并替换 root-owned 只读文件，同时不斩断 dotfiles 软链）。
     for rel in [".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"] {
         let path = home.join(rel);
+        let is_primary = primary_set.contains(&rel);
         let should_create = rel == ".profile"
             || (cfg!(target_os = "macos") && (rel == ".zprofile" || rel == ".zshrc"));
-        if path.exists() || should_create {
-            let current = std::fs::read_to_string(&path).unwrap_or_default();
-            let next = upsert_posix_profile_block(&current, bin_dir);
-            if next != current {
-                std::fs::write(&path, next)
-                    .map_err(|e| format!("更新 Shell 配置 {} 失败: {e}", path.display()))?;
+        let exists = std::fs::symlink_metadata(&path).is_ok();
+        if !exists && !should_create {
+            continue;
+        }
+        let current = std::fs::read_to_string(&path).unwrap_or_default();
+        let next = upsert_posix_profile_block(&current, bin_dir);
+        if next == current {
+            if is_primary {
+                primary_ok = true;
+            }
+            continue;
+        }
+        match super::fs_ops::atomic_write_bytes(&path, next.as_bytes(), opts) {
+            Ok(()) => {
+                if is_primary {
+                    primary_ok = true;
+                }
+            }
+            Err(e) => {
+                let msg = format!("更新 Shell 配置 {} 失败: {e}", path.display());
+                if is_primary {
+                    primary_errors.push(msg);
+                } else {
+                    warnings.push(msg);
+                }
             }
         }
     }
+
+    if !primary_ok && !primary_errors.is_empty() {
+        return Err(primary_errors.join("；"));
+    }
+    warnings.extend(primary_errors);
+    Ok(warnings)
+}
+
+#[cfg(not(windows))]
+fn ensure_unix_shell_profiles(bin_dir: &Path) -> Result<(), String> {
+    let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
+    let login_shell = std::env::var("SHELL").ok();
+    let _warnings = ensure_unix_shell_profiles_in_home(&home, bin_dir, login_shell.as_deref())?;
     Ok(())
 }
 
@@ -829,6 +891,64 @@ mod tests {
         let cleaned = remove_posix_profile_block(&with_block);
         assert_eq!(cleaned, original);
         assert_eq!(remove_posix_profile_block(original), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_profiles_atomically_replace_readonly_and_tolerate_unwritable_secondary() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let bin_dir = home.join(".local").join("bin");
+
+        // 1) 主 Shell (.zshrc) 为 0444 只读（模拟 root:staff 644），应保留 .tm-orig 并原子替换为 0644 可写
+        let zshrc = home.join(".zshrc");
+        std::fs::write(&zshrc, "export CONDA_INIT=1\n").unwrap();
+        std::fs::set_permissions(&zshrc, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+        // 2) .zprofile 为 dotfiles 软链，应保持软链不断裂并写入目标文件
+        let dot_dir = home.join("dotfiles");
+        std::fs::create_dir_all(&dot_dir).unwrap();
+        let real_zprofile = dot_dir.join("zprofile");
+        std::fs::write(&real_zprofile, "# dot zprofile\n").unwrap();
+        let zprofile = home.join(".zprofile");
+        std::os::unix::fs::symlink(&real_zprofile, &zprofile).unwrap();
+
+        // 3) 辅助 Shell (.bash_profile) 指向只读目录内的目标（模拟不可写外卷），在 zsh 登录下应降级为 warning 不阻断
+        let ro_dir = home.join("readonly-store");
+        std::fs::create_dir_all(&ro_dir).unwrap();
+        let ro_bash = ro_dir.join("bash_profile");
+        std::fs::write(&ro_bash, "# nix store bash\n").unwrap();
+        std::fs::set_permissions(&ro_bash, std::fs::Permissions::from_mode(0o444)).unwrap();
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let bash_profile = home.join(".bash_profile");
+        std::os::unix::fs::symlink(&ro_bash, &bash_profile).unwrap();
+
+        let warnings =
+            ensure_unix_shell_profiles_in_home(home, &bin_dir, Some("/bin/zsh")).unwrap();
+
+        // 还原只读目录权限以便 tempdir 干净回收
+        let _ = std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o755));
+
+        assert!(
+            std::fs::read_to_string(&zshrc).unwrap().contains(BLOCK_START),
+            "只读 .zshrc 应被原子替换并写入 PATH 块"
+        );
+        assert!(home.join(".zshrc.tm-orig").is_file(), "只读 .zshrc 应留存首次 .tm-orig 备份");
+        let mode = std::fs::metadata(&zshrc).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o644, ".zshrc 不得被强改为 0600");
+        assert!(
+            std::fs::symlink_metadata(&zprofile)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            ".zprofile 软链必须保持不断裂"
+        );
+        assert!(std::fs::read_to_string(&real_zprofile).unwrap().contains(BLOCK_START));
+        assert!(
+            warnings.iter().any(|w| w.contains(".bash_profile")),
+            "不可写辅助 .bash_profile 应产生降级告警而不阻断安装: {warnings:?}"
+        );
     }
 }
 

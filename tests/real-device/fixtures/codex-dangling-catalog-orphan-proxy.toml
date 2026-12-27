@@ -1,0 +1,9 @@
+model_provider = "custom"
+model = "gpt-5.2-codex"
+requires_openai_auth = true
+model_catalog_json = "token-matrix-model-catalog.json"
+
+[model_providers.custom]
+name = "Custom Local Proxy"
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
