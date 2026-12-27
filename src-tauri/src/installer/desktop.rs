@@ -920,7 +920,7 @@ mod windows_impl {
                         .iter()
                         .position(|&c| c == 0)
                         .unwrap_or(entry.szExeFile.len());
-                    let exe_name = String::from_utf8_lossy(&entry.szExeFile[..nul]);
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
                     if targets.iter().any(|t| exe_name.eq_ignore_ascii_case(t)) {
                         found = true;
                         break;
