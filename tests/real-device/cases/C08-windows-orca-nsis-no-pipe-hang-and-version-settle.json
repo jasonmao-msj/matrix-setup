@@ -1,0 +1,78 @@
+{
+  "schemaVersion": 1,
+  "id": "C08-windows-orca-nsis-no-pipe-hang-and-version-settle",
+  "title": "Windows 占坑 Orca 进程清退、无管道 NSIS 静默安装零假超时与截断 PE 版本收敛",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/proc_exec.rs",
+    "src-tauri/src/installer/desktop.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/doctor/mod.rs"
+  ],
+  "tags": ["orca", "desktop", "upgrade", "from-feedback"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-26",
+    "os": "windows",
+    "appVersion": "0.5.19",
+    "symptom": "两台全新 Windows 均在 ~123s 触发 Orca 安装器执行超时，超时后残留后台安装器导致复验连续两轮将 1.4.314 误判为 PE 截断版本 v1.4.0 低于最低要求，引发 3 轮 AI 轮番撞满 300s 耗时 15 分钟",
+    "rootCause": "install_windows_nsis 使用 cmd.output() 管道且 120s 无 kill_on_drop 导致孙进程占句柄假超时；新装路径未先清退运行中 Orca.exe；verify_windows_candidate 在注册表 DisplayVersion 为空串或 1.4.0 截断值时跳过 CLI 补查；doctor 缺少终态静默收割与 Job Object 进程树回收",
+    "fixedIn": "v0.5.20"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "~/.claude",
+        "~/.codex",
+        "~/.gemini",
+        "~/.cc-switch",
+        "$MANAGED_BIN_DIR",
+        "~/AppData/Local/Programs/orca/Orca.exe"
+      ]
+    },
+    {
+      "block": "lock_running_exe",
+      "platforms": ["windows"],
+      "path": "~/AppData/Local/Programs/orca/Orca.exe"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在 Windows 标准安装目录驻留运行中的同名 Orca.exe 进程锁（模拟异常半装或残留进程占坑）",
+      "自动执行完整安装，验证安装器新装前主动清退运行中 Orca.exe，通过无管道 proc_exec 静默跑完真实 orca-windows-setup.exe v1.4.314 并跨过 PE 1.4.0 截断完成版本收敛，全程 0 AI 触发"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "orca": "ready",
+        "codex": "ready",
+        "claude": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在 Windows 真机确认 Orca 1.4.314 静默安装后可直接启动且版本展示为 v1.4.314，不触发 AI 自愈"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 360
+}
