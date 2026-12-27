@@ -1,0 +1,103 @@
+{
+  "schemaVersion": 1,
+  "id": "C07-macos-readonly-shell-profile-atomic-replace",
+  "title": "macOS 只读 Shell 配置原子替换留档并保护 dotfiles 软链零 AI 注入 PATH",
+  "scene": "C-网络与系统",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/fs_ops.rs",
+    "src-tauri/src/installer/env.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["path", "permissions", "from-feedback"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-23",
+    "os": "macos",
+    "appVersion": "0.5.19",
+    "symptom": "macOS 用户因历史 sudo 操作导致 ~/.zshrc 与 ~/.bash_profile 不可原地写入，ensure_user_paths 报 Permission denied (os error 13)，连续触发 Codex 与 Claude 两轮 AI 自愈耗费 6 分钟",
+    "rootCause": "env.rs 直接调用 std::fs::write 原地覆写 Shell 配置文件，未利用用户主目录 ~ 的写权限经由 fs_ops 保留原档备份并原子替换，且未区分当前登录 Shell 与辅助 Shell 降级策略",
+    "fixedIn": "v0.5.20"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "~/.zshrc.tm-orig", "$MANAGED_BIN_DIR"],
+      "includeUserPath": true
+    },
+    {
+      "block": "write_file",
+      "path": "~/.zshrc",
+      "content": "# prior conda init\nexport PRIOR_TM_TEST_VAR=1\n"
+    },
+    {
+      "block": "set_readonly",
+      "path": "~/.zshrc",
+      "readonly": true
+    },
+    {
+      "block": "write_file",
+      "path": "$TMP_DIR/dotfiles/zprofile",
+      "content": "# prior dotfiles zprofile\n"
+    },
+    {
+      "block": "create_symlink",
+      "path": "~/.zprofile",
+      "target": "$TMP_DIR/dotfiles/zprofile"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "将 ~/.zshrc 设为 0444 只读模拟不可原地写场景，同时将 ~/.zprofile 设为指向 dotfiles 的符号链接",
+      "自动执行完整安装，验证 fs_ops 原子替换 ~/.zshrc（保留 .zshrc.tm-orig 备份并恢复 0644 权限不锁死为 0600），且 ~/.zprofile 软链不断裂、全程 0 AI 触发"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready",
+        "claude": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.zshrc",
+      "expectSymlink": false,
+      "expectMode": "0644",
+      "contains": ["# prior conda init", "# >>> token-matrix setup >>>"]
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.zshrc.tm-orig",
+      "contains": ["# prior conda init"]
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.zprofile",
+      "expectSymlink": true,
+      "contains": ["# prior dotfiles zprofile", "# >>> token-matrix setup >>>"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "新开 macOS 终端检查 ~/.zshrc 原有配置完好、~/.zshrc.tm-orig 留存原档且 command -v codex/claude/agy 指向 ~/.local/bin"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

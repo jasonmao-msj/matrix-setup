@@ -1761,7 +1761,7 @@ pub async fn download_and_verify_update(
         if final_path.exists() {
             let _ = fs::remove_file(&final_path);
         }
-        fs::rename(&part_path, &final_path)
+        crate::installer::fs_ops::rename_with_retry(&part_path, &final_path)
             .map_err(|e| format!("落盘已校验安装包失败: {e}"))?;
     }
 
@@ -1972,9 +1972,10 @@ fn apply_windows_silent_nsis(
     let clean_inst_dir = bundle::strip_windows_verbatim_prefix(inst_dir);
 
     write_handoff(updates_root, handoff)?;
-    fs::write(
-        relaunch_flag_path(updates_root),
-        format!("{}\n", handoff.target_version),
+    crate::installer::fs_ops::atomic_write_bytes(
+        &relaunch_flag_path(updates_root),
+        format!("{}\n", handoff.target_version).as_bytes(),
+        crate::installer::fs_ops::WriteOptions::preserve_or_default(0o644),
     )
     .map_err(|e| format!("写入静默重启标记失败: {e}"))?;
 
@@ -2013,8 +2014,12 @@ fn apply_macos_atomic_swap(
 
     write_handoff(updates_root, handoff)?;
     let health_file = swap_health_file_path(updates_root);
-    fs::write(&health_file, format!("{}\n", handoff.target_version))
-        .map_err(|e| format!("写入升级健康签收文件失败: {e}"))?;
+    crate::installer::fs_ops::atomic_write_bytes(
+        &health_file,
+        format!("{}\n", handoff.target_version).as_bytes(),
+        crate::installer::fs_ops::WriteOptions::preserve_or_default(0o644),
+    )
+    .map_err(|e| format!("写入升级健康签收文件失败: {e}"))?;
 
     // 纯位置参数传递路径（零命令拼接注入）：
     // $1=old_pid $2=cur_app $3=new_app $4=bak_app $5=health_file $6=dmg_path

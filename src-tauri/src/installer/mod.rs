@@ -2,6 +2,7 @@ pub mod ccswitch;
 pub mod cli;
 pub mod desktop;
 pub mod env;
+pub mod fs_ops;
 pub mod orca_plugin;
 pub mod preflight;
 pub mod verify;
@@ -3307,9 +3308,12 @@ impl SetupCoordinator {
                 .as_ref()
                 .map(|p| p.to_agent_selection_with_site(site_cfg))
         };
-        let fallback_sel = selection_opt.unwrap_or_default();
         let key_str = key_opt.as_deref().map(String::as_str);
-        let seed_ref = key_str.map(|k| (k, &fallback_sel));
+        // 仅当本次会话已有真实 active_plan 时才构造 fallback_seed；
+        // 冷启动（active_plan == None）切回 Token Matrix 时必须传 None，
+        // 让 switch_cli_provider_with_state 优先从 cc-switch.db / .tm 快照无损恢复最新多档配置，
+        // 绝不可用硬编码 AgentSelection::default() 覆写降级用户配置。
+        let seed_ref = key_str.zip(selection_opt.as_ref());
 
         // 若 CC Switch 正在非代理模式运行，温和关闭以确保 SQLite 事务不锁库且重开后即时反映新配置
         let mut ccswitch_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);

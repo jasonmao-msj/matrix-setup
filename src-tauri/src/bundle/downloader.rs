@@ -952,8 +952,8 @@ fn verify_and_finalize(
                 expected_final_sha256, actual_raw
             ));
         }
-        fs::rename(downloaded_part, &staged_final)
-            .or_else(|_| fs::copy(downloaded_part, &staged_final).map(|_| ()))
+        crate::installer::fs_ops::rename_with_retry(downloaded_part, &staged_final)
+            .or_else(|_| fs::copy(downloaded_part, &staged_final).map(|_| ()).map_err(|e| e.to_string()))
             .map_err(|e| format!("暂存组件文件失败: {e}"))?;
     }
 
@@ -966,10 +966,10 @@ fn verify_and_finalize(
     if let Some(parent) = final_dest.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("创建组件缓存目录失败: {e}"))?;
     }
-    fs::rename(&staged_final, final_dest)
+    crate::installer::fs_ops::rename_with_retry(&staged_final, final_dest)
         .or_else(|_| {
-            fs::copy(&staged_final, final_dest)?;
-            fs::remove_file(&staged_final)
+            fs::copy(&staged_final, final_dest).map_err(|e| e.to_string())?;
+            fs::remove_file(&staged_final).map_err(|e| e.to_string())
         })
         .map_err(|e| format!("落盘组件缓存失败: {e}"))?;
     let _ = fs::remove_file(downloaded_part);

@@ -490,14 +490,14 @@ fn replace_windows_junction(link_path: &Path, target_dir: &Path) -> Result<(), S
                     .and_then(|n| n.to_str())
                     .unwrap_or("bin")
             ));
-            fs::rename(link_path, &bak)
+            super::fs_ops::rename_with_retry(link_path, &bak)
                 .map_err(|e| format!("备份原有路径 {} 失败: {e}", link_path.display()))?;
             backup_dir = Some(bak);
         }
     }
     if let Err(err) = junction::create(target_dir, link_path) {
         if let Some(bak) = backup_dir {
-            let _ = fs::rename(&bak, link_path);
+            let _ = super::fs_ops::rename_with_retry(&bak, link_path);
         }
         return Err(format!(
             "创建 Windows 目录联接 {} -> {} 失败: {err}",
@@ -601,14 +601,7 @@ pub fn install_codex_standalone_package(
             return Err(err);
         }
 
-        if release_dir.exists() {
-            let retired = releases_dir.join(format!(".retired.{release_name}.{ts}"));
-            let _ = fs::rename(&release_dir, &retired);
-            let _ = fs::remove_dir_all(&retired);
-        }
-
-        fs::rename(&staging_dir, &release_dir).map_err(|e| {
-            let _ = fs::remove_dir_all(&staging_dir);
+        super::fs_ops::atomic_commit_dir_with_retry(&staging_dir, &release_dir).map_err(|e| {
             format!(
                 "原子提交 Codex 版本目录 {} 失败: {e}",
                 release_dir.display()
@@ -720,7 +713,9 @@ fn install_single_binary(
                 .unwrap_or_default()
                 .as_millis();
             let retired = bin_dir.join(format!("{retired_prefix}.old.{ts}.exe"));
-            if target_path.exists() && fs::rename(&target_path, &retired).is_ok() {
+            if target_path.exists()
+                && super::fs_ops::rename_with_retry(&target_path, &retired).is_ok()
+            {
                 persist_err
                     .file
                     .persist(&target_path)

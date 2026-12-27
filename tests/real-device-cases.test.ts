@@ -60,7 +60,7 @@ test("真机案例库：发版必跑数量与真实 AI 精选数量严格满足�
 
   // Ensure every registered block has required shape
   const blocks = listBlocks();
-  assert.equal(blocks.length, 31, `预期注册 31 块标准积木，实际 ${blocks.length} 块`);
+  assert.equal(blocks.length, 32, `预期注册 32 块标准积木，实际 ${blocks.length} 块`);
 });
 
 test("公开仓防泄露门禁：fixtures/ 文本夹具绝不含真实密钥、邮箱或个人本机路径", async () => {

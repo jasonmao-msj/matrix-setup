@@ -288,6 +288,41 @@ export const placeBrokenSymlinkBlock = {
   },
 };
 
+export const createSymlinkBlock = {
+  name: "create_symlink",
+  phases: ["setup"],
+  validate(params = {}) {
+    const errors = validatePathParam(params);
+    if (typeof params.target !== "string" || !params.target.trim()) {
+      errors.push("target 必须为非空字符串");
+    }
+    return errors;
+  },
+  async run(ctx, params) {
+    const linkPath = resolvePathTemplate(params.path, ctx);
+    const linkTarget = resolvePathTemplate(params.target, ctx);
+    fs.mkdirSync(path.dirname(linkPath), { recursive: true });
+    fs.rmSync(linkPath, { recursive: true, force: true });
+
+    try {
+      fs.symlinkSync(linkTarget, linkPath, ctx.isWindows ? "file" : undefined);
+    } catch (err) {
+      if (ctx.isWindows) {
+        return {
+          ok: false,
+          detail: `Windows 创建符号链接失败（请开启开发者模式或以管理员权限运行）: ${err?.message || String(err)}`,
+        };
+      }
+      throw err;
+    }
+
+    return {
+      ok: true,
+      detail: `已创建符号链接 ${linkPath} -> ${linkTarget}`,
+    };
+  },
+};
+
 export const setupFilesBlocks = [
   writeFileBlock,
   corruptFileBlock,
@@ -295,4 +330,5 @@ export const setupFilesBlocks = [
   setReadonlyBlock,
   placeDirCollisionBlock,
   placeBrokenSymlinkBlock,
+  createSymlinkBlock,
 ];

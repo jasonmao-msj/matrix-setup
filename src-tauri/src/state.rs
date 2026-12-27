@@ -12,7 +12,6 @@ use crate::installer::ccswitch;
 use crate::models::effective_gateway_root;
 use serde::{Deserialize, Serialize};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// 当前安装器二进制内置的受管配置规则修订号。
@@ -93,22 +92,19 @@ pub fn load_state(app_data_dir: &Path) -> Option<SetupStateFile> {
     serde_json::from_str::<SetupStateFile>(&raw).ok()
 }
 
-/// 原子写入持久化状态账本（`NamedTempFile` + `sync_all` + `persist`），防断电写坏。
+/// 原子写入持久化状态账本（`fs_ops::atomic_write_bytes` 含 Windows 杀软锁重试与 `sync_all`），防断电写坏。
 pub fn save_state(app_data_dir: &Path, state: &SetupStateFile) -> Result<(), String> {
     fs::create_dir_all(app_data_dir)
         .map_err(|e| format!("创建状态目录 {} 失败: {e}", app_data_dir.display()))?;
     let path = state_file_path(app_data_dir);
     let bytes = serde_json::to_vec_pretty(state)
         .map_err(|e| format!("序列化 setup-state.json 失败: {e}"))?;
-    let mut tmp = tempfile::NamedTempFile::new_in(app_data_dir)
-        .map_err(|e| format!("创建 setup-state 临时文件失败: {e}"))?;
-    tmp.write_all(&bytes)
-        .map_err(|e| format!("写入 setup-state 临时文件失败: {e}"))?;
-    tmp.as_file()
-        .sync_all()
-        .map_err(|e| format!("同步 setup-state 磁盘缓存失败: {e}"))?;
-    tmp.persist(&path)
-        .map_err(|e| format!("原子落盘 setup-state.json 失败: {}", e.error))?;
+    crate::installer::fs_ops::atomic_write_bytes(
+        &path,
+        &bytes,
+        crate::installer::fs_ops::WriteOptions::preserve_or_default(0o644),
+    )
+    .map_err(|e| format!("原子落盘 setup-state.json 失败: {e}"))?;
     Ok(())
 }
 

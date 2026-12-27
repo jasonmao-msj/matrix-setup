@@ -1813,3 +1813,79 @@ test("Mock 官网路由：/api/installer/balance（含 no-balance 分流）与 /
     await cleanup();
   }
 });
+
+test("create_symlink 与 file_exists 扩展断言（expectSymlink / expectMode / contains）隔离单测", async () => {
+  const { ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    await runBlock("setup", {
+      block: "snapshot_home_paths",
+      paths: ["~/.zshrc", "~/.zprofile"],
+    }, ctx);
+
+    const w1 = await runBlock("setup", {
+      block: "write_file",
+      path: "~/.zshrc",
+      content: "# prior conda\nexport PATH=\"$HOME/.local/bin:$PATH\"\n",
+    }, ctx);
+    assert.equal(w1.ok, true, w1.detail);
+
+    const checkContains = await runBlock("verifyAuto", {
+      block: "file_exists",
+      path: "~/.zshrc",
+      expectSymlink: false,
+      contains: ["# prior conda", ".local/bin"],
+    }, ctx);
+    assert.equal(checkContains.ok, true, checkContains.detail);
+
+    const checkMissingNeedle = await runBlock("verifyAuto", {
+      block: "file_exists",
+      path: "~/.zshrc",
+      contains: ["NON_EXISTENT_NEEDLE"],
+    }, ctx);
+    assert.equal(checkMissingNeedle.ok, false);
+
+    if (process.platform !== "win32") {
+      await runBlock("setup", {
+        block: "write_file",
+        path: "$TMP_DIR/dotfiles/zprofile",
+        content: "# dotfiles zprofile\n",
+      }, ctx);
+      const sym = await runBlock("setup", {
+        block: "create_symlink",
+        path: "~/.zprofile",
+        target: "$TMP_DIR/dotfiles/zprofile",
+      }, ctx);
+      assert.equal(sym.ok, true, sym.detail);
+
+      const symAssert = await runBlock("verifyAuto", {
+        block: "file_exists",
+        path: "~/.zprofile",
+        expectSymlink: true,
+        contains: ["# dotfiles zprofile"],
+      }, ctx);
+      assert.equal(symAssert.ok, true, symAssert.detail);
+
+      await runBlock("setup", {
+        block: "set_readonly",
+        path: "~/.zshrc",
+        readonly: true,
+      }, ctx);
+      const roMode = await runBlock("verifyAuto", {
+        block: "file_exists",
+        path: "~/.zshrc",
+        expectMode: "0444",
+      }, ctx);
+      assert.equal(roMode.ok, true, roMode.detail);
+      const wrongMode = await runBlock("verifyAuto", {
+        block: "file_exists",
+        path: "~/.zshrc",
+        expectMode: "0644",
+      }, ctx);
+      assert.equal(wrongMode.ok, false);
+    }
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});

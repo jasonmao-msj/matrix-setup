@@ -478,6 +478,20 @@ export const fileExistsBlock = {
     ) {
       errors.push("glob 必须为非空字符串");
     }
+    if (params.expectSymlink !== undefined && typeof params.expectSymlink !== "boolean") {
+      errors.push("expectSymlink 必须为布尔值");
+    }
+    if (
+      params.expectMode !== undefined &&
+      (typeof params.expectMode !== "string" || !/^0?[0-7]{3}$/.test(params.expectMode.trim()))
+    ) {
+      errors.push("expectMode 必须为八进制权限字符串（如 \"0644\"）");
+    }
+    if (params.contains !== undefined) {
+      if (!Array.isArray(params.contains) || params.contains.some((s) => typeof s !== "string" || !s)) {
+        errors.push("contains 必须为非空字符串数组");
+      }
+    }
     return errors;
   },
   async run(ctx, params) {
@@ -504,12 +518,44 @@ export const fileExistsBlock = {
         };
       }
     }
+    let lstat;
+    let stat;
     try {
-      fs.statSync(targetPath);
-      return { ok: true, detail: `路径存在: ${targetPath}` };
+      lstat = fs.lstatSync(targetPath);
+      stat = fs.statSync(targetPath);
     } catch {
       return { ok: false, detail: `预期路径不存在: ${targetPath}` };
     }
+    if (params.expectSymlink !== undefined) {
+      const actualIsSymlink = lstat.isSymbolicLink();
+      if (actualIsSymlink !== params.expectSymlink) {
+        return {
+          ok: false,
+          detail: `路径 ${targetPath} 符号链接状态不符（期望 ${params.expectSymlink}，实际 ${actualIsSymlink}）`,
+        };
+      }
+    }
+    if (params.expectMode !== undefined && !ctx.isWindows) {
+      const expectedMode = Number.parseInt(params.expectMode.trim(), 8);
+      const actualMode = stat.mode & 0o777;
+      if (actualMode !== expectedMode) {
+        return {
+          ok: false,
+          detail: `路径 ${targetPath} 权限不符（期望 0${expectedMode.toString(8)}，实际 0${actualMode.toString(8)}）`,
+        };
+      }
+    }
+    if (Array.isArray(params.contains) && params.contains.length > 0) {
+      const text = fs.readFileSync(targetPath, "utf8");
+      const missing = params.contains.filter((needle) => !text.includes(needle));
+      if (missing.length > 0) {
+        return {
+          ok: false,
+          detail: `路径 ${targetPath} 缺少预期内容: ${missing.join(", ")}`,
+        };
+      }
+    }
+    return { ok: true, detail: `路径存在且校验通过: ${targetPath}` };
   },
 };
 
