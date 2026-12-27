@@ -1,0 +1,94 @@
+{
+  "schemaVersion": 1,
+  "id": "A07-wallet-min-balance-gate-block",
+  "title": "模型钱包余额低于 ¥10 门槛时阻断安装并提示充值，不脏写配置",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/auth.rs",
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src/App.vue"
+  ],
+  "tags": ["auth", "balance", "site-config"],
+  "accountProfile": "no-balance",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "~/.token-matrix"]
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.claude/settings.json"
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.codex/config.toml"
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.gemini/config/config.json"
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.token-matrix/orca-wallet-handoff.json"
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "accountProfile": "no-balance"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install",
+    "steps": [
+      "启动模拟余额为 ¥0（eligible=false, minInstallFen=1000）的本地 0 元 Mock 官网与网关，并清空现有 CLI 配置文件",
+      "触发自动连接与安装流，验证余额门槛在规划阶段即拦截并给出明确 ¥10 充值提示，且零模型探针、零 AI 兜底、不向用户目录脏写任何 CLI 或钱包交接配置"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "failed",
+      "expectReady": false,
+      "expectMaxProbes": 0,
+      "expectErrorContains": ["余额", "¥10"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "minBalanceChecks": 1,
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    {
+      "block": "file_absent",
+      "path": "~/.claude/settings.json"
+    },
+    {
+      "block": "file_absent",
+      "path": "~/.codex/config.toml"
+    },
+    {
+      "block": "file_absent",
+      "path": "~/.gemini/config/config.json"
+    },
+    {
+      "block": "file_absent",
+      "path": "~/.token-matrix/orca-wallet-handoff.json"
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在桌面端输入余额低于 ¥10 的账号，确认界面温和提示需充值满 ¥10 并提供充值跳转与「我已充值，继续」复检入口，充值达标后可无缝继续安装"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 180
+}

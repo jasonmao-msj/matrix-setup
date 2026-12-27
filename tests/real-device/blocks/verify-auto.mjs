@@ -1413,6 +1413,15 @@ export const autorunResultAssertBlock = {
     ) {
       errors.push("expectFeedbackReceiptUuid 必须为布尔值");
     }
+    if (params.expectErrorContains !== undefined) {
+      if (
+        !Array.isArray(params.expectErrorContains) ||
+        params.expectErrorContains.length === 0 ||
+        params.expectErrorContains.some((s) => typeof s !== "string" || !s.length)
+      ) {
+        errors.push("expectErrorContains 必须为非空字符串数组");
+      }
+    }
     return errors;
   },
   async run(ctx, params = {}) {
@@ -1599,6 +1608,16 @@ export const autorunResultAssertBlock = {
       if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(receipt)) {
         failures.push(
           `feedbackReceiptId 应为 36 位 UUID，实际为 ${JSON.stringify(doc.feedbackReceiptId ?? null)}`
+        );
+      }
+    }
+
+    if (Array.isArray(params.expectErrorContains) && params.expectErrorContains.length > 0) {
+      const errStr = typeof doc.error === "string" ? doc.error : "";
+      const missing = params.expectErrorContains.filter((needle) => !errStr.includes(needle));
+      if (missing.length > 0) {
+        failures.push(
+          `error 缺少预期关键字 [${missing.join(", ")}]，实际为 ${JSON.stringify(errStr || null)}`
         );
       }
     }

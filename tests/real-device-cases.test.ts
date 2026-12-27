@@ -175,13 +175,26 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
     assert.ok(!deviceIds.has(id), `cloud 与 device-only 不应重叠: ${id}`);
   }
   assert.ok(cloudIds.has("A04-partial-auth-and-invalid-accounts"));
+  assert.ok(cloudIds.has("A07-wallet-min-balance-gate-block"));
   assert.ok(cloudIds.has("B01-claude-legacy-litellm"));
   assert.ok(cloudIds.has("B06-ccswitch-running-active-and-restore"));
+  assert.ok(cloudIds.has("B16-orca-wallet-plugin-handoff-and-dedup"));
+  assert.ok(cloudIds.has("B19-agy-switch-to-official-card-clears-gateway"));
+  assert.ok(cloudIds.has("B20-codex-dangling-model-catalog-and-conflict-heal"));
+  assert.ok(cloudIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
   assert.ok(cloudIds.has("C05-thin-cos-fallback-and-cache-integrity"));
+  assert.ok(cloudIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
   assert.ok(cloudIds.has("D01-ai-heal-zero-trust-mock"));
   assert.ok(cloudIds.has("D04-manual-ai-repair-panel-and-billing"));
   assert.ok(cloudIds.has("D05-update-prompt-and-cli-uninstall-heal"));
   assert.ok(cloudIds.has("E02-install-metrics-report-pipeline"));
+
+  const cloudMac = selectCases(loaded, { platform: "macos", preset: "cloud" });
+  const cloudMacIds = new Set(cloudMac.selected.map((s) => s.caseData.id));
+  assert.ok(cloudMacIds.has("A07-wallet-min-balance-gate-block"));
+  assert.ok(cloudMacIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
+  assert.ok(cloudMacIds.has("C07-macos-readonly-shell-profile-atomic-replace"));
+  assert.ok(!cloudMacIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
   assert.ok(deviceIds.has("A02-os-security-gatekeeper-smartscreen"));
   assert.ok(deviceIds.has("A03-deeplink-cold-and-warm"));
   // 云端 VM 无法真测的账本/非回环坏代理/中文空格非管理员/线上 UA 必须保留在真机清单
