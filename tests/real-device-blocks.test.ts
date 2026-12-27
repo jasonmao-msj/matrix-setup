@@ -1889,3 +1889,128 @@ test("create_symlink 与 file_exists 扩展断言（expectSymlink / expectMode /
     await cleanup();
   }
 });
+
+test("Mock 网关未精简目录开关、walletPlugin 报告断言与 autorun expectErrorContains 隔离单测", async () => {
+  const { ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    // 1. unfilteredGatewayCatalog=true：Codex/Claude 发现端点返回 18+ 历史模型，普通 /v1/models 保持精简
+    const gwStart = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      unfilteredGatewayCatalog: true,
+    }, ctx);
+    assert.equal(gwStart.ok, true, gwStart.detail);
+    const base = ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL;
+
+    const codexDiscovery = await fetch(`${base}/v1/models?client_version=0.178.0`);
+    assert.equal(codexDiscovery.status, 200);
+    const codexDoc = await codexDiscovery.json();
+    assert.ok(codexDoc.models.length >= 18, `Codex 未精简目录应返回 >=18 项，实际 ${codexDoc.models.length}`);
+
+    const claudeDiscovery = await fetch(`${base}/v1/models?limit=1000`, {
+      headers: { "anthropic-version": "2023-06-01" },
+    });
+    assert.equal(claudeDiscovery.status, 200);
+    const claudeDoc = await claudeDiscovery.json();
+    assert.ok(claudeDoc.data.length >= 20, `Claude 未精简目录应返回 >=20 项，实际 ${claudeDoc.data.length}`);
+
+    const plainModels = await fetch(`${base}/v1/models`);
+    assert.equal(plainModels.status, 200);
+    const plainDoc = await plainModels.json();
+    assert.ok(plainDoc.data.length <= 12, `普通 /v1/models 应保持精简主推，实际 ${plainDoc.data.length}`);
+
+    // 2. expectReportWalletPlugin & expectWalletLatestCheckWhenThin 断言（正反向）
+    ctx.componentsDir = path.join(ctx.tmpDir, "fake-thin-components");
+    const reportPost = await fetch(`${base}/api/installer/reports`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        reportKey: "00000000-0000-4000-8000-000000000099",
+        appVersion: "0.5.19",
+        outcome: "success",
+        aiFallback: false,
+        device: { os: "macos", arch: "arm64", schemaVersion: 2 },
+        walletPlugin: {
+          status: "pending_host",
+          version: "1.2.0",
+          source: "embedded",
+          handoffWritten: true,
+        },
+        components: [],
+        aiTasks: [],
+      }),
+    });
+    assert.equal(reportPost.status, 200);
+
+    // 未请求 /api/downloads/orca-wallet/latest 前，expectWalletLatestCheckWhenThin 必须失败
+    const missingLatest = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      expectWalletLatestCheckWhenThin: true,
+    }, ctx);
+    assert.equal(missingLatest.ok, false, "Thin 模式下未调用 /orca-wallet/latest 时应拦截失败");
+
+    const latestResp = await fetch(`${base}/api/downloads/orca-wallet/latest`);
+    assert.equal(latestResp.status, 404);
+
+    const wpOk = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      minReports: 1,
+      expectWalletLatestCheckWhenThin: true,
+      expectReportWalletPlugin: {
+        present: true,
+        source: "embedded",
+        version: "1.2.0",
+        handoffWritten: true,
+        statusIn: ["installed", "already_ready", "pending_host", "skipped"],
+      },
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(wpOk.ok, true, wpOk.detail);
+
+    const wpWrongSource = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      expectReportWalletPlugin: {
+        present: true,
+        source: "cos",
+      },
+    }, ctx);
+    assert.equal(wpWrongSource.ok, false, "walletPlugin.source 不匹配时应拦截失败");
+
+    // 3. autorun_result_assert.expectErrorContains（正反向）
+    const receiptPath = path.join(ctx.tmpDir, "autorun-balance-blocked.json");
+    await fs.writeFile(
+      receiptPath,
+      JSON.stringify({
+        ready: false,
+        action: "install",
+        actionOk: false,
+        probeCount: 0,
+        rows: [],
+        error: "connect_and_plan_key failed: 当前模型钱包余额不足，前往官网充值满 ¥10 后即可继续",
+      }),
+      "utf8"
+    );
+    ctx.autorunResultPath = receiptPath;
+
+    const errOk = await runBlock("verifyAuto", {
+      block: "autorun_result_assert",
+      expectOutcome: "failed",
+      expectReady: false,
+      expectMaxProbes: 0,
+      expectErrorContains: ["余额", "¥10"],
+    }, ctx);
+    assert.equal(errOk.ok, true, errOk.detail);
+
+    const errMiss = await runBlock("verifyAuto", {
+      block: "autorun_result_assert",
+      expectOutcome: "failed",
+      expectErrorContains: ["余额", "不存在的关键词"],
+    }, ctx);
+    assert.equal(errMiss.ok, false, "error 缺少预期关键词时应拦截失败");
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});

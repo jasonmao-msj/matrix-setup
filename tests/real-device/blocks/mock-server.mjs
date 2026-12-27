@@ -712,6 +712,12 @@ export const startMockGatewayBlock = {
     if (params.mockWalletRelease !== undefined && !isPlainObject(params.mockWalletRelease)) {
       errors.push("mockWalletRelease 必须为对象");
     }
+    if (
+      params.unfilteredGatewayCatalog !== undefined &&
+      typeof params.unfilteredGatewayCatalog !== "boolean"
+    ) {
+      errors.push("unfilteredGatewayCatalog 必须为布尔值");
+    }
     return errors;
   },
   async run(ctx, params) {
@@ -732,6 +738,7 @@ export const startMockGatewayBlock = {
     const mockWalletRelease = isPlainObject(params.mockWalletRelease)
       ? params.mockWalletRelease
       : null;
+    const unfilteredGatewayCatalog = Boolean(params.unfilteredGatewayCatalog);
     const activeModels = selectModelsForAccountProfile(accountProfile);
     let gatewayBaseUrl = "";
 
@@ -743,6 +750,7 @@ export const startMockGatewayBlock = {
       mockUpdateVersion,
       clientConstraints,
       mockWalletRelease,
+      unfilteredGatewayCatalog,
       requests: [],
       probeRequests: [],
       probeWindowOpened: false,
@@ -829,37 +837,48 @@ export const startMockGatewayBlock = {
             const activeCodexIds = new Set(
               activeModels.filter((m) => m.family === "gpt").map((m) => m.id)
             );
-            const codexModels = (MOCK_SITE_CONFIG.probeModels.gpt || [])
-              .filter((m) => activeCodexIds.has(m.id))
-              .map((m, idx) => ({
-                slug: m.id,
-                display_name: m.name || m.id,
-                description: m.tier || m.name || m.id,
-                default_reasoning_level: "high",
-                supported_reasoning_levels: [
-                  { effort: "low", description: "Fast responses with lighter reasoning" },
-                  { effort: "medium", description: "Balances speed and reasoning depth" },
-                  { effort: "high", description: "Greater reasoning depth" },
-                  { effort: "xhigh", description: "Extra high reasoning depth" },
-                ],
-                shell_type: "shell_command",
-                visibility: "list",
-                supported_in_api: true,
-                priority: idx,
-                base_instructions:
-                  "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.",
-                supports_reasoning_summaries: true,
-                default_reasoning_summary: "none",
-                support_verbosity: false,
-                truncation_policy: { mode: "bytes", limit: 10000 },
-                supports_parallel_tool_calls: true,
-                context_window: 272000,
-                experimental_supported_tools: [],
-                input_modalities: ["text", "image"],
-                minimal_client_version: "0.1.0",
-                prefer_websockets: false,
-                supports_search_tool: false,
-              }));
+            const baseCodexEntries = (MOCK_SITE_CONFIG.probeModels.gpt || []).filter((m) =>
+              activeCodexIds.has(m.id)
+            );
+            const codexEntries = unfilteredGatewayCatalog
+              ? [
+                  ...baseCodexEntries,
+                  ...Array.from({ length: 16 }, (_, idx) => ({
+                    id: `gpt-4o-legacy-${String(idx + 1).padStart(2, "0")}`,
+                    name: `GPT-4o Legacy ${idx + 1}`,
+                    tier: "legacy",
+                  })),
+                ]
+              : baseCodexEntries;
+            const codexModels = codexEntries.map((m, idx) => ({
+              slug: m.id,
+              display_name: m.name || m.id,
+              description: m.tier || m.name || m.id,
+              default_reasoning_level: "high",
+              supported_reasoning_levels: [
+                { effort: "low", description: "Fast responses with lighter reasoning" },
+                { effort: "medium", description: "Balances speed and reasoning depth" },
+                { effort: "high", description: "Greater reasoning depth" },
+                { effort: "xhigh", description: "Extra high reasoning depth" },
+              ],
+              shell_type: "shell_command",
+              visibility: "list",
+              supported_in_api: true,
+              priority: idx,
+              base_instructions:
+                "You are Codex, a coding agent. You and the user share the same workspace and collaborate to achieve the user's goals.",
+              supports_reasoning_summaries: true,
+              default_reasoning_summary: "none",
+              support_verbosity: false,
+              truncation_policy: { mode: "bytes", limit: 10000 },
+              supports_parallel_tool_calls: true,
+              context_window: 272000,
+              experimental_supported_tools: [],
+              input_modalities: ["text", "image"],
+              minimal_client_version: "0.1.0",
+              prefer_websockets: false,
+              supports_search_tool: false,
+            }));
             sendJson(res, 200, { models: codexModels });
             return;
           }
@@ -867,13 +886,22 @@ export const startMockGatewayBlock = {
             const activeClaudeIds = new Set(
               activeModels.filter((m) => m.family === "claude").map((m) => m.id)
             );
-            const claudeCatalog = (MOCK_SITE_CONFIG.probeModels.claude || [])
+            const baseClaudeCatalog = (MOCK_SITE_CONFIG.probeModels.claude || [])
               .filter((m) => activeClaudeIds.has(m.id))
               .map((m) => ({
                 id: m.id,
                 ...(m.name ? { display_name: m.name } : {}),
                 ...(m.tier ? { description: m.tier } : {}),
               }));
+            const claudeCatalog = unfilteredGatewayCatalog
+              ? [
+                  ...baseClaudeCatalog,
+                  ...Array.from({ length: 16 }, (_, idx) => ({
+                    id: `claude-3-legacy-${String(idx + 1).padStart(2, "0")}`,
+                    display_name: `Claude 3 Legacy ${idx + 1}`,
+                  })),
+                ]
+              : baseClaudeCatalog;
             sendJson(res, 200, { object: "list", data: claudeCatalog });
             return;
           }
@@ -1997,6 +2025,52 @@ export const mockGatewayAssertBlock = {
       errors.push("minWalletBundleHits 必须为非负整数");
     }
     if (
+      params.expectWalletLatestCheckWhenThin !== undefined &&
+      typeof params.expectWalletLatestCheckWhenThin !== "boolean"
+    ) {
+      errors.push("expectWalletLatestCheckWhenThin 必须为布尔值");
+    }
+    if (params.expectReportWalletPlugin !== undefined) {
+      if (!isPlainObject(params.expectReportWalletPlugin)) {
+        errors.push("expectReportWalletPlugin 必须为对象");
+      } else {
+        const wpRule = params.expectReportWalletPlugin;
+        if (wpRule.present !== undefined && typeof wpRule.present !== "boolean") {
+          errors.push("expectReportWalletPlugin.present 必须为布尔值");
+        }
+        if (
+          wpRule.source !== undefined &&
+          typeof wpRule.source !== "string" &&
+          !(
+            Array.isArray(wpRule.source) &&
+            wpRule.source.length > 0 &&
+            wpRule.source.every((s) => typeof s === "string" && s.trim())
+          )
+        ) {
+          errors.push("expectReportWalletPlugin.source 必须为字符串或非空字符串数组");
+        }
+        if (wpRule.version !== undefined && typeof wpRule.version !== "string") {
+          errors.push("expectReportWalletPlugin.version 必须为字符串");
+        }
+        if (
+          wpRule.statusIn !== undefined &&
+          !(
+            Array.isArray(wpRule.statusIn) &&
+            wpRule.statusIn.length > 0 &&
+            wpRule.statusIn.every((s) => typeof s === "string" && s.trim())
+          )
+        ) {
+          errors.push("expectReportWalletPlugin.statusIn 必须为非空字符串数组");
+        }
+        if (
+          wpRule.handoffWritten !== undefined &&
+          typeof wpRule.handoffWritten !== "boolean"
+        ) {
+          errors.push("expectReportWalletPlugin.handoffWritten 必须为布尔值");
+        }
+      }
+    }
+    if (
       params.minDoctorImageRequests !== undefined &&
       (!Number.isInteger(params.minDoctorImageRequests) ||
         params.minDoctorImageRequests < 0)
@@ -2179,7 +2253,8 @@ export const mockGatewayAssertBlock = {
       params.expectReportOutcome !== undefined ||
       params.expectReportMinProbes !== undefined ||
       params.expectReportAiFallback !== undefined ||
-      params.expectReportComponentMeta !== undefined;
+      params.expectReportComponentMeta !== undefined ||
+      params.expectReportWalletPlugin !== undefined;
 
     if (params.minReports !== undefined && reports.length < params.minReports) {
       failures.push(
@@ -2277,6 +2352,44 @@ export const mockGatewayAssertBlock = {
             }
           }
         }
+        if (isPlainObject(params.expectReportWalletPlugin)) {
+          const wpRule = params.expectReportWalletPlugin;
+          const wp = latest.walletPlugin;
+          if (wpRule.present === true && !isPlainObject(wp)) {
+            failures.push("量化安装报告缺少 walletPlugin 遥测对象");
+          } else if (wpRule.present === false && wp !== undefined && wp !== null) {
+            failures.push(`量化安装报告不应包含 walletPlugin，实际为 ${JSON.stringify(wp)}`);
+          } else if (isPlainObject(wp)) {
+            if (wpRule.source !== undefined) {
+              const allowedSources = Array.isArray(wpRule.source)
+                ? wpRule.source
+                : [wpRule.source];
+              if (!allowedSources.includes(wp.source)) {
+                failures.push(
+                  `报告 walletPlugin.source 应为 ${JSON.stringify(allowedSources)} 之一，实际为 ${JSON.stringify(wp.source)}`
+                );
+              }
+            }
+            if (wpRule.version !== undefined && wp.version !== wpRule.version) {
+              failures.push(
+                `报告 walletPlugin.version 应为 "${wpRule.version}"，实际为 ${JSON.stringify(wp.version)}`
+              );
+            }
+            if (Array.isArray(wpRule.statusIn) && !wpRule.statusIn.includes(wp.status)) {
+              failures.push(
+                `报告 walletPlugin.status 应为 [${wpRule.statusIn.join(", ")}] 之一，实际为 ${JSON.stringify(wp.status)}`
+              );
+            }
+            if (
+              wpRule.handoffWritten !== undefined &&
+              Boolean(wp.handoffWritten) !== wpRule.handoffWritten
+            ) {
+              failures.push(
+                `报告 walletPlugin.handoffWritten 应为 ${wpRule.handoffWritten}，实际为 ${JSON.stringify(wp.handoffWritten)}`
+              );
+            }
+          }
+        }
         const serializedReport = JSON.stringify(latest);
         const rawLeak = serializedReport.match(/\bsk-[A-Za-z0-9_-]{12,}\b|\bBearer\s+[A-Za-z0-9._-]{12,}\b/i);
         if (
@@ -2291,7 +2404,9 @@ export const mockGatewayAssertBlock = {
       reports.length === 0 &&
       (params.expectReportOutcome !== undefined ||
         params.expectReportMinProbes !== undefined ||
-        params.expectReportAiFallback !== undefined)
+        params.expectReportAiFallback !== undefined ||
+        params.expectReportComponentMeta !== undefined ||
+        params.expectReportWalletPlugin !== undefined)
     ) {
       failures.push("未收到任何 /api/installer/reports 量化安装报告，无法校验报告字段");
     }
@@ -2355,6 +2470,16 @@ export const mockGatewayAssertBlock = {
     ) {
       failures.push(
         `GET /api/downloads/orca-wallet/latest 调用次数=${state.walletLatestChecks || 0}，低于预期下限 ${params.minWalletLatestChecks}`
+      );
+    }
+
+    if (
+      params.expectWalletLatestCheckWhenThin === true &&
+      Boolean(ctx.componentsDir) &&
+      (state.walletLatestChecks || 0) < 1
+    ) {
+      failures.push(
+        `Thin 瘦包模式下预期至少调用一次 GET /api/downloads/orca-wallet/latest，实际次数为 ${state.walletLatestChecks || 0}`
       );
     }
 

@@ -1,0 +1,90 @@
+{
+  "schemaVersion": 1,
+  "id": "B21-gateway-catalog-uncurated-safe-degrade",
+  "title": "网关未启用精简目录时安全降级本地静态目录，零旧模型倒灌",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["models", "catalog", "site-config"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "unfilteredGatewayCatalog": true
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "启动模拟网关未开启 client_models 精简过滤（Codex /v1/models?client_version 与 Claude /v1/models?limit=1000 均返回 18+ 历史冗余模型）的本地 0 元 Mock 网关",
+      "自动执行完整安装流，验证 Claude Code 禁止写入 CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY 且保留四档精选模型，Codex 自动降级写入本地静态 model_catalog_json 并完整落盘 token-matrix-model-catalog.json"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      }
+    },
+    {
+      "block": "json_keys_absent",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY"]
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": [
+        "env.ANTHROPIC_AUTH_TOKEN",
+        "env.ANTHROPIC_BASE_URL",
+        "env.ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "env.ANTHROPIC_DEFAULT_HAIKU_MODEL"
+      ]
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": ["model_provider", "model_catalog_json"],
+      "equals": {
+        "model_provider": "OpenAI",
+        "model_catalog_json": "token-matrix-model-catalog.json"
+      }
+    },
+    {
+      "block": "file_exists",
+      "path": "~/.codex/token-matrix-model-catalog.json",
+      "contains": ["gpt-6.3-astra"]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在网关尚未开启精简主推目录白名单的环境下打开 Claude Code 与 Codex CLI / Orca，确认模型选择器仅显示精选主推模型，未出现 20+ 历史冗余模型倒灌"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

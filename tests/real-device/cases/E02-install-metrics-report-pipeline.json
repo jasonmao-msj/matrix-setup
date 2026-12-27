@@ -44,6 +44,10 @@
       "minFeedbacks": 1,
       "expectReportOutcome": "success",
       "expectReportMinProbes": 3,
+      "expectReportWalletPlugin": {
+        "present": true,
+        "statusIn": ["installed", "already_ready", "pending_host", "skipped"]
+      },
       "zeroUpstreamLeak": true
     },
     { "block": "log_no_secret_leak" }
