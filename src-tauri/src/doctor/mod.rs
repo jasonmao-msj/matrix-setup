@@ -42,13 +42,18 @@ pub const DOCTOR_PRIORITY: [ComponentId; 3] = [
     ComponentId::Agy,
 ];
 
-/// 双阈值进程看门狗：彻底取消 120s 墙钟硬超时，改为“活跃心跳续命 + 安全兜底上限”。
+/// 三段式进程看门狗：活跃心跳续命 + 安全兜底上限 + 终态静默收割（Terminal-Idle Grace）。
 #[derive(Debug, Clone, Copy)]
 pub struct WatchdogConfig {
     /// 连续无任何 stdout/stderr 输出达到该时长即判僵死（生产默认 180 秒）。
     pub idle_stall_timeout: Duration,
     /// 防止极端死循环刷屏的绝对安全上限（生产默认 20 分钟）。
     pub hard_safety_cap: Duration,
+    /// 捕获流式终态（`turn.completed` / `result`）或合法 `repair-outcome.json` 后，
+    /// 若进程因孙进程占管道迟迟不退，等待的静默宽限时长（默认 8 秒）。
+    pub terminal_grace_idle: Duration,
+    /// 捕获终态信号后即便 stdout 持续输出残余收尾日志也强制收割的绝对封顶时长（默认 20 秒）。
+    pub terminal_grace_max: Duration,
 }
 
 impl Default for WatchdogConfig {
@@ -56,6 +61,8 @@ impl Default for WatchdogConfig {
         Self {
             idle_stall_timeout: Duration::from_secs(180),
             hard_safety_cap: Duration::from_secs(1200),
+            terminal_grace_idle: Duration::from_secs(8),
+            terminal_grace_max: Duration::from_secs(20),
         }
     }
 }
@@ -66,6 +73,8 @@ impl WatchdogConfig {
         Self {
             idle_stall_timeout: Duration::from_secs(120),
             hard_safety_cap: Duration::from_secs(300),
+            terminal_grace_idle: Duration::from_secs(8),
+            terminal_grace_max: Duration::from_secs(20),
         }
     }
 }
@@ -620,7 +629,7 @@ fn build_engine_command(
             ] {
                 c.env_remove(var);
             }
-            // 移除 --print-timeout 110s（agy 默认 0s 等待本轮自然完成），改由流式活跃看门狗守护
+            // 为 Agy 设置 180s print-timeout 作为底层双保险，并协同流式终态看门狗防无限挂起
             c.env("HOME", &agy_home)
                 .env("USERPROFILE", &agy_home)
                 .env("GEMINI_CLI_TRUST_WORKSPACE", "true")
@@ -632,6 +641,8 @@ fn build_engine_command(
                     "stream-json",
                     "--dangerously-skip-permissions",
                     "--disable-slash-commands",
+                    "--print-timeout",
+                    "180",
                     "--model",
                     &engine.model,
                 ]);
@@ -1080,6 +1091,10 @@ pub struct StreamParseState {
 pub struct ParsedLineOutput {
     pub steps: Vec<(RepairStepKind, String, Option<String>)>,
     pub new_touched_files: Vec<String>,
+    /// 是否捕获到当前引擎单轮执行的流式终态事件（Codex `turn.completed`/`turn.failed`、Claude/Agy `result`）。
+    pub terminal_signal: bool,
+    /// 是否捕获到新一轮实际工作事件（`turn.started`/`item.started`/`tool_use`），用于防误杀取消终态宽限。
+    pub active_work_event: bool,
 }
 
 fn push_unique_touched(
@@ -1236,8 +1251,16 @@ pub fn parse_stream_line(
     match engine {
         ComponentId::Codex => {
             let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            if ev_type == "turn.completed" {
+                out.terminal_signal = true;
+                return out;
+            }
+            if ev_type == "turn.started" || ev_type == "item.started" {
+                out.active_work_event = true;
+            }
             if ev_type == "error" || ev_type == "turn.failed" {
                 state.json_error = true;
+                out.terminal_signal = true;
                 if let Some(msg) = obj
                     .get("message")
                     .and_then(Value::as_str)
@@ -1363,6 +1386,7 @@ pub fn parse_stream_line(
                         for block in contents {
                             let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
                             if btype == "tool_use" {
+                                out.active_work_event = true;
                                 let bid = block.get("id").and_then(Value::as_str).unwrap_or("");
                                 if !bid.is_empty()
                                     && !state.seen_item_ids.insert(format!("claude-tu:{bid}"))
@@ -1384,6 +1408,7 @@ pub fn parse_stream_line(
                     }
                 }
                 "result" => {
+                    out.terminal_signal = true;
                     if obj.get("is_error").and_then(Value::as_bool).unwrap_or(false) {
                         state.json_error = true;
                     }
@@ -1401,6 +1426,7 @@ pub fn parse_stream_line(
             let ev_type = obj.get("type").and_then(Value::as_str).unwrap_or("");
             match ev_type {
                 "tool_use" => {
+                    out.active_work_event = true;
                     let name = obj
                         .get("tool_name")
                         .or_else(|| obj.get("name"))
@@ -1421,6 +1447,7 @@ pub fn parse_stream_line(
                     {
                         for block in contents {
                             if block.get("type").and_then(Value::as_str) == Some("tool_use") {
+                                out.active_work_event = true;
                                 let name = block.get("name").and_then(Value::as_str).unwrap_or("tool");
                                 let input = block.get("input").unwrap_or(&Value::Null);
                                 classify_tool_use(name, input, home_dir, api_key, state, &mut out);
@@ -1441,6 +1468,7 @@ pub fn parse_stream_line(
                     }
                 }
                 "result" => {
+                    out.terminal_signal = true;
                     let status_bad = obj
                         .get("status")
                         .and_then(Value::as_str)
@@ -1465,6 +1493,7 @@ pub fn parse_stream_line(
                     }
                 }
                 "error" => {
+                    out.terminal_signal = true;
                     state.json_error = true;
                     if let Some(msg) = obj.get("message").or_else(|| obj.get("error")).and_then(Value::as_str) {
                         state.last_agent_message = Some(Diagnostics::redact_clip(msg.trim(), api_key, 320));
@@ -1473,6 +1502,7 @@ pub fn parse_stream_line(
                 _ => {
                     // 兼容旧版 Agy 单行 JSON 输出：{"response": "...", "status": "ok", "error": ...}
                     if obj.contains_key("response") || obj.contains_key("error") {
+                        out.terminal_signal = true;
                         let (summary, err) = parse_agy_doctor_output(trimmed, "");
                         if err {
                             state.json_error = true;
@@ -1571,6 +1601,7 @@ async fn read_bounded_lines<R: AsyncRead + Unpin>(
 
 enum ProcessStop {
     Exited(Option<i32>),
+    CompletedAfterTerminalSignal,
     IdleTimeout,
     HardCapTimeout,
     Cancelled,
@@ -1586,10 +1617,19 @@ struct StreamingRunOutput {
     emitted_steps: Vec<String>,
 }
 
+fn outcome_file_has_valid_json(outcome_path: &Path, api_key: &str) -> bool {
+    fs::read_to_string(outcome_path)
+        .ok()
+        .and_then(|raw| parse_repair_outcome(&raw, Some(api_key)))
+        .is_some()
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_engine_process_streaming<E>(
     mut cmd: Command,
     engine: ComponentId,
     home_dir: &Path,
+    outcome_path: &Path,
     api_key: &str,
     watchdog: WatchdogConfig,
     signal_rx: &mut watch::Receiver<RepairControlState>,
@@ -1623,6 +1663,7 @@ where
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("启动 {} 自愈进程失败: {e}", engine.title()))?;
+    let mut tree_guard = crate::installer::proc_exec::ProcessTreeGuard::attach_kill_on_close(&child);
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -1646,8 +1687,18 @@ where
 
     let idle_sleep = tokio::time::sleep(watchdog.idle_stall_timeout);
     let hard_sleep = tokio::time::sleep(watchdog.hard_safety_cap);
+    let grace_sleep = tokio::time::sleep(Duration::from_secs(86_400));
     tokio::pin!(idle_sleep);
     tokio::pin!(hard_sleep);
+    tokio::pin!(grace_sleep);
+
+    let mut first_terminal_at: Option<tokio::time::Instant> = None;
+    let mut grace_active = false;
+    let poll_step = (watchdog.terminal_grace_idle / 3)
+        .min(Duration::from_secs(1))
+        .max(Duration::from_millis(80));
+    let mut outcome_poll = tokio::time::interval(poll_step);
+    outcome_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     let stop = {
         let wait_fut = child.wait();
@@ -1671,10 +1722,14 @@ where
                 maybe_line = line_rx.recv(), if !stream_closed => {
                     match maybe_line {
                         Some(sl) => {
-                            idle_sleep
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + watchdog.idle_stall_timeout);
+                            let now = tokio::time::Instant::now();
+                            if !grace_active {
+                                idle_sleep
+                                    .as_mut()
+                                    .reset(now + watchdog.idle_stall_timeout);
+                            }
                             if sl.is_stderr {
+                                // 纯 stderr 噪音绝不重置终态宽限期，防止孙进程刷屏无限续命至 300s
                                 push_tail_line(&mut stderr_tail, &sl.line);
                             } else {
                                 push_tail_line(&mut stdout_tail, &sl.line);
@@ -1694,6 +1749,26 @@ where
                                     }
                                     on_event(DoctorEvent::Step { kind, text, detail });
                                 }
+                                if parsed.terminal_signal {
+                                    let first = *first_terminal_at.get_or_insert(now);
+                                    let cap = first + watchdog.terminal_grace_max;
+                                    let dl = (now + watchdog.terminal_grace_idle).min(cap);
+                                    grace_sleep.as_mut().reset(dl);
+                                    grace_active = true;
+                                } else if parsed.active_work_event
+                                    && grace_active
+                                    && !outcome_file_has_valid_json(outcome_path, api_key)
+                                {
+                                    // 若确认模型正在发起新一轮工具调用且磁盘尚无合法终态协议文件，取消终态收割防止误杀
+                                    first_terminal_at = None;
+                                    grace_active = false;
+                                } else if grace_active {
+                                    if let Some(first) = first_terminal_at {
+                                        let cap = first + watchdog.terminal_grace_max;
+                                        let dl = (now + watchdog.terminal_grace_idle).min(cap);
+                                        grace_sleep.as_mut().reset(dl);
+                                    }
+                                }
                             }
                         }
                         None => {
@@ -1706,6 +1781,19 @@ where
                         Ok(st) => break ProcessStop::Exited(st.code()),
                         Err(e) => break ProcessStop::WaitError(e.to_string()),
                     }
+                }
+                _ = outcome_poll.tick(), if !grace_active => {
+                    if outcome_file_has_valid_json(outcome_path, api_key) {
+                        let now = tokio::time::Instant::now();
+                        let first = *first_terminal_at.get_or_insert(now);
+                        let cap = first + watchdog.terminal_grace_max;
+                        let dl = (now + watchdog.terminal_grace_idle).min(cap);
+                        grace_sleep.as_mut().reset(dl);
+                        grace_active = true;
+                    }
+                }
+                _ = &mut grace_sleep, if grace_active => {
+                    break ProcessStop::CompletedAfterTerminalSignal;
                 }
                 _ = &mut idle_sleep => {
                     break ProcessStop::IdleTimeout;
@@ -1753,7 +1841,8 @@ where
             }
         }
         _ => {
-            // 非自然退出（取消 / 纠偏重算 / 空闲僵死 / 安全上限）：立刻终止子进程并回收，防止 Windows 文件句柄残留
+            // 终态宽限到期或非自然退出（取消 / 纠偏 / 僵死 / 安全上限）：一次性清扫整棵进程树，绝不残留 Windows 孤儿孙进程
+            tree_guard.terminate_tree();
             let _ = child.start_kill();
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }
@@ -2283,6 +2372,7 @@ where
             cmd,
             active.engine,
             &fault.home_dir,
+            &outcome_path,
             api_key,
             watchdog,
             signal_rx,
@@ -2432,6 +2522,25 @@ where
                     && is_doctor_auth_fatal(&run_out.stderr_tail, &run_out.stdout_tail);
                 let errored = !ok_exit || run_out.parse_state.json_error || json_error_fallback;
                 (code, safe_summary, auth_dead, errored)
+            }
+            ProcessStop::CompletedAfterTerminalSignal => {
+                // 已捕获流式终态或合法 repair-outcome.json 后在宽限期内主动收割残留孙进程树：
+                // 视为本轮正常完成，不将健康引擎误判为故障切换。
+                let (fallback_summary, json_error_fallback) = extract_engine_summary(
+                    active.engine,
+                    &summary_file,
+                    &run_out.stdout_tail,
+                    &run_out.stderr_tail,
+                    api_key,
+                );
+                let safe_summary = parsed_outcome
+                    .as_ref()
+                    .map(|o| o.summary.clone())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| run_out.parse_state.last_agent_message.clone())
+                    .unwrap_or(fallback_summary);
+                let errored = run_out.parse_state.json_error || json_error_fallback;
+                (Some(0), safe_summary, false, errored)
             }
             ProcessStop::IdleTimeout => (
                 None,
@@ -3386,6 +3495,7 @@ exit 0
             WatchdogConfig {
                 idle_stall_timeout: Duration::from_millis(450),
                 hard_safety_cap: Duration::from_secs(10),
+                ..WatchdogConfig::default()
             },
             &mut rx,
             Vec::new,
@@ -3436,6 +3546,7 @@ exit 0
             WatchdogConfig {
                 idle_stall_timeout: Duration::from_millis(250),
                 hard_safety_cap: Duration::from_secs(5),
+                ..WatchdogConfig::default()
             },
             &mut rx2,
             Vec::new,
@@ -3775,6 +3886,9 @@ exit 0
         assert!(toml.contains("X-TM-Install-Probe"));
         assert!(toml.contains("tmprobe-sandbox-123"));
         assert!(toml.contains("supports_websockets = false"));
+        assert!(toml.contains("model_reasoning_effort = \"medium\""));
+        assert!(toml.contains("web_search = \"disabled\""));
+        assert!(toml.contains("image_generation = false"));
 
         // Manual AI repair (no probe nonce) must not inject X-TM-Install-Probe or force supports_websockets
         let manual_toml = ccswitch::build_codex_config_toml_for_sandbox(
@@ -3863,5 +3977,137 @@ exit 0
             Some("true"),
             "Antigravity CLI 自更新禁用变量必须严格为 \"true\""
         );
+        let agy_args: Vec<String> = agy_cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            agy_args.windows(2).any(|w| w[0] == "--print-timeout" && w[1] == "180"),
+            "Antigravity 自愈命令应携带 --print-timeout 180 双保险，实际: {agy_args:?}"
+        );
+    }
+
+    #[test]
+    fn parses_terminal_and_active_work_signals_across_all_three_engines() {
+        let home = Path::new("/Users/tester");
+        let mut st = StreamParseState::default();
+
+        let codex_start = parse_stream_line(
+            ComponentId::Codex,
+            r#"{"type":"item.started","item":{"id":"1","type":"command_execution","command":"ls"}}"#,
+            home,
+            None,
+            &mut st,
+        );
+        assert!(codex_start.active_work_event);
+        assert!(!codex_start.terminal_signal);
+
+        let codex_done = parse_stream_line(
+            ComponentId::Codex,
+            r#"{"type":"turn.completed","usage":{"input_tokens":10}}"#,
+            home,
+            None,
+            &mut st,
+        );
+        assert!(codex_done.terminal_signal);
+
+        let claude_done = parse_stream_line(
+            ComponentId::Claude,
+            r#"{"type":"result","is_error":false,"result":"fixed"}"#,
+            home,
+            None,
+            &mut st,
+        );
+        assert!(claude_done.terminal_signal);
+
+        let agy_done = parse_stream_line(
+            ComponentId::Agy,
+            r#"{"type":"result","status":"ok","response":"done"}"#,
+            home,
+            None,
+            &mut st,
+        );
+        assert!(agy_done.terminal_signal);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn terminal_idle_grace_reaps_hanging_process_despite_stderr_noise_without_hitting_hard_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("fixed.marker");
+        let script = tmp.path().join("mock-terminal-hang");
+        // 模拟 CLI 写好修复标记、输出 repair-outcome.json 与 turn.completed 后，
+        // 因孙进程滞留不退出且每 50ms 向 stderr 狂刷噪音：必须在 ~300ms 宽限期收割并正常验收，绝不卡满 20s hard cap
+        write_exec_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+touch "{marker}"
+printf '{{"status":"fixed","summary":"done early","touchedFiles":[]}}\n' > repair-outcome.json
+printf '{{"type":"turn.completed"}}\n'
+i=0
+while [ $i -lt 400 ]; do
+  printf 'background grandchild stderr noise %d\n' "$i" >&2
+  sleep 0.05
+  i=$((i + 1))
+done
+"#,
+                marker = marker.display()
+            ),
+        );
+
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: script,
+            model: "gpt-6.3-astra".into(),
+            candidate_models: vec!["gpt-6.3-astra".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let diag = Diagnostics::in_memory();
+        let (_tx, mut rx) = watch::channel(RepairControlState::default());
+        let marker_v = marker.clone();
+        let started = Instant::now();
+
+        let res = repair_with_ai_session(
+            &engines,
+            make_base_fault(tmp.path(), false),
+            "sk-test",
+            &diag,
+            WatchdogConfig {
+                idle_stall_timeout: Duration::from_secs(10),
+                hard_safety_cap: Duration::from_secs(20),
+                terminal_grace_idle: Duration::from_millis(300),
+                terminal_grace_max: Duration::from_millis(900),
+            },
+            &mut rx,
+            Vec::new,
+            |_| {},
+            Vec::new,
+            |_| async { Err(UserWaitAbort::Cancelled) },
+            move |_| {
+                let m = marker_v.clone();
+                async move {
+                    if m.is_file() {
+                        Ok("healed-fast".to_owned())
+                    } else {
+                        Err("missing".to_owned())
+                    }
+                }
+            },
+        )
+        .await
+        .expect("terminal grace should reap cleanly and pass post-verify");
+
+        assert_eq!(res.value, "healed-fast");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "terminal grace must reap promptly instead of burning hard cap, took {:?}",
+            started.elapsed()
+        );
+        let task = diag.last_task().expect("task recorded");
+        assert_eq!(task.outcome, "healed");
+        assert_eq!(task.exit_code, Some(0));
     }
 }

@@ -5,6 +5,7 @@ pub mod env;
 pub mod fs_ops;
 pub mod orca_plugin;
 pub mod preflight;
+pub mod proc_exec;
 pub mod verify;
 
 use crate::auth::{self, EmailLoginRequest, LoginErrorPayload};
@@ -7955,16 +7956,35 @@ impl SetupCoordinator {
         api_key: &str,
         doctor_candidates: &[doctor::DoctorCandidate],
     ) -> Result<PathBuf, String> {
-        // 升级旧版桌面应用前温和退出运行中的旧进程（CC Switch 需确认未开启代理接管），防止覆写被锁
-        if matches!(id, ComponentId::Orca | ComponentId::Ccswitch)
-            && upgrading
-            && desktop::is_desktop_process_running(id)
-            && (id != ComponentId::Ccswitch
-                || !ccswitch::inspect_proxy_managed_state(home).is_active_or_residual())
-        {
-            self.update_row(id, StepStatus::Installing, "正在退出旧版以准备升级...");
+        // 桌面应用落盘前温和退出运行中的进程，防止覆写被锁：
+        // - Orca：无论升级还是新装/半装残留进程，一律先温和退出（防止上次半安装或占坑 Orca.exe 锁死 NSIS `/S`）；
+        // - CC Switch：仅升级且未开启代理接管时温和退出。
+        let should_stop_before_install = match id {
+            ComponentId::Orca => desktop::is_desktop_process_running(id),
+            ComponentId::Ccswitch => {
+                upgrading
+                    && desktop::is_desktop_process_running(id)
+                    && !ccswitch::inspect_proxy_managed_state(home).is_active_or_residual()
+            }
+            _ => false,
+        };
+        if should_stop_before_install {
+            self.update_row(
+                id,
+                StepStatus::Installing,
+                if upgrading {
+                    "正在退出旧版以准备升级..."
+                } else {
+                    "正在退出运行中的进程以准备安装..."
+                },
+            );
             self.log.record(
-                format!("检测到旧版 {} 正在运行，温和退出后升级至 v{}", id.title(), meta.version),
+                format!(
+                    "检测到 {} 正在运行，温和退出后{}至 v{}",
+                    id.title(),
+                    if upgrading { "升级" } else { "安装" },
+                    meta.version
+                ),
                 Some(api_key),
             );
             let _ = desktop::stop_desktop_process_gracefully(id).await;

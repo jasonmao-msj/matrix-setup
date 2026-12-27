@@ -2847,11 +2847,24 @@ pub fn build_codex_config_toml_for_sandbox(
     probe_nonce: Option<&str>,
 ) -> Result<String, String> {
     let review_model = pick_codex_review_model(model, candidate_models);
-    // 自愈沙箱保持自包含离线静态目录（不依赖外部在线目录接口可用性）
+    // 自愈沙箱保持自包含离线静态目录（不依赖外部在线目录接口可用性），
+    // 并显式使用 medium 推理档位、关闭实时联网搜索与生图工具，避免排障沙箱在单步思考上空耗 300s 预算。
     let raw = build_codex_config_toml("", api_key, model, &review_model, gateway_v1, None)?;
+    let mut doc: DocumentMut = raw
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("解析自愈沙箱 Codex config.toml 失败: {e}"))?;
+    doc["model_reasoning_effort"] = value("medium");
+    doc["web_search"] = value("disabled");
+    if let Some(features_tbl) = doc
+        .get_mut("features")
+        .and_then(|f| f.as_table_like_mut())
+    {
+        features_tbl.insert("image_generation", value(false));
+    }
+    let tuned = doc.to_string();
     match probe_nonce.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(nonce) => inject_codex_probe_header_toml(&raw, nonce),
-        None => Ok(raw),
+        Some(nonce) => inject_codex_probe_header_toml(&tuned, nonce),
+        None => Ok(tuned),
     }
 }
 

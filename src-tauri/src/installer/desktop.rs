@@ -175,6 +175,48 @@ pub fn extract_exe_from_uninstall_string(raw: &str) -> Option<PathBuf> {
     (!first.is_empty()).then(|| PathBuf::from(first))
 }
 
+/// 判断 Windows 侧是否需要对已发现的 `Orca.exe` 无条件补查 CLI 真实版本：
+/// - 只要综合 PE 与注册表后的版本为空、不可解析、低于 1.4.300，或尾段为 `.0`（如 Electron 截断的 `1.4.0`），
+///   均触发补查 `resources/bin/orca.{exe,cmd}` / `bin/orca.{exe,cmd}`，防止空串或截断 `DisplayVersion` 误短路。
+pub fn should_probe_windows_orca_cli_version(
+    pe_version: Option<&str>,
+    registry_version: Option<&str>,
+) -> bool {
+    let combined = select_windows_version(pe_version, registry_version);
+    let Some(parsed) = combined.as_deref().and_then(parse_normalized_semver) else {
+        return true;
+    };
+    let min_modern = Version::new(1, 4, 300);
+    parsed < min_modern || parsed.patch == 0
+}
+
+/// 从 Windows `msiexec /l*v` 日志字节流中提取关键报错尾行（兼容 UTF-16LE/UTF-8 及中英文 Windows）。
+pub(crate) fn extract_msi_log_error_tail(bytes: &[u8]) -> String {
+    let text = if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    };
+    let tail: Vec<&str> = text
+        .lines()
+        .rev()
+        .filter(|l| {
+            let lower = l.to_ascii_lowercase();
+            lower.contains("error")
+                || lower.contains("return value 3")
+                || lower.contains("installation failed")
+                || l.contains("返回值 3")
+                || l.contains("安装失败")
+        })
+        .take(4)
+        .collect();
+    tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
+}
+
 /// 在 Windows 桌面检测中综合 PE 元数据版本与卸载注册表/辅源版本：
 /// 部分 Electron 安装包（如 Orca 1.4.314+）会在 `Orca.exe` 的 PE 资源里保留截断的 `1.4.0`，
 /// 而由 NSIS 写入注册表 `DisplayVersion` 或 `resources/bin/orca.exe --version` 提供真实发布版本。
@@ -779,13 +821,16 @@ mod windows_impl {
             return None;
         }
 
-        let cli_version = if id == ComponentId::Orca && registry_version.is_none() {
+        let reg_clean = registry_version.map(str::trim).filter(|s| !s.is_empty());
+        let pe_and_reg = select_windows_version(pe.version.as_deref(), reg_clean);
+        let cli_version = if id == ComponentId::Orca
+            && should_probe_windows_orca_cli_version(pe.version.as_deref(), reg_clean)
+        {
             read_windows_orca_cli_version(&candidate)
         } else {
             None
         };
-        let supplemental = registry_version.or(cli_version.as_deref());
-        let raw_version = select_windows_version(pe.version.as_deref(), supplemental);
+        let raw_version = select_windows_version(pe_and_reg.as_deref(), cli_version.as_deref());
 
         let version = raw_version.as_deref().and_then(parse_normalized_semver);
         Some(DetectedDesktopApp {
@@ -798,27 +843,96 @@ mod windows_impl {
 
     fn read_windows_orca_cli_version(gui_exe: &Path) -> Option<String> {
         use std::os::windows::process::CommandExt;
-        let cli = gui_exe.parent()?.join("resources").join("bin").join("orca.exe");
-        if !cli.is_file() {
-            return None;
+        let install_root = gui_exe.parent()?;
+        // 对齐 orca_plugin.rs：覆盖 resources\bin 与 bin 下的 .exe / .cmd 全部合法 CLI 入口（严禁误调 GUI Orca.exe）
+        let candidates = [
+            install_root.join("resources").join("bin").join("orca.exe"),
+            install_root.join("resources").join("bin").join("orca.cmd"),
+            install_root.join("bin").join("orca.exe"),
+            install_root.join("bin").join("orca.cmd"),
+        ];
+        for cli in candidates {
+            if !cli.is_file() {
+                continue;
+            }
+            let is_cmd = cli
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+            let mut cmd = if is_cmd {
+                let mut c = std::process::Command::new("cmd.exe");
+                c.arg("/C").arg(&cli).arg("--version");
+                c
+            } else {
+                let mut c = std::process::Command::new(&cli);
+                c.arg("--version");
+                c
+            };
+            cmd.creation_flags(0x0800_0000);
+            let Some(out) = super::super::proc_exec::run_cli_capture_sync_with_timeout(
+                cmd,
+                Duration::from_secs(10),
+            ) else {
+                continue;
+            };
+            if !out.status.success() {
+                continue;
+            }
+            if let Some(ver) = String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .next()
+                .map(str::trim)
+                .and_then(|line| {
+                    line.split_whitespace()
+                        .find(|tok| parse_normalized_semver(tok).is_some())
+                        .map(str::to_owned)
+                })
+            {
+                return Some(ver);
+            }
         }
-        let mut cmd = std::process::Command::new(&cli);
-        cmd.arg("--version")
-            .stdin(std::process::Stdio::null())
-            .creation_flags(0x0800_0000);
-        let out = cmd.output().ok()?;
-        if !out.status.success() {
-            return None;
+        None
+    }
+
+    pub async fn wait_if_windows_installer_running(image_names: &[&str], max_wait: Duration) {
+        let deadline = std::time::Instant::now() + max_wait;
+        while std::time::Instant::now() < deadline {
+            if !is_any_windows_process_running(image_names) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(500)).await;
         }
-        let first_line = String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .next()?
-            .trim()
-            .to_owned();
-        first_line
-            .split_whitespace()
-            .find(|tok| parse_normalized_semver(tok).is_some())
-            .map(str::to_owned)
+    }
+
+    fn is_any_windows_process_running(targets: &[&str]) -> bool {
+        let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snapshot == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut found = false;
+        let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        unsafe {
+            if Process32FirstW(snapshot, &mut entry) != 0 {
+                loop {
+                    let nul = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let exe_name = String::from_utf16_lossy(&entry.szExeFile[..nul]);
+                    if targets.iter().any(|t| exe_name.eq_ignore_ascii_case(t)) {
+                        found = true;
+                        break;
+                    }
+                    if Process32NextW(snapshot, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snapshot);
+        }
+        found
     }
 
     fn scan_uninstall_registry(id: ComponentId) -> Vec<(PathBuf, Option<String>)> {
@@ -1036,6 +1150,23 @@ mod windows_impl {
     }
 }
 
+/// 安装器退出（或边界超时）后等待注册表 `Uninstall` 项与 `resources/bin/orca.*` 落盘收敛（最长 15s）。
+async fn wait_for_desktop_inspection_settle(
+    id: ComponentId,
+    minimum_version: &str,
+    max_wait: Duration,
+) -> DesktopInspection {
+    let deadline = std::time::Instant::now() + max_wait;
+    let mut last = inspect_installed_desktop(id, minimum_version);
+    while !matches!(last, DesktopInspection::Satisfied(_))
+        && std::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        last = inspect_installed_desktop(id, minimum_version);
+    }
+    last
+}
+
 /// 确定性静默安装或覆盖升级桌面应用，成功后复验实测版本不低于 `minimum_version` 并返回应用信息。
 pub async fn install_desktop_artifact(
     id: ComponentId,
@@ -1044,9 +1175,19 @@ pub async fn install_desktop_artifact(
     bundled_version: &str,
     minimum_version: &str,
 ) -> Result<DetectedDesktopApp, String> {
+    let mut nsis_timed_out = false;
     match format {
         "msi" => install_windows_msi(id, artifact_path).await?,
-        "nsis" | "exe" => install_windows_nsis(id, artifact_path).await?,
+        "nsis" | "exe" => {
+            if let Err(err) = install_windows_nsis(id, artifact_path).await {
+                if err.contains("执行超时") {
+                    // 即使 NSIS 触及超时上限，仍进入版本收敛复验：若磁盘/注册表已真实落盘达标则直接判成功
+                    nsis_timed_out = true;
+                } else {
+                    return Err(err);
+                }
+            }
+        }
         "dmg" => install_macos_dmg(id, artifact_path).await?,
         "appimage" => {
             let exe = install_linux_appimage(id, artifact_path, bundled_version).await?;
@@ -1061,16 +1202,33 @@ pub async fn install_desktop_artifact(
         other => return Err(format!("不支持的桌面制品格式: {other}")),
     }
 
-    match inspect_installed_desktop(id, minimum_version) {
+    let settle_window = if cfg!(windows) {
+        Duration::from_secs(15)
+    } else {
+        Duration::from_secs(3)
+    };
+    match wait_for_desktop_inspection_settle(id, minimum_version, settle_window).await {
         DesktopInspection::Satisfied(app) => Ok(app),
-        DesktopInspection::NeedsUpgrade { reason, .. } => Err(format!(
-            "{} 覆盖升级命令已执行，但版本复验未达标: {reason}",
-            id.title()
-        )),
-        DesktopInspection::Missing => Err(format!(
-            "{} 静默安装命令已退出，但在注册表及标准应用目录未检测到有效主程序",
-            id.title()
-        )),
+        DesktopInspection::NeedsUpgrade { reason, .. } => {
+            if nsis_timed_out {
+                Err(format!("{} 安装器执行超时（复验未达标: {reason}）", id.title()))
+            } else {
+                Err(format!(
+                    "{} 覆盖升级命令已执行，但版本复验未达标: {reason}",
+                    id.title()
+                ))
+            }
+        }
+        DesktopInspection::Missing => {
+            if nsis_timed_out {
+                Err(format!("{} 安装器执行超时", id.title()))
+            } else {
+                Err(format!(
+                    "{} 静默安装命令已退出，但在注册表及标准应用目录未检测到有效主程序",
+                    id.title()
+                ))
+            }
+        }
     }
 }
 
@@ -1099,61 +1257,40 @@ async fn install_windows_msi(id: ComponentId, msi_path: &Path) -> Result<(), Str
         cmd.arg("/i")
             .arg(&staged_msi)
             .args(["/qn", "/norestart", "/l*v"])
-            .arg(&msi_log)
-            .stdin(std::process::Stdio::null());
+            .arg(&msi_log);
         #[cfg(windows)]
         cmd.creation_flags(0x08000000);
 
-        let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-            .await
-            .map_err(|_| format!("{} MSI 静默安装超时", id.title()))?
-            .map_err(|e| format!("启动 msiexec 失败: {e}"))?;
+        let status = match super::proc_exec::run_silent_installer(
+            cmd,
+            Duration::from_secs(180),
+            &format!("{} MSI", id.title()),
+        )
+        .await
+        {
+            Ok(st) => st,
+            Err(super::proc_exec::InstallerExecError::Timeout(_)) => {
+                return Err(format!("{} MSI 静默安装超时", id.title()));
+            }
+            Err(super::proc_exec::InstallerExecError::SpawnFailed(e))
+            | Err(super::proc_exec::InstallerExecError::WaitFailed(e)) => return Err(e),
+        };
 
-        if out.status.success() || out.status.code() == Some(3010) {
+        if status.success() || status.code() == Some(3010) {
             return Ok(());
         }
-        if out.status.code() == Some(1618) && attempt < 4 {
+        if status.code() == Some(1618) && attempt < 4 {
             tokio::time::sleep(Duration::from_secs(4 * attempt)).await;
             continue;
         }
-        let log_tail = std::fs::read(&msi_log)
+        let detail = std::fs::read(&msi_log)
             .ok()
-            .map(|bytes| {
-                // msiexec /l*v 默认可能输出 UTF-16LE 或 ANSI/UTF-8
-                if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
-                    let u16s: Vec<u16> = bytes[2..]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    String::from_utf16_lossy(&u16s)
-                } else {
-                    String::from_utf8_lossy(&bytes).into_owned()
-                }
-            })
-            .map(|s| {
-                let tail: Vec<&str> = s
-                    .lines()
-                    .rev()
-                    .filter(|l| {
-                        let lower = l.to_ascii_lowercase();
-                        lower.contains("error")
-                            || lower.contains("return value 3")
-                            || lower.contains("installation failed")
-                    })
-                    .take(4)
-                    .collect();
-                tail.into_iter().rev().collect::<Vec<_>>().join(" | ")
-            })
+            .map(|bytes| extract_msi_log_error_tail(&bytes))
             .unwrap_or_default();
-        let detail = if !log_tail.is_empty() {
-            log_tail
-        } else {
-            String::from_utf8_lossy(&out.stderr).trim().to_owned()
-        };
         return Err(format!(
             "{} MSI 安装失败，退出码 {:?}: {}",
             id.title(),
-            out.status.code(),
+            status.code(),
             detail
         ));
     }
@@ -1161,23 +1298,41 @@ async fn install_windows_msi(id: ComponentId, msi_path: &Path) -> Result<(), Str
 }
 
 async fn install_windows_nsis(id: ComponentId, exe_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    if id == ComponentId::Orca {
+        windows_impl::wait_if_windows_installer_running(
+            &["orca-windows-setup.exe", "orca-setup.exe", "orca-windows-setup-arm64.exe"],
+            Duration::from_secs(30),
+        )
+        .await;
+    }
+
     let clean_exe = crate::bundle::strip_windows_verbatim_prefix(exe_path);
     let mut cmd = Command::new(&clean_exe);
-    cmd.arg("/S")
-        .stdin(std::process::Stdio::null());
+    cmd.arg("/S");
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
 
-    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
-        .await
-        .map_err(|_| format!("{} 安装器执行超时", id.title()))?
-        .map_err(|e| format!("启动 {} 安装器失败: {e}", id.title()))?;
+    let status = match super::proc_exec::run_silent_installer(
+        cmd,
+        Duration::from_secs(240),
+        &format!("{} 安装器", id.title()),
+    )
+    .await
+    {
+        Ok(st) => st,
+        Err(super::proc_exec::InstallerExecError::Timeout(_)) => {
+            return Err(format!("{} 安装器执行超时", id.title()));
+        }
+        Err(super::proc_exec::InstallerExecError::SpawnFailed(e))
+        | Err(super::proc_exec::InstallerExecError::WaitFailed(e)) => return Err(e),
+    };
 
-    if !out.status.success() {
+    if !status.success() {
         return Err(format!(
             "{} 静默安装退出码异常: {:?}",
             id.title(),
-            out.status.code()
+            status.code()
         ));
     }
     Ok(())
@@ -1464,5 +1619,27 @@ mod tests {
             select_windows_version(Some("1.4.0"), None).as_deref(),
             Some("1.4.0")
         );
+    }
+
+    #[test]
+    fn windows_orca_cli_probe_triggers_on_empty_truncated_or_low_versions() {
+        assert!(should_probe_windows_orca_cli_version(Some("1.4.0"), None));
+        assert!(should_probe_windows_orca_cli_version(Some("1.4.0"), Some("")));
+        assert!(should_probe_windows_orca_cli_version(Some("1.4.0"), Some("1.4.0")));
+        assert!(should_probe_windows_orca_cli_version(Some("1.4.299"), Some("1.4.299")));
+        assert!(should_probe_windows_orca_cli_version(None, None));
+        // 注册表已明确给出 >= 1.4.300 且非 .0 截断版时无需额外启动子进程
+        assert!(!should_probe_windows_orca_cli_version(Some("1.4.0"), Some("1.4.314")));
+    }
+
+    #[test]
+    fn extract_msi_log_error_tail_supports_chinese_and_utf16le_logs() {
+        let zh_log = "MSI (s) (12:34): 正在执行操作\nMSI (s) (12:34): 操作结束 12:00:01: InstallFinalize。返回值 3。\n";
+        let mut utf16 = vec![0xFFu8, 0xFEu8];
+        for unit in zh_log.encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        let tail = extract_msi_log_error_tail(&utf16);
+        assert!(tail.contains("返回值 3"), "unexpected zh msi tail: {tail}");
     }
 }
