@@ -14,7 +14,14 @@ export const VALID_SCENES = [
 export const VALID_TIERS = ["ci-basic", "bundle-check", "device-core", "ai-repair"];
 export const VALID_STATUSES = ["active", "draft", "deprecated"];
 export const VALID_PLATFORMS = ["windows", "macos", "linux"];
-export const VALID_ACCOUNT_PROFILES = ["full", "partial", "no-gpt", "no-balance", "fresh-subsidy"];
+export const VALID_ACCOUNT_PROFILES = [
+  "full",
+  "partial",
+  "no-gpt",
+  "no-balance",
+  "fresh-subsidy",
+  "subscription-only",
+];
 export const MAX_ALWAYS_RUN_ON_RELEASE = 10;
 export const MAX_LIVE_SELECTED = 3;
 

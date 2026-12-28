@@ -93,7 +93,7 @@
     },
     "accountProfile": {
       "type": "string",
-      "enum": ["full", "partial", "no-gpt", "no-balance", "fresh-subsidy"]
+      "enum": ["full", "partial", "no-gpt", "no-balance", "fresh-subsidy", "subscription-only"]
     },
     "fromFeedback": {
       "type": "object",

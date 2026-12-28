@@ -1262,6 +1262,7 @@ mod acl_consistency_tests {
             plan_ready: true,
             needs_recharge: false,
             recharge_notice: Some("当前模型钱包余额 ¥5.00，充值满 ¥10 后即可继续".into()),
+            recharge_action_path: Some(crate::auth::WALLET_RECHARGE_PATH.into()),
             authorized_agent_count: 3,
 
             target: "windows-x64".into(),

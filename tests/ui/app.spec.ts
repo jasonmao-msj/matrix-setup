@@ -2009,3 +2009,137 @@ test("打开 Orca 钱包引导：待激活展示「最后一步 · 开启 AI 对
 
   await expect(bubble).toBeHidden({ timeout: 4500 });
 });
+
+test("订阅配额/时段窗口触顶与订阅路径白名单：区分模型钱包余额不足并跳转 /console/subscription?from=installer", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    let overageEnabled = false;
+    const websitePaths: string[] = [];
+
+    const mockState = {
+      appVersion: "0.5.20",
+      connected: true,
+      accountEmail: "sub-only@example.com",
+      accountNickname: "SubOnly",
+      maskedKey: "sk-t••••2026",
+      planReady: true,
+      needsRecharge: false,
+      rechargeNotice: null as string | null,
+      rechargeActionPath: null as string | null,
+      authorizedAgentCount: 3,
+      target: "macos-arm64",
+      bundleMode: "thin" as const,
+      installOrca: true,
+      hasInstalled: false,
+      aiRepair: {
+        running: false,
+        phase: "idle" as const,
+        component: null,
+        engine: null,
+        round: 0,
+        maxRounds: 3,
+        startedAt: 0,
+        elapsedMs: 0,
+        message: "",
+        steps: [],
+        touchedFiles: [],
+        pendingQuestion: null,
+        hasPendingNote: false,
+        lastResult: null,
+      },
+      installDir: "~/.local/bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        { id: "codex", title: "Codex CLI", kind: "cli", status: "pending", installed: false, version: "0.177.4", selectedModel: null, detail: "", modelProbes: [] },
+        { id: "claude", title: "Claude Code", kind: "cli", status: "pending", installed: false, version: "2.1.334", selectedModel: null, detail: "", modelProbes: [] },
+        { id: "agy", title: "Antigravity CLI", kind: "cli", status: "pending", installed: false, version: "1.5.30", selectedModel: null, detail: "", modelProbes: [] },
+        { id: "ccswitch", title: "CC Switch", kind: "desktop", status: "pending", installed: false, version: "4.0.54", selectedModel: null, detail: "" },
+        { id: "orca", title: "Orca", kind: "desktop", status: "pending", installed: false, version: "1.4.316", selectedModel: null, detail: "" },
+      ],
+      events: [],
+    };
+
+    const w = window as unknown as Record<string, unknown>;
+    w.__ENABLE_OVERAGE__ = () => {
+      overageEnabled = true;
+    };
+    w.__GET_SUB_PATHS__ = () => websitePaths;
+    w.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return null;
+        if (cmd === "setup_open_website") {
+          websitePaths.push(String(args.path ?? ""));
+          return null;
+        }
+        if (cmd === "setup_start_install") {
+          if (!overageEnabled) {
+            mockState.needsRecharge = true;
+            mockState.rechargeNotice =
+              "当前订阅配额或时段窗口已触顶，请等待自动恢复，或前往官网工作台开启模型钱包超额使用";
+            mockState.rechargeActionPath = "/console/subscription?from=installer";
+            mockState.hasFailure = true;
+            mockState.rows[1].status = "failed";
+            mockState.rows[1].detail = mockState.rechargeNotice;
+            return structuredClone(mockState);
+          }
+          mockState.needsRecharge = false;
+          mockState.rechargeNotice = null;
+          mockState.rechargeActionPath = null;
+          mockState.hasFailure = false;
+          mockState.hasInstalled = true;
+          for (const row of mockState.rows) {
+            row.status = "ready";
+            row.installed = true;
+            row.detail = "已就绪";
+          }
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_recheck_balance") {
+          if (overageEnabled) {
+            mockState.needsRecharge = false;
+            mockState.rechargeNotice = null;
+            mockState.rechargeActionPath = null;
+            mockState.hasFailure = false;
+            mockState.rows[1].status = "pending";
+            mockState.rows[1].detail = "";
+          }
+          return structuredClone(mockState);
+        }
+        return null;
+      },
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "一键安装" }).click();
+
+  const tip = page.locator(".recharge-stage-tip");
+  await expect(tip).toContainText("当前订阅配额或时段窗口已触顶");
+  await expect(tip).toContainText("超额使用");
+  await expect(tip).not.toContainText("套餐");
+  await expect(tip).not.toContainText("余额不足");
+
+  await page.getByRole("button", { name: "前往官网管理订阅 ↗" }).click();
+  await expect(tip).toContainText("已在浏览器打开订阅页");
+
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__ENABLE_OVERAGE__");
+    if (typeof fn === "function") fn();
+  });
+  await page.getByRole("button", { name: "已开启或恢复，继续" }).click();
+  await expect(page.getByRole("button", { name: "打开 Orca" })).toBeVisible();
+
+  const paths = await page.evaluate(() => {
+    const fn = Reflect.get(window, "__GET_SUB_PATHS__");
+    return typeof fn === "function" ? fn() : [];
+  });
+  expect(paths).toEqual(["/console/subscription?from=installer"]);
+});
