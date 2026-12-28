@@ -171,37 +171,39 @@ fn evaluate_login_eligibility(
         }
     };
 
-    // 1. 优先采信实时刷新的 POST /api/console/model-wallet 门禁结论
+    // 1. 优先采信实时刷新的 POST /api/console/model-wallet 门禁结论：
+    //    显式 installerEligible=true/false 拥有最高权威；仅在缺失 installerEligible 时才参考 subscription.active 或余额回退。
     if let Some(mw) = mw_doc {
-        let mw_eligible = extract_installer_eligible(mw);
-        let mw_sub_active = extract_subscription_active(mw);
-        if mw_eligible == Some(true) || mw_sub_active == Some(true) {
-            return LoginEligibilityDecision::Allow;
-        }
-        if mw_eligible == Some(false) {
-            return make_block(Some(mw));
-        }
-        // model-wallet 明确返回 subscription=null/active=false 且未带 installerEligible 时，
-        // 绝不回退到可能已过期的 home.subscription.active=true；直接走按量余额门槛复核。
-        if mw_sub_active == Some(false) {
-            return match effective_balance_e4 {
-                Some(b) if b < min_e4 => make_block(Some(mw)),
-                _ => LoginEligibilityDecision::Allow,
-            };
+        match extract_installer_eligible(mw) {
+            Some(true) => return LoginEligibilityDecision::Allow,
+            Some(false) => return make_block(Some(mw)),
+            None => match extract_subscription_active(mw) {
+                Some(true) => return LoginEligibilityDecision::Allow,
+                // model-wallet 明确返回 subscription=null/active=false 且未带 installerEligible 时，
+                // 绝不回退到可能已过期的 home.subscription.active=true；直接走按量余额门槛复核。
+                Some(false) => {
+                    return match effective_balance_e4 {
+                        Some(b) if b < min_e4 => make_block(Some(mw)),
+                        _ => LoginEligibilityDecision::Allow,
+                    };
+                }
+                None => {}
+            },
         }
     }
 
     // 2. 其次采信 GET /api/console/home 的门禁字段（model-wallet 暂不可用或未携带新字段时）
-    let home_eligible = extract_installer_eligible(home_doc);
-    let home_sub_active = extract_subscription_active(home_doc);
-    if home_eligible == Some(true) || home_sub_active == Some(true) {
-        return LoginEligibilityDecision::Allow;
-    }
-    if home_eligible == Some(false) {
-        return make_block(None);
+    match extract_installer_eligible(home_doc) {
+        Some(true) => return LoginEligibilityDecision::Allow,
+        Some(false) => return make_block(None),
+        None => {
+            if extract_subscription_active(home_doc) == Some(true) {
+                return LoginEligibilityDecision::Allow;
+            }
+        }
     }
 
-    // 3. 兼容老服务端（缺少 installerEligible 与 subscription 字段）：保留旧 ¥10 余额门槛回退判断
+    // 3. 兼容老服务端（缺少 installerEligible 且无有效订阅）：保留旧 ¥10 余额门槛回退判断
     if let Some(balance_e4) = effective_balance_e4 {
         if balance_e4 < min_e4 {
             return make_block(mw_doc);
@@ -1515,5 +1517,49 @@ mod tests {
         assert_eq!(err2.code, "INSUFFICIENT_QUOTA");
         assert_eq!(err2.message, "请先前往官网开通订阅或充值");
         assert_eq!(err2.action_path.as_deref(), Some(WALLET_RECHARGE_PATH));
+    }
+
+    #[test]
+    fn explicit_installer_eligible_false_blocks_even_when_subscription_active_is_true() {
+        // 防风控绕过：当同一响应同时存在 installerEligible=false 与 subscription.active=true 时，
+        // 显式 installerEligible=false 必须优先拦截，不能被 subscription.active=true 绕过。
+        let home_with_active_sub = json!({
+            "modelWallet": { "balanceE4": 0 },
+            "installerEligible": false,
+            "subscription": { "active": true, "planName": "Pro 订阅" },
+            "notice": "账号暂受风控限制，请前往官网工作台查看",
+            "actionPath": "/console/subscription?from=installer"
+        });
+        assert_eq!(
+            evaluate_login_eligibility(&home_with_active_sub, None, "pw"),
+            LoginEligibilityDecision::Block {
+                message: "账号暂受风控限制，请前往官网工作台查看".into(),
+                action_path: SUBSCRIPTION_INSTALLER_PATH.into(),
+                balance_e4: Some(0),
+                min_e4: INSTALL_MIN_BALANCE_E4,
+            }
+        );
+
+        let home_ok = json!({
+            "modelWallet": { "balanceE4": 500_000 },
+            "installerEligible": true,
+            "subscription": { "active": true }
+        });
+        let mw_blocked = json!({
+            "modelWallet": { "balanceE4": 500_000 },
+            "installerEligible": false,
+            "subscription": { "active": true },
+            "notice": "实时校验拒绝放行",
+            "actionPath": "/console/center"
+        });
+        assert_eq!(
+            evaluate_login_eligibility(&home_ok, Some(&mw_blocked), "pw"),
+            LoginEligibilityDecision::Block {
+                message: "实时校验拒绝放行".into(),
+                action_path: "/console/center".into(),
+                balance_e4: Some(500_000),
+                min_e4: INSTALL_MIN_BALANCE_E4,
+            }
+        );
     }
 }

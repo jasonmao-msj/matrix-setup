@@ -2143,3 +2143,95 @@ test("订阅配额/时段窗口触顶与订阅路径白名单：区分模型钱�
   });
   expect(paths).toEqual(["/console/subscription?from=installer"]);
 });
+
+test("服务端自定义门禁 notice（不含硬编码关键词）：startInstall 抛错先拉 snapshot 命中 needsRecharge 并弹出开通订阅门禁", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const websitePaths: string[] = [];
+    const customNotice = "账号暂未激活桌面使用资格，请先前往官网开通";
+    const mockState = {
+      appVersion: "0.5.20",
+      connected: true,
+      accountEmail: "custom-gate@example.com",
+      accountNickname: "CustomGate",
+      maskedKey: "sk-t••••3030",
+      planReady: true,
+      needsRecharge: false,
+      rechargeNotice: null as string | null,
+      rechargeActionPath: null as string | null,
+      authorizedAgentCount: 3,
+      target: "macos-arm64",
+      bundleMode: "thin" as const,
+      installOrca: true,
+      hasInstalled: false,
+      aiRepair: {
+        running: false,
+        phase: "idle" as const,
+        component: null,
+        engine: null,
+        round: 0,
+        maxRounds: 3,
+        startedAt: 0,
+        elapsedMs: 0,
+        message: "",
+        steps: [],
+        touchedFiles: [],
+        pendingQuestion: null,
+        hasPendingNote: false,
+        lastResult: null,
+      },
+      installDir: "~/.local/bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        { id: "codex", title: "Codex CLI", kind: "cli", status: "pending", installed: false, version: "0.177.4", selectedModel: null, detail: "", modelProbes: [] },
+        { id: "claude", title: "Claude Code", kind: "cli", status: "pending", installed: false, version: "2.1.334", selectedModel: null, detail: "", modelProbes: [] },
+        { id: "agy", title: "Antigravity CLI", kind: "cli", status: "pending", installed: false, version: "1.5.30", selectedModel: null, detail: "", modelProbes: [] },
+        { id: "ccswitch", title: "CC Switch", kind: "desktop", status: "pending", installed: false, version: "4.0.54", selectedModel: null, detail: "" },
+        { id: "orca", title: "Orca", kind: "desktop", status: "pending", installed: false, version: "1.4.316", selectedModel: null, detail: "" },
+      ],
+      events: [],
+    };
+
+    const w = window as unknown as Record<string, unknown>;
+    w.__GET_CUSTOM_GATE_PATHS__ = () => websitePaths;
+    w.__TAURI_INTERNALS__ = {
+      transformCallback: () => 1,
+      invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return null;
+        if (cmd === "setup_open_website") {
+          websitePaths.push(String(args.path ?? ""));
+          return null;
+        }
+        if (cmd === "setup_start_install") {
+          // 模拟后端先写入 needsRecharge + 自定义 notice + 合法 actionPath，然后以不含硬编码关键词的 Err 返回
+          mockState.needsRecharge = true;
+          mockState.rechargeNotice = customNotice;
+          mockState.rechargeActionPath = "/console/subscription?from=installer";
+          throw customNotice;
+        }
+        return null;
+      },
+    };
+  });
+
+  await page.goto("/");
+  await page.getByRole("button", { name: "一键安装" }).click();
+
+  await expect(page.locator(".msg-banner.is-error")).toHaveCount(0);
+  const tip = page.locator(".recharge-stage-tip");
+  await expect(tip).toContainText("账号暂未激活桌面使用资格，请先前往官网开通");
+  await page.getByRole("button", { name: "前往官网开通订阅 ↗" }).click();
+
+  const paths = await page.evaluate(() => {
+    const fn = Reflect.get(window, "__GET_CUSTOM_GATE_PATHS__");
+    return typeof fn === "function" ? fn() : [];
+  });
+  expect(paths).toEqual(["/console/subscription?from=installer"]);
+});

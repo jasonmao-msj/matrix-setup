@@ -21,6 +21,7 @@ test("前端外链动作路径白名单：放行订阅与钱包相对路径，�
     sanitizeInstallerActionPath(WALLET_RECHARGE_PATH),
     "/console/wallet?from=installer"
   );
+  assert.equal(sanitizeInstallerActionPath("/console"), "/console");
   assert.equal(sanitizeInstallerActionPath("/console/center"), "/console/center");
 
   assert.equal(isSubscriptionActionPath(SUBSCRIPTION_PATH), true);

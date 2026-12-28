@@ -386,13 +386,14 @@ export type WebsitePath =
   | "register"
   | "forgot"
   | "console"
+  | "/console"
   | "/console/center"
   | "/console/wallet"
   | typeof WALLET_RECHARGE_PATH
   | typeof SUBSCRIPTION_PATH
   | typeof SUBSCRIPTION_INSTALLER_PATH;
 
-const ALLOWED_INSTALLER_ACTION_PATHS = new Set<string>([
+const ALLOWED_INSTALLER_ACTION_PATHS = new Set<WebsitePath>([
   "/console",
   "/console/center",
   "/console/wallet",
@@ -406,7 +407,7 @@ export function sanitizeInstallerActionPath(
 ): WebsitePath | null {
   if (!path) return null;
   const trimmed = path.trim();
-  if (!ALLOWED_INSTALLER_ACTION_PATHS.has(trimmed)) return null;
+  if (!ALLOWED_INSTALLER_ACTION_PATHS.has(trimmed as WebsitePath)) return null;
   return trimmed as WebsitePath;
 }
 

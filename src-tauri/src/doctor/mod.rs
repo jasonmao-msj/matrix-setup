@@ -2681,6 +2681,27 @@ where
             Err(verify_err) => {
                 let safe_verify_err = Diagnostics::redact(&verify_err, Some(api_key));
 
+                // 若独立确定性复验触发余额不足或订阅配额/时段窗口触顶，立即早停，绝不空耗后续轮次额度
+                if crate::models::is_quota_or_subscription_limit_text(&verify_err) {
+                    log.write_stage(
+                        "INFO",
+                        "doctor.stop_billing",
+                        format!(
+                            "[{} 计费/配额早停] {} 在第 {round}/{max_rounds} 轮复验命中余额或订阅配额限制，停止后续重试",
+                            active.engine.title(),
+                            fault.component_title
+                        ),
+                        Some(api_key),
+                    );
+                    return Err(RepairLoopError::Failed {
+                        message: safe_verify_err.clone(),
+                        engine: Some(active.engine),
+                        rounds: round,
+                        summary: safe_verify_err,
+                        touched_files: all_touched_files,
+                    });
+                }
+
                 // 若 AI 明确宣告 unfixable 且确定性终验也确认未通过，体面提前收尾不再空耗剩余轮次
                 if parsed_outcome
                     .as_ref()
@@ -4109,5 +4130,70 @@ done
         let task = diag.last_task().expect("task recorded");
         assert_eq!(task.outcome, "healed");
         assert_eq!(task.exit_code, Some(0));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn repair_loop_stops_immediately_on_subscription_or_wallet_quota_verify_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let count_file = tmp.path().join("invocations.log");
+        let script = tmp.path().join("mock-quota-stop-cli");
+        write_exec_script(
+            &script,
+            &format!(
+                r#"#!/bin/sh
+echo "run" >> "{count_file}"
+printf '{{"status":"fixed","summary":"tried fixing","touchedFiles":[]}}\n' > repair-outcome.json
+printf '{{"type":"turn.completed"}}\n'
+exit 0
+"#,
+                count_file = count_file.display()
+            ),
+        );
+
+        let engines = vec![ResolvedDoctorEngine {
+            engine: ComponentId::Codex,
+            binary: script,
+            model: "gpt-6.3-astra".into(),
+            candidate_models: vec!["gpt-6.3-astra".into()],
+            from_installed: true,
+            is_codex_package_archive: false,
+        }];
+        let diag = Diagnostics::in_memory();
+        let (_tx, mut rx) = watch::channel(RepairControlState::default());
+
+        let err = repair_with_ai_session(
+            &engines,
+            make_base_fault(tmp.path(), false),
+            "sk-test",
+            &diag,
+            WatchdogConfig::default(),
+            &mut rx,
+            Vec::new,
+            |_| {},
+            Vec::new,
+            |_| async { Err(UserWaitAbort::Cancelled) },
+            |_| async {
+                Err::<String, String>(crate::models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.to_owned())
+            },
+        )
+        .await
+        .expect_err("subscription quota limit must fail fast without retrying");
+
+        match err {
+            RepairLoopError::Failed {
+                message, rounds, ..
+            } => {
+                assert_eq!(rounds, 1, "must early-stop on round 1 without burning remaining rounds");
+                assert_eq!(message, crate::models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE);
+            }
+            other => panic!("expected RepairLoopError::Failed, got {other:?}"),
+        }
+
+        let runs = std::fs::read_to_string(&count_file)
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(runs, 1, "mock CLI should only be invoked once");
     }
 }

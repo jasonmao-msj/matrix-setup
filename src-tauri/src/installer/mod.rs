@@ -4250,7 +4250,8 @@ impl SetupCoordinator {
                     let is_quota_err = res
                         .error
                         .as_deref()
-                        .is_some_and(models::is_quota_or_subscription_limit_text);
+                        .is_some_and(models::is_quota_or_subscription_limit_text)
+                        || coord.state.lock().unwrap().needs_recharge;
                     if phase != AiRepairPhase::Cancelled
                         && !is_quota_err
                         && !(coord.bundle.manifest.stub

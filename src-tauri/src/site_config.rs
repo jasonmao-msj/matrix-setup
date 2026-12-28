@@ -377,6 +377,20 @@ where
     Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn deserialize_min_install_fen<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_else(default_min_install_fen))
+}
+
+fn deserialize_min_install_e4<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_else(default_min_install_e4))
+}
+
 /// 官网 `GET /api/installer/balance` 返回的实时安装门禁、订阅状态与模型钱包余额。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -385,9 +399,15 @@ pub struct InstallerBalanceInfo {
     pub balance_fen: i64,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub balance_e4: i64,
-    #[serde(default = "default_min_install_fen")]
+    #[serde(
+        default = "default_min_install_fen",
+        deserialize_with = "deserialize_min_install_fen"
+    )]
     pub min_install_fen: i64,
-    #[serde(default = "default_min_install_e4")]
+    #[serde(
+        default = "default_min_install_e4",
+        deserialize_with = "deserialize_min_install_e4"
+    )]
     pub min_install_e4: i64,
     pub eligible: bool,
     #[serde(default, alias = "eligibility_source")]
@@ -1550,10 +1570,10 @@ mod tests {
                     200,
                     r#"{"balanceFen":0,"balanceE4":0,"minInstallFen":1000,"minInstallE4":100000,"eligible":false,"actionPath":"https://evil.example/console/subscription","notice":"自定义拦截文案","stale":false}"#,
                 ),
-                // 4. 恶意协议相对/穿越 actionPath 必须被净化为 None
+                // 4. 恶意协议相对/穿越 actionPath 必须被净化为 None，且显式 null 数值字段需回退默认门槛不报解析错误
                 (
                     200,
-                    r#"{"balanceFen":0,"balanceE4":0,"eligible":false,"actionPath":"//evil.example/phish","stale":false}"#,
+                    r#"{"balanceFen":null,"balanceE4":null,"minInstallFen":null,"minInstallE4":null,"eligible":false,"hasActiveSubscription":null,"actionPath":"//evil.example/phish","stale":null}"#,
                 ),
             ];
             for (code, body) in responses {
@@ -1609,7 +1629,12 @@ mod tests {
         match fetch_installer_balance(&root, "sk-sub-zero-key", &log).await {
             InstallerBalanceCheck::Insufficient(info) => {
                 assert_eq!(info.action_path, None, "protocol-relative URL must be stripped");
+                assert_eq!(info.balance_fen, 0);
+                assert_eq!(info.balance_e4, 0);
+                assert_eq!(info.min_install_fen, crate::auth::INSTALL_MIN_BALANCE_FEN);
                 assert_eq!(info.min_install_e4, crate::auth::INSTALL_MIN_BALANCE_E4);
+                assert!(!info.has_active_subscription);
+                assert!(!info.stale);
             }
             other => panic!("expected Insufficient, got {other:?}"),
         }
