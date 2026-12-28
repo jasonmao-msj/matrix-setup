@@ -1808,6 +1808,24 @@ test("Mock 官网路由：/api/installer/balance（含 no-balance 分流）与 /
     assert.equal(noBalJson.eligible, false);
     assert.equal(noBalJson.balanceE4, 0);
 
+    // 3. 纯订阅 ¥0 余额账号（subscription-only）：balanceE4=0 但 eligible=true 且带订阅元数据
+    const startSubOnly = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      accountProfile: "subscription-only",
+    }, ctx);
+    assert.equal(startSubOnly.ok, true, startSubOnly.detail);
+    const subOnlyRes = await fetch(`${ctx.childEnv.TOKEN_MATRIX_SITE_URL}/api/installer/balance`);
+    assert.equal(subOnlyRes.status, 200);
+    const subOnlyJson = await subOnlyRes.json();
+    assert.equal(subOnlyJson.eligible, true);
+    assert.equal(subOnlyJson.balanceE4, 0);
+    assert.equal(subOnlyJson.eligibilitySource, "subscription");
+    assert.equal(subOnlyJson.hasActiveSubscription, true);
+    assert.equal(subOnlyJson.subscriptionPlanName, "Pro 订阅");
+    assert.equal(subOnlyJson.actionPath, "/console/subscription");
+
     await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
   } finally {
     await cleanup();

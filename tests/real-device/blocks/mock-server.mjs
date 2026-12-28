@@ -46,6 +46,7 @@ const VALID_ACCOUNT_PROFILES = new Set([
   "no-gpt",
   "no-balance",
   "fresh-subsidy",
+  "subscription-only",
 ]);
 
 const VALID_DOWNLOAD_MODES = new Set([
@@ -1035,6 +1036,27 @@ export const startMockGatewayBlock = {
                 minInstallFen: 1_000,
                 minInstallE4: 100_000,
                 eligible: false,
+                eligibilitySource: "none",
+                hasActiveSubscription: false,
+                subscriptionPlanName: null,
+                actionPath: "/console/wallet?from=installer",
+                notice: null,
+                stale: false,
+              });
+              return;
+            }
+            if (accountProfile === "subscription-only") {
+              sendJson(res, 200, {
+                balanceFen: 0,
+                balanceE4: 0,
+                minInstallFen: 1_000,
+                minInstallE4: 100_000,
+                eligible: true,
+                eligibilitySource: "subscription",
+                hasActiveSubscription: true,
+                subscriptionPlanName: "Pro 订阅",
+                actionPath: "/console/subscription",
+                notice: null,
                 stale: false,
               });
               return;
@@ -1045,6 +1067,11 @@ export const startMockGatewayBlock = {
               minInstallFen: 1_000,
               minInstallE4: 100_000,
               eligible: true,
+              eligibilitySource: "wallet",
+              hasActiveSubscription: false,
+              subscriptionPlanName: null,
+              actionPath: "/console/wallet?from=installer",
+              notice: null,
               stale: false,
             });
             return;

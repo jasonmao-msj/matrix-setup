@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "A08-subscription-zero-balance-install-pass",
+  "title": "纯订阅 ¥0 模型钱包余额放行安装与全档位模型探针验收",
+  "scene": "A-新用户",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/auth.rs",
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/models.rs",
+    "src/setup.ts",
+    "src/App.vue"
+  ],
+  "tags": ["auth", "balance", "subscription", "site-config"],
+  "accountProfile": "subscription-only",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "~/.token-matrix"]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "accountProfile": "subscription-only"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install",
+    "steps": [
+      "启动模拟有效订阅且按量模型钱包余额 ¥0（balanceE4=0, eligible=true, eligibilitySource=subscription, hasActiveSubscription=true）的本地 0 元 Mock 官网与网关",
+      "触发自动连接与完整安装流，验证安装器直接采信服务端 eligible=true 放行装机，不被本地 ¥10 模型钱包余额门槛误拦，完整写入 CLI 配置并通过全部模型探针与零 AI 兜底"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectReady": true,
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready",
+        "agy": "ready"
+      },
+      "expectMinProbes": 3
+    },
+    {
+      "block": "mock_gateway_assert",
+      "minBalanceChecks": 1,
+      "maxDoctorCalls": 0,
+      "expectProbeWindow": true,
+      "zeroUpstreamLeak": true
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": ["env.ANTHROPIC_AUTH_TOKEN", "env.ANTHROPIC_BASE_URL"]
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": [
+        "model_provider",
+        "model_providers.OpenAI.base_url",
+        "model_providers.OpenAI.experimental_bearer_token"
+      ],
+      "equals": {
+        "model_provider": "OpenAI"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.gemini/config/config.json",
+      "keys": ["gateway.enabled", "gateway.url", "gateway.apiKey"],
+      "equals": {
+        "gateway.enabled": true
+      }
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在桌面端使用已开通有效订阅但按量模型钱包余额为 ¥0 的账号完成邮箱登录与一键安装，确认不被 ¥10 余额门槛拦截且全程正常就绪",
+    "当订阅配额或时段窗口触顶返回 429 时，确认界面提示等待自动恢复或前往官网工作台开启模型钱包超额使用，且跳转按钮可打开 /console/subscription?from=installer"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

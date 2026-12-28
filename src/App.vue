@@ -10,11 +10,16 @@ import {
   formatRowSubDetail,
 } from "./statusCopy";
 import {
+  SUBSCRIPTION_INSTALLER_PATH,
+  SUBSCRIPTION_QUOTA_LIMIT_MESSAGE,
   WALLET_RECHARGE_PATH,
   api,
   formatError,
   isQuotaErrorText,
+  isSubscriptionActionPath,
+  isSubscriptionQuotaErrorText,
   parseLoginError,
+  sanitizeInstallerActionPath,
   type AiRepairPhase,
   type CliComponentId,
   type CliProviderOption,
@@ -60,9 +65,9 @@ const toastText = ref("");
 let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 interface LoginRechargePrompt {
-  code: "NO_API_KEY" | "INSUFFICIENT_QUOTA";
+  code: "NO_API_KEY" | "INSUFFICIENT_QUOTA" | "SUBSCRIPTION_QUOTA_LIMIT";
   message: string;
-  actionPath: string;
+  actionPath: WebsitePath;
   openedBrowser: boolean;
 }
 
@@ -502,6 +507,31 @@ const currentTickerMessage = computed(() => {
 
 const rechargeNotice = computed(() => state.value?.rechargeNotice?.trim() || "");
 
+const rechargeActionPath = computed<WebsitePath>(
+  () => sanitizeInstallerActionPath(state.value?.rechargeActionPath) ?? WALLET_RECHARGE_PATH
+);
+
+const workspaceSubscriptionQuotaLimited = computed(() =>
+  isSubscriptionQuotaErrorText(rechargeNotice.value)
+);
+
+const workspaceUsesSubscriptionAction = computed(
+  () =>
+    workspaceSubscriptionQuotaLimited.value || isSubscriptionActionPath(rechargeActionPath.value)
+);
+
+const loginPromptIsSubscriptionLimit = computed(
+  () =>
+    loginRechargePrompt.value?.code === "SUBSCRIPTION_QUOTA_LIMIT" ||
+    isSubscriptionQuotaErrorText(loginRechargePrompt.value?.message || "")
+);
+
+const loginPromptUsesSubscriptionAction = computed(
+  () =>
+    loginPromptIsSubscriptionLimit.value ||
+    isSubscriptionActionPath(loginRechargePrompt.value?.actionPath)
+);
+
 const showWorkspaceRechargeGate = computed(
   () =>
     needsRecharge.value &&
@@ -513,8 +543,23 @@ const repairQuotaBlocked = computed(() => {
   if (repairDisplayMode.value !== "failed") return false;
   if (needsRecharge.value) return true;
   const msg = aiRepairState.value?.lastResult?.error || aiRepairState.value?.message || "";
-  return isQuotaErrorText(msg);
+  return isQuotaErrorText(msg) || isSubscriptionQuotaErrorText(msg);
 });
+
+const repairSubscriptionQuotaLimited = computed(() => {
+  if (!repairQuotaBlocked.value) return false;
+  const msg =
+    rechargeNotice.value ||
+    aiRepairState.value?.lastResult?.error ||
+    aiRepairState.value?.message ||
+    "";
+  return isSubscriptionQuotaErrorText(msg);
+});
+
+const repairUsesSubscriptionAction = computed(
+  () =>
+    repairSubscriptionQuotaLimited.value || isSubscriptionActionPath(rechargeActionPath.value)
+);
 
 const statusLineRatio = computed(() => {
   const total = activeRows.value.length;
@@ -1460,7 +1505,8 @@ async function openWebsite(path: WebsitePath | string = "home") {
 }
 
 async function openRechargeFromLogin() {
-  const target = loginRechargePrompt.value?.actionPath || WALLET_RECHARGE_PATH;
+  const target =
+    sanitizeInstallerActionPath(loginRechargePrompt.value?.actionPath) ?? WALLET_RECHARGE_PATH;
   const ok = await openWebsite(target);
   if (!ok) return;
   if (loginRechargePrompt.value) {
@@ -1475,7 +1521,14 @@ async function openRechargeFromLogin() {
 }
 
 async function openRechargeFromWorkspace(resumeAction: "install" | "repair" = "install") {
-  const ok = await openWebsite(WALLET_RECHARGE_PATH);
+  const target =
+    (resumeAction === "repair" && repairSubscriptionQuotaLimited.value) ||
+    workspaceSubscriptionQuotaLimited.value
+      ? isSubscriptionActionPath(rechargeActionPath.value)
+        ? rechargeActionPath.value
+        : SUBSCRIPTION_INSTALLER_PATH
+      : rechargeActionPath.value;
+  const ok = await openWebsite(target);
   if (!ok) return;
   workspaceRechargeOpened.value = true;
   resumeActionAfterRecharge.value = resumeAction;
@@ -1488,6 +1541,10 @@ async function recheckBalanceAndResume(opts: { autoResume?: boolean; silent?: bo
   if (checkingRechargeReturn.value || busy.value || state.value?.running || aiRepairRunning.value) {
     return;
   }
+  const wasSubscriptionGate =
+    workspaceUsesSubscriptionAction.value || repairUsesSubscriptionAction.value;
+  const wasSubscriptionQuotaLimit =
+    workspaceSubscriptionQuotaLimited.value || repairSubscriptionQuotaLimited.value;
   checkingRechargeReturn.value = true;
   errorText.value = "";
   try {
@@ -1504,17 +1561,24 @@ async function recheckBalanceAndResume(opts: { autoResume?: boolean; silent?: bo
         if (repairDisplayMode.value === "failed") {
           repairView.value = "pick";
         }
-        showToast("余额已到账，可以继续修复");
+        showToast(wasSubscriptionGate ? "订阅状态已恢复，可以继续修复" : "余额已到账，可以继续修复");
       } else if (opts.autoResume && (pendingAction === "install" || visualStage.value !== "ready")) {
-        showToast("充值已生效，正在继续…");
+        showToast(wasSubscriptionGate ? "状态已生效，正在继续…" : "充值已生效，正在继续…");
         checkingRechargeReturn.value = false;
         await startInstall();
         return;
       } else {
-        showToast("余额已恢复，可继续使用");
+        showToast(wasSubscriptionGate ? "状态已恢复，可继续使用" : "余额已恢复，可继续使用");
       }
     } else if (!opts.silent) {
-      showToast(nextSnap.rechargeNotice || "暂未检测到余额到账，请完成充值后再试");
+      showToast(
+        nextSnap.rechargeNotice ||
+          (wasSubscriptionQuotaLimit
+            ? "当前订阅配额暂未恢复，请等待窗口重置或前往官网开启模型钱包超额使用"
+            : wasSubscriptionGate
+              ? "暂未检测到订阅生效，请前往官网完成开通后再试"
+              : "暂未检测到余额到账，请完成充值后再试")
+      );
     }
   } catch (err) {
     if (!opts.silent) {
@@ -1539,6 +1603,7 @@ async function onLoginFormSubmit() {
 
 async function submitLogin(opts: { fromRechargeResume?: boolean; silentOnRecharge?: boolean } = {}) {
   if (!canSubmitLogin.value) return;
+  const wasSubscriptionPrompt = loginPromptUsesSubscriptionAction.value;
   busy.value = true;
   errorText.value = "";
   errorActionPath.value = null;
@@ -1555,24 +1620,41 @@ async function submitLogin(opts: { fromRechargeResume?: boolean; silentOnRecharg
     awaitingRechargeFocus.value = false;
     leftWindowForRecharge = false;
     if (opts.fromRechargeResume) {
-      showToast("余额已生效，可以开始安装");
+      showToast(wasSubscriptionPrompt ? "状态已生效，可以开始安装" : "余额已生效，可以开始安装");
     }
   } catch (err) {
     const parsed = parseLoginError(err);
+    const isSubLimit =
+      parsed.code === "SUBSCRIPTION_QUOTA_LIMIT" || isSubscriptionQuotaErrorText(parsed.message);
     if (
       parsed.code === "NO_API_KEY" ||
       parsed.code === "INSUFFICIENT_QUOTA" ||
+      isSubLimit ||
       isQuotaErrorText(parsed.message)
     ) {
       const prevOpened = Boolean(loginRechargePrompt.value?.openedBrowser);
+      const fallbackPath: WebsitePath = isSubLimit
+        ? SUBSCRIPTION_INSTALLER_PATH
+        : WALLET_RECHARGE_PATH;
+      const safeActionPath = sanitizeInstallerActionPath(parsed.actionPath) ?? fallbackPath;
       loginRechargePrompt.value = {
-        code: parsed.code === "NO_API_KEY" ? "NO_API_KEY" : "INSUFFICIENT_QUOTA",
+        code:
+          parsed.code === "NO_API_KEY"
+            ? "NO_API_KEY"
+            : isSubLimit
+              ? "SUBSCRIPTION_QUOTA_LIMIT"
+              : "INSUFFICIENT_QUOTA",
         message: parsed.message,
-        actionPath: parsed.actionPath || WALLET_RECHARGE_PATH,
+        actionPath: safeActionPath,
         openedBrowser: prevOpened,
       };
       if (opts.fromRechargeResume && !opts.silentOnRecharge) {
-        showToast(parsed.message || "暂未检测到余额到账，请完成充值后再试");
+        showToast(
+          parsed.message ||
+            (isSubLimit
+              ? "当前订阅配额仍受限，请等待恢复或前往官网开启模型钱包超额使用"
+              : "暂未检测到余额到账，请完成充值后再试")
+        );
       }
       return;
     }
@@ -1581,7 +1663,7 @@ async function submitLogin(opts: { fromRechargeResume?: boolean; silentOnRecharg
     awaitingRechargeFocus.value = false;
     leftWindowForRecharge = false;
     errorText.value = parsed.message;
-    errorActionPath.value = parsed.actionPath ?? null;
+    errorActionPath.value = sanitizeInstallerActionPath(parsed.actionPath);
     if (parsed.code === "TOTP_REQUIRED" || parsed.code === "TOTP_INVALID") {
       needTotp.value = true;
       totpInput.value = "";
@@ -1628,16 +1710,24 @@ async function startInstall() {
     }
   } catch (err) {
     const msg = formatError(err);
-    if (isQuotaErrorText(msg)) {
+    const isSubLimit = isSubscriptionQuotaErrorText(msg);
+    try {
+      state.value = await api.snapshot();
+    } catch {
+      // 忽略快照补刷失败，下面按错误文案做本地兜底判定
+    }
+    if (Boolean(state.value?.needsRecharge) || isSubLimit || isQuotaErrorText(msg)) {
       resumeActionAfterRecharge.value = "install";
       workspaceRechargeOpened.value = false;
-      try {
-        state.value = await api.snapshot();
-      } catch {
-        // 忽略快照补刷失败，下面做本地兜底标记
-      }
       if (state.value && !state.value.needsRecharge) {
-        state.value = { ...state.value, needsRecharge: true };
+        state.value = {
+          ...state.value,
+          needsRecharge: true,
+          rechargeNotice: state.value.rechargeNotice || msg,
+          rechargeActionPath:
+            state.value.rechargeActionPath ||
+            (isSubLimit ? SUBSCRIPTION_INSTALLER_PATH : WALLET_RECHARGE_PATH),
+        };
       }
     } else {
       errorText.value = msg;
@@ -2651,7 +2741,11 @@ async function copyText(text: string, label: string) {
               <span>
                 {{
                   loginRechargePrompt.openedBrowser
-                    ? "完成充值后切回此窗口，将自动继续登录"
+                    ? loginPromptIsSubscriptionLimit
+                      ? "开启模型钱包超额使用或待窗口恢复后切回此窗口，将自动继续登录"
+                      : loginPromptUsesSubscriptionAction
+                        ? "完成订阅或充值后切回此窗口，将自动继续登录"
+                        : "完成充值后切回此窗口，将自动继续登录"
                     : loginRechargePrompt.message
                 }}
               </span>
@@ -2676,7 +2770,15 @@ async function copyText(text: string, label: string) {
                 :disabled="busy"
                 @click="openRechargeFromLogin"
               >
-                <span>前往官网充值 ↗</span>
+                <span>
+                  {{
+                    loginPromptIsSubscriptionLimit
+                      ? "前往官网管理订阅 ↗"
+                      : loginPromptUsesSubscriptionAction
+                        ? "前往官网开通订阅 ↗"
+                        : "前往官网充值 ↗"
+                  }}
+                </span>
               </button>
               <button
                 type="button"
@@ -2685,7 +2787,19 @@ async function copyText(text: string, label: string) {
                 @click="submitLogin({ fromRechargeResume: true })"
               >
                 <span v-if="busy" class="spinner is-dark" aria-hidden="true" />
-                <span>{{ busy ? "正在确认充值状态..." : "我已充值，继续登录" }}</span>
+                <span>
+                  {{
+                    busy
+                      ? loginPromptUsesSubscriptionAction
+                        ? "正在确认订阅状态..."
+                        : "正在确认充值状态..."
+                      : loginPromptIsSubscriptionLimit
+                        ? "已开启或恢复，继续登录"
+                        : loginPromptUsesSubscriptionAction
+                          ? "我已完成，继续登录"
+                          : "我已充值，继续登录"
+                  }}
+                </span>
               </button>
             </template>
 
@@ -3056,15 +3170,34 @@ async function copyText(text: string, label: string) {
               :role="repairQuotaBlocked ? 'status' : 'alert'"
             >
               <div class="done-title" :class="{ 'is-failed': !repairQuotaBlocked }">
-                <span>{{ repairQuotaBlocked ? "当前模型钱包余额不足" : `${repairComponentLabel} 未通过自动验收` }}</span>
+                <span>
+                  {{
+                    repairQuotaBlocked
+                      ? repairSubscriptionQuotaLimited
+                        ? "当前订阅配额已触顶"
+                        : repairUsesSubscriptionAction
+                          ? "请先前往官网开通订阅"
+                          : "当前模型钱包余额不足"
+                      : `${repairComponentLabel} 未通过自动验收`
+                  }}
+                </span>
                 <span class="done-meta">{{ repairElapsedFormatted }}</span>
               </div>
               <div class="done-fail-reason">
                 {{
                   repairQuotaBlocked
                     ? workspaceRechargeOpened
-                      ? "完成充值后切回此窗口，将自动继续"
-                      : rechargeNotice || "前往官网充值后回到此处即可继续"
+                      ? repairSubscriptionQuotaLimited
+                        ? "开启模型钱包超额使用或待窗口恢复后切回此窗口，将自动继续"
+                        : repairUsesSubscriptionAction
+                          ? "完成操作后切回此窗口，将自动继续"
+                          : "完成充值后切回此窗口，将自动继续"
+                      : rechargeNotice ||
+                        (repairSubscriptionQuotaLimited
+                          ? SUBSCRIPTION_QUOTA_LIMIT_MESSAGE
+                          : repairUsesSubscriptionAction
+                            ? "前往官网开通订阅或充值后回到此处即可继续"
+                            : "前往官网充值后回到此处即可继续")
                     : aiRepairState?.lastResult?.error || aiRepairState?.message || "可补充更多报错或截图继续修复"
                 }}
               </div>
@@ -3075,7 +3208,13 @@ async function copyText(text: string, label: string) {
                   :disabled="checkingRechargeReturn"
                   @click="openRechargeFromWorkspace('repair')"
                 >
-                  前往官网充值 ↗
+                  {{
+                    repairSubscriptionQuotaLimited
+                      ? "前往官网管理订阅 ↗"
+                      : repairUsesSubscriptionAction
+                        ? "前往官网开通订阅 ↗"
+                        : "前往官网充值 ↗"
+                  }}
                 </button>
                 <button
                   type="button"
@@ -3083,7 +3222,15 @@ async function copyText(text: string, label: string) {
                   :disabled="checkingRechargeReturn"
                   @click="recheckBalanceAndResume({ autoResume: true, silent: false })"
                 >
-                  {{ checkingRechargeReturn ? "确认中…" : "我已充值，继续" }}
+                  {{
+                    checkingRechargeReturn
+                      ? "确认中…"
+                      : repairSubscriptionQuotaLimited
+                        ? "已开启或恢复，继续"
+                        : repairUsesSubscriptionAction
+                          ? "我已完成，继续"
+                          : "我已充值，继续"
+                  }}
                 </button>
               </div>
             </div>
@@ -3230,8 +3377,15 @@ async function copyText(text: string, label: string) {
                 <span>
                   {{
                     workspaceRechargeOpened
-                      ? "已在浏览器打开充值页，完成支付后切回此窗口自动继续"
-                      : rechargeNotice || "当前模型钱包余额不足，前往官网充值满 ¥10 后即可继续"
+                      ? workspaceSubscriptionQuotaLimited
+                        ? "已在浏览器打开订阅页，开启模型钱包超额使用或待窗口恢复后切回此窗口自动继续"
+                        : workspaceUsesSubscriptionAction
+                          ? "已在浏览器打开订阅页，完成操作后切回此窗口自动继续"
+                          : "已在浏览器打开充值页，完成支付后切回此窗口自动继续"
+                      : rechargeNotice ||
+                        (workspaceSubscriptionQuotaLimited
+                          ? SUBSCRIPTION_QUOTA_LIMIT_MESSAGE
+                          : "当前模型钱包余额不足，前往官网充值满 ¥10 后即可继续")
                   }}
                 </span>
               </div>
@@ -3245,7 +3399,15 @@ async function copyText(text: string, label: string) {
                     :disabled="busy || checkingRechargeReturn"
                     @click="openRechargeFromWorkspace('install')"
                   >
-                    <span>前往官网充值 ↗</span>
+                    <span>
+                      {{
+                        workspaceSubscriptionQuotaLimited
+                          ? "前往官网管理订阅 ↗"
+                          : workspaceUsesSubscriptionAction
+                            ? "前往官网开通订阅 ↗"
+                            : "前往官网充值 ↗"
+                      }}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -3254,7 +3416,17 @@ async function copyText(text: string, label: string) {
                     @click="recheckBalanceAndResume({ autoResume: true, silent: false })"
                   >
                     <span v-if="checkingRechargeReturn" class="spinner is-dark" aria-hidden="true" />
-                    <span>{{ checkingRechargeReturn ? "确认中…" : "我已充值，继续" }}</span>
+                    <span>
+                      {{
+                        checkingRechargeReturn
+                          ? "确认中…"
+                          : workspaceSubscriptionQuotaLimited
+                            ? "已开启或恢复，继续"
+                            : workspaceUsesSubscriptionAction
+                              ? "我已完成，继续"
+                              : "我已充值，继续"
+                      }}
+                    </span>
                   </button>
                 </template>
 

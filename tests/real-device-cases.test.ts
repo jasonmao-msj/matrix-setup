@@ -176,6 +176,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   }
   assert.ok(cloudIds.has("A04-partial-auth-and-invalid-accounts"));
   assert.ok(cloudIds.has("A07-wallet-min-balance-gate-block"));
+  assert.ok(cloudIds.has("A08-subscription-zero-balance-install-pass"));
   assert.ok(cloudIds.has("B01-claude-legacy-litellm"));
   assert.ok(cloudIds.has("B06-ccswitch-running-active-and-restore"));
   assert.ok(cloudIds.has("B16-orca-wallet-plugin-handoff-and-dedup"));
@@ -192,6 +193,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   const cloudMac = selectCases(loaded, { platform: "macos", preset: "cloud" });
   const cloudMacIds = new Set(cloudMac.selected.map((s) => s.caseData.id));
   assert.ok(cloudMacIds.has("A07-wallet-min-balance-gate-block"));
+  assert.ok(cloudMacIds.has("A08-subscription-zero-balance-install-pass"));
   assert.ok(cloudMacIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
   assert.ok(cloudMacIds.has("C07-macos-readonly-shell-profile-atomic-replace"));
   assert.ok(!cloudMacIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));

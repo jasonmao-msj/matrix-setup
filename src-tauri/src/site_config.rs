@@ -369,19 +369,70 @@ fn default_min_install_e4() -> i64 {
     crate::auth::INSTALL_MIN_BALANCE_E4
 }
 
-/// 官网 `GET /api/installer/balance` 返回的实时模型钱包余额与最低安装门槛。
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn deserialize_min_install_fen<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_else(default_min_install_fen))
+}
+
+fn deserialize_min_install_e4<'de, D>(deserializer: D) -> Result<i64, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_else(default_min_install_e4))
+}
+
+/// 官网 `GET /api/installer/balance` 返回的实时安装门禁、订阅状态与模型钱包余额。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct InstallerBalanceInfo {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub balance_fen: i64,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub balance_e4: i64,
-    #[serde(default = "default_min_install_fen")]
+    #[serde(
+        default = "default_min_install_fen",
+        deserialize_with = "deserialize_min_install_fen"
+    )]
     pub min_install_fen: i64,
-    #[serde(default = "default_min_install_e4")]
+    #[serde(
+        default = "default_min_install_e4",
+        deserialize_with = "deserialize_min_install_e4"
+    )]
     pub min_install_e4: i64,
     pub eligible: bool,
+    #[serde(default, alias = "eligibility_source")]
+    pub eligibility_source: Option<String>,
+    #[serde(
+        default,
+        alias = "has_active_subscription",
+        deserialize_with = "deserialize_null_default"
+    )]
+    pub has_active_subscription: bool,
+    #[serde(default, alias = "subscription_plan_name")]
+    pub subscription_plan_name: Option<String>,
+    #[serde(default, alias = "action_path")]
+    pub action_path: Option<String>,
     #[serde(default)]
+    pub notice: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub stale: bool,
+}
+
+impl InstallerBalanceInfo {
+    /// 仅返回通过白名单前缀校验的合法相对路径，恶意 URL 或越权路径一律返回 `None`。
+    pub fn safe_action_path(&self) -> Option<String> {
+        crate::auth::sanitize_installer_action_path(self.action_path.as_deref())
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -908,7 +959,7 @@ pub async fn fetch_installer_config(site_root: &str) -> Result<InstallerSiteConf
     Ok(cfg)
 }
 
-/// 从 `GET {site_root}/api/installer/balance` 实时核验当前 API Key 对应模型钱包余额是否满足最低安装门槛（¥10）。
+/// 从 `GET {site_root}/api/installer/balance` 实时核验当前 API Key 是否满足安装门禁（有效订阅或模型钱包达标）。
 pub async fn fetch_installer_balance(
     site_root: &str,
     api_key: &str,
@@ -947,14 +998,22 @@ pub async fn fetch_installer_balance(
         Ok(b) => b,
         Err(err) => return InstallerBalanceCheck::Unavailable(err),
     };
-    let info: InstallerBalanceInfo = match serde_json::from_slice(&body) {
+    let mut info: InstallerBalanceInfo = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(err) => {
             return InstallerBalanceCheck::Unavailable(format!("解析余额响应失败: {err}"));
         }
     };
-    let required_e4 = info.min_install_e4.max(crate::auth::INSTALL_MIN_BALANCE_E4);
-    if info.eligible && info.balance_e4 >= required_e4 {
+    // 对服务端下发的 actionPath 立即做白名单净化，拒收任何非白名单或外链路径
+    info.action_path = info.safe_action_path();
+    info.notice = info
+        .notice
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Diagnostics::redact(s, Some(api_key)));
+    // 严格信任服务端 eligible 判定，绝不在本地强乘 balance_e4 >= INSTALL_MIN_BALANCE_E4
+    if info.eligible {
         InstallerBalanceCheck::Eligible(info)
     } else {
         InstallerBalanceCheck::Insufficient(info)
@@ -1483,6 +1542,101 @@ mod tests {
         match fetch_installer_balance(&root, "sk-bal-key", &log).await {
             InstallerBalanceCheck::Unavailable(reason) => assert!(reason.contains("404")),
             other => panic!("expected Unavailable, got {other:?}"),
+        }
+
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn fetch_installer_balance_allows_pure_subscription_zero_balance_and_sanitizes_action_path() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let root = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            let responses = [
+                // 1. 纯订阅 ¥0 余额：eligible=true，必须直接放行并完整解析增量字段
+                (
+                    200,
+                    r#"{"balanceFen":0,"balanceE4":0,"minInstallFen":1000,"minInstallE4":100000,"eligible":true,"eligibilitySource":"subscription","hasActiveSubscription":true,"subscriptionPlanName":"Pro 订阅","actionPath":"/console/subscription","notice":null,"stale":false}"#,
+                ),
+                // 2. 不满足门槛 + 合法相对路径 /console/subscription?from=installer + 自定义 notice
+                (
+                    200,
+                    r#"{"balanceFen":0,"balanceE4":0,"minInstallFen":1000,"minInstallE4":100000,"eligible":false,"eligibilitySource":"none","hasActiveSubscription":false,"subscriptionPlanName":null,"actionPath":"/console/subscription?from=installer","notice":"请前往官网开通订阅或充值满 ¥10 后继续","stale":false}"#,
+                ),
+                // 3. 恶意 actionPath（外链）必须被净化为 None
+                (
+                    200,
+                    r#"{"balanceFen":0,"balanceE4":0,"minInstallFen":1000,"minInstallE4":100000,"eligible":false,"actionPath":"https://evil.example/console/subscription","notice":"自定义拦截文案","stale":false}"#,
+                ),
+                // 4. 恶意协议相对/穿越 actionPath 必须被净化为 None，且显式 null 数值字段需回退默认门槛不报解析错误
+                (
+                    200,
+                    r#"{"balanceFen":null,"balanceE4":null,"minInstallFen":null,"minInstallE4":null,"eligible":false,"hasActiveSubscription":null,"actionPath":"//evil.example/phish","stale":null}"#,
+                ),
+            ];
+            for (code, body) in responses {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        let log = Diagnostics::in_memory();
+        match fetch_installer_balance(&root, "sk-sub-zero-key", &log).await {
+            InstallerBalanceCheck::Eligible(info) => {
+                assert_eq!(info.balance_e4, 0);
+                assert!(info.eligible);
+                assert_eq!(info.eligibility_source.as_deref(), Some("subscription"));
+                assert!(info.has_active_subscription);
+                assert_eq!(info.subscription_plan_name.as_deref(), Some("Pro 订阅"));
+                assert_eq!(info.action_path.as_deref(), Some("/console/subscription"));
+                assert_eq!(info.notice, None);
+            }
+            other => panic!("pure subscription ¥0 balance must be Eligible, got {other:?}"),
+        }
+
+        match fetch_installer_balance(&root, "sk-sub-zero-key", &log).await {
+            InstallerBalanceCheck::Insufficient(info) => {
+                assert!(!info.eligible);
+                assert!(!info.has_active_subscription);
+                assert_eq!(
+                    info.action_path.as_deref(),
+                    Some("/console/subscription?from=installer")
+                );
+                assert_eq!(
+                    info.notice.as_deref(),
+                    Some("请前往官网开通订阅或充值满 ¥10 后继续")
+                );
+            }
+            other => panic!("expected Insufficient with subscription actionPath, got {other:?}"),
+        }
+
+        match fetch_installer_balance(&root, "sk-sub-zero-key", &log).await {
+            InstallerBalanceCheck::Insufficient(info) => {
+                assert_eq!(info.action_path, None, "malicious external URL must be stripped");
+                assert_eq!(info.notice.as_deref(), Some("自定义拦截文案"));
+            }
+            other => panic!("expected Insufficient with stripped malicious actionPath, got {other:?}"),
+        }
+
+        match fetch_installer_balance(&root, "sk-sub-zero-key", &log).await {
+            InstallerBalanceCheck::Insufficient(info) => {
+                assert_eq!(info.action_path, None, "protocol-relative URL must be stripped");
+                assert_eq!(info.balance_fen, 0);
+                assert_eq!(info.balance_e4, 0);
+                assert_eq!(info.min_install_fen, crate::auth::INSTALL_MIN_BALANCE_FEN);
+                assert_eq!(info.min_install_e4, crate::auth::INSTALL_MIN_BALANCE_E4);
+                assert!(!info.has_active_subscription);
+                assert!(!info.stale);
+            }
+            other => panic!("expected Insufficient, got {other:?}"),
         }
 
         server.await.unwrap();

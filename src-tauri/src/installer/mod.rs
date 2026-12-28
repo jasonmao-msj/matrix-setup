@@ -135,6 +135,7 @@ pub struct SetupSnapshot {
     pub plan_ready: bool,
     pub needs_recharge: bool,
     pub recharge_notice: Option<String>,
+    pub recharge_action_path: Option<String>,
     pub authorized_agent_count: usize,
     pub target: String,
     pub bundle_mode: BundleMode,
@@ -166,6 +167,7 @@ struct InnerState {
     running: bool,
     needs_recharge: bool,
     recharge_notice: Option<String>,
+    recharge_action_path: Option<String>,
     started_at: u64,
     finished_at: u64,
     active_plan: Option<ModelPlan>,
@@ -290,6 +292,7 @@ impl SetupCoordinator {
                 running: false,
                 needs_recharge: false,
                 recharge_notice: None,
+                recharge_action_path: None,
                 started_at: 0,
                 finished_at: 0,
                 active_plan: None,
@@ -599,6 +602,7 @@ impl SetupCoordinator {
             plan_ready,
             needs_recharge: guard.needs_recharge,
             recharge_notice: guard.recharge_notice.clone(),
+            recharge_action_path: guard.recharge_action_path.clone(),
             authorized_agent_count,
             target: self.bundle.manifest.target.clone(),
             bundle_mode: self.bundle.manifest.mode,
@@ -2222,7 +2226,13 @@ impl SetupCoordinator {
         let mut plan = models::verify_key_and_plan(&auth_res.api_key, &self.log)
             .await
             .map_err(|msg| {
-                if models::is_quota_exhausted_text(&msg) {
+                if models::is_subscription_quota_limited_text(&msg) {
+                    LoginErrorPayload::with_action(
+                        "SUBSCRIPTION_QUOTA_LIMIT",
+                        msg,
+                        auth::SUBSCRIPTION_INSTALLER_PATH,
+                    )
+                } else if models::is_quota_exhausted_text(&msg) {
                     LoginErrorPayload::with_action(
                         "INSUFFICIENT_QUOTA",
                         msg,
@@ -2308,20 +2318,40 @@ impl SetupCoordinator {
         guard.needs_recharge = needs_recharge;
         if needs_recharge {
             guard.active_plan = None;
+            guard.recharge_notice = None;
+            guard.recharge_action_path = Some(auth::WALLET_RECHARGE_PATH.to_owned());
         } else {
             guard.recharge_notice = None;
+            guard.recharge_action_path = None;
         }
     }
 
-    fn set_needs_recharge_notice(&self, notice: String) {
+    fn set_needs_recharge_with_action(&self, notice: String, action_path: Option<String>) {
         let mut guard = self.state.lock().unwrap();
         guard.needs_recharge = true;
         guard.recharge_notice = Some(notice);
+        guard.recharge_action_path = auth::sanitize_installer_action_path(action_path.as_deref())
+            .or_else(|| Some(auth::WALLET_RECHARGE_PATH.to_owned()));
         guard.active_plan = None;
     }
 
-    /// 调用官网 `GET /api/installer/balance` 实时校验模型钱包是否达到安装门槛（¥10）。
-    /// 未达门槛时写入 `needs_recharge = true` 与具体金额提示并返回 `Err`；
+    fn set_billing_block_from_error(&self, err: &str) {
+        if models::is_subscription_quota_limited_text(err) {
+            self.set_needs_recharge_with_action(
+                models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.to_owned(),
+                Some(auth::SUBSCRIPTION_INSTALLER_PATH.to_owned()),
+            );
+        } else {
+            self.set_needs_recharge_with_action(
+                err.to_owned(),
+                Some(auth::WALLET_RECHARGE_PATH.to_owned()),
+            );
+        }
+    }
+
+    /// 调用官网 `GET /api/installer/balance` 实时校验是否满足安装门禁（有效订阅或模型钱包达标）。
+    /// 服务端返回 `eligible = true`（含纯订阅 ¥0 余额）直接放行；
+    /// 明确返回 `eligible = false` 时写入 `needs_recharge = true`、服务端 `notice` 与校验后的安全 `action_path` 并返回 `Err`；
     /// 离线占位模式或旧版官网未提供该接口时静默回退网关 `/v1/models` 校验。
     async fn check_site_install_balance(&self, api_key: &str) -> Result<(), String> {
         // 离线占位模式或指向本机 Mock 网关但未配置 Mock 站点时，跳过访问线上官网，直接回退网关校验。
@@ -2331,39 +2361,79 @@ impl SetupCoordinator {
             return Ok(());
         }
         let site_root = auth::effective_website_root();
-        match site_config::fetch_installer_balance(&site_root, api_key, &self.log).await {
+        self.check_site_install_balance_with_root(&site_root, api_key)
+            .await
+    }
+
+    async fn check_site_install_balance_with_root(
+        &self,
+        site_root: &str,
+        api_key: &str,
+    ) -> Result<(), String> {
+        match site_config::fetch_installer_balance(site_root, api_key, &self.log).await {
             site_config::InstallerBalanceCheck::Insufficient(info) => {
                 let min_e4 = info.min_install_e4.max(auth::INSTALL_MIN_BALANCE_E4);
-                let msg = auth::format_min_balance_notice(info.balance_e4, min_e4, false);
-                self.set_needs_recharge_notice(msg.clone());
+                let msg = info
+                    .notice
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| auth::format_min_balance_notice(info.balance_e4, min_e4, false));
+                let action_path = info
+                    .safe_action_path()
+                    .unwrap_or_else(|| auth::WALLET_RECHARGE_PATH.to_owned());
+                self.set_needs_recharge_with_action(msg.clone(), Some(action_path.clone()));
                 self.log.record(
                     format!(
-                        "[余额检查] 模型钱包余额低于安装门槛 (balanceE4={}, minE4={min_e4})",
-                        info.balance_e4
+                        "[余额检查] 账号暂未满足安装门槛 (balanceE4={}, minE4={min_e4}, source={}, actionPath={action_path})",
+                        info.balance_e4,
+                        info.eligibility_source.as_deref().unwrap_or("none")
                     ),
                     Some(api_key),
                 );
                 Err(msg)
             }
-            site_config::InstallerBalanceCheck::Eligible(_)
-            | site_config::InstallerBalanceCheck::Unavailable(_) => Ok(()),
+            site_config::InstallerBalanceCheck::Eligible(info) => {
+                if info.has_active_subscription
+                    || info.eligibility_source.as_deref() == Some("subscription")
+                {
+                    self.log.write_stage(
+                        "INFO",
+                        "balance.check",
+                        format!(
+                            "有效订阅放行安装门禁 (source={}, plan={}, balanceE4={})",
+                            info.eligibility_source.as_deref().unwrap_or("subscription"),
+                            info.subscription_plan_name.as_deref().unwrap_or("订阅"),
+                            info.balance_e4
+                        ),
+                        Some(api_key),
+                    );
+                }
+                Ok(())
+            }
+            site_config::InstallerBalanceCheck::Unavailable(_) => Ok(()),
         }
     }
 
-    /// 余额恢复后清理此前仅因余额不足被标记为失败的组件行，便于用户无缝继续安装或验证。
+    /// 余额或订阅状态恢复后清理此前仅因计费/配额被标记为失败的组件行，便于用户无缝继续安装或验证。
     fn clear_quota_failed_rows(&self) {
         let mut guard = self.state.lock().unwrap();
         for row in guard.rows.values_mut() {
             if row.status != StepStatus::Failed {
                 continue;
             }
-            let detail_is_quota = models::is_quota_exhausted_text(&row.detail);
+            let detail_is_quota = models::is_quota_or_subscription_limit_text(&row.detail);
             let probes_all_quota = !row.model_probes.is_empty()
                 && row
                     .model_probes
                     .iter()
                     .filter(|p| !p.ok)
-                    .all(|p| p.error.as_deref().is_some_and(models::is_quota_exhausted_text));
+                    .all(|p| {
+                        p.error
+                            .as_deref()
+                            .is_some_and(models::is_quota_or_subscription_limit_text)
+                    });
             if detail_is_quota || probes_all_quota {
                 row.status = StepStatus::Pending;
                 row.detail.clear();
@@ -2372,9 +2442,9 @@ impl SetupCoordinator {
         }
     }
 
-    /// 充值切回窗口或手动点击「我已充值，继续」时实时复检已登录账号余额与模型规划。
-    /// 若仍无余额返回 `Ok(snapshot)`（`needsRecharge = true`）避免前端闪报错条；
-    /// 若余额已到账则清除 `needsRecharge`、重置余额相关失败行并返回最新快照。
+    /// 充值或订阅变更切回窗口 / 手动点击复检时实时复检已登录账号门禁与模型规划。
+    /// 若仍未达标返回 `Ok(snapshot)`（`needsRecharge = true`）避免前端闪报错条；
+    /// 若已恢复则清除 `needsRecharge`、重置计费相关失败行并返回最新快照。
     pub async fn recheck_balance(&self) -> Result<SetupSnapshot, String> {
         let Ok(_guard) = self.gate.try_lock() else {
             return Ok(self.snapshot());
@@ -2396,8 +2466,8 @@ impl SetupCoordinator {
                 self.apply_model_plan_with_secret(plan, Some(&stored));
                 Ok(self.snapshot())
             }
-            Err(err) if models::is_quota_exhausted_text(&err) => {
-                self.set_needs_recharge(true);
+            Err(err) if models::is_quota_or_subscription_limit_text(&err) => {
+                self.set_billing_block_from_error(&err);
                 Ok(self.snapshot())
             }
             Err(err) => Err(err),
@@ -2436,10 +2506,10 @@ impl SetupCoordinator {
                 self.refresh_local_inspection_with_config(&site_cfg).await;
                 self.apply_model_plan_with_secret(plan, Some(&stored));
             }
-            Err(err) if models::is_quota_exhausted_text(&err) => {
-                self.set_needs_recharge(true);
+            Err(err) if models::is_quota_or_subscription_limit_text(&err) => {
+                self.set_billing_block_from_error(&err);
                 self.log.record(
-                    "[余额检查] 已保存账号当前余额不足，等待充值后继续",
+                    "[余额检查] 已保存账号当前受余额或订阅配额限制，等待恢复后继续",
                     Some(&stored),
                 );
             }
@@ -2480,6 +2550,7 @@ impl SetupCoordinator {
             let mut guard = self.state.lock().unwrap();
             guard.needs_recharge = false;
             guard.recharge_notice = None;
+            guard.recharge_action_path = None;
             guard.active_plan = None;
             guard.started_at = 0;
             guard.finished_at = 0;
@@ -3364,10 +3435,10 @@ impl SetupCoordinator {
         }
 
         let result = self.execute_pipeline(&api_key).await;
-        let precheck_quota_abort = result
-            .as_ref()
-            .err()
-            .is_some_and(|e| models::is_quota_exhausted_text(e));
+        let precheck_quota_abort = result.as_ref().err().is_some_and(|e| {
+            models::is_quota_or_subscription_limit_text(e)
+                || self.state.lock().unwrap().needs_recharge
+        });
 
         {
             let mut s = self.state.lock().unwrap();
@@ -3445,7 +3516,7 @@ impl SetupCoordinator {
                 !failed.is_empty()
                     && failed
                         .iter()
-                        .all(|r| models::is_quota_exhausted_text(&r.detail))
+                        .all(|r| models::is_quota_or_subscription_limit_text(&r.detail))
             });
         if !quota_only_failure {
             self.dispatch_auto_install_report(
@@ -4179,7 +4250,8 @@ impl SetupCoordinator {
                     let is_quota_err = res
                         .error
                         .as_deref()
-                        .is_some_and(models::is_quota_exhausted_text);
+                        .is_some_and(models::is_quota_or_subscription_limit_text)
+                        || coord.state.lock().unwrap().needs_recharge;
                     if phase != AiRepairPhase::Cancelled
                         && !is_quota_err
                         && !(coord.bundle.manifest.stub
@@ -4781,6 +4853,17 @@ impl SetupCoordinator {
                 self.update_row_probes(id, results.clone());
                 let failed: Vec<&ModelProbeResult> = results.iter().filter(|r| !r.ok).collect();
                 if !failed.is_empty() {
+                    if failed.iter().any(|f| {
+                        f.error
+                            .as_deref()
+                            .is_some_and(models::is_subscription_quota_limited_text)
+                    }) {
+                        self.set_needs_recharge_with_action(
+                            models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.to_owned(),
+                            Some(auth::SUBSCRIPTION_INSTALLER_PATH.to_owned()),
+                        );
+                        return Err(models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.into());
+                    }
                     if failed
                         .iter()
                         .any(|f| f.error.as_deref().is_some_and(models::is_quota_exhausted_text))
@@ -4911,6 +4994,17 @@ impl SetupCoordinator {
                     let failed: Vec<&ModelProbeResult> =
                         results.iter().filter(|r| !r.ok).collect();
                     if !failed.is_empty() {
+                        if failed.iter().any(|f| {
+                            f.error
+                                .as_deref()
+                                .is_some_and(models::is_subscription_quota_limited_text)
+                        }) {
+                            self.set_needs_recharge_with_action(
+                                models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.to_owned(),
+                                Some(auth::SUBSCRIPTION_INSTALLER_PATH.to_owned()),
+                            );
+                            return Err(models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.into());
+                        }
                         if failed
                             .iter()
                             .any(|f| f.error.as_deref().is_some_and(models::is_quota_exhausted_text))
@@ -4975,8 +5069,8 @@ impl SetupCoordinator {
                 self.apply_model_plan_with_secret(plan.clone(), Some(api_key));
                 Ok(plan)
             }
-            Err(err) if models::is_quota_exhausted_text(&err) => {
-                self.set_needs_recharge(true);
+            Err(err) if models::is_quota_or_subscription_limit_text(&err) => {
+                self.set_billing_block_from_error(&err);
                 Err(err)
             }
             Err(err) if offline_stub => {
@@ -6463,11 +6557,23 @@ impl SetupCoordinator {
                         .filter(|r| !r.ok)
                         .map(|r| r.model.as_str())
                         .collect();
-                    let probe_quota_exhausted = results
-                        .iter()
-                        .filter(|r| !r.ok)
-                        .any(|r| r.error.as_deref().is_some_and(models::is_quota_exhausted_text));
-                    if probe_quota_exhausted {
+                    let probe_sub_limited = results.iter().filter(|r| !r.ok).any(|r| {
+                        r.error
+                            .as_deref()
+                            .is_some_and(models::is_subscription_quota_limited_text)
+                    });
+                    let probe_quota_exhausted = !probe_sub_limited
+                        && results
+                            .iter()
+                            .filter(|r| !r.ok)
+                            .any(|r| r.error.as_deref().is_some_and(models::is_quota_exhausted_text));
+                    let probe_billing_blocked = probe_sub_limited || probe_quota_exhausted;
+                    if probe_sub_limited {
+                        self.set_needs_recharge_with_action(
+                            models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.to_owned(),
+                            Some(auth::SUBSCRIPTION_INSTALLER_PATH.to_owned()),
+                        );
+                    } else if probe_quota_exhausted {
                         self.set_needs_recharge(true);
                     }
                     let failed_summary = results
@@ -6482,7 +6588,7 @@ impl SetupCoordinator {
                         })
                         .collect::<Vec<_>>()
                         .join("；");
-                    if !probe_quota_exhausted {
+                    if !probe_billing_blocked {
                         self.log.record_task_summary(
                             DoctorTaskRecord {
                                 component: id.as_str().to_owned(),
@@ -6506,7 +6612,9 @@ impl SetupCoordinator {
                     self.update_row(
                         id,
                         StepStatus::Failed,
-                        if probe_quota_exhausted {
+                        if probe_sub_limited {
+                            models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.into()
+                        } else if probe_quota_exhausted {
                             "当前模型钱包余额不足，充值后自动继续验证".into()
                         } else if failed_names.is_empty() {
                             "模型验收未通过".into()
@@ -8763,7 +8871,7 @@ mod tests {
                 tier: "日常".into(),
                 ok: false,
                 elapsed_ms: 310,
-                error: Some("insufficient_quota".into()),
+                error: Some(models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.into()),
             }];
 
             let agy = st.rows.get_mut(&ComponentId::Agy).unwrap();
@@ -8778,6 +8886,7 @@ mod tests {
 
         let snap = coord.snapshot();
         assert!(!snap.needs_recharge);
+        assert_eq!(snap.recharge_action_path, None);
         let row_of = |id: ComponentId| snap.rows.iter().find(|r| r.id == id).unwrap().clone();
         assert_eq!(row_of(ComponentId::Codex).status, StepStatus::Pending);
         assert!(row_of(ComponentId::Codex).detail.is_empty());
@@ -9070,6 +9179,92 @@ mod tests {
             coord.state.lock().unwrap().orca_wallet_plugin_status,
             OrcaWalletPluginUiStatus::Pending
         );
+    }
+
+    #[tokio::test]
+    async fn check_site_install_balance_allows_zero_balance_subscription_and_guards_action_path() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 1,
+            "target": "macos-arm64",
+            "mode": "thin",
+            "stub": true,
+            "components": {}
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::with_diagnostics(bundle, Diagnostics::in_memory());
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site_root = format!("http://127.0.0.1:{}", addr.port());
+
+        let server = tokio::spawn(async move {
+            let bodies = [
+                // 1. 纯订阅 ¥0 余额：eligible=true -> 必须放行
+                r#"{"balanceFen":0,"balanceE4":0,"minInstallFen":1000,"minInstallE4":100000,"eligible":true,"eligibilitySource":"subscription","hasActiveSubscription":true,"subscriptionPlanName":"Pro 订阅","actionPath":"/console/subscription","notice":null,"stale":false}"#,
+                // 2. 不满足门槛 + 合法相对路径 /console/subscription?from=installer + 自定义 notice
+                r#"{"balanceFen":0,"balanceE4":0,"minInstallFen":1000,"minInstallE4":100000,"eligible":false,"eligibilitySource":"none","hasActiveSubscription":false,"actionPath":"/console/subscription?from=installer","notice":"请前往官网开通订阅或充值后继续","stale":false}"#,
+                // 3. 恶意 actionPath 必须拒收并回退 WALLET_RECHARGE_PATH
+                r#"{"balanceFen":200,"balanceE4":20000,"minInstallFen":1000,"minInstallE4":100000,"eligible":false,"actionPath":"https://evil.example/console/subscription","notice":null,"stale":false}"#,
+            ];
+            for body in bodies {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let _ = sock.read(&mut buf).await.unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                sock.write_all(resp.as_bytes()).await.unwrap();
+            }
+        });
+
+        // 1. 纯订阅 ¥0 余额必须放行，needs_recharge 保持 false
+        coord
+            .check_site_install_balance_with_root(&site_root, "sk-tm-sub-zero-test-key")
+            .await
+            .expect("pure subscription ¥0 balance must pass balance gate");
+        assert!(!coord.snapshot().needs_recharge);
+
+        // 2. eligible=false 时透传服务端 notice 与合法相对路径
+        let err1 = coord
+            .check_site_install_balance_with_root(&site_root, "sk-tm-sub-zero-test-key")
+            .await
+            .unwrap_err();
+        assert_eq!(err1, "请前往官网开通订阅或充值后继续");
+        let snap1 = coord.snapshot();
+        assert!(snap1.needs_recharge);
+        assert_eq!(
+            snap1.recharge_notice.as_deref(),
+            Some("请前往官网开通订阅或充值后继续")
+        );
+        assert_eq!(
+            snap1.recharge_action_path.as_deref(),
+            Some(auth::SUBSCRIPTION_INSTALLER_PATH)
+        );
+
+        // 3. 恶意 actionPath 被拒收并安全回退钱包充值路径，缺省 notice 回退 ¥10 文案
+        let err2 = coord
+            .check_site_install_balance_with_root(&site_root, "sk-tm-sub-zero-test-key")
+            .await
+            .unwrap_err();
+        assert!(err2.contains("¥2.00") && err2.contains("¥10"), "got: {err2}");
+        let snap2 = coord.snapshot();
+        assert!(snap2.needs_recharge);
+        assert_eq!(
+            snap2.recharge_action_path.as_deref(),
+            Some(auth::WALLET_RECHARGE_PATH)
+        );
+
+        server.await.unwrap();
     }
 }
 

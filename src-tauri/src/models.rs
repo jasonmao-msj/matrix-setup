@@ -408,7 +408,13 @@ pub async fn verify_key_and_plan_with_base(
     Ok(plan)
 }
 
+pub const SUBSCRIPTION_QUOTA_LIMIT_MESSAGE: &str =
+    "当前订阅配额或时段窗口已触顶，请等待自动恢复，或前往官网工作台开启模型钱包超额使用";
+
 pub fn classify_gateway_error(status: u16, body: &str) -> String {
+    if matches!(status, 400 | 403 | 429) && is_subscription_quota_limited_text(body) {
+        return SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.into();
+    }
     if status == 402 || (matches!(status, 400 | 403 | 429) && is_quota_exhausted_text(body)) {
         return "当前模型钱包余额不足，请前往官网充值后继续".into();
     }
@@ -420,8 +426,65 @@ pub fn classify_gateway_error(status: u16, body: &str) -> String {
     }
 }
 
-/// 统一判定网关响应、官网提示或 CLI 探针错误是否属于「模型钱包余额/额度不足」。
+/// 判定网关响应或 CLI 探针错误是否属于「订阅配额/时段窗口/系列封顶触顶」。
+/// 与「模型钱包余额不足」严格区分，以便引导用户等待恢复或前往官网工作台开启模型钱包超额使用。
+pub fn is_subscription_quota_limited_text(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("subscription_quota")
+        || lower.contains("subscription_limit")
+        || lower.contains("subscription_window")
+        || lower.contains("subscription_cap")
+        || lower.contains("subscription_exhausted")
+        || lower.contains("subscription_period")
+        || lower.contains("cap_reached")
+        || lower.contains("quota_reached")
+        || lower.contains("quota_renew")
+        || lower.contains("family_cap")
+        || lower.contains("period_quota")
+        || lower.contains("window_5h")
+        || lower.contains("window_1d")
+        || lower.contains("window_7d")
+        || lower.contains("fallback_to_payg")
+        || body.contains("订阅配额")
+        || body.contains("订阅额度")
+        || body.contains("订阅周期")
+        || body.contains("订阅窗口")
+        || body.contains("订阅封顶")
+        || body.contains("订阅限额")
+        || body.contains("时段窗口")
+        || body.contains("窗口额度")
+        || body.contains("系列封顶")
+        || body.contains("超额使用")
+        || body.contains("本周期的额度")
+        || body.contains("本周期额度")
+        || body.contains("周期额度")
+        || body.contains("额度已触顶")
+        || body.contains("配额已触顶")
+        || body.contains("配额已用完")
+        || body.contains("配额触顶")
+    {
+        return true;
+    }
+    if body.contains("内的") && body.contains("额度已用完") {
+        return true;
+    }
+    if body.contains("订阅")
+        && (body.contains("已用完")
+            || body.contains("已耗尽")
+            || body.contains("触顶")
+            || body.contains("上限")
+            || body.contains("限额"))
+    {
+        return true;
+    }
+    false
+}
+
+/// 统一判定网关响应、官网提示或 CLI 探针错误是否属于「模型钱包余额/额度不足」（不含订阅窗口/封顶触顶）。
 pub fn is_quota_exhausted_text(body: &str) -> bool {
+    if is_subscription_quota_limited_text(body) {
+        return false;
+    }
     let lower = body.to_ascii_lowercase();
     lower.contains("insufficient_quota")
         || lower.contains("insufficient_balance")
@@ -436,6 +499,11 @@ pub fn is_quota_exhausted_text(body: &str) -> bool {
         || body.contains("额度不足")
         || body.contains("额度已用完")
         || body.contains("额度已耗尽")
+}
+
+/// 判断是否属于账号计费/配额阻塞（模型钱包余额不足或订阅配额/时段窗口触顶）。
+pub fn is_quota_or_subscription_limit_text(body: &str) -> bool {
+    is_subscription_quota_limited_text(body) || is_quota_exhausted_text(body)
 }
 
 #[derive(Debug, Clone)]
@@ -1534,6 +1602,29 @@ mod tests {
         assert!(classify_gateway_error(429, r#"{"error":{"type":"rate_limit_error"}}"#).contains("过于频繁"));
         assert!(classify_gateway_error(403, r#"{"error":{"code":"FORBIDDEN"}}"#).contains("暂无模型访问权限"));
         assert!(classify_gateway_error(401, "").contains("无效"));
+
+        // 订阅配额/时段窗口/系列封顶 429 分类：必须与「模型钱包余额不足」明确区分且使用「订阅」术语
+        for sub_body in [
+            r#"{"error":{"code":"quota_reached","message":"5 小时内的额度已用完，2 小时后恢复。"}}"#,
+            r#"{"error":{"code":"cap_reached","message":"7 天内的 Claude 额度已用完，3 天后恢复。"}}"#,
+            r#"{"error":{"code":"quota_renew","message":"本周期的额度已用完，续费后可以继续使用。"}}"#,
+            r#"{"error":{"type":"subscription_window_limit","message":"window_5h reached"}}"#,
+            r#"{"error":{"code":"family_cap","message":"当前订阅系列封顶已触顶"}}"#,
+        ] {
+            let classified = classify_gateway_error(429, sub_body);
+            assert_eq!(classified, SUBSCRIPTION_QUOTA_LIMIT_MESSAGE, "body={sub_body}");
+            assert!(is_subscription_quota_limited_text(&classified));
+            assert!(!is_quota_exhausted_text(&classified));
+            assert!(!is_quota_exhausted_text(sub_body));
+            assert!(classified.contains("订阅"));
+            assert!(classified.contains("超额使用"));
+            assert!(!classified.contains("套餐"));
+        }
+
+        // 模型钱包余额不足绝不被误判为订阅触顶
+        assert!(!is_subscription_quota_limited_text("模型钱包余额不足，请在官网充值后继续使用。"));
+        assert!(!is_subscription_quota_limited_text(r#"{"error":{"code":"payg_empty"}}"#));
+        assert!(!is_subscription_quota_limited_text(r#"{"error":{"type":"rate_limit_error"}}"#));
         assert!(plan_models_from_catalog(&json!({ "data": [] }))
             .unwrap_err()
             .contains("暂未开通可用模型"));

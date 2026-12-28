@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 
 pub const WEBSITE_ROOT: &str = "https://www.token-matrix.com";
 pub const WALLET_RECHARGE_PATH: &str = "/console/wallet?from=installer";
+pub const SUBSCRIPTION_PATH: &str = "/console/subscription";
+pub const SUBSCRIPTION_INSTALLER_PATH: &str = "/console/subscription?from=installer";
 /// 安装/验活所需的模型钱包最低可用余额：¥10（1000 分 / 100,000 E4）。
 pub const INSTALL_MIN_BALANCE_FEN: i64 = 1_000;
 pub const INSTALL_MIN_BALANCE_E4: i64 = 100_000;
@@ -60,6 +62,155 @@ fn extract_model_wallet_balance_e4(doc: &Value) -> Option<i64> {
     doc.pointer("/modelWallet/balanceFen")
         .and_then(Value::as_i64)
         .map(|fen| fen.saturating_mul(100))
+}
+
+fn extract_installer_eligible(doc: &Value) -> Option<bool> {
+    doc.get("installerEligible")
+        .or_else(|| doc.get("installer_eligible"))
+        .and_then(Value::as_bool)
+}
+
+fn extract_subscription_active(doc: &Value) -> Option<bool> {
+    match doc.get("subscription") {
+        Some(Value::Null) => Some(false),
+        Some(Value::Object(obj)) => obj.get("active").and_then(Value::as_bool),
+        _ => doc
+            .get("hasActiveSubscription")
+            .or_else(|| doc.get("has_active_subscription"))
+            .and_then(Value::as_bool),
+    }
+}
+
+fn extract_server_notice(doc: &Value, password_secret: &str) -> Option<String> {
+    doc.get("notice")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| Diagnostics::redact(s, Some(password_secret)))
+}
+
+fn extract_server_action_path(doc: &Value) -> Option<String> {
+    let raw = doc
+        .get("actionPath")
+        .or_else(|| doc.get("action_path"))
+        .and_then(Value::as_str);
+    sanitize_installer_action_path(raw)
+}
+
+fn extract_min_install_e4(doc: &Value) -> Option<i64> {
+    doc.get("minInstallE4")
+        .or_else(|| doc.pointer("/modelWallet/minInstallE4"))
+        .and_then(Value::as_i64)
+        .or_else(|| {
+            doc.get("minInstallFen")
+                .or_else(|| doc.pointer("/modelWallet/minInstallFen"))
+                .and_then(Value::as_i64)
+                .map(|fen| fen.saturating_mul(100))
+        })
+}
+
+/// 校验服务端下发的 `actionPath`：仅允许白名单内的 `/console/*` 安全相对路径，
+/// 严禁开放任意外链、协议相对 URL（`//`）、路径穿越（`..`）或未登记查询参数。
+pub fn sanitize_installer_action_path(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim();
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") || trimmed.contains("..") {
+        return None;
+    }
+    match trimmed {
+        "/console"
+        | "/console/center"
+        | "/console/wallet"
+        | WALLET_RECHARGE_PATH
+        | SUBSCRIPTION_PATH
+        | SUBSCRIPTION_INSTALLER_PATH => Some(trimmed.to_owned()),
+        _ => None,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LoginEligibilityDecision {
+    Allow,
+    Block {
+        message: String,
+        action_path: String,
+        balance_e4: Option<i64>,
+        min_e4: i64,
+    },
+}
+
+fn evaluate_login_eligibility(
+    home_doc: &Value,
+    mw_doc: Option<&Value>,
+    password_secret: &str,
+) -> LoginEligibilityDecision {
+    let effective_balance_e4 = mw_doc
+        .and_then(extract_model_wallet_balance_e4)
+        .or_else(|| extract_model_wallet_balance_e4(home_doc));
+    let min_e4 = mw_doc
+        .and_then(extract_min_install_e4)
+        .or_else(|| extract_min_install_e4(home_doc))
+        .unwrap_or(INSTALL_MIN_BALANCE_E4)
+        .max(INSTALL_MIN_BALANCE_E4);
+
+    let make_block = |primary_doc: Option<&Value>| {
+        let notice = primary_doc
+            .and_then(|d| extract_server_notice(d, password_secret))
+            .or_else(|| extract_server_notice(home_doc, password_secret))
+            .unwrap_or_else(|| {
+                format_min_balance_notice(effective_balance_e4.unwrap_or(0), min_e4, true)
+            });
+        let action_path = primary_doc
+            .and_then(extract_server_action_path)
+            .or_else(|| extract_server_action_path(home_doc))
+            .unwrap_or_else(|| WALLET_RECHARGE_PATH.to_owned());
+        LoginEligibilityDecision::Block {
+            message: notice,
+            action_path,
+            balance_e4: effective_balance_e4,
+            min_e4,
+        }
+    };
+
+    // 1. 优先采信实时刷新的 POST /api/console/model-wallet 门禁结论：
+    //    显式 installerEligible=true/false 拥有最高权威；仅在缺失 installerEligible 时才参考 subscription.active 或余额回退。
+    if let Some(mw) = mw_doc {
+        match extract_installer_eligible(mw) {
+            Some(true) => return LoginEligibilityDecision::Allow,
+            Some(false) => return make_block(Some(mw)),
+            None => match extract_subscription_active(mw) {
+                Some(true) => return LoginEligibilityDecision::Allow,
+                // model-wallet 明确返回 subscription=null/active=false 且未带 installerEligible 时，
+                // 绝不回退到可能已过期的 home.subscription.active=true；直接走按量余额门槛复核。
+                Some(false) => {
+                    return match effective_balance_e4 {
+                        Some(b) if b < min_e4 => make_block(Some(mw)),
+                        _ => LoginEligibilityDecision::Allow,
+                    };
+                }
+                None => {}
+            },
+        }
+    }
+
+    // 2. 其次采信 GET /api/console/home 的门禁字段（model-wallet 暂不可用或未携带新字段时）
+    match extract_installer_eligible(home_doc) {
+        Some(true) => return LoginEligibilityDecision::Allow,
+        Some(false) => return make_block(None),
+        None => {
+            if extract_subscription_active(home_doc) == Some(true) {
+                return LoginEligibilityDecision::Allow;
+            }
+        }
+    }
+
+    // 3. 兼容老服务端（缺少 installerEligible 且无有效订阅）：保留旧 ¥10 余额门槛回退判断
+    if let Some(balance_e4) = effective_balance_e4 {
+        if balance_e4 < min_e4 {
+            return make_block(mw_doc);
+        }
+    }
+
+    LoginEligibilityDecision::Allow
 }
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_BODY_BYTES: usize = 256 * 1024;
@@ -159,6 +310,10 @@ pub fn resolve_website_url_with_root(site_root: &str, path: Option<&str>) -> Res
         "/console/wallet?from=installer"
         | "console/wallet?from=installer"
         | "wallet?from=installer" => WALLET_RECHARGE_PATH,
+        "/console/subscription" | "console/subscription" | "subscription" => SUBSCRIPTION_PATH,
+        "/console/subscription?from=installer"
+        | "console/subscription?from=installer"
+        | "subscription?from=installer" => SUBSCRIPTION_INSTALLER_PATH,
         _ => return Err("不支持打开该页面地址".into()),
     };
     Ok(format!("{base}{suffix}"))
@@ -531,15 +686,19 @@ pub async fn login_and_fetch_api_key_with_base(
             format!("[账号登录] 账号尚未生成 API Key ({masked_account})"),
             Some(&password),
         );
+        let notice = extract_server_notice(&home_doc, &password)
+            .unwrap_or_else(|| "该账号尚未开通模型钱包，请先前往官网充值".into());
+        let action_path = extract_server_action_path(&home_doc)
+            .unwrap_or_else(|| WALLET_RECHARGE_PATH.to_owned());
         return Err(LoginErrorPayload::with_action(
             "NO_API_KEY",
-            "该账号尚未开通模型钱包，请先前往官网充值",
-            WALLET_RECHARGE_PATH,
+            notice,
+            action_path,
         ));
     }
 
-    // 2.5 POST /api/console/model-wallet（实时向平台同步模型钱包余额，避免 60s 缓存误判；失败时回退 home 副本）
-    let mut live_balance_e4: Option<i64> = None;
+    // 2.5 POST /api/console/model-wallet（实时向平台同步模型钱包余额与订阅门禁，避免 60s 缓存误判；失败时回退 home 副本）
+    let mut mw_doc_opt: Option<Value> = None;
     let mw_url = format!("{base}/api/console/model-wallet");
     if let Ok(mw_resp) = client
         .post(&mw_url)
@@ -551,27 +710,31 @@ pub async fn login_and_fetch_api_key_with_base(
         if mw_resp.status().is_success() {
             if let Ok(mw_body) = read_bounded_body(mw_resp).await {
                 if let Ok(mw_doc) = serde_json::from_slice::<Value>(&mw_body) {
-                    live_balance_e4 = extract_model_wallet_balance_e4(&mw_doc);
+                    mw_doc_opt = Some(mw_doc);
                 }
             }
         }
     }
-    let effective_balance_e4 = live_balance_e4.or_else(|| extract_model_wallet_balance_e4(&home_doc));
-    if let Some(balance_e4) = effective_balance_e4 {
-        if balance_e4 < INSTALL_MIN_BALANCE_E4 {
-            best_effort_logout(&client, base, &origin).await;
-            log.record(
-                format!(
-                    "[账号登录] 模型钱包余额低于安装门槛 ({masked_account}, balanceE4={balance_e4}, minE4={INSTALL_MIN_BALANCE_E4})"
-                ),
-                Some(&password),
-            );
-            return Err(LoginErrorPayload::with_action(
-                "INSUFFICIENT_QUOTA",
-                format_min_balance_notice(balance_e4, INSTALL_MIN_BALANCE_E4, true),
-                WALLET_RECHARGE_PATH,
-            ));
-        }
+    if let LoginEligibilityDecision::Block {
+        message,
+        action_path,
+        balance_e4,
+        min_e4,
+    } = evaluate_login_eligibility(&home_doc, mw_doc_opt.as_ref(), &password)
+    {
+        best_effort_logout(&client, base, &origin).await;
+        log.record(
+            format!(
+                "[账号登录] 账号未满足安装门槛 ({masked_account}, balanceE4={:?}, minE4={min_e4}, actionPath={action_path})",
+                balance_e4
+            ),
+            Some(&password),
+        );
+        return Err(LoginErrorPayload::with_action(
+            "INSUFFICIENT_QUOTA",
+            message,
+            action_path,
+        ));
     }
 
     // 3. POST /api/console/key/reveal（按需获取完整明文 Key）
@@ -720,10 +883,69 @@ mod tests {
             resolve_website_url_with_root("https://www.token-matrix.com", Some("wallet?from=installer")).unwrap(),
             "https://www.token-matrix.com/console/wallet?from=installer"
         );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", Some(SUBSCRIPTION_PATH)).unwrap(),
+            "https://www.token-matrix.com/console/subscription"
+        );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", Some(SUBSCRIPTION_INSTALLER_PATH)).unwrap(),
+            "https://www.token-matrix.com/console/subscription?from=installer"
+        );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", Some("subscription")).unwrap(),
+            "https://www.token-matrix.com/console/subscription"
+        );
+        assert_eq!(
+            resolve_website_url_with_root("https://www.token-matrix.com", Some("subscription?from=installer")).unwrap(),
+            "https://www.token-matrix.com/console/subscription?from=installer"
+        );
+        assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("/console/subscription?from=evil")).is_err());
+        assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("/console/subscription/../admin")).is_err());
         assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("/console/wallet?from=evil")).is_err());
         assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("//evil.test")).is_err());
         assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("https://evil.test")).is_err());
         assert!(resolve_website_url_with_root("https://www.token-matrix.com", Some("/admin")).is_err());
+    }
+
+    #[test]
+    fn sanitize_installer_action_path_accepts_whitelisted_console_paths_and_rejects_malicious_urls() {
+        assert_eq!(
+            sanitize_installer_action_path(Some("/console/subscription")).as_deref(),
+            Some("/console/subscription")
+        );
+        assert_eq!(
+            sanitize_installer_action_path(Some(" /console/subscription?from=installer ")).as_deref(),
+            Some("/console/subscription?from=installer")
+        );
+        assert_eq!(
+            sanitize_installer_action_path(Some("/console/wallet?from=installer")).as_deref(),
+            Some("/console/wallet?from=installer")
+        );
+        assert_eq!(
+            sanitize_installer_action_path(Some("/console/center")).as_deref(),
+            Some("/console/center")
+        );
+
+        for malicious in [
+            "https://evil.example/console/subscription",
+            "http://127.0.0.1/console/wallet",
+            "//evil.example/console/subscription",
+            "/console/subscription?from=evil",
+            "/console/subscription?from=installer&next=https://evil.example",
+            "/console/subscription/../admin",
+            "/console/wallet/../admin",
+            "/admin",
+            "javascript:alert(1)",
+            "console/subscription",
+            "",
+            "   ",
+        ] {
+            assert_eq!(
+                sanitize_installer_action_path(Some(malicious)),
+                None,
+                "malicious action_path must be rejected: {malicious}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -1033,5 +1255,311 @@ mod tests {
         assert_eq!(err2.code, "INSUFFICIENT_QUOTA");
         assert_eq!(err2.action_path.as_deref(), Some(WALLET_RECHARGE_PATH));
         assert!(err2.message.contains("¥10"), "got: {}", err2.message);
+    }
+
+    #[tokio::test]
+    async fn email_login_allows_pure_subscription_zero_balance_account() {
+        // Case 1: home 与 model-wallet 返回按量钱包 ¥0，但 installerEligible=true 且 subscription.active=true -> 直接放行登录
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site_root = format!("http://127.0.0.1:{}", addr.port());
+        let logged_out = Arc::new(AtomicBool::new(false));
+        let logged_out_srv = Arc::clone(&logged_out);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=sub-only; Path=/; HttpOnly")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"sub@example.com","nickname":"SubUser"},"key":{"masked":"sk-tm••••8888"},"modelWallet":{"balanceFen":0,"balanceE4":0},"installerEligible":true,"subscription":{"active":true,"planName":"Pro 订阅","status":"active","expiresAt":"2027-01-27T00:00:00Z"}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/model-wallet") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"modelWallet":{"balanceFen":0,"balanceE4":0},"installerEligible":true,"subscription":{"active":true,"planName":"Pro 订阅","status":"active","expiresAt":"2027-01-27T00:00:00Z"}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/key/reveal") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"key":"sk-tm-sub-zero-balance-key-2026"}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        logged_out_srv.store(true, Ordering::SeqCst);
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let log = Diagnostics::in_memory();
+        let res = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "sub@example.com".into(),
+                password: "Password123!".into(),
+                totp_code: None,
+            },
+            &site_root,
+            &log,
+        )
+        .await
+        .expect("pure subscription account with ¥0 wallet balance must pass login");
+        srv.await.unwrap();
+        assert_eq!(&*res.api_key, "sk-tm-sub-zero-balance-key-2026");
+        assert!(logged_out.load(Ordering::SeqCst));
+
+        // Case 2: model-wallet 502 时回退 home.subscription.active=true（无 installerEligible 字段）且 ¥0 余额 -> 同样放行
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let site_root2 = format!("http://127.0.0.1:{}", addr2.port());
+        let srv2 = tokio::spawn(async move {
+            for _ in 0..5 {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=sub-home-fallback; Path=/; HttpOnly")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"sub2@example.com"},"key":{"masked":"sk-tm••••7777"},"modelWallet":{"balanceFen":0,"balanceE4":0},"subscription":{"active":true,"planName":"Pro 订阅","status":"active"}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/model-wallet") => {
+                        write_http_json(&mut sock, 502, &[], r#"{"message":"temporarily unavailable"}"#).await;
+                    }
+                    ("POST", "/api/console/key/reveal") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"key":"sk-tm-sub-home-fallback-key-2026"}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let res2 = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "sub2@example.com".into(),
+                password: "Password123!".into(),
+                totp_code: None,
+            },
+            &site_root2,
+            &log,
+        )
+        .await
+        .expect("subscription.active=true on home fallback must pass login");
+        srv2.await.unwrap();
+        assert_eq!(&*res2.api_key, "sk-tm-sub-home-fallback-key-2026");
+    }
+
+    #[tokio::test]
+    async fn email_login_respects_explicit_installer_eligible_false_and_rejects_malicious_action_path() {
+        // Case 1: 服务端明确 installerEligible=false，带安全相对路径 /console/subscription?from=installer 与自定义 notice
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let site_root = format!("http://127.0.0.1:{}", addr.port());
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=ineligible-sub; Path=/; HttpOnly")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"need-sub@example.com"},"key":{"masked":"sk-tm••••1111"},"modelWallet":{"balanceFen":0,"balanceE4":0},"installerEligible":true,"subscription":{"active":true}}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/model-wallet") => {
+                        // 实时刷新明确 installerEligible=false（覆盖过期的 home 缓存）
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"modelWallet":{"balanceFen":0,"balanceE4":0},"installerEligible":false,"subscription":null,"notice":"订阅已到期，请前往官网续订或充值满 ¥10 后继续","actionPath":"/console/subscription?from=installer"}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected request when installerEligible=false: {other:?}"),
+                }
+            }
+        });
+
+        let log = Diagnostics::in_memory();
+        let err = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "need-sub@example.com".into(),
+                password: "Password123!".into(),
+                totp_code: None,
+            },
+            &site_root,
+            &log,
+        )
+        .await
+        .unwrap_err();
+        srv.await.unwrap();
+        assert_eq!(err.code, "INSUFFICIENT_QUOTA");
+        assert_eq!(err.message, "订阅已到期，请前往官网续订或充值满 ¥10 后继续");
+        assert_eq!(err.action_path.as_deref(), Some(SUBSCRIPTION_INSTALLER_PATH));
+
+        // Case 2: 服务端返回恶意 actionPath（外链）时必须拒收并安全回退 WALLET_RECHARGE_PATH
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let site_root2 = format!("http://127.0.0.1:{}", addr2.port());
+        let srv2 = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                let (method, path, _, _) = read_http_request(&mut sock).await;
+                match (method.as_str(), path.as_str()) {
+                    ("POST", "/api/auth/login") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[("Set-Cookie", "sid=evil-path; Path=/; HttpOnly")],
+                            r#"{"ok":true}"#,
+                        )
+                        .await;
+                    }
+                    ("GET", "/api/console/home") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"user":{"email":"evil@example.com"},"key":{"masked":"sk-tm••••2222"},"modelWallet":{"balanceFen":0,"balanceE4":0},"installerEligible":false,"notice":"请先前往官网开通订阅或充值","actionPath":"https://evil.example/phish"}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/console/model-wallet") => {
+                        write_http_json(
+                            &mut sock,
+                            200,
+                            &[],
+                            r#"{"modelWallet":{"balanceFen":0,"balanceE4":0},"installerEligible":false,"actionPath":"//evil.example/console/subscription"}"#,
+                        )
+                        .await;
+                    }
+                    ("POST", "/api/auth/logout") => {
+                        write_http_json(&mut sock, 200, &[], r#"{"ok":true}"#).await;
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                }
+            }
+        });
+
+        let err2 = login_and_fetch_api_key_with_base(
+            &EmailLoginRequest {
+                email: "evil@example.com".into(),
+                password: "Password123!".into(),
+                totp_code: None,
+            },
+            &site_root2,
+            &log,
+        )
+        .await
+        .unwrap_err();
+        srv2.await.unwrap();
+        assert_eq!(err2.code, "INSUFFICIENT_QUOTA");
+        assert_eq!(err2.message, "请先前往官网开通订阅或充值");
+        assert_eq!(err2.action_path.as_deref(), Some(WALLET_RECHARGE_PATH));
+    }
+
+    #[test]
+    fn explicit_installer_eligible_false_blocks_even_when_subscription_active_is_true() {
+        // 防风控绕过：当同一响应同时存在 installerEligible=false 与 subscription.active=true 时，
+        // 显式 installerEligible=false 必须优先拦截，不能被 subscription.active=true 绕过。
+        let home_with_active_sub = json!({
+            "modelWallet": { "balanceE4": 0 },
+            "installerEligible": false,
+            "subscription": { "active": true, "planName": "Pro 订阅" },
+            "notice": "账号暂受风控限制，请前往官网工作台查看",
+            "actionPath": "/console/subscription?from=installer"
+        });
+        assert_eq!(
+            evaluate_login_eligibility(&home_with_active_sub, None, "pw"),
+            LoginEligibilityDecision::Block {
+                message: "账号暂受风控限制，请前往官网工作台查看".into(),
+                action_path: SUBSCRIPTION_INSTALLER_PATH.into(),
+                balance_e4: Some(0),
+                min_e4: INSTALL_MIN_BALANCE_E4,
+            }
+        );
+
+        let home_ok = json!({
+            "modelWallet": { "balanceE4": 500_000 },
+            "installerEligible": true,
+            "subscription": { "active": true }
+        });
+        let mw_blocked = json!({
+            "modelWallet": { "balanceE4": 500_000 },
+            "installerEligible": false,
+            "subscription": { "active": true },
+            "notice": "实时校验拒绝放行",
+            "actionPath": "/console/center"
+        });
+        assert_eq!(
+            evaluate_login_eligibility(&home_ok, Some(&mw_blocked), "pw"),
+            LoginEligibilityDecision::Block {
+                message: "实时校验拒绝放行".into(),
+                action_path: "/console/center".into(),
+                balance_e4: Some(500_000),
+                min_e4: INSTALL_MIN_BALANCE_E4,
+            }
+        );
     }
 }

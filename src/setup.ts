@@ -222,6 +222,7 @@ export interface SetupSnapshot {
   planReady: boolean;
   needsRecharge?: boolean;
   rechargeNotice?: string | null;
+  rechargeActionPath?: string | null;
   authorizedAgentCount: number;
   target: string;
   bundleMode: BundleMode;
@@ -376,6 +377,8 @@ export interface LoginErrorPayload {
 }
 
 export const WALLET_RECHARGE_PATH = "/console/wallet?from=installer" as const;
+export const SUBSCRIPTION_PATH = "/console/subscription" as const;
+export const SUBSCRIPTION_INSTALLER_PATH = "/console/subscription?from=installer" as const;
 
 export type WebsitePath =
   | "home"
@@ -383,9 +386,36 @@ export type WebsitePath =
   | "register"
   | "forgot"
   | "console"
+  | "/console"
   | "/console/center"
   | "/console/wallet"
-  | typeof WALLET_RECHARGE_PATH;
+  | typeof WALLET_RECHARGE_PATH
+  | typeof SUBSCRIPTION_PATH
+  | typeof SUBSCRIPTION_INSTALLER_PATH;
+
+const ALLOWED_INSTALLER_ACTION_PATHS = new Set<WebsitePath>([
+  "/console",
+  "/console/center",
+  "/console/wallet",
+  WALLET_RECHARGE_PATH,
+  SUBSCRIPTION_PATH,
+  SUBSCRIPTION_INSTALLER_PATH,
+]);
+
+export function sanitizeInstallerActionPath(
+  path: string | null | undefined
+): WebsitePath | null {
+  if (!path) return null;
+  const trimmed = path.trim();
+  if (!ALLOWED_INSTALLER_ACTION_PATHS.has(trimmed as WebsitePath)) return null;
+  return trimmed as WebsitePath;
+}
+
+export function isSubscriptionActionPath(path: string | null | undefined): boolean {
+  if (!path) return false;
+  const trimmed = path.trim();
+  return trimmed === SUBSCRIPTION_PATH || trimmed === SUBSCRIPTION_INSTALLER_PATH;
+}
 
 export interface FeedbackImageAttachment {
   name: string;
@@ -467,8 +497,67 @@ export function parseLoginError(err: unknown): LoginErrorPayload {
   };
 }
 
+export const SUBSCRIPTION_QUOTA_LIMIT_MESSAGE =
+  "当前订阅配额或时段窗口已触顶，请等待自动恢复，或前往官网工作台开启模型钱包超额使用" as const;
+
+export function isSubscriptionQuotaErrorText(msg: string): boolean {
+  if (!msg) return false;
+  const lower = msg.toLowerCase();
+  if (
+    lower.includes("subscription_quota") ||
+    lower.includes("subscription_limit") ||
+    lower.includes("subscription_window") ||
+    lower.includes("subscription_cap") ||
+    lower.includes("subscription_exhausted") ||
+    lower.includes("subscription_period") ||
+    lower.includes("cap_reached") ||
+    lower.includes("quota_reached") ||
+    lower.includes("quota_renew") ||
+    lower.includes("family_cap") ||
+    lower.includes("period_quota") ||
+    lower.includes("window_5h") ||
+    lower.includes("window_1d") ||
+    lower.includes("window_7d") ||
+    lower.includes("fallback_to_payg") ||
+    msg.includes("订阅配额") ||
+    msg.includes("订阅额度") ||
+    msg.includes("订阅周期") ||
+    msg.includes("订阅窗口") ||
+    msg.includes("订阅封顶") ||
+    msg.includes("订阅限额") ||
+    msg.includes("时段窗口") ||
+    msg.includes("窗口额度") ||
+    msg.includes("系列封顶") ||
+    msg.includes("超额使用") ||
+    msg.includes("本周期的额度") ||
+    msg.includes("本周期额度") ||
+    msg.includes("周期额度") ||
+    msg.includes("额度已触顶") ||
+    msg.includes("配额已触顶") ||
+    msg.includes("配额已用完") ||
+    msg.includes("配额触顶")
+  ) {
+    return true;
+  }
+  if (msg.includes("内的") && msg.includes("额度已用完")) {
+    return true;
+  }
+  if (
+    msg.includes("订阅") &&
+    (msg.includes("已用完") ||
+      msg.includes("已耗尽") ||
+      msg.includes("触顶") ||
+      msg.includes("上限") ||
+      msg.includes("限额"))
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function isQuotaErrorText(msg: string): boolean {
   if (!msg) return false;
+  if (isSubscriptionQuotaErrorText(msg)) return false;
   const lower = msg.toLowerCase();
   return (
     lower.includes("insufficient_quota") ||

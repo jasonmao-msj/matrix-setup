@@ -390,6 +390,9 @@ fn prepare_isolated_codex_probe_home(
 }
 
 fn friendly_probe_error_hint(id: ComponentId, raw_err: &str) -> Option<String> {
+    if crate::models::is_subscription_quota_limited_text(raw_err) {
+        return Some(crate::models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.into());
+    }
     if crate::models::is_quota_exhausted_text(raw_err) {
         return Some("当前模型钱包余额不足，请前往官网充值后继续".into());
     }
@@ -487,7 +490,7 @@ pub fn detect_cli_version_too_old_probe_error(
 
 /// 判断报错文本是否明确指向云端网关/上游渠道或账号额度异常（非本机配置/环境故障，禁止无意义触发本机 AI 自愈）。
 pub fn is_upstream_non_local_error_text(msg: &str) -> bool {
-    if crate::models::is_quota_exhausted_text(msg) {
+    if crate::models::is_quota_or_subscription_limit_text(msg) {
         return true;
     }
     let lower = msg.to_ascii_lowercase();
@@ -1365,7 +1368,7 @@ pub fn should_try_fallback_model(failure: &ProbeFailure) -> bool {
         failure.diagnostic_detail.to_ascii_lowercase()
     );
 
-    if crate::models::is_quota_exhausted_text(&combined) {
+    if crate::models::is_quota_or_subscription_limit_text(&combined) {
         return false;
     }
     const HARD_STOP_MARKERS: &[&str] = &[
@@ -1521,6 +1524,22 @@ mod tests {
             diagnostic_detail: "status=429 insufficient_quota".into(),
             exit_code: Some(1),
             elapsed_ms: 420,
+        }));
+
+        let sub_hint = friendly_probe_error_hint(
+            ComponentId::Claude,
+            r#"HTTP 429 {"error":{"code":"quota_reached","message":"5 小时内的额度已用完，2 小时后恢复。"}}"#,
+        );
+        assert_eq!(
+            sub_hint.as_deref(),
+            Some(crate::models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE)
+        );
+        assert!(is_upstream_non_local_error_text(sub_hint.as_deref().unwrap()));
+        assert!(!should_try_fallback_model(&ProbeFailure {
+            user_message: crate::models::SUBSCRIPTION_QUOTA_LIMIT_MESSAGE.into(),
+            diagnostic_detail: "status=429 quota_reached".into(),
+            exit_code: Some(1),
+            elapsed_ms: 350,
         }));
 
         assert!(is_upstream_non_local_error_text(agy_hint.as_deref().unwrap()));
