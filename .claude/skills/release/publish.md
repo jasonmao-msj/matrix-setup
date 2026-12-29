@@ -15,7 +15,7 @@ R=jasonmao-msj/matrix-setup
 |---|---|
 | 大版本 / 破坏性变更 | 计划升 Minor/Major（如 `v0.5.0` → `v0.6.0`），或 diff 改了安装目录结构、CLI/CC Switch 落盘路径、存量用户迁移、NSIS 卸载钩子（`src-tauri/nsis/`） |
 | 跨仓协议联动 | diff 改了 `src-tauri/src/site_config.rs`、`auth.rs`、`update.rs`、`feedback.rs`、`installer/orca_plugin.rs` 或探针/版本约束/Webhook 协议，依赖 `matrix` 或 `token2api` 新增接口/字段；**须确认服务端已上线**再发客户端 |
-| 打包形态、平台矩阵或签名/Secrets 调整 | 要发 `offline` 全量包、改动 `.github/workflows/offline-bundle.yml` 目标矩阵（勿私自恢复 Linux）、涉及 `WINDOWS_CERTIFICATE_*` / `APPLE_*` / `COS_*` / `RELEASE_WEBHOOK_*` 变更 |
+| 打包形态、平台矩阵或签名/Secrets 调整 | 要发 `offline` 全量包、改动 `.github/workflows/offline-bundle.yml` 目标矩阵、涉及 `WINDOWS_CERTIFICATE_*` / `APPLE_*` / `COS_*` / `RELEASE_WEBHOOK_*` 变更 |
 | 开启付费真实大模型验收 | 准备在 `cloud-e2e.yml` 勾选 `include_ai_live=true`，或在 `offline-bundle.yml` 勾选 `live=true`（消耗 `TOKEN_MATRIX_E2E_KEY` 真实额度，仅大版本按需） |
 | 官网后台锁定回滚 / 下架坏版本 | 桌面包发出后只能通过官网后台「安装包」管理页切回上一稳定 Tag 止损；改动官网后台设置属于改生产，需运维操作或当场批准 |
 
@@ -81,11 +81,12 @@ R=jasonmao-msj/matrix-setup
    ```bash
    npm run test:plan -- --since "${prev_tag}" --platform windows
    npm run test:plan -- --since "${prev_tag}" --platform macos
+   npm run test:plan -- --since "${prev_tag}" --platform linux
    ```
 3. **触发云端 VM 自动 E2E 验收（强烈建议，公开仓托管机免费，0 元 Mock 网关）：**
    ```bash
    gh workflow run cloud-e2e.yml --repo $R --ref main \
-     -f targets=both -f preset=cloud -f bundle_mode=thin -f include_ai_live=false
+     -f targets=all -f preset=cloud -f bundle_mode=thin -f include_ai_live=false
    ```
    拿到 run id 后放后台等待：`gh run watch <id> --repo $R --exit-status`（约 14–20 分钟）。全绿后再看 Job Summary 里列出的「剩余建议发版前真机手工核对项」。
    - 紧急小修且未改动安装器核心/UI 流程时，可在汇报中说明为何只跑定点 `case_ids` 或跳过部分 `device-only` 项，但绝不跳过 `CI` 双平台绿灯。
@@ -117,7 +118,7 @@ R=jasonmao-msj/matrix-setup
    git tag -a "vX.Y.Z" origin/main -m "Release vX.Y.Z: <一句话中文摘要>"
    git push origin "vX.Y.Z"
    ```
-   > 说明：推送 `v*` 标签会自动触发 `.github/workflows/offline-bundle.yml`（默认 `bundle_mode=thin`、`targets=all-desktop` 覆盖 `windows-x64`、`macos-arm64`、`macos-x64`、`windows-arm64` 四个目标，自动执行 `publish_release`）。不要手动改 workflow 参数用 `targets=priority` 勾 `publish_release=true`，会缺 `macos-x64` 与 `windows-arm64` 包。
+   > 说明：推送 `v*` 标签会自动触发 `.github/workflows/offline-bundle.yml`（默认 `bundle_mode=thin`、`targets=all-desktop` 覆盖 `windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64` 六个目标，自动执行 `publish_release`）。不要手动改 workflow 参数用 `targets=priority` 勾 `publish_release=true`，会缺 `macos-x64`、`windows-arm64` 与 `linux-arm64` 包。
 
 4. **盯打包与发布流水线（约 14–22 分钟）：**
    ```bash
@@ -137,7 +138,7 @@ R=jasonmao-msj/matrix-setup
    ```
    确认：
    - `isDraft == false`，`isPrerelease` 与预期一致；
-   - `thin` 四目标模式下总产物应为 **27 个**（4 个规范化安装包 + 20 个 `component-*` 预压缩组件 + `release-manifest.json` + `components-manifest.json` + `SHA256SUMS.txt`）。
+   - `thin` 六目标模式下总产物应为 **39 个**（6 个规范化安装包 + 30 个 `component-*` 预压缩组件 + `release-manifest.json` + `components-manifest.json` + `SHA256SUMS.txt`）。
 
 2. **核对签名状态、COS 直推与 Webhook 推送日志：**
    查看本次 `offline-bundle.yml` 日志：
@@ -166,14 +167,14 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 <无变化 / 列出本次发生版本升级的组件：ccswitch / orca / codex / claude / agy>
 
 ## 打包与代码签名状态
-- 模式与目标：thin（约 10MB 瘦安装包 + 预压缩组件），windows-x64 / windows-arm64 / macos-arm64 / macos-x64
+- 模式与目标：thin（约 10MB 瘦安装包 + 预压缩组件），windows-x64 / windows-arm64 / macos-arm64 / macos-x64 / linux-x64 / linux-arm64
 - Windows 签名：<已通过 signtool 验签（含主程序/NSIS 插件/uninstall.exe/安装包） / 未配置 WINDOWS_CERTIFICATE_BASE64，未签名>
 - macOS 签名与公证：<已签名公证 / ad-hoc 签名（无 Apple Developer 证书）>
 
 ## 验收与分发核对
-- CI（Windows + macOS）：通过（<链接或结论>）
+- CI（Windows + macOS + Ubuntu）：通过（<链接或结论>）
 - 云端 VM E2E（0 元 Mock）：<通过（报告摘要） / 本次未跑及原因>
-- 产物与 COS：GitHub Release 已原子转正（27 个产物齐全），COS 同步成功（上传 N / 跳过 M）
+- 产物与 COS：GitHub Release 已原子转正（39 个产物齐全），COS 同步成功（上传 N / 跳过 M）
 - 官网同步：<Webhook 202（triggered=true）即时同步，官网当前生效版本已切至 vX.Y.Z / Webhook 200（triggered=false，原因：如后台锁定 vPrev 或关闭自动同步）/ Webhook 异常已改由轮询或待手动同步>
 - 真机功能验证：已通知 <会话名> 按「上线验证」在真机核对（<要看什么>），结果由其回复；我只核对包与分发。
 

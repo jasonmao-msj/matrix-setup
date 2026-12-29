@@ -5,19 +5,19 @@ description: 桌面安装助手（matrix-setup）生产发版协议。改动合�
 
 # 发布
 
-`matrix-setup` 是**公开的桌面客户端仓库**（Windows 最高优先级 + macOS，暂不含 Linux）。上线只有一条路：改动经 PR 合入 `main`，完成发版前验收、同步 5 处版本号，在 `main` 上推送 `v*` 附注标签，`.github/workflows/offline-bundle.yml` 自动完成四平台打包、原生 E2E、直推腾讯云 COS、原子转正 GitHub Release 并通过 Webhook 推送官网后台。没有专门的发布会话：**谁的改动要发版，谁自己发**。同一时间只能有一个会话在发，靠**发布租约**保证；有别的会话正在发，就和它商量一起发。
+`matrix-setup` 是**公开的桌面客户端仓库**（Windows 最高优先级 + macOS + Linux `x64`/`arm64` `.deb`）。上线只有一条路：改动经 PR 合入 `main`，完成发版前验收、同步 5 处版本号，在 `main` 上推送 `v*` 附注标签，`.github/workflows/offline-bundle.yml` 自动完成 6 目标（Windows/macOS/Linux）打包、原生 E2E、直推腾讯云 COS、原子转正 GitHub Release 并通过 Webhook 推送官网后台。没有专门的发布会话：**谁的改动要发版，谁自己发**。同一时间只能有一个会话在发，靠**发布租约**保证；有别的会话正在发，就和它商量一起发。
 
 ## 全流程
 
 ```
-①  你       功能/修复 PR 过本地检查与 GitHub CI（Windows + macOS），合入 main（change.md）
+①  你       功能/修复 PR 过本地检查与 GitHub CI（Windows + macOS + Ubuntu），合入 main（change.md）
 ②  你       lease.sh take ─空闲─▶ 拿到租约
               └─别人在发─▶ 发消息商量：带上你一起发，或者等它发完你再拿
 ③  你       发版前盘点与验收（publish.md）：点将 test:plan → 跑 cloud-e2e.yml（公开仓免费，0 元 Mock）→ 按需过真机项
               ← 碰到「先问运维」那几类时，先问运维
 ④  你       同步 5 处版本号（未在功能 PR 升版则开 chore/release-vX.Y.Z PR 合入 main）→ 在 main 上打附注标签并推送 vX.Y.Z
-⑤  流水线   offline-bundle.yml（约 14–22 分钟）：四平台 thin 构建 + 签名 + 原生 E2E（制品核验 + 0 元 Mock smoke 门禁）
-              → 生成清单 → 草稿 Release 上传 27 个产物 → 直推 COS → 原子转正 Release → 等待 /releases/latest 刷新 → Webhook 推送官网后台
+⑤  流水线   offline-bundle.yml（约 15–25 分钟）：6 目标 thin 构建 + 签名 + 原生 E2E（制品核验 + 0 元 Mock smoke 门禁）
+              → 生成清单 → 草稿 Release 上传 39 个产物 → 直推 COS → 原子转正 Release → 等待 /releases/latest 刷新 → Webhook 推送官网后台
 ⑥  你       补写中文 Release 说明（notes.md，严守公开仓脱敏）→ 核对 Release/COS/官网同步 → 通知带上的会话 → 汇报运维 → lease.sh give
 ⑦  各会话   在真机（Windows 优先 + macOS）按自己 PR 的「上线验证」验证并盯后台安装量化与反馈；出问题决定修复前进（升补丁号）或请运维在官网后台锁定回上一版本
 ```
@@ -73,7 +73,7 @@ description: 桌面安装助手（matrix-setup）生产发版协议。改动合�
 | 切换 `offline` 全量包、改平台矩阵、改签名/COS/Webhook Secrets、开启付费真实大模型验收（`include_ai_live`/`live`） | 提建议 | — | **批准** |
 | 紧急回退（官网后台「安装包」管理页锁定回上一稳定 Tag、下架/标记坏 Release） | 取证并提建议 | 发现问题可取证并拿租约准备修复前进 | **批准并操作后台（或授权接口写入）** |
 | 手工上传包或绕过流水线手动转正草稿（break-glass） | — | — | **当场批准** |
-| 发版后的包与分发核对（Release 27 个产物、COS、Webhook/官网同步、签名状态） | **负责** | 被告知 | 被告知 |
+| 发版后的包与分发核对（Release 39 个产物、COS、Webhook/官网同步、签名状态） | **负责** | 被告知 | 被告知 |
 | 发版后的真机功能验证和安装量化/反馈观察 | 自己的 PR | 自己的 PR | 没人负责的那项指定会话 |
 
 ## 对所有人成立的事实
