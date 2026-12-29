@@ -127,9 +127,11 @@ function prependShadowDirToUnixProfiles(ctx, shadowDir) {
   const escaped = escapePosixDoubleQuotes(shadowDir);
   const line = `export PATH="${escaped}:$PATH"`;
   const touched = [];
-  for (const rel of [".zprofile", ".zshrc", ".bashrc", ".profile"]) {
+  for (const rel of [".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"]) {
     const filePath = path.join(ctx.homeDir, rel);
-    const shouldCreate = rel === ".zprofile" || rel === ".zshrc";
+    const shouldCreate = ctx.isMacOS
+      ? rel === ".zprofile" || rel === ".zshrc"
+      : rel === ".bashrc" || rel === ".profile";
     if (!fs.existsSync(filePath) && !shouldCreate) {
       continue;
     }

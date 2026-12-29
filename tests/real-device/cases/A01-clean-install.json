@@ -5,7 +5,7 @@
   "scene": "A-新用户",
   "tier": "device-core",
   "status": "active",
-  "platforms": ["windows", "macos"],
+  "platforms": ["windows", "macos", "linux"],
   "alwaysRunOnRelease": true,
   "cloudAuto": true,
   "watchPaths": [

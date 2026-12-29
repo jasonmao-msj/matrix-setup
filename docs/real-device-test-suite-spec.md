@@ -1,6 +1,6 @@
 # Token Matrix 安装助手真机与云端 E2E 测试集规范（Spec）
 
-> 目标平台：**Windows（最高优先级）+ macOS**（Linux 暂不纳入 CI 与发版构建，Schema 保留扩展位）  
+> 目标平台：**Windows（最高优先级）+ macOS + Linux（x64 / arm64）**  
 > 适用范围：云端 VM 0 元自动回归、发版前真机点将验收、线上用户异常反馈防回归沉淀、CI 与 AI 成本控制
 
 ---

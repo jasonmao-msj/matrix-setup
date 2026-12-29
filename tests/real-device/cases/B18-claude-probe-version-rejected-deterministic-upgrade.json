@@ -5,7 +5,7 @@
   "scene": "B-老用户脏电脑",
   "tier": "device-core",
   "status": "active",
-  "platforms": ["macos"],
+  "platforms": ["macos", "linux"],
   "alwaysRunOnRelease": false,
   "cloudAuto": true,
   "watchPaths": [

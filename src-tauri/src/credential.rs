@@ -90,6 +90,9 @@ pub fn load_api_key_with_status() -> CredentialLoadOutcome {
             CredentialLoadOutcome::NotFound
         }
         Err(e) => {
+            #[cfg(target_os = "linux")]
+            let msg = format!("读取系统密钥环（Secret Service）凭据受阻（将使用当前会话凭据继续）: {e}");
+            #[cfg(not(target_os = "linux"))]
             let msg = format!("读取系统密钥环凭据受阻（可能是升级后系统钥匙串授权变更）: {e}");
             *LAST_KEYRING_ERROR.lock().unwrap() = Some(msg.clone());
             CredentialLoadOutcome::AccessError(msg)

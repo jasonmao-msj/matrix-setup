@@ -2409,14 +2409,49 @@ pub fn is_gui_orca_binary(candidate: &Path, installed_orca_exe: Option<&Path>) -
     false
 }
 
-/// 列出当前平台可能存在 `orca` CLI 的标准路径，优先从已安装的 `Orca.exe` / `Orca.app` 相对位置解析。
+/// 纯函数：列出 Linux 平台可能存在 StablyAI `orca-ide` CLI 的候选路径（优先 `orca-ide`，避免误命中 GNOME 读屏器 `/usr/bin/orca`）。
+pub fn linux_orca_cli_candidates(
+    home: &Path,
+    installed_orca_exe: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let apps_unpacked_cli = home
+        .join(".local/share/token-matrix/apps/orca-unpacked/squashfs-root/resources/bin/orca-ide");
+
+    if let Some(exe) = installed_orca_exe {
+        if let Some(install_dir) = exe.parent() {
+            out.push(install_dir.join("resources").join("bin").join("orca-ide"));
+            out.push(install_dir.join("resources").join("bin").join("orca"));
+        }
+    }
+    out.push(apps_unpacked_cli);
+    out.push(home.join(".local/bin/orca-ide"));
+    out.push(PathBuf::from("/usr/local/bin/orca-ide"));
+    out.push(PathBuf::from("/usr/bin/orca-ide"));
+    out.push(PathBuf::from("/opt/Orca/resources/bin/orca-ide"));
+    out.push(PathBuf::from("/opt/orca-ide/resources/bin/orca-ide"));
+    out.push(PathBuf::from("/opt/orca/resources/bin/orca-ide"));
+    out.push(home.join(".local/bin/orca"));
+    out.push(PathBuf::from("/usr/local/bin/orca"));
+    out
+}
+
+/// 列出当前平台可能存在 `orca` CLI 的标准路径，优先从已安装的 `Orca.exe` / `Orca.app` / Linux AppImage 相对位置解析。
 pub fn orca_cli_candidates(
     home: &Path,
     local_app_data: Option<&Path>,
     installed_orca_exe: Option<&Path>,
 ) -> Vec<PathBuf> {
+    #[cfg(not(any(target_os = "macos", windows)))]
+    {
+        let _ = local_app_data;
+        return linux_orca_cli_candidates(home, installed_orca_exe);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
     let mut out = Vec::new();
 
+    #[cfg(any(target_os = "macos", windows))]
     if let Some(exe) = installed_orca_exe {
         #[cfg(target_os = "macos")]
         {
@@ -2434,12 +2469,6 @@ pub fn orca_cli_candidates(
                 out.push(install_dir.join("resources").join("bin").join("orca.cmd"));
                 out.push(install_dir.join("bin").join("orca.exe"));
                 out.push(install_dir.join("bin").join("orca.cmd"));
-            }
-        }
-        #[cfg(not(any(target_os = "macos", windows)))]
-        {
-            if let Some(install_dir) = exe.parent() {
-                out.push(install_dir.join("resources").join("bin").join("orca"));
             }
         }
     }
@@ -2485,19 +2514,17 @@ pub fn orca_cli_candidates(
         out.push(home.join(".local").join("bin").join("orca.exe"));
         out.push(home.join(".local").join("bin").join("orca.cmd"));
     }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = local_app_data;
-        out.push(home.join(".local/bin/orca"));
-        out.push(PathBuf::from("/usr/local/bin/orca"));
-    }
+    #[cfg(any(target_os = "macos", windows))]
     out
 }
 
 fn resolve_orca_cli_binary(home: &Path, installed_orca_exe: Option<&Path>) -> Option<PathBuf> {
     let lad = dirs::data_local_dir();
     for cand in orca_cli_candidates(home, lad.as_deref(), installed_orca_exe) {
-        if cand.is_file() && !is_gui_orca_binary(&cand, installed_orca_exe) {
+        if cand.is_file()
+            && !is_gui_orca_binary(&cand, installed_orca_exe)
+            && !super::desktop::is_gnome_screen_reader_orca(&cand)
+        {
             return Some(cand);
         }
     }
@@ -2507,6 +2534,8 @@ fn resolve_orca_cli_binary(home: &Path, installed_orca_exe: Option<&Path>) -> Op
 fn which_orca_cli_in_path(installed_orca_exe: Option<&Path>) -> Option<PathBuf> {
     let names: &[&str] = if cfg!(windows) {
         &["orca.cmd", "orca.exe"]
+    } else if cfg!(target_os = "linux") {
+        &["orca-ide", "orca"]
     } else {
         &["orca"]
     };
@@ -2514,7 +2543,10 @@ fn which_orca_cli_in_path(installed_orca_exe: Option<&Path>) -> Option<PathBuf> 
     for dir in std::env::split_paths(&path_var) {
         for name in names {
             let cand = dir.join(name);
-            if cand.is_file() && !is_gui_orca_binary(&cand, installed_orca_exe) {
+            if cand.is_file()
+                && !is_gui_orca_binary(&cand, installed_orca_exe)
+                && !super::desktop::is_gnome_screen_reader_orca(&cand)
+            {
                 return Some(cand);
             }
         }
@@ -4562,5 +4594,26 @@ mod tests {
             r#"{"ok":false,"error":{"code":"permission_denied","message":"EACCES writing plugin dir"}}"#,
             ""
         ));
+    }
+
+    #[test]
+    fn linux_orca_cli_candidates_prefer_orca_ide_and_avoid_usr_bin_orca() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apprun = tmp
+            .path()
+            .join(".local/share/token-matrix/apps/orca-unpacked/squashfs-root/AppRun");
+        let cands = linux_orca_cli_candidates(tmp.path(), Some(&apprun));
+        assert!(
+            cands
+                .first()
+                .is_some_and(|p| p.ends_with("squashfs-root/resources/bin/orca-ide")),
+            "expected unpacked resources/bin/orca-ide first, got {:?}",
+            cands.first()
+        );
+        assert!(cands.iter().any(|p| p.ends_with(".local/bin/orca-ide")));
+        assert!(
+            !cands.iter().any(|p| p == Path::new("/usr/bin/orca")),
+            "Linux CLI 候选列表不得包含 GNOME 屏幕阅读器 /usr/bin/orca"
+        );
     }
 }

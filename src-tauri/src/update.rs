@@ -2117,9 +2117,19 @@ fn open_local_installer_fallback(path: &Path) -> Result<ApplyUpdateOutcome, Stri
         .status();
 
     match status {
-        Ok(s) if s.success() => Ok(ApplyUpdateOutcome::OpenedInstaller {
-            message: "已打开校验通过的本地新版安装包，请按提示完成替换".into(),
-        }),
+        Ok(s) if s.success() => {
+            #[cfg(target_os = "linux")]
+            let message = {
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("token-matrix-setup.deb");
+                format!("已打开已校验的新版安装包目录，可在终端执行 sudo apt install ./{fname} 完成升级")
+            };
+            #[cfg(not(target_os = "linux"))]
+            let message = "已打开校验通过的本地新版安装包，请按提示完成替换".to_owned();
+            Ok(ApplyUpdateOutcome::OpenedInstaller { message })
+        }
         Ok(s) => Err(format!("打开本地安装包返回异常退出码 {:?}", s.code())),
         Err(e) => Err(format!("打开本地安装包失败: {e}")),
     }

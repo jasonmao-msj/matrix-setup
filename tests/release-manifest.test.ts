@@ -27,13 +27,17 @@ test("generate-release-manifest.mjs 将带空格的各平台安装包规范化�
 
     const winDir = path.join(inputDir, "offline-installer-windows-x64");
     const macDir = path.join(inputDir, "offline-installer-macos-arm64");
+    const linuxDir = path.join(inputDir, "offline-installer-linux-x64");
     await fs.mkdir(winDir, { recursive: true });
     await fs.mkdir(macDir, { recursive: true });
+    await fs.mkdir(linuxDir, { recursive: true });
 
     const winPayload = Buffer.from("windows-nsis-offline-installer-payload");
     const macPayload = Buffer.from("macos-dmg-offline-installer-payload");
+    const linuxPayload = Buffer.from("linux-deb-offline-installer-payload");
     await fs.writeFile(path.join(winDir, "Token Matrix_0.1.0_x64-setup.exe"), winPayload);
     await fs.writeFile(path.join(macDir, "Token Matrix_0.1.0_aarch64.dmg"), macPayload);
+    await fs.writeFile(path.join(linuxDir, "Token Matrix_0.1.0_amd64.deb"), linuxPayload);
 
     const { manifest } = await buildReleaseArtifacts({
       inputDir,
@@ -65,9 +69,17 @@ test("generate-release-manifest.mjs 将带空格的各平台安装包规范化�
     assert.ok(macPkg);
     assert.equal(macPkg.fileName, "token-matrix-setup-0.1.0-macos-arm64.dmg");
 
+    const linuxPkg = manifest.packages["linux-x64"];
+    assert.ok(linuxPkg);
+    assert.equal(linuxPkg.os, "linux");
+    assert.equal(linuxPkg.arch, "x64");
+    assert.equal(linuxPkg.format, "deb");
+    assert.equal(linuxPkg.fileName, "token-matrix-setup-0.1.0-linux-x64.deb");
+
     const sums = await fs.readFile(path.join(outputDir, "SHA256SUMS.txt"), "utf8");
     assert.ok(sums.includes(`${winPkg.sha256}  ${winPkg.fileName}`));
     assert.ok(sums.includes(`${macPkg.sha256}  ${macPkg.fileName}`));
+    assert.ok(sums.includes(`${linuxPkg.sha256}  ${linuxPkg.fileName}`));
   } finally {
     await fs.rm(tmpRoot, { recursive: true, force: true });
   }

@@ -458,19 +458,17 @@ pub async fn stop_desktop_process_gracefully(id: ComponentId) -> bool {
 
     #[cfg(target_os = "linux")]
     {
-        let proc_name = match id {
-            ComponentId::Ccswitch => "cc-switch",
-            ComponentId::Orca => "orca",
-            _ => return false,
-        };
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            Command::new("pkill")
-                .args(["-TERM", "-xi", proc_name])
-                .stdin(std::process::Stdio::null())
-                .output(),
-        )
-        .await;
+        let pids = find_linux_desktop_pids(id);
+        for pid in pids {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(5),
+                Command::new("kill")
+                    .args(["-TERM", &pid.to_string()])
+                    .stdin(std::process::Stdio::null())
+                    .output(),
+            )
+            .await;
+        }
         for _ in 0..5 {
             tokio::time::sleep(Duration::from_millis(300)).await;
             if !is_desktop_process_running(id) {
@@ -479,6 +477,122 @@ pub async fn stop_desktop_process_gracefully(id: ComponentId) -> bool {
         }
         return !is_desktop_process_running(id);
     }
+}
+
+/// 检测给定路径是否为 GNOME 桌面自带的 Orca 屏幕阅读器（`/usr/bin/orca` 等 Python 脚本），
+/// 防止在 Ubuntu/Debian/Fedora GNOME 桌面环境误把系统无障碍读屏器当作 StablyAI Orca 工作台。
+pub fn is_gnome_screen_reader_orca(path: &Path) -> bool {
+    if path.to_string_lossy() == "/usr/bin/orca" {
+        // 标准发行版 `/usr/bin/orca` 几乎必为 GNOME Screen Reader；除非头部明确为 ELF 且不是脚本，否则直接拦截
+        if let Ok(mut f) = std::fs::File::open(path) {
+            use std::io::Read;
+            let mut magic = [0u8; 4];
+            if f.read_exact(&mut magic).is_ok() && &magic == b"\x7fELF" {
+                return false;
+            }
+        }
+        return true;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    use std::io::Read;
+    let mut buf = [0u8; 2048];
+    let n = f.read(&mut buf).unwrap_or(0);
+    if n == 0 {
+        return false;
+    }
+    let head = String::from_utf8_lossy(&buf[..n]);
+    let lower = head.to_ascii_lowercase();
+    if let Some(first_line) = lower.lines().next() {
+        if first_line.starts_with("#!") && first_line.contains("python") {
+            return true;
+        }
+    }
+    lower.contains("from orca import")
+        || lower.contains("import orca")
+        || lower.contains("gnome screen reader")
+        || lower.contains("pyatspi")
+}
+
+/// 纯函数：判断 Linux `/proc/<pid>` 进程是否为目标桌面组件（严格排除 GNOME 读屏器与安装器自身）。
+pub fn match_linux_proc_entry(id: ComponentId, comm: &str, cmdline_args: &[&str]) -> bool {
+    let comm_lower = comm.trim().to_ascii_lowercase();
+    let joined_lower = cmdline_args
+        .iter()
+        .map(|s| s.to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(" ");
+
+    if comm_lower.contains("matrix-setup") || joined_lower.contains("matrix-setup") {
+        return false;
+    }
+
+    match id {
+        ComponentId::Orca => {
+            // 排除 GNOME 屏幕阅读器（python3 /usr/bin/orca）
+            if joined_lower.contains("/usr/bin/orca")
+                || cmdline_args
+                    .first()
+                    .is_some_and(|arg| arg.to_ascii_lowercase().contains("python"))
+            {
+                return false;
+            }
+            if matches!(
+                comm_lower.as_str(),
+                "orca" | "orca-ide" | "orca.appimage"
+            ) {
+                return true;
+            }
+            joined_lower.contains("token-matrix/apps/orca")
+                || joined_lower.contains("orca.appimage")
+                || joined_lower.contains("/opt/orca/")
+                || joined_lower.contains("/opt/orca-ide/")
+        }
+        ComponentId::Ccswitch => {
+            if matches!(
+                comm_lower.as_str(),
+                "cc-switch" | "ccswitch" | "ccswitch.appima" | "cc-switch.appim"
+            ) {
+                return true;
+            }
+            joined_lower.contains("token-matrix/apps/ccswitch")
+                || joined_lower.contains("ccswitch.appimage")
+                || joined_lower.contains("cc-switch.appimage")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn find_linux_desktop_pids(id: ComponentId) -> Vec<u32> {
+    let my_pid = std::process::id();
+    let mut pids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return pids;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let Ok(pid) = name_str.parse::<u32>() else {
+            continue;
+        };
+        if pid == my_pid {
+            continue;
+        }
+        let proc_dir = entry.path();
+        let comm = std::fs::read_to_string(proc_dir.join("comm")).unwrap_or_default();
+        let cmdline_raw = std::fs::read(proc_dir.join("cmdline")).unwrap_or_default();
+        let cmdline_str = String::from_utf8_lossy(&cmdline_raw);
+        let args: Vec<&str> = cmdline_str
+            .split('\0')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if match_linux_proc_entry(id, &comm, &args) {
+            pids.push(pid);
+        }
+    }
+    pids
 }
 
 /// 检测目标桌面组件当前是否有正在运行的进程实例。
@@ -504,24 +618,7 @@ pub fn is_desktop_process_running(id: ComponentId) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        let target = match id {
-            ComponentId::Ccswitch => "cc-switch",
-            ComponentId::Orca => "orca",
-            _ => return false,
-        };
-        if let Ok(entries) = std::fs::read_dir("/proc") {
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                if name.to_string_lossy().bytes().all(|b| b.is_ascii_digit()) {
-                    if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
-                        if comm.trim().eq_ignore_ascii_case(target) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+        !find_linux_desktop_pids(id).is_empty()
     }
 }
 
@@ -553,6 +650,9 @@ fn detect_desktop_with_version(id: ComponentId) -> Option<DetectedDesktopApp> {
         let mut found = Vec::new();
         for exe in platform_linux_candidates(id) {
             if !exe.is_file() {
+                continue;
+            }
+            if id == ComponentId::Orca && is_gnome_screen_reader_orca(&exe) {
                 continue;
             }
             let raw_version = read_linux_recorded_version(id, &exe);
@@ -655,27 +755,33 @@ fn read_macos_bundle_version(exe: &Path) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-#[cfg(target_os = "linux")]
-fn platform_linux_candidates(id: ComponentId) -> Vec<PathBuf> {
+/// 纯函数：列出 Linux 平台目标桌面组件的候选主程序路径（绝不包含 GNOME 屏幕阅读器 `/usr/bin/orca`）。
+pub fn linux_desktop_candidates(id: ComponentId, home: Option<&Path>) -> Vec<PathBuf> {
     match id {
         ComponentId::Ccswitch => {
-            let mut out = vec![PathBuf::from("/usr/bin/cc-switch")];
-            if let Some(home) = dirs::home_dir() {
+            let mut out = Vec::new();
+            if let Some(home) = home {
                 out.push(home.join(".local/share/token-matrix/apps/ccswitch-unpacked/squashfs-root/AppRun"));
                 out.push(home.join(".local/share/token-matrix/apps/ccswitch/AppRun"));
                 out.push(home.join(".local/share/token-matrix/apps/ccswitch.AppImage"));
                 out.push(home.join(".local/share/token-matrix/apps/CC-Switch.AppImage"));
             }
+            out.push(PathBuf::from("/usr/bin/cc-switch"));
+            out.push(PathBuf::from("/usr/local/bin/cc-switch"));
             out
         }
         ComponentId::Orca => {
-            let mut out = vec![PathBuf::from("/usr/bin/orca")];
-            if let Some(home) = dirs::home_dir() {
+            let mut out = Vec::new();
+            if let Some(home) = home {
                 out.push(home.join(".local/share/token-matrix/apps/orca-unpacked/squashfs-root/AppRun"));
                 out.push(home.join(".local/share/token-matrix/apps/orca/AppRun"));
                 out.push(home.join(".local/share/token-matrix/apps/orca.AppImage"));
                 out.push(home.join(".local/share/token-matrix/apps/Orca.AppImage"));
             }
+            out.push(PathBuf::from("/opt/Orca/orca"));
+            out.push(PathBuf::from("/opt/orca-ide/orca-ide"));
+            out.push(PathBuf::from("/opt/orca/orca"));
+            out.push(PathBuf::from("/usr/bin/orca-ide"));
             out
         }
         _ => Vec::new(),
@@ -683,12 +789,21 @@ fn platform_linux_candidates(id: ComponentId) -> Vec<PathBuf> {
 }
 
 #[cfg(target_os = "linux")]
-fn read_linux_recorded_version(id: ComponentId, exe: &Path) -> Option<String> {
-    if let Some(home) = dirs::home_dir() {
-        let ver_file = home
-            .join(".local/share/token-matrix/apps")
-            .join(format!("{}.version", id.as_str()));
-        if exe.starts_with(home.join(".local/share/token-matrix/apps")) {
+fn platform_linux_candidates(id: ComponentId) -> Vec<PathBuf> {
+    let home = dirs::home_dir();
+    linux_desktop_candidates(id, home.as_deref())
+}
+
+/// 纯函数：读取 Linux 桌面应用已记录版本，并在安全前提下（带 5s 超时）探测伴随 CLI 版本，
+/// 避免直接对 GUI AppImage / AppRun 无超时执行 `--version` 导致拉起图形界面挂死。
+pub fn read_linux_recorded_version_with_root(
+    id: ComponentId,
+    exe: &Path,
+    apps_root: Option<&Path>,
+) -> Option<String> {
+    if let Some(root) = apps_root {
+        if exe.starts_with(root) {
+            let ver_file = root.join(format!("{}.version", id.as_str()));
             if let Ok(v) = std::fs::read_to_string(ver_file) {
                 let trimmed = v.trim().to_owned();
                 if !trimmed.is_empty() {
@@ -697,20 +812,61 @@ fn read_linux_recorded_version(id: ComponentId, exe: &Path) -> Option<String> {
             }
         }
     }
-    let out = std::process::Command::new(exe)
-        .arg("--version")
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
+
+    // Orca 解包目录或 /opt/Orca 安装目录：优先使用自带 CLI `resources/bin/orca-ide --version`
+    let mut probe_bins: Vec<PathBuf> = Vec::new();
+    if id == ComponentId::Orca {
+        if let Some(parent) = exe.parent() {
+            let bundled_cli = parent.join("resources").join("bin").join("orca-ide");
+            if bundled_cli.is_file() && !is_gnome_screen_reader_orca(&bundled_cli) {
+                probe_bins.push(bundled_cli);
+            }
+        }
     }
-    let line = String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()?
-        .trim()
-        .to_owned();
-    line.split_whitespace()
-        .find_map(|tok| parse_normalized_semver(tok).map(|v| v.to_string()))
+
+    // 仅对非 AppImage / AppRun 的标准 CLI / 系统二进制执行带超时 --version，防止误拉起 GUI 挂死
+    let fname = exe
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is_gui_container = fname.ends_with(".appimage") || fname == "apprun";
+    if !is_gui_container && !(id == ComponentId::Orca && is_gnome_screen_reader_orca(exe)) {
+        probe_bins.push(exe.to_path_buf());
+    }
+
+    for probe in probe_bins {
+        let mut cmd = std::process::Command::new(&probe);
+        cmd.arg("--version");
+        let Some(out) = super::proc_exec::run_cli_capture_sync_with_timeout(
+            cmd,
+            Duration::from_secs(5),
+        ) else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let line = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_owned();
+        if let Some(ver) = line
+            .split_whitespace()
+            .find_map(|tok| parse_normalized_semver(tok).map(|v| v.to_string()))
+        {
+            return Some(ver);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_recorded_version(id: ComponentId, exe: &Path) -> Option<String> {
+    let apps_root = dirs::home_dir().map(|h| h.join(".local/share/token-matrix/apps"));
+    read_linux_recorded_version_with_root(id, exe, apps_root.as_deref())
 }
 
 #[cfg(windows)]
@@ -1423,6 +1579,88 @@ async fn install_macos_dmg(id: ComponentId, dmg_path: &Path) -> Result<(), Strin
     result
 }
 
+/// 为 Linux 桌面用户生成标准 XDG `.desktop` 启动器（GNOME / KDE / XFCE 应用菜单可见）。
+pub fn write_linux_desktop_entry(
+    home: &Path,
+    id: ComponentId,
+    executable: &Path,
+    icon_path: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let apps_dir = home.join(".local/share/applications");
+    std::fs::create_dir_all(&apps_dir)
+        .map_err(|e| format!("创建桌面启动器目录 {} 失败: {e}", apps_dir.display()))?;
+    let desktop_file = apps_dir.join(format!("token-matrix-{}.desktop", id.as_str()));
+    let escaped_exec = executable
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"");
+    let comment = match id {
+        ComponentId::Orca => "Orca AI Coding Workbench (Token Matrix)",
+        ComponentId::Ccswitch => "CC Switch AI Configuration Manager (Token Matrix)",
+        _ => "Token Matrix Desktop Application",
+    };
+    let mut lines = vec![
+        "[Desktop Entry]".to_owned(),
+        "Version=1.0".to_owned(),
+        "Type=Application".to_owned(),
+        format!("Name={}", id.title()),
+        format!("Comment={comment}"),
+        format!("Exec=\"{escaped_exec}\" %U"),
+        "Terminal=false".to_owned(),
+        "Categories=Development;Utility;".to_owned(),
+    ];
+    if let Some(icon) = icon_path {
+        if icon.is_file() {
+            lines.push(format!("Icon={}", icon.display()));
+        }
+    }
+    let content = format!("{}\n", lines.join("\n"));
+    super::fs_ops::atomic_write_bytes(
+        &desktop_file,
+        content.as_bytes(),
+        super::fs_ops::WriteOptions::preserve_or_default(0o644),
+    )
+    .map_err(|e| format!("写入 Linux 桌面启动器 {} 失败: {e}", desktop_file.display()))?;
+    Ok(desktop_file)
+}
+
+fn find_extracted_appimage_icon(squashfs_root: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(squashfs_root).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_file()
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("svg"))
+        {
+            return Some(p);
+        }
+    }
+    let dir_icon = squashfs_root.join(".DirIcon");
+    if dir_icon.is_file() {
+        return Some(dir_icon);
+    }
+    None
+}
+
+fn linux_fuse2_usable() -> bool {
+    let has_libfuse2 = [
+        "/lib/x86_64-linux-gnu/libfuse.so.2",
+        "/usr/lib/x86_64-linux-gnu/libfuse.so.2",
+        "/lib/aarch64-linux-gnu/libfuse.so.2",
+        "/usr/lib/aarch64-linux-gnu/libfuse.so.2",
+        "/usr/lib64/libfuse.so.2",
+        "/usr/lib/libfuse.so.2",
+    ]
+    .iter()
+    .any(|p| Path::new(p).exists());
+    if !has_libfuse2 {
+        return false;
+    }
+    std::fs::OpenOptions::new().read(true).open("/dev/fuse").is_ok()
+}
+
 async fn install_linux_appimage(
     id: ComponentId,
     src_path: &Path,
@@ -1433,55 +1671,121 @@ async fn install_linux_appimage(
     std::fs::create_dir_all(&apps_root)
         .map_err(|e| format!("创建应用目录 {} 失败: {e}", apps_root.display()))?;
 
+    // 原子暂存并替换 AppImage，避免中断留下损坏文件
     let dest_image = apps_root.join(format!("{}.AppImage", id.as_str()));
-    std::fs::copy(src_path, &dest_image)
+    let staged_image = apps_root.join(format!(".{}.AppImage.tmp.{}", id.as_str(), std::process::id()));
+    let _ = std::fs::remove_file(&staged_image);
+    std::fs::copy(src_path, &staged_image)
         .map_err(|e| format!("复制 AppImage 失败: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&dest_image, std::fs::Permissions::from_mode(0o755))
+        std::fs::set_permissions(&staged_image, std::fs::Permissions::from_mode(0o755))
             .map_err(|e| format!("设置 AppImage 执行权限失败: {e}"))?;
     }
+    super::fs_ops::rename_with_retry(&staged_image, &dest_image)
+        .map_err(|e| format!("原子落盘 AppImage 失败: {e}"))?;
 
-    let _ = std::fs::write(
-        apps_root.join(format!("{}.version", id.as_str())),
-        format!("{bundled_version}\n"),
-    );
+    let extract_parent = apps_root.join(format!("{}-unpacked", id.as_str()));
+    let ver_file = apps_root.join(format!("{}.version", id.as_str()));
 
-    // Ubuntu 22.04/24.04 默认不含 libfuse.so.2；若缺失则直接静态解包运行，无需 sudo apt。
-    let has_fuse2 = [
-        "/lib/x86_64-linux-gnu/libfuse.so.2",
-        "/usr/lib/x86_64-linux-gnu/libfuse.so.2",
-        "/lib/aarch64-linux-gnu/libfuse.so.2",
-        "/usr/lib/aarch64-linux-gnu/libfuse.so.2",
-        "/usr/lib/libfuse.so.2",
-    ]
-    .iter()
-    .any(|p| Path::new(p).exists());
-
-    if has_fuse2 {
+    // Ubuntu 22.04/24.04 与多数容器默认不含 libfuse.so.2 或无 /dev/fuse 权限；
+    // 仅当 libfuse.so.2 与 /dev/fuse 均可用时直跑 AppImage，并清理旧解包目录防版本遮蔽。
+    if linux_fuse2_usable() {
+        let _ = std::fs::remove_dir_all(&extract_parent);
+        let _ = super::fs_ops::atomic_write_bytes(
+            &ver_file,
+            format!("{bundled_version}\n").as_bytes(),
+            super::fs_ops::WriteOptions::preserve_or_default(0o644),
+        );
+        let _ = write_linux_desktop_entry(&home, id, &dest_image, None);
         return Ok(dest_image);
     }
 
-    let extract_parent = apps_root.join(format!("{}-unpacked", id.as_str()));
-    let _ = std::fs::remove_dir_all(&extract_parent);
-    std::fs::create_dir_all(&extract_parent)
-        .map_err(|e| format!("创建解包目录失败: {e}"))?;
+    // 无 FUSE2 时在同目录临时暂存静态解包，成功后原子替换 `{id}-unpacked`
+    let staging_extract = apps_root.join(format!(
+        ".{}-unpacked.staging.{}",
+        id.as_str(),
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging_extract);
+    std::fs::create_dir_all(&staging_extract)
+        .map_err(|e| format!("创建解包暂存目录失败: {e}"))?;
     let out = Command::new(&dest_image)
         .arg("--appimage-extract")
-        .current_dir(&extract_parent)
+        .current_dir(&staging_extract)
+        .stdin(std::process::Stdio::null())
         .output()
         .await
-        .map_err(|e| format!("解包 AppImage 失败: {e}"))?;
+        .map_err(|e| {
+            let _ = std::fs::remove_dir_all(&staging_extract);
+            format!("解包 AppImage 失败: {e}")
+        })?;
     if !out.status.success() {
-        return Err(format!("AppImage 免 FUSE 解包失败: {:?}", out.status.code()));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = std::fs::remove_dir_all(&staging_extract);
+        return Err(format!(
+            "AppImage 免 FUSE 解包失败 ({:?}): {}",
+            out.status.code(),
+            stderr.trim()
+        ));
     }
-    let apprun = extract_parent.join("squashfs-root").join("AppRun");
-    if apprun.is_file() {
-        Ok(apprun)
-    } else {
-        Ok(dest_image)
+    let staged_root = staging_extract.join("squashfs-root");
+    let staged_apprun = staged_root.join("AppRun");
+    if !staged_apprun.is_file() {
+        let _ = std::fs::remove_dir_all(&staging_extract);
+        return Err("AppImage 解包产物缺少 AppRun 入口".into());
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&staged_apprun, std::fs::Permissions::from_mode(0o755));
+        let staged_orca_cli = staged_root.join("resources").join("bin").join("orca-ide");
+        if staged_orca_cli.is_file() {
+            let _ =
+                std::fs::set_permissions(&staged_orca_cli, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
+    super::fs_ops::atomic_commit_dir_with_retry(&staging_extract, &extract_parent)
+        .map_err(|e| format!("原子提交 AppImage 解包目录失败: {e}"))?;
+
+    let final_root = extract_parent.join("squashfs-root");
+    let final_apprun = final_root.join("AppRun");
+    let _ = super::fs_ops::atomic_write_bytes(
+        &ver_file,
+        format!("{bundled_version}\n").as_bytes(),
+        super::fs_ops::WriteOptions::preserve_or_default(0o644),
+    );
+
+    // 若为 Orca 且解包目录包含官方 Linux CLI `resources/bin/orca-ide`，同步软链到 `~/.local/bin/orca-ide`
+    // 便于终端直接调用以及 Orca 钱包插件立即发现 CLI（绝不抢占 GNOME `/usr/bin/orca`）
+    #[cfg(unix)]
+    if id == ComponentId::Orca {
+        let bundled_cli = final_root.join("resources").join("bin").join("orca-ide");
+        if bundled_cli.is_file() {
+            let local_bin = super::preflight::user_local_bin_dir(&home);
+            if std::fs::create_dir_all(&local_bin).is_ok() {
+                let link_path = local_bin.join("orca-ide");
+                let can_update_link = match std::fs::symlink_metadata(&link_path) {
+                    Err(_) => true,
+                    Ok(meta) if meta.file_type().is_symlink() => std::fs::read_link(&link_path)
+                        .map(|t| t.starts_with(&apps_root))
+                        .unwrap_or(false),
+                    Ok(_) => false,
+                };
+                if can_update_link {
+                    let _ = std::fs::remove_file(&link_path);
+                    let _ = std::os::unix::fs::symlink(&bundled_cli, &link_path);
+                }
+            }
+        }
+    }
+
+    let icon = find_extracted_appimage_icon(&final_root);
+    let _ = write_linux_desktop_entry(&home, id, &final_apprun, icon.as_deref());
+
+    Ok(final_apprun)
 }
 
 #[cfg(test)]
@@ -1641,5 +1945,101 @@ mod tests {
         }
         let tail = extract_msi_log_error_tail(&utf16);
         assert!(tail.contains("返回值 3"), "unexpected zh msi tail: {tail}");
+    }
+
+    #[test]
+    fn linux_orca_candidates_never_include_gnome_screen_reader_and_filter_python_scripts() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cands = linux_desktop_candidates(ComponentId::Orca, Some(tmp.path()));
+        assert!(
+            !cands.iter().any(|p| p == Path::new("/usr/bin/orca")),
+            "Linux Orca 候选路径绝不能包含 GNOME 读屏器 /usr/bin/orca"
+        );
+        assert!(cands.iter().any(|p| p == Path::new("/usr/bin/orca-ide")));
+        assert!(cands.iter().any(|p| p.ends_with("orca-unpacked/squashfs-root/AppRun")));
+
+        let gnome_script = tmp.path().join("fake-gnome-orca");
+        std::fs::write(
+            &gnome_script,
+            "#!/usr/bin/python3\nfrom orca import orca\norca.main()\n",
+        )
+        .unwrap();
+        assert!(is_gnome_screen_reader_orca(&gnome_script));
+
+        let real_elf = tmp.path().join("fake-stably-orca");
+        std::fs::write(&real_elf, b"\x7fELF\x02\x01\x01\x00stablyai-orca-binary").unwrap();
+        assert!(!is_gnome_screen_reader_orca(&real_elf));
+    }
+
+    #[test]
+    fn linux_proc_matcher_ignores_gnome_screen_reader_and_installer_self() {
+        assert!(!match_linux_proc_entry(
+            ComponentId::Orca,
+            "orca",
+            &["/usr/bin/python3", "/usr/bin/orca"]
+        ));
+        assert!(!match_linux_proc_entry(
+            ComponentId::Orca,
+            "matrix-setup",
+            &["/usr/bin/matrix-setup"]
+        ));
+        assert!(match_linux_proc_entry(
+            ComponentId::Orca,
+            "orca",
+            &["/home/demo/.local/share/token-matrix/apps/orca-unpacked/squashfs-root/orca"]
+        ));
+        assert!(match_linux_proc_entry(
+            ComponentId::Ccswitch,
+            "cc-switch",
+            &["/home/demo/.local/share/token-matrix/apps/ccswitch-unpacked/squashfs-root/usr/bin/cc-switch"]
+        ));
+    }
+
+    #[test]
+    fn linux_version_reader_prefers_recorded_file_and_skips_raw_appimage_exec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let apps_root = tmp.path().join(".local/share/token-matrix/apps");
+        std::fs::create_dir_all(&apps_root).unwrap();
+        let appimage = apps_root.join("orca.AppImage");
+        std::fs::write(&appimage, b"dummy").unwrap();
+        std::fs::write(apps_root.join("orca.version"), "1.4.314\n").unwrap();
+
+        assert_eq!(
+            read_linux_recorded_version_with_root(
+                ComponentId::Orca,
+                &appimage,
+                Some(&apps_root)
+            )
+            .as_deref(),
+            Some("1.4.314")
+        );
+
+        // 无 .version 记录时，绝不盲目执行 .AppImage 文件（避免卡死或拉起 GUI）
+        let orphan = tmp.path().join("other.AppImage");
+        std::fs::write(&orphan, b"not-exec").unwrap();
+        assert_eq!(
+            read_linux_recorded_version_with_root(ComponentId::Orca, &orphan, Some(&apps_root)),
+            None
+        );
+    }
+
+    #[test]
+    fn write_linux_desktop_entry_creates_valid_xdg_launcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp
+            .path()
+            .join(".local/share/token-matrix/apps/orca-unpacked/squashfs-root/AppRun");
+        let icon = tmp.path().join("orca.png");
+        std::fs::write(&icon, b"png").unwrap();
+
+        let desktop =
+            write_linux_desktop_entry(tmp.path(), ComponentId::Orca, &exe, Some(&icon)).unwrap();
+        assert!(desktop.is_file());
+        let text = std::fs::read_to_string(&desktop).unwrap();
+        let escaped_exe = exe.display().to_string().replace('\\', "\\\\");
+        assert!(text.contains("[Desktop Entry]"));
+        assert!(text.contains("Name=Orca"));
+        assert!(text.contains(&format!("Exec=\"{escaped_exe}\" %U")));
+        assert!(text.contains(&format!("Icon={}", icon.display())));
     }
 }

@@ -82,19 +82,36 @@ pub fn resolve_first_in_user_shell(binary_name: &str, home_dir: &Path) -> Option
             .unwrap_or_else(|| {
                 if cfg!(target_os = "macos") && Path::new("/bin/zsh").is_file() {
                     "/bin/zsh".to_owned()
+                } else if Path::new("/bin/bash").is_file() {
+                    "/bin/bash".to_owned()
                 } else {
                     "/bin/sh".to_owned()
                 }
             });
+        let is_fish = Path::new(&shell)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("fish"));
         // 以最小化基础 PATH 启动登录交互式 Shell，忠实还原用户新开 Orca 终端时的真实解析结果
-        let script = format!("command -v -- {binary_name} 2>/dev/null");
-        let output = std::process::Command::new(&shell)
-            .args(["-lic", &script])
-            .env("HOME", home_dir)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
+        let output = if is_fish {
+            let script = format!("command -v {binary_name} 2>/dev/null");
+            std::process::Command::new(&shell)
+                .args(["-l", "-c", &script])
+                .env("HOME", home_dir)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()?
+        } else {
+            let script = format!("command -v -- {binary_name} 2>/dev/null");
+            std::process::Command::new(&shell)
+                .args(["-lic", &script])
+                .env("HOME", home_dir)
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .stdin(std::process::Stdio::null())
+                .output()
+                .ok()?
+        };
         if !output.status.success() {
             return None;
         }
@@ -674,6 +691,10 @@ fn remove_unix_shell_profiles() -> Result<(), String> {
             }
         }
     }
+    let fish_snippet = home.join(".config/fish/conf.d/token-matrix.fish");
+    if fish_snippet.is_file() {
+        let _ = std::fs::remove_file(fish_snippet);
+    }
     Ok(())
 }
 
@@ -684,8 +705,10 @@ fn primary_shell_profiles_for_login(login_shell: Option<&str>) -> &'static [&'st
         &[".bash_profile", ".bashrc", ".profile"]
     } else if shell_lower.contains("zsh") || cfg!(target_os = "macos") {
         &[".zprofile", ".zshrc"]
-    } else {
+    } else if shell_lower.contains("fish") {
         &[".profile"]
+    } else {
+        &[".bashrc", ".profile"]
     }
 }
 
@@ -696,6 +719,11 @@ fn ensure_unix_shell_profiles_in_home(
     login_shell: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let primary_set = primary_shell_profiles_for_login(login_shell);
+    let shell_lower = login_shell.unwrap_or_default().to_ascii_lowercase();
+    let is_bash_login = shell_lower.contains("bash")
+        || (!cfg!(target_os = "macos") && shell_lower.is_empty());
+    let is_zsh_login = shell_lower.contains("zsh") || cfg!(target_os = "macos");
+    let is_fish_login = shell_lower.contains("fish");
     let opts = super::fs_ops::WriteOptions::preserve_or_default_with_readonly_backup(
         0o644,
         ".tm-orig",
@@ -704,13 +732,14 @@ fn ensure_unix_shell_profiles_in_home(
     let mut primary_errors: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = Vec::new();
 
-    // macOS 登录 Shell（含 Orca 终端）先读 .zprofile 再读 .zshrc；全部经由 fs_ops 原子替换
+    // macOS / Linux 登录及交互式 Shell（含 Orca 终端）全部经由 fs_ops 原子替换
     // （支持在父目录 ~ 可写时自动保留 .tm-orig 备份并替换 root-owned 只读文件，同时不斩断 dotfiles 软链）。
     for rel in [".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"] {
         let path = home.join(rel);
         let is_primary = primary_set.contains(&rel);
         let should_create = rel == ".profile"
-            || (cfg!(target_os = "macos") && (rel == ".zprofile" || rel == ".zshrc"));
+            || (is_zsh_login && (rel == ".zprofile" || rel == ".zshrc"))
+            || (is_bash_login && rel == ".bashrc");
         let exists = std::fs::symlink_metadata(&path).is_ok();
         if !exists && !should_create {
             continue;
@@ -732,6 +761,40 @@ fn ensure_unix_shell_profiles_in_home(
             Err(e) => {
                 let msg = format!("更新 Shell 配置 {} 失败: {e}", path.display());
                 if is_primary {
+                    primary_errors.push(msg);
+                } else {
+                    warnings.push(msg);
+                }
+            }
+        }
+    }
+
+    // Linux/macOS fish 用户：若当前登录 Shell 为 fish 或 `~/.config/fish` 已存在，写入独立 conf.d 片段置顶 PATH
+    let fish_dir = home.join(".config/fish");
+    if is_fish_login || fish_dir.is_dir() {
+        let conf_d = fish_dir.join("conf.d");
+        let snippet_path = conf_d.join("token-matrix.fish");
+        let escaped = bin_dir
+            .display()
+            .to_string()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
+        let content = format!(
+            "{BLOCK_START}\nfish_add_path --prepend \"{escaped}\"\n{BLOCK_END}\n"
+        );
+        match std::fs::create_dir_all(&conf_d)
+            .map_err(|e| e.to_string())
+            .and_then(|()| {
+                super::fs_ops::atomic_write_bytes(&snippet_path, content.as_bytes(), opts)
+            }) {
+            Ok(()) => {
+                if is_fish_login {
+                    primary_ok = true;
+                }
+            }
+            Err(e) => {
+                let msg = format!("更新 fish 配置 {} 失败: {e}", snippet_path.display());
+                if is_fish_login {
                     primary_errors.push(msg);
                 } else {
                     warnings.push(msg);
@@ -949,6 +1012,35 @@ mod tests {
             warnings.iter().any(|w| w.contains(".bash_profile")),
             "不可写辅助 .bash_profile 应产生降级告警而不阻断安装: {warnings:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_shell_profiles_create_bashrc_and_fish_conf_for_linux_shells() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let bin_dir = home.join(".local").join("bin");
+
+        // 1) bash 登录环境：即便初始目录为空，也应创建 .bashrc 与 .profile
+        ensure_unix_shell_profiles_in_home(home, &bin_dir, Some("/bin/bash")).unwrap();
+        assert!(std::fs::read_to_string(home.join(".bashrc"))
+            .unwrap()
+            .contains(BLOCK_START));
+        assert!(std::fs::read_to_string(home.join(".profile"))
+            .unwrap()
+            .contains(BLOCK_START));
+
+        // 2) fish 登录环境：应创建 ~/.config/fish/conf.d/token-matrix.fish
+        let tmp_fish = tempfile::tempdir().unwrap();
+        let fish_home = tmp_fish.path();
+        let fish_bin = fish_home.join(".local").join("bin");
+        ensure_unix_shell_profiles_in_home(fish_home, &fish_bin, Some("/usr/bin/fish")).unwrap();
+        let fish_conf = std::fs::read_to_string(
+            fish_home.join(".config/fish/conf.d/token-matrix.fish"),
+        )
+        .unwrap();
+        assert!(fish_conf.contains("fish_add_path --prepend"));
+        assert!(fish_conf.contains(&fish_bin.display().to_string()));
     }
 }
 

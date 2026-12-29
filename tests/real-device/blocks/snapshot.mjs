@@ -7,6 +7,7 @@ import { resolvePathTemplate } from "./paths.mjs";
 const UNIX_SHELL_PROFILE_PATHS = [
   "~/.zshrc",
   "~/.bashrc",
+  "~/.bash_profile",
   "~/.zprofile",
   "~/.profile",
 ];

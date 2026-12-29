@@ -1,4 +1,4 @@
-name: 云端 VM 自动 E2E 验收（Windows + macOS）
+name: 云端 VM 自动 E2E 验收（Windows + macOS + Linux）
 
 on:
   workflow_dispatch:
@@ -6,11 +6,14 @@ on:
       targets:
         description: 目标云端 VM 平台（公开仓托管机免费）
         type: choice
-        default: both
+        default: all
         options:
+          - all
           - both
           - windows-x64
           - macos-arm64
+          - linux-x64
+          - linux-arm64
       preset:
         description: 预设验收套餐（默认 cloud 覆盖全部云端自动化 Case，0 元 Mock 网关）
         type: choice
@@ -59,8 +62,14 @@ jobs:
             matrix='{"include":[{"bundle_target":"windows-x64","platform":"windows","runner":"windows-latest","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis"}]}'
           elif [[ "$targets" == "macos-arm64" ]]; then
             matrix='{"include":[{"bundle_target":"macos-arm64","platform":"macos","runner":"macos-latest","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg"}]}'
-          else
+          elif [[ "$targets" == "linux-x64" ]]; then
+            matrix='{"include":[{"bundle_target":"linux-x64","platform":"linux","runner":"ubuntu-24.04","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb"}]}'
+          elif [[ "$targets" == "linux-arm64" ]]; then
+            matrix='{"include":[{"bundle_target":"linux-arm64","platform":"linux","runner":"ubuntu-24.04-arm","rust_target":"aarch64-unknown-linux-gnu","bundle_kind":"deb"}]}'
+          elif [[ "$targets" == "both" ]]; then
             matrix='{"include":[{"bundle_target":"windows-x64","platform":"windows","runner":"windows-latest","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis"},{"bundle_target":"macos-arm64","platform":"macos","runner":"macos-latest","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg"}]}'
+          else
+            matrix='{"include":[{"bundle_target":"windows-x64","platform":"windows","runner":"windows-latest","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis"},{"bundle_target":"macos-arm64","platform":"macos","runner":"macos-latest","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg"},{"bundle_target":"linux-x64","platform":"linux","runner":"ubuntu-24.04","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb"}]}'
           fi
           echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
@@ -79,6 +88,12 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+
+      - name: 安装 Linux 桌面构建与无头运行依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config xvfb dbus-x11 gnome-keyring unzip
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -163,6 +178,19 @@ jobs:
           echo "[cloud-e2e] macOS 主程序就绪: $app_dest/Contents/MacOS/$exe_name"
           echo "DESKTOP_EXECUTABLE=$app_dest/Contents/MacOS/$exe_name" >> "$GITHUB_ENV"
 
+      - name: 安装 Linux DEB 安装包并定位主程序
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          debs=(src-tauri/target/${{ matrix.rust_target }}/release/bundle/deb/*.deb)
+          [[ ${#debs[@]} -eq 1 ]] || { echo "预期唯一 DEB 安装包，实际: ${#debs[@]}"; exit 1; }
+          sudo apt-get install -y "./${debs[0]}"
+          exe_path=$(command -v matrix-setup || command -v token-matrix || true)
+          [[ -n "$exe_path" ]] || { echo "未找到已安装的 Linux 主程序"; exit 1; }
+          echo "[cloud-e2e] Linux 主程序就绪: $exe_path"
+          echo "DESKTOP_EXECUTABLE=$exe_path" >> "$GITHUB_ENV"
+
       - name: 核验安装包内嵌清单与制品完整性
         run: npm run e2e:verify -- --mode offline-bundle-check
 
@@ -197,7 +225,14 @@ jobs:
           fi
 
           echo "[cloud-e2e] 运行命令: ${cmd[*]}"
-          "${cmd[@]}"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export WEBKIT_DISABLE_COMPOSITING_MODE=1
+            export WEBKIT_DISABLE_DMABUF_RENDERER=1
+            export LIBGL_ALWAYS_SOFTWARE=1
+            xvfb-run -a dbus-run-session -- "${cmd[@]}"
+          else
+            "${cmd[@]}"
+          fi
 
       - name: 输出验收单与剩余真机手工清单至 Job Summary
         if: always()

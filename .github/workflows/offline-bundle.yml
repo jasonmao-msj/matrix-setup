@@ -14,12 +14,14 @@ on:
           - thin
           - offline
       targets:
-        description: 构建与验收平台范围（仅 Windows / macOS；Windows x64 最高优先级）
+        description: 构建与验收平台范围（Windows x64 最高优先级；支持 Windows / macOS / Linux）
         type: choice
         default: priority
         options:
           - priority
           - windows-x64
+          - linux-x64
+          - linux
           - all-desktop
       live:
         description: 使用真实线上 Key 执行全量离线安装 + CC Switch 零弹窗落盘 + 三路并发探针 (< 5 分钟门禁)
@@ -59,18 +61,29 @@ jobs:
             matrix='[
               {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true}
             ]'
+          elif [[ "$scope" == "linux-x64" ]]; then
+            matrix='[
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
+            ]'
+          elif [[ "$scope" == "linux" ]]; then
+            matrix='[
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true},
+              {"runner":"ubuntu-24.04-arm","bundle_target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
+            ]'
           elif [[ "$scope" == "all-desktop" ]]; then
-            # 暂仅打包 Windows 与 macOS（4 个目标）；Linux 后续有需要时再恢复
             matrix='[
               {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true},
               {"runner":"macos-15","bundle_target":"macos-arm64","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":true},
               {"runner":"macos-15","bundle_target":"macos-x64","rust_target":"x86_64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":false},
-              {"runner":"windows-2022","bundle_target":"windows-arm64","rust_target":"aarch64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":false}
+              {"runner":"windows-2022","bundle_target":"windows-arm64","rust_target":"aarch64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":false},
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true},
+              {"runner":"ubuntu-24.04-arm","bundle_target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
             ]'
           else
             matrix='[
               {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true},
-              {"runner":"macos-15","bundle_target":"macos-arm64","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":true}
+              {"runner":"macos-15","bundle_target":"macos-arm64","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":true},
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
             ]'
           fi
           echo "matrix=$(jq -c . <<< "$matrix")" >> "$GITHUB_OUTPUT"
@@ -95,6 +108,12 @@ jobs:
         with:
           node-version: "22"
           cache: npm
+
+      - name: 安装 Linux 桌面构建与无头运行依赖
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config xvfb dbus-x11 gnome-keyring unzip
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -278,6 +297,20 @@ jobs:
           exe_name=$(/usr/libexec/PlistBuddy -c 'Print CFBundleExecutable' "$app_dest/Contents/Info.plist")
           echo "DESKTOP_EXECUTABLE=$app_dest/Contents/MacOS/$exe_name" >> "$GITHUB_ENV"
 
+      - name: 安装 Linux DEB 安装包并定位主程序
+        if: matrix.native_e2e && runner.os == 'Linux'
+        shell: bash
+        run: |
+          shopt -s nullglob
+          debs=(src-tauri/target/${{ matrix.rust_target }}/release/bundle/deb/*.deb)
+          [[ ${#debs[@]} -eq 1 ]] || { echo "预期唯一 DEB 安装包，实际: ${#debs[@]}"; exit 1; }
+          dpkg-deb -I "${debs[0]}"
+          sudo apt-get install -y "./${debs[0]}"
+          exe_path=$(command -v matrix-setup || command -v token-matrix || true)
+          [[ -n "$exe_path" ]] || { echo "未找到已安装的 Linux 主程序"; exit 1; }
+          echo "[e2e] Linux 主程序就绪: $exe_path"
+          echo "DESKTOP_EXECUTABLE=$exe_path" >> "$GITHUB_ENV"
+
       - name: 核验已安装包内嵌清单、5 大真实原生制品摘要与原生 CLI 启动
         if: matrix.native_e2e
         run: npm run e2e:verify -- --mode offline-bundle-check
@@ -287,13 +320,26 @@ jobs:
         timeout-minutes: 15
         shell: bash
         run: |
-          plat="${{ runner.os == 'Windows' && 'windows' || 'macos' }}"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            plat="windows"
+          elif [[ "$RUNNER_OS" == "macOS" ]]; then
+            plat="macos"
+          else
+            plat="linux"
+          fi
           extra=()
           if [[ -n "${TM_THIN_COMPONENTS_DIR:-}" ]]; then
             extra+=(--components-dir "$TM_THIN_COMPONENTS_DIR")
           fi
           report_path="${{ runner.temp }}/release-smoke-e2e-${{ matrix.bundle_target }}.md"
-          node tests/real-device/run-plan.mjs run --cloud --preset smoke --platform "$plat" --executable "$DESKTOP_EXECUTABLE" "${extra[@]}" --report "$report_path"
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export WEBKIT_DISABLE_COMPOSITING_MODE=1
+            export WEBKIT_DISABLE_DMABUF_RENDERER=1
+            export LIBGL_ALWAYS_SOFTWARE=1
+            xvfb-run -a dbus-run-session -- node tests/real-device/run-plan.mjs run --cloud --preset smoke --platform "$plat" --executable "$DESKTOP_EXECUTABLE" "${extra[@]}" --report "$report_path"
+          else
+            node tests/real-device/run-plan.mjs run --cloud --preset smoke --platform "$plat" --executable "$DESKTOP_EXECUTABLE" "${extra[@]}" --report "$report_path"
+          fi
           cat "$report_path" >> "$GITHUB_STEP_SUMMARY"
 
       - name: 端到端真实 Key 验收：5 大组件离线安装 + CC Switch 零弹窗落盘 + 三路并发探针 (< 5 分钟)
@@ -304,7 +350,19 @@ jobs:
           TOKEN_MATRIX_E2E_KEY: ${{ secrets.TOKEN_MATRIX_E2E_KEY }}
           REQUIRE_ALL_AGENTS: ${{ inputs.require_all_agents }}
           RUNNER_ENVIRONMENT: ${{ runner.environment }}
-        run: node scripts/e2e-verify-installer.mjs --mode live
+        run: |
+          if [[ "$RUNNER_OS" == "Linux" ]]; then
+            export WEBKIT_DISABLE_COMPOSITING_MODE=1
+            export WEBKIT_DISABLE_DMABUF_RENDERER=1
+            export LIBGL_ALWAYS_SOFTWARE=1
+            xvfb-run -a dbus-run-session -- bash -eu -c '
+              printf %s e2e | gnome-keyring-daemon --unlock --components=secrets >/dev/null 2>&1 || true
+              gnome-keyring-daemon --start --components=secrets >/dev/null 2>&1 || true
+              node scripts/e2e-verify-installer.mjs --mode live
+            '
+          else
+            node scripts/e2e-verify-installer.mjs --mode live
+          fi
 
       - name: 上传安装包产物 (${{ needs.plan_matrix.outputs.bundle_mode }})
         uses: actions/upload-artifact@v4
