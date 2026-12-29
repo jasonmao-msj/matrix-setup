@@ -7,6 +7,7 @@
 #   lease.sh give            发布做完后交还租约
 #
 # 持有者不在线（会话已退出，或被 Orca 回收），或者拿了超过 2 小时，租约算失效，可以直接 take；
+# Antigravity 等无常驻 shell PID 的会话使用 liveness=ttl（2 小时 TTL 内有效，超时自动失效）；
 # 但 offline-bundle.yml 正在运行或排队执行 v* 标签发版（或无法查询状态）时不接手失效的租约。
 # 退出码：0 空闲、你持有、或操作成功；1 别的会话持有且在线（或发版流水线正在运行）；3 用法或环境错误。
 set -euo pipefail
@@ -14,7 +15,11 @@ set -euo pipefail
 repo="jasonmao-msj/matrix-setup"
 lease="$(git rev-parse --path-format=absolute --git-common-dir)/matrix-setup-release-lease"
 sessions="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/sessions"
-me="${CLAUDE_CODE_SESSION_ID:-${ORCA_AGENT_SESSION_ID:-}}"
+me="${CLAUDE_CODE_SESSION_ID:-${ORCA_AGENT_SESSION_ID:-${ANTIGRAVITY_ROOT_CONVERSATION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}}}"
+my_liveness="pid"
+if [ -z "${CLAUDE_CODE_SESSION_ID:-}" ] && [ -z "${ORCA_AGENT_SESSION_ID:-}" ] && [ -n "$me" ]; then
+  my_liveness="ttl"
+fi
 my_pid=""
 if [[ "${OMP_BASH_SESSION:-}" =~ @([0-9]+)$ ]]; then
   my_pid="${BASH_REMATCH[1]}"
@@ -48,7 +53,7 @@ field() {
 # 把租约的状态放进 $st：free、mine、held（别人持有且有效）、stale（持有者离线或超时）。held 时 $holder 是「名字<TAB>地址」。
 state() {
   holder=""
-  local sid since pid
+  local sid since pid liveness
   sid="$(field session)"
   if [ -z "$sid" ]; then st=free; return; fi
   if [ "$sid" = "$me" ]; then st=mine; return; fi
@@ -59,7 +64,11 @@ state() {
     st=held
   else
     pid="$(field pid)"
+    liveness="$(field liveness)"
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      holder="$(field name)	"
+      st=held
+    elif [ "$liveness" = "ttl" ]; then
       holder="$(field name)	"
       st=held
     else
@@ -77,12 +86,12 @@ contact_hint() {
   if [ -n "$addr" ]; then
     echo "要一起发，用 SendMessage to=\"$addr\" 和它商量"
   else
-    echo "要一起发，通过本机在线会话（Orca / agent://peers）联系持有者「$(field name)」"
+    echo "要一起发，通过本机在线会话（Orca / Antigravity / agent://peers）联系持有者「$(field name)」"
   fi
 }
 
 need_me() {
-  [ -n "$me" ] || { echo "不在会话环境里（没有 CLAUDE_CODE_SESSION_ID 或 ORCA_AGENT_SESSION_ID）" >&2; exit 3; }
+  [ -n "$me" ] || { echo "不在会话环境里（没有 CLAUDE_CODE_SESSION_ID、ORCA_AGENT_SESSION_ID 或 ANTIGRAVITY_ROOT_CONVERSATION_ID / ANTIGRAVITY_CONVERSATION_ID）" >&2; exit 3; }
 }
 
 # 返回码：0 检测到运行或排队中的 v* 标签 push 发版；1 无在途发版；2 查询失败（fail-safe 拒绝接手）。
@@ -137,10 +146,13 @@ take)
   name="$(lookup "$me" | cut -f1)"
   if [ -z "$name" ]; then
     name="$(basename "$(pwd)")"
+    if [ "$my_liveness" = "ttl" ]; then
+      name="antigravity:${name}"
+    fi
   fi
   tmp="$lease.$$"
-  printf 'session=%s\nname=%s\npid=%s\nnote=%s\nat=%s\nepoch=%s\n' \
-    "$me" "${name:-?}" "$my_pid" "$note" "$(date -u +%FT%TZ)" "$(date +%s)" > "$tmp"
+  printf 'session=%s\nname=%s\npid=%s\nliveness=%s\nnote=%s\nat=%s\nepoch=%s\n' \
+    "$me" "${name:-?}" "$my_pid" "$my_liveness" "$note" "$(date -u +%FT%TZ)" "$(date +%s)" > "$tmp"
   mv "$tmp" "$lease"
   # 两个会话同时 take 时后写的赢：写完再读一遍，确认是自己
   [ "$(field session)" = "$me" ] || { echo "没拿到，刚被别的会话拿走：$(describe)"; exit 1; }
