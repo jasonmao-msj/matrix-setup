@@ -44,7 +44,17 @@ async function makeIsolatedCtx(extra = {}) {
   return {
     root,
     ctx,
-    cleanup: () => fs.rm(root, { recursive: true, force: true }),
+    cleanup: async () => {
+      if (ctx.mockGateway && typeof ctx.mockGateway.close === "function") {
+        await ctx.mockGateway.close().catch(() => {});
+        ctx.mockGateway = null;
+      }
+      if (ctx.mockDownloadOrigin && typeof ctx.mockDownloadOrigin.close === "function") {
+        await ctx.mockDownloadOrigin.close().catch(() => {});
+        ctx.mockDownloadOrigin = null;
+      }
+      await fs.rm(root, { recursive: true, force: true });
+    },
   };
 }
 
@@ -546,7 +556,8 @@ test("进阶积木边界：corrupt_file、place_shadow_cli_on_path、isolate_com
     if (ctx.isWindows) {
       ctx.mockRegQueryOutput = `HKEY_CURRENT_USER\\Environment\r\n    Path    REG_EXPAND_SZ    ${ctx.managedBinDir};${shadowDir}\r\n`;
     } else {
-      for (const rel of [".zprofile", ".zshrc"]) {
+      const unixProfiles = ctx.isMacOS ? [".zprofile", ".zshrc"] : [".bashrc", ".profile"];
+      for (const rel of unixProfiles) {
         const profPath = path.join(ctx.homeDir, rel);
         const prev = existsSync(profPath) ? await fs.readFile(profPath, "utf8") : "";
         await fs.writeFile(
@@ -1012,14 +1023,15 @@ test("Mock 网关新契约：/probe/extend、probeEligible=false 轻量降级断
       persistInUserShell: true,
     }, ctx);
     assert.equal(shadowRes.ok, true, shadowRes.detail);
+    const primaryUnixProfile = ctx.isMacOS ? ".zshrc" : ".bashrc";
     if (!ctx.isWindows) {
-      const zshrc = await fs.readFile(path.join(ctx.homeDir, ".zshrc"), "utf8");
-      assert.match(zshrc, /^export PATH=".*tm-rd-shadow-/);
+      const profileContent = await fs.readFile(path.join(ctx.homeDir, primaryUnixProfile), "utf8");
+      assert.match(profileContent, /^export PATH=".*tm-rd-shadow-/);
     }
 
     await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
     if (!ctx.isWindows) {
-      assert.equal(existsSync(path.join(ctx.homeDir, ".zshrc")), false);
+      assert.equal(existsSync(path.join(ctx.homeDir, primaryUnixProfile)), false);
     }
   } finally {
     await cleanup();

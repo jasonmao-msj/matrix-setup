@@ -2036,9 +2036,10 @@ mod tests {
             write_linux_desktop_entry(tmp.path(), ComponentId::Orca, &exe, Some(&icon)).unwrap();
         assert!(desktop.is_file());
         let text = std::fs::read_to_string(&desktop).unwrap();
+        let escaped_exe = exe.display().to_string().replace('\\', "\\\\");
         assert!(text.contains("[Desktop Entry]"));
         assert!(text.contains("Name=Orca"));
-        assert!(text.contains(&format!("Exec=\"{}\" %U", exe.display())));
+        assert!(text.contains(&format!("Exec=\"{escaped_exe}\" %U")));
         assert!(text.contains(&format!("Icon={}", icon.display())));
     }
 }
