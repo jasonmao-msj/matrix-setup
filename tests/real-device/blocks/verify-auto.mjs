@@ -398,11 +398,17 @@ function evaluateUnixShellPathDirs(ctx) {
     return [];
   }
 
-  // Prefer the actual login shell matching Rust's resolve_first_in_user_shell so Ubuntu (bash)
-  // doesn't accidentally evaluate an unpopulated zsh profile when /bin/zsh happens to be installed.
+  // Prefer the shell whose profile files actually exist in isolated HOME:
+  // - On macOS, default user shells use zsh (.zprofile/.zshrc), even when CI runners set SHELL=/bin/bash.
+  // - On Linux, prefer login bash/zsh matching Rust's resolve_first_in_user_shell.
+  const hasZshProfile =
+    fs.existsSync(path.join(ctx.homeDir, ".zshrc")) ||
+    fs.existsSync(path.join(ctx.homeDir, ".zprofile"));
   const envShell = (process.env.SHELL || "").trim();
   let shellBin;
-  if (envShell && fs.existsSync(envShell) && !envShell.endsWith("/fish")) {
+  if (ctx.isMacOS && hasZshProfile && fs.existsSync("/bin/zsh")) {
+    shellBin = "/bin/zsh";
+  } else if (envShell && fs.existsSync(envShell) && !envShell.endsWith("/fish")) {
     shellBin = envShell;
   } else if (ctx.isMacOS && fs.existsSync("/bin/zsh")) {
     shellBin = "/bin/zsh";
