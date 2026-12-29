@@ -5,7 +5,7 @@
   "scene": "E-发版与服务",
   "tier": "device-core",
   "status": "active",
-  "platforms": ["windows", "macos"],
+  "platforms": ["windows", "macos", "linux"],
   "alwaysRunOnRelease": true,
   "watchPaths": [
     "src-tauri/capabilities/default.json",

@@ -197,6 +197,24 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(cloudMacIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
   assert.ok(cloudMacIds.has("C07-macos-readonly-shell-profile-atomic-replace"));
   assert.ok(!cloudMacIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
+
+  const cloudLinux = selectCases(loaded, { platform: "linux", preset: "cloud" });
+  const cloudLinuxIds = new Set(cloudLinux.selected.map((s) => s.caseData.id));
+  assert.ok(cloudLinuxIds.size >= 20, `Linux 云端自动套餐应覆盖至少 20 条，实际 ${cloudLinuxIds.size}`);
+  assert.ok(cloudLinuxIds.has("A01-clean-install"));
+  assert.ok(cloudLinuxIds.has("A08-subscription-zero-balance-install-pass"));
+  assert.ok(cloudLinuxIds.has("B08-shadow-cli-conflict-env-and-win-hot-swap"));
+  assert.ok(cloudLinuxIds.has("B16-orca-wallet-plugin-handoff-and-dedup"));
+  assert.ok(cloudLinuxIds.has("B18-claude-probe-version-rejected-deterministic-upgrade"));
+  assert.ok(cloudLinuxIds.has("C05-thin-cos-fallback-and-cache-integrity"));
+  assert.ok(!cloudLinuxIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
+  assert.ok(!cloudLinuxIds.has("A02-os-security-gatekeeper-smartscreen"));
+
+  const smokeLinux = selectCases(loaded, { platform: "linux", preset: "smoke" });
+  assert.ok(
+    smokeLinux.selected.some((s) => s.caseData.id === "A01-clean-install"),
+    "Linux smoke 套餐必须覆盖 A01-clean-install"
+  );
   assert.ok(deviceIds.has("A02-os-security-gatekeeper-smartscreen"));
   assert.ok(deviceIds.has("A03-deeplink-cold-and-warm"));
   // 云端 VM 无法真测的账本/非回环坏代理/中文空格非管理员/线上 UA 必须保留在真机清单

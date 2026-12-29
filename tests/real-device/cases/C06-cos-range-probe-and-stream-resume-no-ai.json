@@ -5,7 +5,7 @@
   "scene": "C-网络与系统",
   "tier": "device-core",
   "status": "active",
-  "platforms": ["windows", "macos"],
+  "platforms": ["windows", "macos", "linux"],
   "alwaysRunOnRelease": false,
   "cloudAuto": true,
   "watchPaths": [

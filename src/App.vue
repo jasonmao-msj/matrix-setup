@@ -247,6 +247,10 @@ const isWindowsTarget = computed(() =>
   (state.value?.target ?? "").startsWith("windows-")
 );
 
+const isLinuxTarget = computed(() =>
+  (state.value?.target ?? "").startsWith("linux-")
+);
+
 function formatBytesMb(bytes: number | null | undefined): string {
   if (!bytes || bytes <= 0) return "";
   if (bytes < 1024 * 1024) {
@@ -285,11 +289,15 @@ const updateProgressMeta = computed(() => {
   return parts.join(" · ");
 });
 
-const updateBrowserFallbackDesc = computed(() =>
-  isWindowsTarget.value
-    ? "已在浏览器开始下载；运行新版安装器前请先退出当前窗口"
-    : "已在浏览器开始下载；安装替换新版前请先退出当前窗口"
-);
+const updateBrowserFallbackDesc = computed(() => {
+  if (isWindowsTarget.value) {
+    return "已在浏览器开始下载；运行新版安装器前请先退出当前窗口";
+  }
+  if (isLinuxTarget.value) {
+    return "已在浏览器开始下载 .deb 安装包；请在终端执行 sudo apt install ./<安装包>.deb 完成升级，安装前请先退出当前窗口";
+  }
+  return "已在浏览器开始下载；安装替换新版前请先退出当前窗口";
+});
 
 const updateBrowserFallbackNote = computed(() => {
   const rawNote = updateInfo.value?.installNote?.trim() ?? "";

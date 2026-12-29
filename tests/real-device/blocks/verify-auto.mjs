@@ -391,39 +391,61 @@ function findFirstExecutableInDirs(dirs, binaryName, isWindows) {
 }
 
 function evaluateUnixShellPathDirs(ctx) {
-  const profiles = [".zprofile", ".zshrc", ".bashrc", ".profile"]
+  const profiles = [".zprofile", ".zshrc", ".bash_profile", ".bashrc", ".profile"]
     .map((rel) => path.join(ctx.homeDir, rel))
     .filter((p) => fs.existsSync(p));
   if (profiles.length === 0) {
     return [];
   }
 
-  // Prefer real shell evaluation in isolated HOME so precedence between shadow export lines
-  // and `# >>> token-matrix setup >>>` blocks is tested authentically rather than assumed.
-  const shellBin = fs.existsSync("/bin/zsh")
-    ? "/bin/zsh"
-    : fs.existsSync("/bin/bash")
-      ? "/bin/bash"
-      : "/bin/sh";
+  // Prefer the actual login shell matching Rust's resolve_first_in_user_shell so Ubuntu (bash)
+  // doesn't accidentally evaluate an unpopulated zsh profile when /bin/zsh happens to be installed.
+  const envShell = (process.env.SHELL || "").trim();
+  let shellBin;
+  if (envShell && fs.existsSync(envShell) && !envShell.endsWith("/fish")) {
+    shellBin = envShell;
+  } else if (ctx.isMacOS && fs.existsSync("/bin/zsh")) {
+    shellBin = "/bin/zsh";
+  } else if (fs.existsSync("/bin/bash")) {
+    shellBin = "/bin/bash";
+  } else if (fs.existsSync("/bin/zsh")) {
+    shellBin = "/bin/zsh";
+  } else {
+    shellBin = "/bin/sh";
+  }
   const script =
     shellBin.endsWith("zsh")
-      ? '[ -f "$HOME/.zprofile" ] && . "$HOME/.zprofile" >/dev/null 2>&1; [ -f "$HOME/.zshrc" ] && . "$HOME/.zshrc" >/dev/null 2>&1; printf "%s" "$PATH"'
-      : '[ -f "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1; [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" >/dev/null 2>&1; printf "%s" "$PATH"';
+      ? '[ -f "$HOME/.zprofile" ] && . "$HOME/.zprofile" >/dev/null 2>&1; [ -f "$HOME/.zshrc" ] && . "$HOME/.zshrc" >/dev/null 2>&1; printf "\\n__TM_PATH__=%s\\n" "$PATH"'
+      : '[ -f "$HOME/.profile" ] && . "$HOME/.profile" >/dev/null 2>&1; [ -f "$HOME/.bash_profile" ] && . "$HOME/.bash_profile" >/dev/null 2>&1; [ -f "$HOME/.bashrc" ] && . "$HOME/.bashrc" >/dev/null 2>&1; printf "\\n__TM_PATH__=%s\\n" "$PATH"';
 
-  const res = spawnSync(shellBin, ["-c", script], {
+  // Use interactive flag `-ic` on bash/zsh so Ubuntu's default `~/.bashrc` non-interactive guard
+  // (`case $- in *i*) ;; *) return;; esac`) does not skip the appended token-matrix PATH block.
+  const shellArgs =
+    shellBin.endsWith("bash") || shellBin.endsWith("zsh")
+      ? ["-ic", script]
+      : ["-c", script];
+
+  const res = spawnSync(shellBin, shellArgs, {
     encoding: "utf8",
     timeout: 5000,
+    stdio: ["ignore", "pipe", "pipe"],
     env: {
       HOME: ctx.homeDir,
       PATH: "/usr/bin:/bin:/usr/sbin:/sbin",
     },
   });
-  if (!res.error && res.status === 0 && typeof res.stdout === "string" && res.stdout.trim()) {
-    return res.stdout
-      .trim()
-      .split(":")
-      .map((s) => s.trim())
-      .filter(Boolean);
+  if (!res.error && res.status === 0 && typeof res.stdout === "string") {
+    const markerLine = res.stdout
+      .split(/\r?\n/)
+      .reverse()
+      .find((line) => line.startsWith("__TM_PATH__="));
+    const rawPath = markerLine ? markerLine.slice("__TM_PATH__=".length).trim() : "";
+    if (rawPath) {
+      return rawPath
+        .split(":")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
   }
   return [];
 }

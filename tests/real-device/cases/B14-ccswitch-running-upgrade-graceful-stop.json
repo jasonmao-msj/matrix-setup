@@ -5,7 +5,7 @@
   "scene": "B-老用户脏电脑",
   "tier": "device-core",
   "status": "active",
-  "platforms": ["windows", "macos"],
+  "platforms": ["windows", "macos", "linux"],
   "alwaysRunOnRelease": false,
   "watchPaths": [
     "src-tauri/src/installer/mod.rs",
