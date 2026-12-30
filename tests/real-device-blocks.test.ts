@@ -2063,3 +2063,138 @@ test("Mock 网关未精简目录开关、walletPlugin 报告断言与 autorun ex
     await cleanup();
   }
 });
+
+test("Grok Build 积木全链路：grokbuild 指针、grokConfigDir、带点引号表名 TOML、~/.grok/bin 探测与 Mock SSE sequence_number", async () => {
+  const { ctx, cleanup } = await makeIsolatedCtx({ caseId: "grok-blocks" });
+  try {
+    // 1. seed_ccswitch_db + ccswitch_db_assert 支持 appType=grokbuild 与 customConfigDirs.grok
+    const seedRes = await runBlock("setup", {
+      block: "seed_ccswitch_db",
+      legacyProvider: {
+        id: "xai-official",
+        appType: "grokbuild",
+        name: "xAI Official",
+        isCurrent: 1,
+        settingsConfig: { config: "" },
+      },
+      customConfigDirs: {
+        grok: "~/custom-grok-dir",
+      },
+    }, ctx);
+    assert.equal(seedRes.ok, true, seedRes.detail);
+
+    const dbCheck = await runBlock("verifyAuto", {
+      block: "ccswitch_db_assert",
+      appType: "grokbuild",
+      expectCurrentId: "xai-official",
+      checkSettingsJsonPointer: true,
+    }, ctx);
+    assert.equal(dbCheck.ok, true, dbCheck.detail);
+
+    const dirCheck = await runBlock("verifyAuto", {
+      block: "json_keys_present",
+      path: "~/.cc-switch/settings.json",
+      keys: ["grokConfigDir", "currentProviderGrokbuild"],
+      equals: { currentProviderGrokbuild: "xai-official" },
+    }, ctx);
+    assert.equal(dirCheck.ok, true, dirCheck.detail);
+
+    // 2. toml_assert 精确解析 [model."grok-4.7"] 带点引号表名
+    await runBlock("setup", {
+      block: "write_file",
+      path: "~/.grok/config.toml",
+      content: [
+        "[models]",
+        'default = "grok-4.7"',
+        "",
+        '[model."grok-4.7"]',
+        'model = "grok-4.7"',
+        'base_url = "https://token-matrix.com/v1"',
+        'name = "Token Matrix"',
+        'api_key = "placeholder-grok-key"',
+        'api_backend = "responses"',
+        "context_window = 500000",
+        "",
+      ].join("\n"),
+    }, ctx);
+    const tomlCheck = await runBlock("verifyAuto", {
+      block: "toml_assert",
+      path: "~/.grok/config.toml",
+      presentKeys: [
+        "models.default",
+        "model.grok-4.7.base_url",
+        "model.grok-4.7.api_backend",
+        "model.grok-4.7.context_window",
+      ],
+      equals: {
+        "models.default": "grok-4.7",
+        "model.grok-4.7.api_backend": "responses",
+        "model.grok-4.7.context_window": 500000,
+      },
+    }, ctx);
+    assert.equal(tomlCheck.ok, true, tomlCheck.detail);
+
+    // 3. cli_version_ok 裸名 "grok" 解析 ~/.grok/bin/grok
+    const grokBinDir = path.join(ctx.homeDir, ".grok", "bin");
+    await fs.mkdir(grokBinDir, { recursive: true });
+    const grokBin = ctx.isWindows
+      ? path.join(grokBinDir, "grok.cmd")
+      : path.join(grokBinDir, "grok");
+    await fs.writeFile(
+      grokBin,
+      ctx.isWindows
+        ? "@echo off\r\necho grok 1.0.122 (6601fc1d2a9d)\r\n"
+        : "#!/bin/sh\necho 'grok 1.0.122 (6601fc1d2a9d)'\n",
+      "utf8"
+    );
+    if (!ctx.isWindows) await fs.chmod(grokBin, 0o755);
+    const verCheck = await runBlock("verifyAuto", {
+      block: "cli_version_ok",
+      binary: "grok",
+      expectContains: "1.0.122",
+    }, ctx);
+    assert.equal(verCheck.ok, true, verCheck.detail);
+
+    // 4. Mock 网关返回 probeModels.grok、full/partial 区分 grok，且 /v1/responses SSE 含 sequence_number 并归类为 grok 引擎
+    const gw = await runBlock("setup", {
+      block: "start_mock_gateway",
+      behavior: "probe_ok",
+      mockSite: true,
+      accountProfile: "full",
+    }, ctx);
+    assert.equal(gw.ok, true, gw.detail);
+    const base = ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL;
+    const cfgDoc = await (await fetch(`${base}/api/installer/config`)).json();
+    assert.equal(cfgDoc.probeModels.grok[0].id, "grok-4.7");
+
+    const sseResp = await fetch(`${base}/v1/responses`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        "x-grok-client-identifier": "grok-shell",
+        "x-tm-install-probe": "tmprobe-grok-0001",
+      },
+      body: JSON.stringify({
+        model: "grok-4.7",
+        stream: true,
+        input: "Reply with only OK-tmprobe-grok-0001",
+      }),
+    });
+    assert.equal(sseResp.status, 200);
+    const sseText = await sseResp.text();
+    assert.ok(sseText.includes('"sequence_number":0'), "SSE response.created 必须含 sequence_number");
+    assert.ok(sseText.includes('"sequence_number":7'), "SSE response.completed 必须含 sequence_number");
+    assert.ok(sseText.includes("OK-tmprobe-grok-0001"));
+
+    const probeCheck = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      expectProbeHeaderEngines: ["grok"],
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(probeCheck.ok, true, probeCheck.detail);
+
+    await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});

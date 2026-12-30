@@ -182,6 +182,7 @@ pub fn normalize_repair_component(raw: &str) -> Result<&'static str, String> {
         "claude" | "claude-code" => Ok("claude"),
         "codex" => Ok("codex"),
         "agy" | "antigravity" => Ok("agy"),
+        "grok" | "grokbuild" | "grok-build" | "grok-cli" => Ok("grok"),
         "orca" => Ok("orca"),
         "ccswitch" | "cc-switch" => Ok("ccswitch"),
         "general" | "" => Ok("general"),
@@ -190,25 +191,13 @@ pub fn normalize_repair_component(raw: &str) -> Result<&'static str, String> {
 }
 
 pub fn repair_component_to_id(component: &str) -> Option<ComponentId> {
-    match component {
-        "claude" => Some(ComponentId::Claude),
-        "codex" => Some(ComponentId::Codex),
-        "agy" => Some(ComponentId::Agy),
-        "orca" => Some(ComponentId::Orca),
-        "ccswitch" => Some(ComponentId::Ccswitch),
-        _ => None,
-    }
+    ComponentId::from_wire_id(component)
 }
 
 pub fn repair_component_label(component: &str) -> &'static str {
-    match component {
-        "claude" => "Claude Code",
-        "codex" => "Codex CLI",
-        "agy" => "Antigravity CLI",
-        "orca" => "Orca",
-        "ccswitch" => "CC Switch",
-        _ => "通用环境",
-    }
+    ComponentId::from_wire_id(component)
+        .map(ComponentId::title)
+        .unwrap_or("通用环境")
 }
 
 fn extension_for_mime(mime: &str) -> Result<&'static str, String> {
@@ -436,10 +425,11 @@ pub fn build_manual_repair_fault(
     }
 
     let config_paths_note = format!(
-        "当前生效配置路径：Claude=`{}`、Codex=`{}`、Antigravity=`{}`、CC Switch=`{}`",
+        "当前生效配置路径：Claude=`{}`、Codex=`{}`、Antigravity=`{}`、Grok=`{}`、CC Switch=`{}`",
         cfg_dirs.claude_dir.join("settings.json").display(),
         cfg_dirs.codex_dir.join("config.toml").display(),
         cfg_dirs.agy_config_dir.join("config.json").display(),
+        cfg_dirs.grok_dir.join("config.toml").display(),
         home_dir.join(".cc-switch").display(),
     );
 
@@ -468,6 +458,14 @@ pub fn build_manual_repair_fault(
             ),
             "Orca 启动 PATH 优先解析到受管 agy 二进制".into(),
             "确定性探针验证 Antigravity CLI 精选主模型全部通过".into(),
+        ],
+        "grok" => vec![
+            format!(
+                "Grok Build 配置文件 {} 有效：[models].default 非空且对应 [model.\"<default>\"] 指向 Token Matrix /v1 网关、api_key 非空且非 PROXY_MANAGED、api_backend=\"responses\"、context_window > 0",
+                cfg_dirs.grok_dir.join("config.toml").display()
+            ),
+            "Orca 启动 PATH 优先解析到官方标准 grok 二进制（~/.grok/bin）".into(),
+            "确定性探针验证 Grok Build 精选主模型全部通过".into(),
         ],
         "orca" => vec![
             "本机已安装可用的 Orca 桌面端主程序".into(),

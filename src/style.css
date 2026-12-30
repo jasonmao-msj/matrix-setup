@@ -775,18 +775,18 @@ body {
   max-width: 440px;
 }
 
-/* 5 枚官方大 Logo 阵列 */
+/* 官方大 Logo 阵列（支持 6+ 平台自适应紧凑排布） */
 .logo-dock {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 15px;
+  gap: 12px;
   padding: 12px 4px 4px;
   transition: gap 0.5s var(--ease-spring), padding 0.5s var(--ease-spring);
 }
 
 .logo-dock.is-pick-mode {
-  gap: 13px;
+  gap: 10px;
   padding: 4px 4px 2px;
 }
 
@@ -803,10 +803,10 @@ body {
 }
 
 .logo-orb {
-  width: 66px;
-  height: 66px;
+  width: 60px;
+  height: 60px;
   padding: 0;
-  border-radius: 21px;
+  border-radius: 19px;
   position: relative;
   display: grid;
   place-items: center;
@@ -850,8 +850,8 @@ body {
 }
 
 .logo-mark-box {
-  width: 36px;
-  height: 36px;
+  width: 33px;
+  height: 33px;
   display: grid;
   place-items: center;
   position: relative;
@@ -3862,16 +3862,16 @@ body {
     padding: 16px 16px 14px;
   }
   .logo-dock {
-    gap: 10px;
+    gap: 8px;
   }
   .logo-orb {
-    width: 56px;
-    height: 56px;
-    border-radius: 18px;
+    width: 52px;
+    height: 52px;
+    border-radius: 16px;
   }
   .logo-mark-box {
-    width: 30px;
-    height: 30px;
+    width: 28px;
+    height: 28px;
   }
 }
 

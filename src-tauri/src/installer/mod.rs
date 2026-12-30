@@ -38,11 +38,12 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-/// 实际安装流水线与界面展示顺序：先 3 个编程助手 CLI，再配置工具 CC Switch，最后桌面工作台 Orca。
-const PIPELINE_ORDER: [ComponentId; 5] = [
+/// 实际安装流水线与界面展示顺序：先 4 个编程助手 CLI，再配置工具 CC Switch，最后桌面工作台 Orca。
+const PIPELINE_ORDER: [ComponentId; 6] = [
     ComponentId::Codex,
     ComponentId::Claude,
     ComponentId::Agy,
+    ComponentId::Grok,
     ComponentId::Ccswitch,
     ComponentId::Orca,
 ];
@@ -1281,6 +1282,7 @@ impl SetupCoordinator {
                     claude_catalog: Vec::new(),
                     claude_gateway_discovery_enabled: false,
                     agy_model: None,
+                    grok_model: None,
                 };
                 let mut any_active_tm = false;
                 let mut codex_active_tm = false;
@@ -1312,14 +1314,18 @@ impl SetupCoordinator {
                             ComponentId::Agy => {
                                 selective.agy_model = base_selection.agy_model.clone();
                             }
+                            ComponentId::Grok => {
+                                selective.grok_model = base_selection.grok_model.clone();
+                            }
                             _ => {}
                         }
                     }
                 }
 
-                if let Ok(bin_dir) = preflight::managed_bin_dir() {
-                    let _ = env::ensure_user_path(&bin_dir);
-                }
+                let local_app_for_path = dirs::data_local_dir();
+                let official_dirs =
+                    preflight::official_cli_path_dirs(home, local_app_for_path.as_deref());
+                let _ = env::ensure_user_paths(&official_dirs);
 
                 if any_active_tm {
                     let mut effective_running = ccswitch_running;
@@ -1591,6 +1597,23 @@ impl SetupCoordinator {
             self.refresh_local_inspection_with_config(&site_cfg).await;
         }
 
+        // 检测老用户升级后新增已授权但尚未安装的 CLI（例如新增 Grok Build），
+        // 不强制后台静默下大包，也不挂起阻塞状态，而是清晰提示用户点击主按钮一键补齐。
+        let newly_available_clis: Vec<String> = {
+            let guard = self.state.lock().unwrap();
+            ComponentId::CLIS
+                .into_iter()
+                .filter(|cid| {
+                    authorized_clis.contains(cid)
+                        && guard
+                            .rows
+                            .get(cid)
+                            .is_some_and(|r| !r.installed && !r.needs_upgrade && r.status != StepStatus::Skipped)
+                })
+                .map(|cid| cid.title().to_owned())
+                .collect()
+        };
+
         let still_pending = !deferred_reasons.is_empty() || !pending_components.is_empty();
         if let Some(latest_disk) = state::load_state(state_dir) {
             persisted.pending_orca_wallet_plugin = latest_disk.pending_orca_wallet_plugin;
@@ -1618,11 +1641,18 @@ impl SetupCoordinator {
                 deferred_reason: Some(deferred_reasons.join("；")),
                 pending_components,
             }
-        } else if is_version_jump || !actions_done.is_empty() {
-            let detail = if actions_done.is_empty() {
+        } else if is_version_jump || !actions_done.is_empty() || !newly_available_clis.is_empty() {
+            let mut segments = actions_done;
+            if !newly_available_clis.is_empty() {
+                segments.push(format!(
+                    "新增支持 {}（点击主界面按钮即可一键补齐安装与配置）",
+                    newly_available_clis.join("、")
+                ));
+            }
+            let detail = if segments.is_empty() {
                 format!("已无缝升级至 v{cur_ver}，本机工具与配置均已兼容就绪")
             } else {
-                format!("已升级至 v{cur_ver}：{}", actions_done.join("，"))
+                format!("已升级至 v{cur_ver}：{}", segments.join("；"))
             };
             PostUpgradeNotice {
                 from_version: from_version.to_owned(),
@@ -1731,6 +1761,7 @@ impl SetupCoordinator {
                 remote_max,
             ),
             ComponentId::Agy => (remote_min.or_else(|| Some("1.0.0".into())), remote_max),
+            ComponentId::Grok => (remote_min.or_else(|| Some("1.0.0".into())), remote_max),
             ComponentId::Ccswitch => {
                 let fallback = self
                     .bundle
@@ -2070,7 +2101,7 @@ impl SetupCoordinator {
         };
         let local_app = dirs::data_local_dir();
 
-        let (codex_res, claude_res, agy_res) = tokio::join!(
+        let (codex_res, claude_res, agy_res, grok_res) = tokio::join!(
             self.inspect_single_cli_local(
                 ComponentId::Codex,
                 &home,
@@ -2089,10 +2120,16 @@ impl SetupCoordinator {
                 local_app.as_deref(),
                 Some(site_cfg),
             ),
+            self.inspect_single_cli_local(
+                ComponentId::Grok,
+                &home,
+                local_app.as_deref(),
+                Some(site_cfg),
+            ),
         );
 
         let desktop_res: Vec<(ComponentId, DesktopInspection, Option<String>)> =
-            [ComponentId::Ccswitch, ComponentId::Orca]
+            ComponentId::DESKTOPS
                 .into_iter()
                 .filter_map(|id| {
                     let meta = self.bundle.manifest.components.get(&id)?;
@@ -2113,6 +2150,7 @@ impl SetupCoordinator {
             (ComponentId::Codex, codex_res),
             (ComponentId::Claude, claude_res),
             (ComponentId::Agy, agy_res),
+            (ComponentId::Grok, grok_res),
         ] {
             let target_ver = self
                 .bundle
@@ -2706,7 +2744,7 @@ impl SetupCoordinator {
             }
         }
 
-        for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+        for id in ComponentId::CLIS {
             let bundled_ver = self
                 .bundle
                 .manifest
@@ -2737,13 +2775,11 @@ impl SetupCoordinator {
 
         let doctor_candidates = plan.doctor_candidates();
         let doctor_model_ref = plan.primary_doctor_model();
-        let doctor_family_ref = doctor_candidates.first().map(|c| match c.engine {
-            ComponentId::Codex => "gpt",
-            ComponentId::Claude => "claude",
-            ComponentId::Agy => "gemini",
-            _ => "gpt",
-        });
-        for id in [ComponentId::Ccswitch, ComponentId::Orca] {
+        let doctor_family_ref = doctor_candidates
+            .first()
+            .and_then(|c| c.engine.model_family())
+            .or(Some("gpt"));
+        for id in ComponentId::DESKTOPS {
             self.log.record_component_models(
                 id.as_str(),
                 doctor_family_ref,
@@ -2752,17 +2788,13 @@ impl SetupCoordinator {
                 active_secret,
             );
         }
-        for (id, family) in [
-            (ComponentId::Codex, "gpt"),
-            (ComponentId::Claude, "claude"),
-            (ComponentId::Agy, "gemini"),
-        ] {
+        for id in ComponentId::CLIS {
             let client_model = plan
                 .plan_for(id)
                 .and_then(|p| p.preferred_model.as_deref());
             self.log.record_component_models(
                 id.as_str(),
-                Some(family),
+                id.model_family(),
                 doctor_model_ref,
                 client_model,
                 active_secret,
@@ -2877,7 +2909,7 @@ impl SetupCoordinator {
                 .ok_or_else(|| format!("尚未在本机检测到已安装的 {}", id.title()))?;
 
             let mut cli_dirs = Vec::new();
-            for cli_id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+            for cli_id in ComponentId::CLIS {
                 if let Some(cli_bin) = guard.installed_paths.get(&cli_id) {
                     if let Some(parent) = cli_bin.parent() {
                         cli_dirs.push(parent.to_path_buf());
@@ -4832,7 +4864,7 @@ impl SetupCoordinator {
         let expected_codex_models = Self::probe_model_ids(&plan.codex);
 
         match component_key {
-            "claude" | "codex" | "agy" => {
+            "claude" | "codex" | "agy" | "grok" => {
                 let id = repair::repair_component_to_id(component_key)
                     .ok_or_else(|| "未知 CLI 组件".to_string())?;
                 let agent_plan = plan
@@ -5107,8 +5139,8 @@ impl SetupCoordinator {
                 );
                 let fallback = ModelPlan {
                     key_fingerprint: fp,
-                    total_models: 3,
-                    families: vec!["gpt".into(), "claude".into(), "gemini".into()],
+                    total_models: 4,
+                    families: vec!["gpt".into(), "claude".into(), "gemini".into(), "grok".into()],
                     codex: AgentModelPlan {
                         authorized: true,
                         preferred_model: Some("gpt-5.2-codex".into()),
@@ -5136,6 +5168,16 @@ impl SetupCoordinator {
                         candidate_models: vec!["gemini-2.5-pro".into()],
                         probe_models: vec![ProbeModelSpec {
                             id: "gemini-2.5-pro".into(),
+                            tier: "旗舰".into(),
+                        }],
+                    },
+                    grok: AgentModelPlan {
+                        authorized: true,
+                        preferred_model: Some("grok-4.7".into()),
+                        candidate_count: 1,
+                        candidate_models: vec!["grok-4.7".into()],
+                        probe_models: vec![ProbeModelSpec {
+                            id: "grok-4.7".into(),
                             tier: "旗舰".into(),
                         }],
                     },
@@ -5272,7 +5314,7 @@ impl SetupCoordinator {
             Some(api_key),
         );
 
-        for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+        for id in ComponentId::CLIS {
             if !plan.is_agent_authorized(id) {
                 self.update_row(id, StepStatus::Skipped, "当前密钥未包含，已跳过");
             }
@@ -5449,8 +5491,8 @@ impl SetupCoordinator {
             }
         }
 
-        // 阶段 0B：限流并行预下载其余组件（信号量上限 2 个并发组件，防止 4 个百兆大包互抢带宽）
-        let (pre_claude, pre_agy, pre_ccswitch, pre_orca) = tokio::join!(
+        // 阶段 0B：限流并行预下载其余组件（信号量上限 2 个并发组件，防止多个百兆大包互抢带宽）
+        let (pre_claude, pre_agy, pre_grok, pre_ccswitch, pre_orca) = tokio::join!(
             self.preload_cli_artifact_with_retries(
                 ComponentId::Claude,
                 plan.is_agent_authorized(ComponentId::Claude),
@@ -5463,6 +5505,15 @@ impl SetupCoordinator {
             self.preload_cli_artifact_with_retries(
                 ComponentId::Agy,
                 plan.is_agent_authorized(ComponentId::Agy),
+                &bin_dir,
+                &home,
+                api_key,
+                &doctor_candidates,
+                2,
+            ),
+            self.preload_cli_artifact_with_retries(
+                ComponentId::Grok,
+                plan.is_agent_authorized(ComponentId::Grok),
                 &bin_dir,
                 &home,
                 api_key,
@@ -5488,7 +5539,7 @@ impl SetupCoordinator {
         );
 
         // 阶段 1：安装其余已授权 CLI（各自独立容错 + 多轮 AI 自愈，单个异常不阻塞其余组件）
-        let (mut claude_bin, mut agy_bin) = tokio::join!(
+        let (mut claude_bin, mut agy_bin, mut grok_bin) = tokio::join!(
             self.install_preloaded_cli(
                 ComponentId::Claude,
                 pre_claude,
@@ -5505,9 +5556,17 @@ impl SetupCoordinator {
                 api_key,
                 &doctor_candidates,
             ),
+            self.install_preloaded_cli(
+                ComponentId::Grok,
+                pre_grok,
+                &bin_dir,
+                &home,
+                api_key,
+                &doctor_candidates,
+            ),
         );
 
-        // 阶段 1B（跨 CLI 互助修复）：若某个已授权 CLI 安装失败（例如 Codex 失败）而此时已有其他 CLI 安装成功，
+        // 阶段 1B（跨 CLI 互助修复）：若某个已授权 CLI 安装失败（例如 Codex 或 Grok 失败）而此时已有其他 CLI 安装成功，
         // 按 Codex -> Claude Code -> Antigravity CLI 顺序从已安装 CLI 中选出可用引擎对其进行二次自愈修复。
         if has_doctor && (codex_bin.is_some() || claude_bin.is_some() || agy_bin.is_some()) {
             if plan.is_agent_authorized(ComponentId::Codex) && codex_bin.is_none() {
@@ -5552,9 +5611,23 @@ impl SetupCoordinator {
                     agy_bin = Some(healed);
                 }
             }
+            if plan.is_agent_authorized(ComponentId::Grok) && grok_bin.is_none() {
+                if let Some(healed) = self
+                    .cross_cli_heal_failed_cli(
+                        ComponentId::Grok,
+                        &bin_dir,
+                        &home,
+                        api_key,
+                        &doctor_candidates,
+                    )
+                    .await
+                {
+                    grok_bin = Some(healed);
+                }
+            }
         }
 
-        if codex_bin.is_some() || claude_bin.is_some() || agy_bin.is_some() {
+        if codex_bin.is_some() || claude_bin.is_some() || agy_bin.is_some() || grok_bin.is_some() {
             let official_dirs = preflight::official_cli_path_dirs(&home, local_app_data.as_deref());
             if let Err(err) = env::ensure_user_paths(&official_dirs) {
                 let mut healed_path = false;
@@ -5789,6 +5862,7 @@ impl SetupCoordinator {
                     (ComponentId::Codex, &codex_bin),
                     (ComponentId::Claude, &claude_bin),
                     (ComponentId::Agy, &agy_bin),
+                    (ComponentId::Grok, &grok_bin),
                 ] {
                     if bin_opt.is_some() {
                         self.update_row(id, StepStatus::Failed, "配置写入失败");
@@ -5798,12 +5872,13 @@ impl SetupCoordinator {
             }
         };
 
-        // 阶段 3：Orca 三端就绪度校验 + 一次性探针窗口 + 并发多模型（旗舰/日常/普通）真实验收
+        // 阶段 3：Orca 四端就绪度校验 + 一次性探针窗口 + 并发多模型真实验收
         if config_seeded {
             let installed_clis: Vec<ComponentId> = [
                 (ComponentId::Codex, codex_bin.is_some()),
                 (ComponentId::Claude, claude_bin.is_some()),
                 (ComponentId::Agy, agy_bin.is_some()),
+                (ComponentId::Grok, grok_bin.is_some()),
             ]
             .into_iter()
             .filter_map(|(id, ok)| ok.then_some(id))
@@ -5812,6 +5887,7 @@ impl SetupCoordinator {
             let codex_specs = Self::effective_probe_specs(&plan.codex);
             let claude_specs = Self::effective_probe_specs(&plan.claude);
             let agy_specs = Self::effective_probe_specs(&plan.agy);
+            let grok_specs = Self::effective_probe_specs(&plan.grok);
             let expected_codex_models: Vec<String> =
                 codex_specs.iter().map(|s| s.id.clone()).collect();
 
@@ -5820,6 +5896,7 @@ impl SetupCoordinator {
                 (ComponentId::Codex, &mut codex_bin),
                 (ComponentId::Claude, &mut claude_bin),
                 (ComponentId::Agy, &mut agy_bin),
+                (ComponentId::Grok, &mut grok_bin),
             ] {
                 let Some(initial_bin_path) = bin_slot.clone() else {
                     continue;
@@ -6007,6 +6084,7 @@ impl SetupCoordinator {
                     (ComponentId::Codex, codex_bin.as_ref()),
                     (ComponentId::Claude, claude_bin.as_ref()),
                     (ComponentId::Agy, agy_bin.as_ref()),
+                    (ComponentId::Grok, grok_bin.as_ref()),
                 ]
                 .into_iter()
                 .filter_map(|(id, p)| p.map(|pb| (id, pb.clone())))
@@ -6165,11 +6243,11 @@ impl SetupCoordinator {
             }
 
             // 3B. 懒开启或自动续期安装免扣探针窗口；若无免扣窗口（如未充够 ¥10、官网不可达或已耗尽终身免扣额度），
-            // 自动降级为每端仅验收 1 个轻量主模型，避免老用户重装时全测 9 模型产生不必要消耗。
+            // 自动降级为每端仅验收 1 个轻量主模型，避免老用户重装时全测多模型产生不必要消耗。
             let probe_nonce_owned = self.ensure_probe_window_active().await;
             let probe_nonce = probe_nonce_owned.as_deref();
-            let (codex_specs, claude_specs, agy_specs) = if probe_nonce.is_some() {
-                (codex_specs, claude_specs, agy_specs)
+            let (codex_specs, claude_specs, agy_specs, grok_specs) = if probe_nonce.is_some() {
+                (codex_specs, claude_specs, agy_specs, grok_specs)
             } else {
                 self.log.write_stage(
                     "INFO",
@@ -6181,6 +6259,7 @@ impl SetupCoordinator {
                     Self::lightweight_probe_specs(&codex_specs),
                     Self::lightweight_probe_specs(&claude_specs),
                     Self::lightweight_probe_specs(&agy_specs),
+                    Self::lightweight_probe_specs(&grok_specs),
                 )
             };
 
@@ -6188,14 +6267,15 @@ impl SetupCoordinator {
                 (ComponentId::Codex, &codex_bin),
                 (ComponentId::Claude, &claude_bin),
                 (ComponentId::Agy, &agy_bin),
+                (ComponentId::Grok, &grok_bin),
             ] {
                 if bin_opt.is_some() {
                     self.update_row(id, StepStatus::Verifying, "正在验收主要模型...");
                 }
             }
 
-            // 3C. 三端并发验收，每端内部按顺序逐一验收精选主模型（免扣窗口内全测旗舰/日常/普通，否则仅测 1 个轻量模型）
-            let (r_codex, r_claude, r_agy) = tokio::join!(
+            // 3C. 四端并发验收，每端内部按顺序逐一验收精选主模型（免扣窗口内全测旗舰/日常/普通，否则仅测 1 个轻量模型）
+            let (r_codex, r_claude, r_agy, r_grok) = tokio::join!(
                 async {
                     match codex_bin.as_deref() {
                         Some(bin) => Some(
@@ -6244,6 +6324,22 @@ impl SetupCoordinator {
                         None => None,
                     }
                 },
+                async {
+                    match grok_bin.as_deref() {
+                        Some(bin) => Some(
+                            self.probe_cli_models_seq(
+                                ComponentId::Grok,
+                                bin,
+                                api_key,
+                                &grok_specs,
+                                &home,
+                                probe_nonce,
+                            )
+                            .await,
+                        ),
+                        None => None,
+                    }
+                },
             );
 
             // 3D. 如有任一主模型失败，触发 AI 多轮排障并仅复测失败模型，最终汇总状态
@@ -6252,10 +6348,11 @@ impl SetupCoordinator {
                 Option<&std::path::Path>,
                 &[ProbeModelSpec],
                 Option<Vec<ModelProbeResult>>,
-            ); 3] = [
+            ); 4] = [
                 (ComponentId::Codex, codex_bin.as_deref(), &codex_specs, r_codex),
                 (ComponentId::Claude, claude_bin.as_deref(), &claude_specs, r_claude),
                 (ComponentId::Agy, agy_bin.as_deref(), &agy_specs, r_agy),
+                (ComponentId::Grok, grok_bin.as_deref(), &grok_specs, r_grok),
             ];
 
             for (id, bin_opt, specs, maybe_results) in probe_items {
@@ -6382,6 +6479,7 @@ impl SetupCoordinator {
                             ComponentId::Codex => cfg_dirs.codex_dir.join("config.toml"),
                             ComponentId::Claude => cfg_dirs.claude_dir.join("settings.json"),
                             ComponentId::Agy => cfg_dirs.agy_config_dir.join("config.json"),
+                            ComponentId::Grok => cfg_dirs.grok_dir.join("config.toml"),
                             _ => home.clone(),
                         };
                         let failed_desc = results
@@ -6903,6 +7001,11 @@ impl SetupCoordinator {
                 return c;
             }
         }
+        if lower.contains("grok") || lower.contains(".grok") || lower.contains("xai_") {
+            if let Some(c) = pick_if_installed(ComponentId::Grok) {
+                return c;
+            }
+        }
         if lower.contains("codex") || lower.contains(".codex") {
             if let Some(c) = pick_if_installed(ComponentId::Codex) {
                 return c;
@@ -6931,6 +7034,7 @@ impl SetupCoordinator {
             (plan.codex.authorized, &plan.codex),
             (plan.claude.authorized, &plan.claude),
             (plan.agy.authorized, &plan.agy),
+            (plan.grok.authorized, &plan.grok),
         ] {
             if !authorized {
                 continue;
@@ -8350,15 +8454,17 @@ mod tests {
             guard.rows[&ComponentId::Claude].selected_model.as_deref(),
             Some("claude-sonnet-4-6")
         );
-        // Agy 未被当前 Key 授权，必须自动标记为 Skipped
+        // Agy 与 Grok 未被当前 Key 授权，必须自动标记为 Skipped
         assert_eq!(guard.rows[&ComponentId::Agy].status, StepStatus::Skipped);
         assert_eq!(guard.rows[&ComponentId::Agy].selected_model, None);
+        assert_eq!(guard.rows[&ComponentId::Grok].status, StepStatus::Skipped);
+        assert_eq!(guard.rows[&ComponentId::Grok].selected_model, None);
         drop(guard);
 
         // Orca 始终必装，不可跳过
         let snap = coord.snapshot();
         assert!(snap.install_orca);
-        // 界面与流水线展示顺序：3 个 CLI -> CC Switch -> Orca（最后安装）
+        // 界面与流水线展示顺序：4 个 CLI -> CC Switch -> Orca（最后安装）
         let row_order: Vec<ComponentId> = snap.rows.iter().map(|r| r.id).collect();
         assert_eq!(
             row_order,
@@ -8366,6 +8472,7 @@ mod tests {
                 ComponentId::Codex,
                 ComponentId::Claude,
                 ComponentId::Agy,
+                ComponentId::Grok,
                 ComponentId::Ccswitch,
                 ComponentId::Orca,
             ]
@@ -9299,6 +9406,96 @@ mod tests {
         );
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn existing_user_upgrade_preserves_ready_clis_and_marks_newly_authorized_grok_pending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let manifest = json!({
+            "schemaVersion": 2,
+            "target": crate::bundle::host_target(),
+            "mode": "thin",
+            "stub": true,
+            "components": {
+                "ccswitch": { "id": "ccswitch", "title": "CC Switch", "kind": "desktop", "version": "4.0.65", "minimumVersion": "4.0.65", "format": "dmg", "relativePath": "payload/ccswitch/stub", "sha256": "0".repeat(64) },
+                "orca": { "id": "orca", "title": "Orca", "kind": "desktop", "version": "1.4.327", "minimumVersion": "1.4.327", "format": "dmg", "relativePath": "payload/orca/stub", "sha256": "0".repeat(64) },
+                "codex": { "id": "codex", "title": "Codex CLI", "kind": "cli", "version": "0.178.0", "minimumVersion": "0.177.0", "format": "codex_package", "relativePath": "payload/codex/stub", "sha256": "0".repeat(64) },
+                "claude": { "id": "claude", "title": "Claude Code", "kind": "cli", "version": "2.1.334", "minimumVersion": "2.1.334", "format": "binary", "relativePath": "payload/claude/stub", "sha256": "0".repeat(64) },
+                "agy": { "id": "agy", "title": "Antigravity CLI", "kind": "cli", "version": "1.5.30", "minimumVersion": "1.5.30", "format": "binary", "relativePath": "payload/agy/stub", "sha256": "0".repeat(64) },
+                "grok": { "id": "grok", "title": "Grok Build", "kind": "cli", "version": "1.0.122", "minimumVersion": "1.0.122", "format": "binary", "relativePath": "payload/grok/stub", "sha256": "0".repeat(64) }
+            }
+        });
+        std::fs::write(
+            tmp.path().join("bundle-manifest.json"),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+        let bundle = OfflineBundle::load(tmp.path().to_path_buf()).unwrap();
+        let coord = SetupCoordinator::with_diagnostics(bundle, Diagnostics::in_memory());
+
+        // 模拟老用户已装齐 Codex/Claude/Agy，CC Switch/Orca 旧版需升级，且 Grok Build 尚未安装
+        {
+            let mut guard = coord.state.lock().unwrap();
+            for cid in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+                let fake_bin = tmp.path().join(cli::binary_filename(cid));
+                std::fs::write(&fake_bin, b"existing-cli").unwrap();
+                guard.installed_paths.insert(cid, fake_bin);
+                let row = guard.rows.get_mut(&cid).unwrap();
+                row.installed = true;
+                row.needs_upgrade = false;
+                row.status = StepStatus::Ready;
+            }
+            for cid in [ComponentId::Ccswitch, ComponentId::Orca] {
+                let row = guard.rows.get_mut(&cid).unwrap();
+                row.installed = true;
+                row.needs_upgrade = true;
+                row.status = StepStatus::Pending;
+            }
+            let grok_row = guard.rows.get_mut(&ComponentId::Grok).unwrap();
+            grok_row.installed = false;
+            grok_row.needs_upgrade = false;
+            grok_row.status = StepStatus::Pending;
+        }
+
+        // 1. 账号已开放 Grok 权限：老 CLI 保持就绪复用，CC Switch/Orca 保持需升级，Grok Build 标为待安装且选中 grok-4.7
+        let full_catalog = json!({
+            "data": [
+                { "id": "gpt-6.3-astra", "family": "gpt", "tools": ["Codex CLI"] },
+                { "id": "claude-sonnet-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "gemini-4-carbon", "family": "gemini", "tools": ["Antigravity CLI"] },
+                { "id": "grok-4.7", "family": "grok", "tools": ["Grok Build"] }
+            ]
+        });
+        let full_plan = models::plan_models_from_catalog(&full_catalog).unwrap();
+        coord.apply_model_plan_with_secret(full_plan, Some("sk-upgrade-full-key-1234"));
+
+        let snap = coord.snapshot();
+        assert_eq!(snap.authorized_agent_count, 4);
+        let codex_row = snap.rows.iter().find(|r| r.id == ComponentId::Codex).unwrap();
+        assert!(codex_row.installed && !codex_row.needs_upgrade);
+        assert_eq!(codex_row.selected_model.as_deref(), Some("gpt-6.3-astra"));
+        let grok_row = snap.rows.iter().find(|r| r.id == ComponentId::Grok).unwrap();
+        assert_eq!(grok_row.status, StepStatus::Pending);
+        assert!(!grok_row.installed);
+        assert_eq!(grok_row.selected_model.as_deref(), Some("grok-4.7"));
+        assert!(snap.rows.iter().find(|r| r.id == ComponentId::Ccswitch).unwrap().needs_upgrade);
+        assert!(snap.rows.iter().find(|r| r.id == ComponentId::Orca).unwrap().needs_upgrade);
+
+        // 2. 账号未开放 Grok 权限：Grok 优雅标记 Skipped，不阻塞其他组件
+        let no_grok_catalog = json!({
+            "data": [
+                { "id": "gpt-6.3-astra", "family": "gpt", "tools": ["Codex CLI"] },
+                { "id": "claude-sonnet-5-5", "family": "claude", "tools": ["Claude Code"] },
+                { "id": "gemini-4-carbon", "family": "gemini", "tools": ["Antigravity CLI"] }
+            ]
+        });
+        let no_grok_plan = models::plan_models_from_catalog(&no_grok_catalog).unwrap();
+        coord.apply_model_plan_with_secret(no_grok_plan, Some("sk-upgrade-nogrok-1234"));
+        let snap2 = coord.snapshot();
+        assert_eq!(snap2.authorized_agent_count, 3);
+        let grok_skipped = snap2.rows.iter().find(|r| r.id == ComponentId::Grok).unwrap();
+        assert_eq!(grok_skipped.status, StepStatus::Skipped);
+        assert_eq!(grok_skipped.selected_model, None);
     }
 }
 

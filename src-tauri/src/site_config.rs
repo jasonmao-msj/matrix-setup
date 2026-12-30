@@ -12,6 +12,7 @@ use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -44,6 +45,23 @@ pub struct ProbeModelsByFamily {
     pub claude: Vec<CuratedProbeModel>,
     #[serde(default)]
     pub gemini: Vec<CuratedProbeModel>,
+    #[serde(default)]
+    pub grok: Vec<CuratedProbeModel>,
+    /// 面向未来新模型家族的动态扩展桶（如 `deepseek` / `qwen` 等），避免官网新增家族时破坏反序列化。
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, Vec<CuratedProbeModel>>,
+}
+
+impl ProbeModelsByFamily {
+    pub fn for_family(&self, family: &str) -> &[CuratedProbeModel] {
+        match family.trim().to_ascii_lowercase().as_str() {
+            "gpt" => &self.gpt,
+            "claude" => &self.claude,
+            "gemini" => &self.gemini,
+            "grok" => &self.grok,
+            other => self.extra.get(other).map(Vec::as_slice).unwrap_or(&[]),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -129,9 +147,13 @@ pub struct ClientConstraintsConfig {
     #[serde(default)]
     pub agy: Option<ClientVersionConstraint>,
     #[serde(default)]
+    pub grok: Option<ClientVersionConstraint>,
+    #[serde(default)]
     pub ccswitch: Option<ClientVersionConstraint>,
     #[serde(default)]
     pub orca: Option<ClientVersionConstraint>,
+    #[serde(flatten, default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra: BTreeMap<String, ClientVersionConstraint>,
 }
 
 impl ClientConstraintsConfig {
@@ -140,9 +162,11 @@ impl ClientConstraintsConfig {
             ComponentId::Codex => self.codex.as_ref(),
             ComponentId::Claude => self.claude.as_ref(),
             ComponentId::Agy => self.agy.as_ref(),
+            ComponentId::Grok => self.grok.as_ref(),
             ComponentId::Ccswitch => self.ccswitch.as_ref(),
             ComponentId::Orca => self.orca.as_ref(),
         }
+        .or_else(|| self.extra.get(id.as_str()))
     }
 }
 
@@ -449,12 +473,12 @@ pub fn default_repair_config() -> InstallerRepairConfig {
         updated_at: None,
         skill_markdown: r#"# Token Matrix 安装器 AI 修复规范 (SKILL)
 
-你是 Token Matrix 桌面安装器的 AI 修复助手。你的职责是在本机定位并彻底修复 Claude Code / Codex CLI / Antigravity CLI / Orca / CC Switch 的真实环境与配置问题。
+你是 Token Matrix 桌面安装器的 AI 修复助手。你的职责是在本机定位并彻底修复 Claude Code / Codex CLI / Antigravity CLI / Grok Build / Orca / CC Switch 的真实环境与配置问题。
 
 ## 核心规则
 1. **绝不泄露或打印任何 API Key、Token、Cookie 或密码明文**。
 2. **先读配置再改动**：修改任何配置文件前先检查原内容，保留用户自定义字段（`permissions`、`hooks`、`enabledPlugins`、`statusLine`、`theme`、`DISABLE_TELEMETRY`、`API_TIMEOUT_MS` 等）。
-3. **检查自定义目录**：先读取 `~/.cc-switch/settings.json`，确认是否存在 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` 自定义配置目录。
+3. **检查自定义目录**：先读取 `~/.cc-switch/settings.json`，确认是否存在 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` / `grokConfigDir` 自定义配置目录。
 
 ## 分组件排查要点
 ### Claude Code (`~/.claude/settings.json`)
@@ -478,14 +502,19 @@ pub fn default_repair_config() -> InstallerRepairConfig {
 - 检查 `~/.gemini/antigravity-cli/settings.json`，如存在冲突的 `modelProvider` 键则移除。
 - 如本机第三方 `~/.gemini/config/mcp_config.json` 含非法工具 Schema 导致 CLI 报错，定位并提示或隔离异常 MCP 条目。
 
+### Grok Build (`~/.grok/config.toml`)
+- 确认 `~/.grok/bin`（Windows 为 `%USERPROFILE%\.grok\bin`）位于用户 PATH 且 `grok --version` 正常返回。
+- 确认 `~/.grok/config.toml` 包含 `[models].default` 以及对应的 `[model."<default>"]` 表（字段完整：`model`、`base_url = "https://token-matrix.com/v1"`、`name = "Token Matrix"`、非空且非 `PROXY_MANAGED` 的 `api_key`、`api_backend = "responses"`、`context_window = 500000`），且保留用户原有 `[cli]` / `[ui]` / `[mcp_servers]` 段落。
+- 如 `cc-switch.db` 已存在，核对 `app_type = 'grokbuild'` 的当前激活卡片与 `~/.cc-switch/settings.json` 中的 `currentProviderGrokbuild` 一致。
+
 ### Orca 与 PATH
-- 确认官方标准工具目录（Windows：`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` 与 `%USERPROFILE%\.local\bin`；macOS/Linux：`~/.local/bin`）在登录 Shell 与系统 PATH 中第一顺位命中，清理 Windows HKLM（如 `Program Files\nodejs\codex.cmd`）、旧 `TokenMatrix\bin` 或 `~/.zshrc` 中 `nvm` / `oh-my-zsh` 造成的旧版 PATH 遮蔽。
-- 检查宿主环境变量是否残留覆盖网关的 `ANTHROPIC_*` / `OPENAI_*` 变量。
+- 确认官方标准工具目录（Windows：`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`、`%USERPROFILE%\.local\bin` 与 `%USERPROFILE%\.grok\bin`；macOS/Linux：`~/.local/bin` 与 `~/.grok/bin`）在登录 Shell 与系统 PATH 中第一顺位命中，清理 Windows HKLM（如 `Program Files\nodejs\codex.cmd`）、旧 `TokenMatrix\bin` 或 `~/.zshrc` 中 `nvm` / `oh-my-zsh` 造成的旧版 PATH 遮蔽。
+- 检查宿主环境变量是否残留覆盖网关的 `ANTHROPIC_*` / `OPENAI_*` / `XAI_*` 变量。
 
 ### CC Switch (`~/.cc-switch/`)
 - 如 CC Switch 未运行但 Live 配置残留 `PROXY_MANAGED` 占位符，清理占位符并复位 `proxy_config` 开关。
 - 如 `cc-switch.db` 中 `app_type = 'codex'` 残留历史旧深链/旧版本重复创建的 Token Matrix 旧卡（如 `id = "tokenmatrix-*"` 且指向 `token-matrix.com`），精准清理这些重复旧卡并保持唯一 `id = "token-matrix"` 为最新完整配置（绝不误删用户自有第三方中转卡）。
-- 确保 `settings.json` 中的 `currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy` 与数据库 `providers.is_current` 一致。
+- 确保 `settings.json` 中的 `currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy` / `currentProviderGrokbuild` 与数据库 `providers.is_current` 一致。
 "#
         .trim()
         .to_owned(),
@@ -565,6 +594,30 @@ pub fn default_repair_config() -> InstallerRepairConfig {
                         label: "提示 MCP 工具 Schema 报错".into(),
                         description: "第三方 mcp_config.json 导致无法正常对话".into(),
                         symptom_prompt: "Antigravity CLI 因第三方 mcp_config.json 工具 Schema 非法报错。请定位 ~/.gemini/config/mcp_config.json 中的异常条目并修复或隔离备份。".into(),
+                    },
+                ],
+            },
+            InstallerRepairComponentPreset {
+                id: "grok".into(),
+                label: "Grok Build".into(),
+                issues: vec![
+                    InstallerRepairOption {
+                        id: "grok-connect-fail".into(),
+                        label: "Grok 对话报错 / 提示未登录".into(),
+                        description: "config.toml 路由失效、要求 xAI 登录或残留代理占位符".into(),
+                        symptom_prompt: "Grok Build 无法通过 Token Matrix 网关调用 Grok 模型或弹出 xAI 登录。请检查 ~/.grok/config.toml（及 ~/.cc-switch/settings.json 中 grokConfigDir）是否包含完整的 [models].default 与 [model.\"<default>\"] 配置（base_url 指向 Token Matrix /v1、api_key 非空且非 PROXY_MANAGED、api_backend = \"responses\"、context_window > 0），并核对宿主是否存在冲突的 XAI_API_KEY / XAI_BASE_URL 环境变量。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "grok-model-missing".into(),
+                        label: "看不到最新 Grok 模型 / 报 unknown model id".into(),
+                        description: "Grok CLI 或 Orca 中找不到 grok-4.7 等最新模型".into(),
+                        symptom_prompt: "用户在 Grok Build 或 Orca 中看不到最新 Grok 模型或报 unknown model id。请检查 ~/.grok/config.toml 中的 [models].default 与 [model.\"<model>\"] 映射是否完整且与网关授权模型一致。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "grok-not-found".into(),
+                        label: "找不到 grok 命令或启动报错".into(),
+                        description: "Orca 或终端里提示未安装 grok 或命中旧版".into(),
+                        symptom_prompt: "系统 PATH 中缺少 ~/.grok/bin（Windows 为 %USERPROFILE%\\.grok\\bin）或存在旧版 grok 遮蔽。请检查 PATH 优先级、可执行权限及 quarantine 属性并修复。".into(),
                     },
                 ],
             },
@@ -1362,13 +1415,13 @@ mod tests {
     use tokio::net::TcpListener;
 
     #[test]
-    fn default_repair_config_covers_all_six_components() {
+    fn default_repair_config_covers_all_seven_components() {
         let cfg = default_repair_config();
         assert!(!cfg.skill_markdown.is_empty());
         let ids: Vec<&str> = cfg.components.iter().map(|c| c.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["claude", "codex", "agy", "orca", "ccswitch", "general"]
+            vec!["claude", "codex", "agy", "grok", "orca", "ccswitch", "general"]
         );
         for comp in &cfg.components {
             assert!(!comp.issues.is_empty(), "component {} missing issues", comp.id);
@@ -1378,6 +1431,14 @@ mod tests {
         assert!(cfg.skill_markdown.contains("严禁引导用户配置全局 `OPENAI_API_KEY`"));
         assert!(cfg.skill_markdown.contains(".system/imagegen"));
         assert!(cfg.skill_markdown.contains("Codex Desktop / Orca"));
+        assert!(cfg.skill_markdown.contains("Grok Build"));
+        assert!(cfg.skill_markdown.contains("~/.grok/config.toml"));
+        assert!(cfg.skill_markdown.contains("grokbuild"));
+        let grok_comp = cfg.components.iter().find(|c| c.id == "grok").unwrap();
+        assert!(
+            grok_comp.issues.iter().any(|i| i.id == "grok-connect-fail"),
+            "grok preset should include grok-connect-fail"
+        );
         let codex_comp = cfg.components.iter().find(|c| c.id == "codex").unwrap();
         let img_issue = codex_comp
             .issues
@@ -1388,6 +1449,35 @@ mod tests {
         assert!(img_issue.symptom_prompt.contains("image_generation = true"));
         assert!(img_issue.symptom_prompt.contains("严禁配置全局 OPENAI_API_KEY"));
         assert!(img_issue.symptom_prompt.contains(".system/imagegen"));
+    }
+
+    #[test]
+    fn deserializes_grok_and_extensible_extra_families_and_client_constraints() {
+        let raw = r#"{
+            "probeModels": {
+                "gpt": [{"id": "gpt-6.3-astra", "name": "GPT 6.3 Astra", "tier": "旗舰"}],
+                "grok": [{"id": "grok-4.7", "name": "Grok 4.7", "tier": "旗舰"}],
+                "deepseek": [{"id": "deepseek-r2", "name": "DeepSeek R2", "tier": "旗舰"}]
+            },
+            "clientConstraints": {
+                "grok": {"minVersion": "1.0.122", "maxVersion": "1.9.0"},
+                "deepseek": {"minVersion": "0.2.0"}
+            }
+        }"#;
+        let cfg: InstallerSiteConfig = serde_json::from_str(raw).unwrap();
+        assert_eq!(cfg.probe_models.for_family("grok").len(), 1);
+        assert_eq!(cfg.probe_models.for_family("grok")[0].id, "grok-4.7");
+        assert_eq!(cfg.probe_models.for_family("deepseek").len(), 1);
+        assert_eq!(cfg.probe_models.for_family("deepseek")[0].id, "deepseek-r2");
+        assert!(cfg.probe_models.for_family("unknown").is_empty());
+
+        let grok_c = cfg.client_constraints.grok.as_ref().unwrap();
+        assert_eq!(grok_c.min_version.as_deref(), Some("1.0.122"));
+        assert_eq!(grok_c.max_version.as_deref(), Some("1.9.0"));
+        assert_eq!(
+            cfg.client_constraints.extra["deepseek"].min_version.as_deref(),
+            Some("0.2.0")
+        );
     }
 
     #[test]

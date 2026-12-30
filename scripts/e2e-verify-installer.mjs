@@ -186,7 +186,7 @@ async function verifyEmbeddedOfflineBundle(executablePath, componentsDir = "") {
       ? await mkdtemp(join(tmpdir(), "tm-e2e-thin-verify-"))
       : "";
     try {
-      for (const id of ["ccswitch", "orca", "codex", "claude", "agy"]) {
+      for (const id of ["ccswitch", "orca", "codex", "claude", "agy", "grok"]) {
         const comp = manifest.components[id];
         assert.ok(comp, `瘦安装器清单缺少核心组件: ${id}`);
         assert.match(comp.sha256, /^[0-9a-f]{64}$/, `${id} 缺少有效 SHA-256 校验值`);
@@ -316,6 +316,12 @@ async function queryExpectedAuthorizedAgents(apiKey) {
     if (family === "gpt" && tools.includes("codex")) expected.add("codex");
     if (family === "claude" && tools.includes("claude code")) expected.add("claude");
     if (family === "gemini" && tools.includes("antigravity cli")) expected.add("agy");
+    if (
+      family === "grok" &&
+      tools.some((t) => ["grok build", "grok-build", "grok", "grok cli", "grok-cli", "grok_cli"].includes(t))
+    ) {
+      expected.add("grok");
+    }
   }
   assert.ok(expected.size > 0, "当前测试密钥未授权任何可用编程 Agent");
   return [...expected].sort();
@@ -324,6 +330,9 @@ async function queryExpectedAuthorizedAgents(apiKey) {
 function officialCliBinPath(agent) {
   const home = homedir();
   const exeSuffix = process.platform === "win32" ? ".exe" : "";
+  if (agent === "grok") {
+    return join(home, ".grok", "bin", `grok${exeSuffix}`);
+  }
   if (process.platform === "win32" && agent === "codex") {
     const localAppData = process.env.LOCALAPPDATA || join(home, "AppData", "Local");
     return join(localAppData, "Programs", "OpenAI", "Codex", "bin", `codex${exeSuffix}`);
@@ -404,8 +413,8 @@ async function runLiveAcceptance(opts) {
   if (opts.requireAllAgents) {
     assert.deepEqual(
       expectedAgents,
-      ["agy", "claude", "codex"],
-      `发布级全量验收要求测试密钥同时授权全部 3 个 Agent，实际仅授权: ${expectedAgents.join(", ")}`
+      ["agy", "claude", "codex", "grok"],
+      `发布级全量验收要求测试密钥同时授权全部 4 个 Agent，实际仅授权: ${expectedAgents.join(", ")}`
     );
   }
 
@@ -494,6 +503,11 @@ async function runLiveAcceptance(opts) {
         assert.ok(
           existsSync(join(home, ".gemini", "config", "config.json")),
           "缺少静默落盘的 ~/.gemini/config/config.json"
+        );
+      } else if (agent === "grok") {
+        assert.ok(
+          existsSync(join(home, ".grok", "config.toml")),
+          "缺少静默落盘的 ~/.grok/config.toml"
         );
       }
     }

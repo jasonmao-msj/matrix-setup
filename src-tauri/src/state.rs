@@ -23,7 +23,9 @@ use std::path::{Path, PathBuf};
 ///   Claude 校验精简主推门控防未配置 `client_models` 前倒灌历史模型）。
 /// - Rev 4：补齐 Codex 内置生图配置门禁（`x-openai-actor-authorization` 与 `[features].image_generation = true`）
 ///   并精准清理 `cc-switch.db` 历史重复 Token Matrix Codex 旧卡（100% 保留第三方供应商卡）。
-pub const CURRENT_CONFIG_REVISION: u32 = 4;
+/// - Rev 5：接入 Grok Build CLI（`~/.grok/config.toml`、`~/.grok/bin` PATH 与 CC Switch `grokbuild` 供应商落盘），
+///   并支持老用户升级安装器后平滑保留已有 CLI 复用、提示升级 CC Switch/Orca 及补齐安装 Grok Build。
+pub const CURRENT_CONFIG_REVISION: u32 = 5;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "setup-state.json";
@@ -154,6 +156,11 @@ pub fn infer_initial_lifecycle_with_gateway(
             active_agents.push(ComponentId::Agy);
         }
     }
+    if let Ok(raw) = fs::read_to_string(cfg_dirs.grok_dir.join("config.toml")) {
+        if ccswitch::is_grok_toml_token_matrix(&raw, &gw_lower) {
+            active_agents.push(ComponentId::Grok);
+        }
+    }
 
     // 2. 若本机存在真实的 ~/.cc-switch/cc-switch.db，核查是否仍有持久化的 token-matrix 供应商卡片
     //    （注意：restore_original_configs 会从 DB 删除 id='token-matrix'，但不会删 .orig 文件）
@@ -171,6 +178,7 @@ pub fn infer_initial_lifecycle_with_gateway(
                             "codex" => Some(ComponentId::Codex),
                             "claude" => Some(ComponentId::Claude),
                             "agy" | "gemini" => Some(ComponentId::Agy),
+                            "grokbuild" | "grok" => Some(ComponentId::Grok),
                             _ => None,
                         };
                         if let Some(id) = cid {
@@ -184,7 +192,7 @@ pub fn infer_initial_lifecycle_with_gateway(
         }
     }
 
-    for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+    for id in ComponentId::CLIS {
         let status = ccswitch::inspect_cli_config_state(home_dir, id);
         if status.has_original_config {
             has_any_orig_backup = true;
@@ -333,5 +341,45 @@ mod tests {
             infer_initial_lifecycle_with_gateway(home.path(), true, "https://token-matrix.com").0,
             ManagedLifecycle::Uninitialized
         );
+    }
+
+    #[test]
+    fn infers_active_from_grok_config_and_grokbuild_db_and_revision_is_five() {
+        assert_eq!(CURRENT_CONFIG_REVISION, 5);
+
+        // 1. Live ~/.grok/config.toml 指向 Token Matrix 网关
+        let home = TempDir::new().unwrap();
+        let grok_dir = home.path().join(".grok");
+        fs::create_dir_all(&grok_dir).unwrap();
+        fs::write(
+            grok_dir.join("config.toml"),
+            "[models]\ndefault = \"grok-4.7\"\n\n[model.\"grok-4.7\"]\nbase_url = \"https://token-matrix.com/v1\"\n",
+        )
+        .unwrap();
+        let (lifecycle, agents) =
+            infer_initial_lifecycle_with_gateway(home.path(), true, "https://token-matrix.com");
+        assert_eq!(lifecycle, ManagedLifecycle::Active);
+        assert_eq!(agents, vec![ComponentId::Grok]);
+
+        // 2. cc-switch.db 中存在 app_type='grokbuild' 且 is_current=1 的 token-matrix 卡片
+        let home_db = TempDir::new().unwrap();
+        let cc_dir = home_db.path().join(".cc-switch");
+        fs::create_dir_all(&cc_dir).unwrap();
+        let conn = rusqlite::Connection::open(cc_dir.join("cc-switch.db")).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE providers (
+                id TEXT NOT NULL,
+                app_type TEXT NOT NULL,
+                is_current BOOLEAN NOT NULL DEFAULT 0,
+                PRIMARY KEY (id, app_type)
+            );
+            INSERT INTO providers (id, app_type, is_current) VALUES ('token-matrix', 'grokbuild', 1);",
+        )
+        .unwrap();
+        drop(conn);
+        let (lifecycle_db, agents_db) =
+            infer_initial_lifecycle_with_gateway(home_db.path(), true, "https://token-matrix.com");
+        assert_eq!(lifecycle_db, ManagedLifecycle::Active);
+        assert_eq!(agents_db, vec![ComponentId::Grok]);
     }
 }

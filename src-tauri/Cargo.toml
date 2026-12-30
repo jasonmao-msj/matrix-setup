@@ -28,6 +28,7 @@ zeroize = "1"
 tempfile = "3"
 dirs = "6"
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+ruzstd = "0.7"
 tar = "0.4"
 ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
 base64 = "0.22"

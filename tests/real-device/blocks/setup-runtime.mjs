@@ -39,6 +39,7 @@ const APP_TYPE_TO_POINTER_KEY = {
   claude: "currentProviderClaude",
   codex: "currentProviderCodex",
   agy: "currentProviderAgy",
+  grokbuild: "currentProviderGrokbuild",
 };
 
 function isPlainObject(val) {
@@ -107,7 +108,7 @@ export const seedCcswitchDbBlock = {
       if (!isPlainObject(params.customConfigDirs)) {
         errors.push("customConfigDirs 必须为对象");
       } else {
-        for (const key of ["claude", "codex", "agy"]) {
+        for (const key of ["claude", "codex", "agy", "grok"]) {
           const val = params.customConfigDirs[key];
           if (val !== undefined && (typeof val !== "string" || !val.trim())) {
             errors.push(`customConfigDirs.${key} 必须为非空字符串`);
@@ -131,12 +132,14 @@ export const seedCcswitchDbBlock = {
     let claudeDir = resolvePathTemplate("~/.claude", ctx);
     let codexDir = resolvePathTemplate("~/.codex", ctx);
     let agyConfigDir = resolvePathTemplate("~/.gemini/config", ctx);
+    let grokDir = resolvePathTemplate("~/.grok", ctx);
 
     if (params.customConfigDirs) {
       const mapping = [
         ["claude", "claudeConfigDir", (p) => { claudeDir = p; }],
         ["codex", "codexConfigDir", (p) => { codexDir = p; }],
         ["agy", "agyConfigDir", (p) => { agyConfigDir = p; }],
+        ["grok", "grokConfigDir", (p) => { grokDir = p; }],
       ];
       for (const [paramKey, settingKey, assign] of mapping) {
         const rawDir = params.customConfigDirs[paramKey];

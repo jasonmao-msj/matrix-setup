@@ -15,39 +15,160 @@ pub enum ComponentId {
     Codex,
     Claude,
     Agy,
+    Grok,
 }
 
+/// 面向多平台可扩展架构的组件静态元数据描述符：
+/// 将所有组件的标识、标题、分类、模型家族、工具标签、CC Switch 映射与兜底模型收敛于单一真相源表，
+/// 未来接入第 5、6 个 CLI 平台时只需在此处追加一条描述符并实现对应的原生配置落盘与探针适配。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComponentDescriptor {
+    pub id: ComponentId,
+    pub wire_id: &'static str,
+    pub title: &'static str,
+    pub is_cli: bool,
+    pub binary_stem: Option<&'static str>,
+    pub model_family: Option<&'static str>,
+    pub accepted_tools: &'static [&'static str],
+    pub ccswitch_app_type: Option<&'static str>,
+    pub ccswitch_pointer_key: Option<&'static str>,
+    pub ccswitch_config_dir_key: Option<&'static str>,
+    pub default_fallback_model: Option<&'static str>,
+}
+
+pub const COMPONENT_DESCRIPTORS: [ComponentDescriptor; 6] = [
+    ComponentDescriptor {
+        id: ComponentId::Ccswitch,
+        wire_id: "ccswitch",
+        title: "CC Switch",
+        is_cli: false,
+        binary_stem: None,
+        model_family: None,
+        accepted_tools: &[],
+        ccswitch_app_type: None,
+        ccswitch_pointer_key: None,
+        ccswitch_config_dir_key: None,
+        default_fallback_model: None,
+    },
+    ComponentDescriptor {
+        id: ComponentId::Orca,
+        wire_id: "orca",
+        title: "Orca",
+        is_cli: false,
+        binary_stem: None,
+        model_family: None,
+        accepted_tools: &[],
+        ccswitch_app_type: None,
+        ccswitch_pointer_key: None,
+        ccswitch_config_dir_key: None,
+        default_fallback_model: None,
+    },
+    ComponentDescriptor {
+        id: ComponentId::Codex,
+        wire_id: "codex",
+        title: "Codex CLI",
+        is_cli: true,
+        binary_stem: Some("codex"),
+        model_family: Some("gpt"),
+        accepted_tools: &["codex", "codex cli", "codex-cli"],
+        ccswitch_app_type: Some("codex"),
+        ccswitch_pointer_key: Some("currentProviderCodex"),
+        ccswitch_config_dir_key: Some("codexConfigDir"),
+        default_fallback_model: Some("gpt-5.2-codex"),
+    },
+    ComponentDescriptor {
+        id: ComponentId::Claude,
+        wire_id: "claude",
+        title: "Claude Code",
+        is_cli: true,
+        binary_stem: Some("claude"),
+        model_family: Some("claude"),
+        accepted_tools: &["claude code", "claude-code"],
+        ccswitch_app_type: Some("claude"),
+        ccswitch_pointer_key: Some("currentProviderClaude"),
+        ccswitch_config_dir_key: Some("claudeConfigDir"),
+        default_fallback_model: Some("claude-sonnet-4-5"),
+    },
+    ComponentDescriptor {
+        id: ComponentId::Agy,
+        wire_id: "agy",
+        title: "Antigravity CLI",
+        is_cli: true,
+        binary_stem: Some("agy"),
+        model_family: Some("gemini"),
+        accepted_tools: &["antigravity cli", "antigravity-cli", "agy"],
+        ccswitch_app_type: Some("agy"),
+        ccswitch_pointer_key: Some("currentProviderAgy"),
+        ccswitch_config_dir_key: Some("agyConfigDir"),
+        default_fallback_model: Some("gemini-2.5-pro"),
+    },
+    ComponentDescriptor {
+        id: ComponentId::Grok,
+        wire_id: "grok",
+        title: "Grok Build",
+        is_cli: true,
+        binary_stem: Some("grok"),
+        model_family: Some("grok"),
+        accepted_tools: &["grok build", "grok-build", "grok", "grok cli", "grok-cli"],
+        ccswitch_app_type: Some("grokbuild"),
+        ccswitch_pointer_key: Some("currentProviderGrokbuild"),
+        ccswitch_config_dir_key: Some("grokConfigDir"),
+        default_fallback_model: Some("grok-4.7"),
+    },
+];
+
 impl ComponentId {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Ccswitch,
         Self::Orca,
         Self::Codex,
         Self::Claude,
         Self::Agy,
+        Self::Grok,
     ];
 
-    pub fn as_str(self) -> &'static str {
+    pub const CLIS: [Self; 4] = [Self::Codex, Self::Claude, Self::Agy, Self::Grok];
+
+    pub const DESKTOPS: [Self; 2] = [Self::Ccswitch, Self::Orca];
+
+    pub const fn descriptor(self) -> &'static ComponentDescriptor {
         match self {
-            Self::Ccswitch => "ccswitch",
-            Self::Orca => "orca",
-            Self::Codex => "codex",
-            Self::Claude => "claude",
-            Self::Agy => "agy",
+            Self::Ccswitch => &COMPONENT_DESCRIPTORS[0],
+            Self::Orca => &COMPONENT_DESCRIPTORS[1],
+            Self::Codex => &COMPONENT_DESCRIPTORS[2],
+            Self::Claude => &COMPONENT_DESCRIPTORS[3],
+            Self::Agy => &COMPONENT_DESCRIPTORS[4],
+            Self::Grok => &COMPONENT_DESCRIPTORS[5],
         }
     }
 
-    pub fn title(self) -> &'static str {
-        match self {
-            Self::Ccswitch => "CC Switch",
-            Self::Orca => "Orca",
-            Self::Codex => "Codex CLI",
-            Self::Claude => "Claude Code",
-            Self::Agy => "Antigravity CLI",
+    pub fn from_wire_id(raw: &str) -> Option<Self> {
+        let norm = raw.trim().to_ascii_lowercase();
+        match norm.as_str() {
+            "ccswitch" | "cc-switch" => Some(Self::Ccswitch),
+            "orca" => Some(Self::Orca),
+            "codex" | "codex-cli" => Some(Self::Codex),
+            "claude" | "claude-code" => Some(Self::Claude),
+            "agy" | "antigravity" | "antigravity-cli" => Some(Self::Agy),
+            "grok" | "grokbuild" | "grok-build" | "grok-cli" => Some(Self::Grok),
+            _ => None,
         }
     }
 
-    pub fn is_cli(self) -> bool {
-        matches!(self, Self::Codex | Self::Claude | Self::Agy)
+    pub const fn as_str(self) -> &'static str {
+        self.descriptor().wire_id
+    }
+
+    pub const fn title(self) -> &'static str {
+        self.descriptor().title
+    }
+
+    pub const fn is_cli(self) -> bool {
+        self.descriptor().is_cli
+    }
+
+    pub const fn model_family(self) -> Option<&'static str> {
+        self.descriptor().model_family
     }
 }
 

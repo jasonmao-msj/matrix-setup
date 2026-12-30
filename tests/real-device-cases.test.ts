@@ -94,6 +94,10 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
     "改动 ccswitch.rs 应命中 B22"
   );
   assert.ok(
+    ccIds.has("B23-grok-build-install-upgrade-and-switch"),
+    "改动 ccswitch.rs 应命中 B23"
+  );
+  assert.ok(
     !ccPlan.selected.some((s) => s.caseData.aiMode === "live"),
     "未传 --include-ai-live 时绝不能选中真实 AI 付费 Case"
   );
@@ -188,6 +192,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(cloudIds.has("B20-codex-dangling-model-catalog-and-conflict-heal"));
   assert.ok(cloudIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
   assert.ok(cloudIds.has("B22-codex-imagegen-guard-and-legacy-card-cleanup"));
+  assert.ok(cloudIds.has("B23-grok-build-install-upgrade-and-switch"));
   assert.ok(cloudIds.has("C05-thin-cos-fallback-and-cache-integrity"));
   assert.ok(cloudIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
   assert.ok(cloudIds.has("D01-ai-heal-zero-trust-mock"));

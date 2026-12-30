@@ -10,6 +10,8 @@ const catalogPath = join(rootDir, "scripts/bundle-catalog.json");
 const CLAUDE_GCS_BASE =
   "https://storage.googleapis.com/claude-code-dist-86c565f3-f756-42ad-8dfa-d59b1c096819/claude-code-releases";
 const AGY_GCS_BASE = "https://storage.googleapis.com/antigravity-public/antigravity-cli";
+const GROK_CLI_BASE = "https://x.ai/cli";
+const GROK_GCS_FALLBACK_BASE = "https://storage.googleapis.com/grok-build-public-artifacts/cli";
 
 function parseArgs(argv) {
   const opts = {
@@ -236,6 +238,48 @@ async function resolveAgy(checkOnly, currentComp) {
   return { version, targets: Object.fromEntries(computed) };
 }
 
+async function resolveGrok(checkOnly, currentComp) {
+  let version = "";
+  try {
+    version = await fetchText(`${GROK_CLI_BASE}/stable`);
+  } catch {
+    version = await fetchText(`${GROK_GCS_FALLBACK_BASE}/stable`);
+  }
+  assert.ok(version, "无法解析 grok 最新版本号");
+  if (checkOnly) return { version };
+
+  const allSame =
+    currentComp?.targets &&
+    Object.values(currentComp.targets).every((t) => t.version === version);
+  if (allSame) {
+    return { version, targets: null };
+  }
+
+  const map = {
+    "windows-x64": `grok-${version}-windows-x86_64.exe.gz`,
+    "windows-arm64": `grok-${version}-windows-aarch64.exe.gz`,
+    "macos-arm64": `grok-${version}-macos-aarch64.gz`,
+    "macos-x64": `grok-${version}-macos-x86_64.gz`,
+    "linux-x64": `grok-${version}-linux-x86_64.gz`,
+    "linux-arm64": `grok-${version}-linux-aarch64.gz`,
+  };
+  const entries = Object.entries(map);
+  const computed = await Promise.all(
+    entries.map(async ([target, assetName]) => {
+      const url = `${GROK_CLI_BASE}/${assetName}`;
+      console.log(`[catalog] 正在流式计算 grok (${target}) v${version} (.gz) SHA-256...`);
+      let sha256;
+      try {
+        sha256 = await streamHashes(url);
+      } catch {
+        sha256 = await streamHashes(`${GROK_GCS_FALLBACK_BASE}/${assetName}`);
+      }
+      return [target, { version, url, sha256 }];
+    })
+  );
+  return { version, targets: Object.fromEntries(computed) };
+}
+
 const opts = parseArgs(process.argv.slice(2));
 const catalog = JSON.parse(await readFile(catalogPath, "utf8"));
 
@@ -245,6 +289,7 @@ const resolvers = {
   codex: () => resolveCodex(opts.check),
   claude: () => resolveClaude(opts.check),
   agy: () => resolveAgy(opts.check, catalog.components.agy),
+  grok: () => resolveGrok(opts.check, catalog.components.grok),
 };
 
 const compIds = opts.onlyComponent ? [opts.onlyComponent] : Object.keys(resolvers);

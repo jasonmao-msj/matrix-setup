@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "B09-ccswitch-custom-config-dirs",
-  "title": "CC Switch 自定义配置目录覆写（claude/codex/agyConfigDir）读写与恢复",
+  "title": "CC Switch 自定义配置目录覆写（claude/codex/agy/grokConfigDir）读写与恢复",
   "scene": "B-老用户脏电脑",
   "tier": "device-core",
   "status": "active",
@@ -22,7 +22,8 @@
         "~/.cc-switch",
         "~/.tm-custom-claude",
         "~/.tm-custom-codex",
-        "~/.tm-custom-agy"
+        "~/.tm-custom-agy",
+        "~/.tm-custom-grok"
       ]
     },
     {
@@ -36,7 +37,8 @@
       "customConfigDirs": {
         "claude": "~/.tm-custom-claude",
         "codex": "~/.tm-custom-codex",
-        "agy": "~/.tm-custom-agy"
+        "agy": "~/.tm-custom-agy",
+        "grok": "~/.tm-custom-grok"
       }
     }
   ],
@@ -51,6 +53,7 @@
     { "block": "file_exists", "path": "~/.tm-custom-claude/settings.json" },
     { "block": "file_exists", "path": "~/.tm-custom-codex/config.toml" },
     { "block": "file_exists", "path": "~/.tm-custom-agy/config.json" },
+    { "block": "file_exists", "path": "~/.tm-custom-grok/config.toml" },
     {
       "block": "json_keys_present",
       "path": "~/.tm-custom-claude/settings.json",
@@ -72,12 +75,22 @@
       "checkSettingsJsonPointer": true
     },
     {
+      "block": "toml_assert",
+      "path": "~/.tm-custom-grok/config.toml",
+      "presentKeys": ["models.default", "model.grok-4.7.api_backend"],
+      "equals": {
+        "models.default": "grok-4.7",
+        "model.grok-4.7.api_backend": "responses"
+      }
+    },
+    {
       "block": "autorun_result_assert",
       "expectOutcome": "ready",
       "expectComponents": {
         "claude": "ready",
         "codex": "ready",
-        "agy": "ready"
+        "agy": "ready",
+        "grok": "ready"
       }
     },
     { "block": "log_no_secret_leak" }

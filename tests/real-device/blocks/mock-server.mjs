@@ -61,6 +61,7 @@ function selectModelsForAccountProfile(accountProfile = "full") {
     return MOCK_MODELS_CATALOG.filter(
       (m) =>
         m.family !== "gemini" &&
+        m.family !== "grok" &&
         m.id !== "claude-fable-5-2" &&
         m.id !== "claude-opus-5-5"
     );
@@ -241,6 +242,14 @@ const MOCK_MODELS_CATALOG = [
     tools: ["Antigravity CLI"],
     capabilities: ["tools"],
   },
+  {
+    id: "grok-4.7",
+    object: "model",
+    created: 1796000000,
+    family: "grok",
+    tools: ["Grok Build"],
+    capabilities: ["tools"],
+  },
 ];
 
 const MOCK_SITE_CONFIG = {
@@ -259,6 +268,9 @@ const MOCK_SITE_CONFIG = {
       { id: "gemini-4-carbon", name: "Gemini 4 Carbon", tier: "flagship" },
       { id: "gemini-4-neon", name: "Gemini 4 Neon", tier: "daily" },
       { id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", tier: "standard" },
+    ],
+    grok: [
+      { id: "grok-4.7", name: "Grok 4.7", tier: "flagship" },
     ],
   },
   repair: {
@@ -304,6 +316,18 @@ const MOCK_SITE_CONFIG = {
             label: "网关连接失败",
             description: "检查 ~/.gemini/config/config.json",
             symptomPrompt: "检查 Antigravity CLI 网关配置与 MCP 配置。",
+          },
+        ],
+      },
+      {
+        id: "grok",
+        label: "Grok Build",
+        issues: [
+          {
+            id: "grok-config-fail",
+            label: "网关连接失败",
+            description: "检查 ~/.grok/config.toml 与 CC Switch grokbuild 卡片",
+            symptomPrompt: "检查 ~/.grok/config.toml 与 ~/.grok/bin/grok。",
           },
         ],
       },
@@ -387,12 +411,14 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
       res.write(
         `event: response.created\ndata: ${JSON.stringify({
           type: "response.created",
+          sequence_number: 0,
           response: { ...respObj, status: "in_progress", output: [] },
         })}\n\n`
       );
       res.write(
         `event: response.output_item.added\ndata: ${JSON.stringify({
           type: "response.output_item.added",
+          sequence_number: 1,
           output_index: 0,
           item: { ...item, status: "in_progress", content: [] },
         })}\n\n`
@@ -400,6 +426,7 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
       res.write(
         `event: response.content_part.added\ndata: ${JSON.stringify({
           type: "response.content_part.added",
+          sequence_number: 2,
           item_id: item.id,
           output_index: 0,
           content_index: 0,
@@ -409,6 +436,7 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
       res.write(
         `event: response.output_text.delta\ndata: ${JSON.stringify({
           type: "response.output_text.delta",
+          sequence_number: 3,
           item_id: item.id,
           output_index: 0,
           content_index: 0,
@@ -418,6 +446,7 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
       res.write(
         `event: response.output_text.done\ndata: ${JSON.stringify({
           type: "response.output_text.done",
+          sequence_number: 4,
           item_id: item.id,
           output_index: 0,
           content_index: 0,
@@ -427,6 +456,7 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
       res.write(
         `event: response.content_part.done\ndata: ${JSON.stringify({
           type: "response.content_part.done",
+          sequence_number: 5,
           item_id: item.id,
           output_index: 0,
           content_index: 0,
@@ -436,6 +466,7 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
       res.write(
         `event: response.output_item.done\ndata: ${JSON.stringify({
           type: "response.output_item.done",
+          sequence_number: 6,
           output_index: 0,
           item,
         })}\n\n`
@@ -443,6 +474,7 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
       res.write(
         `event: response.completed\ndata: ${JSON.stringify({
           type: "response.completed",
+          sequence_number: 7,
           response: respObj,
         })}\n\n`
       );
@@ -583,8 +615,14 @@ function sendProtocolReply(res, pathname, parsedBody, replyText, urlObj) {
   sendJson(res, 200, geminiObj);
 }
 
-function classifyEngineByPath(pathname) {
+function classifyEngineByPath(pathname, headers, parsedBody) {
   if (pathname === "/v1/responses" || pathname === "/v1/chat/completions") {
+    const grokClient = headers?.["x-grok-client-identifier"];
+    const requestedModel =
+      typeof parsedBody?.model === "string" ? parsedBody.model.trim().toLowerCase() : "";
+    if (grokClient || requestedModel.startsWith("grok-")) {
+      return "grok";
+    }
     return "codex";
   }
   if (pathname === "/v1/messages") {
@@ -791,7 +829,7 @@ export const startMockGatewayBlock = {
           }
         }
 
-        const engineHint = classifyEngineByPath(pathname);
+        const engineHint = classifyEngineByPath(pathname, req.headers, parsedBody);
         const hasProbeHeader = Boolean(req.headers["x-tm-install-probe"]);
         const hasDoctorMarker =
           /FaultContext|fault-context\.json|REPAIR_SKILL|managed_bin_dir|AI 兜底自愈引擎|AI 修复|修复规范|故障上下文|确定性验证器/i.test(

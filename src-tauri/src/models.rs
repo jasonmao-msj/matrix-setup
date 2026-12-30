@@ -86,6 +86,7 @@ pub struct ModelPlan {
     pub codex: AgentModelPlan,
     pub claude: AgentModelPlan,
     pub agy: AgentModelPlan,
+    pub grok: AgentModelPlan,
     pub doctor_model: Option<String>,
     /// 官网「模型价格」清单与当前账号授权取交集后的 Claude 展示目录，用于安装期预热
     /// `~/.claude/cache/gateway-models.json` 及生成 `ANTHROPIC_DEFAULT_*_MODEL_NAME` 友好展示名。
@@ -133,6 +134,7 @@ impl ModelPlan {
             claude_gateway_discovery_enabled: site_cfg
                 .is_some_and(|c| c.claude_gateway_discovery_enabled),
             agy_model: self.agy.preferred_model.clone(),
+            grok_model: self.grok.preferred_model.clone(),
         }
     }
 
@@ -141,6 +143,7 @@ impl ModelPlan {
             ComponentId::Codex => Some(&self.codex),
             ComponentId::Claude => Some(&self.claude),
             ComponentId::Agy => Some(&self.agy),
+            ComponentId::Grok => Some(&self.grok),
             _ => None,
         }
     }
@@ -150,7 +153,7 @@ impl ModelPlan {
     }
 
     pub fn authorized_agents(&self) -> Vec<ComponentId> {
-        [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy]
+        ComponentId::CLIS
             .into_iter()
             .filter(|&id| self.is_agent_authorized(id))
             .collect()
@@ -383,18 +386,14 @@ pub async fn verify_key_and_plan_with_base(
     let mut plan = plan_models_from_catalog(&doc)?;
     plan.key_fingerprint = key_fingerprint(&validated);
 
-    let active_summary: Vec<String> = [
-        (ComponentId::Codex, &plan.codex),
-        (ComponentId::Claude, &plan.claude),
-        (ComponentId::Agy, &plan.agy),
-    ]
-    .into_iter()
-    .filter_map(|(id, p)| {
-        p.preferred_model
-            .as_ref()
-            .map(|m| format!("{} -> {}", id.title(), sanitize_model_for_log(m, &validated)))
-    })
-    .collect();
+    let active_summary: Vec<String> = ComponentId::CLIS
+        .into_iter()
+        .filter_map(|id| {
+            plan.plan_for(id)
+                .and_then(|p| p.preferred_model.as_ref())
+                .map(|m| format!("{} -> {}", id.title(), sanitize_model_for_log(m, &validated)))
+        })
+        .collect();
 
     log.record(
         format!(
@@ -546,24 +545,14 @@ pub fn plan_models_from_catalog(doc: &Value) -> Result<ModelPlan, String> {
         }
     }
 
-    let codex = build_agent_plan(ComponentId::Codex, "gpt", &["codex", "codex cli"], &usable);
-    let claude = build_agent_plan(
-        ComponentId::Claude,
-        "claude",
-        &["claude code", "claude-code"],
-        &usable,
-    );
-    let agy = build_agent_plan(
-        ComponentId::Agy,
-        "gemini",
-        &["antigravity cli", "antigravity-cli", "agy"],
-        &usable,
-    );
+    let codex = build_agent_plan_from_descriptor(ComponentId::Codex, &usable);
+    let claude = build_agent_plan_from_descriptor(ComponentId::Claude, &usable);
+    let agy = build_agent_plan_from_descriptor(ComponentId::Agy, &usable);
+    let grok = build_agent_plan_from_descriptor(ComponentId::Grok, &usable);
 
-    if !codex.authorized && !claude.authorized && !agy.authorized {
+    if !codex.authorized && !claude.authorized && !agy.authorized && !grok.authorized {
         return Err("当前账号暂未开通可用的编程模型，请先前往官网确认".into());
     }
-
 
     let doctor_model = select_doctor_model(&usable);
 
@@ -574,6 +563,7 @@ pub fn plan_models_from_catalog(doc: &Value) -> Result<ModelPlan, String> {
         codex,
         claude,
         agy,
+        grok,
         doctor_model,
         claude_catalog: Vec::new(),
         codex_curated_models: Vec::new(),
@@ -732,6 +722,17 @@ fn is_usable_text_model(m: &CatalogModel) -> bool {
     }
 }
 
+fn build_agent_plan_from_descriptor(
+    agent: ComponentId,
+    usable: &[&CatalogModel],
+) -> AgentModelPlan {
+    let desc = agent.descriptor();
+    let Some(expected_family) = desc.model_family else {
+        return AgentModelPlan::skipped();
+    };
+    build_agent_plan(agent, expected_family, desc.accepted_tools, usable)
+}
+
 fn build_agent_plan(
     agent: ComponentId,
     expected_family: &str,
@@ -744,7 +745,7 @@ fn build_agent_plan(
         .filter(|m| {
             m.family == expected_family
                 && m.tools.iter().any(|t| {
-                    let norm = t.trim().to_ascii_lowercase();
+                    let norm = t.trim().to_ascii_lowercase().replace('_', "-");
                     accepted_tools.iter().any(|expected| norm == *expected)
                 })
         })
@@ -807,6 +808,13 @@ fn infer_probe_tier_label(agent: ComponentId, model: &str) -> String {
                 "主模型".into()
             }
         }
+        ComponentId::Grok => {
+            if has("fast") || has("mini") || has("lite") || has("non") {
+                "普通".into()
+            } else {
+                "旗舰".into()
+            }
+        }
         _ => "主模型".into(),
     }
 }
@@ -866,6 +874,15 @@ pub fn select_fallback_probe_models(agent: ComponentId, ranked: &[String]) -> Ve
             }
             if let Some(m) = find_by_tokens(&["hydrogen", "flash"]) {
                 push_unique(&mut picked, m, "普通");
+            }
+        }
+        ComponentId::Grok => {
+            if let Some(primary) = ranked.first() {
+                let tier = infer_probe_tier_label(ComponentId::Grok, primary);
+                push_unique(&mut picked, primary, &tier);
+            }
+            if let Some(fast) = find_by_tokens(&["fast", "mini"]) {
+                push_unique(&mut picked, fast, "普通");
             }
         }
         _ => {}
@@ -995,9 +1012,10 @@ pub fn apply_curated_probe_models(plan: &mut ModelPlan, curated: &ProbeModelsByF
         Vec::new()
     };
 
-    apply_curated_to_agent(ComponentId::Codex, &mut plan.codex, &curated.gpt);
-    apply_curated_to_agent(ComponentId::Claude, &mut plan.claude, &curated.claude);
-    apply_curated_to_agent(ComponentId::Agy, &mut plan.agy, &curated.gemini);
+    apply_curated_to_agent(ComponentId::Codex, &mut plan.codex, curated.for_family("gpt"));
+    apply_curated_to_agent(ComponentId::Claude, &mut plan.claude, curated.for_family("claude"));
+    apply_curated_to_agent(ComponentId::Agy, &mut plan.agy, curated.for_family("gemini"));
+    apply_curated_to_agent(ComponentId::Grok, &mut plan.grok, curated.for_family("grok"));
     plan.codex_curated_models = codex_curated;
     plan.claude_catalog = claude_catalog;
     if plan.codex.authorized {
@@ -1137,6 +1155,20 @@ fn candidate_rank_key(
             };
             (full, affinity)
         }
+        ComponentId::Grok => {
+            let is_grok_light = is_common_light || has_token("fast") || has_token("non");
+            let full = !is_grok_light;
+            let affinity = if full && !has_token("reasoning") {
+                3
+            } else if has_token("code") || has_token("reasoning") {
+                2
+            } else if full {
+                1
+            } else {
+                0
+            };
+            (full, affinity)
+        }
         _ => (!is_common_light, 1),
     };
 
@@ -1198,11 +1230,14 @@ fn extract_model_version_and_date(base: &str) -> ((u32, u32, u32), u32) {
         }
     }
 
+    let is_grok = trimmed.starts_with("grok-");
     let rest = if let Some(r) = trimmed.strip_prefix("gpt-") {
         r
     } else if let Some(r) = trimmed.strip_prefix("claude-") {
         r
     } else if let Some(r) = trimmed.strip_prefix("gemini-") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("grok-") {
         r
     } else if let Some(r) = trimmed.strip_prefix('o') {
         if r.bytes().next().is_some_and(|b| b.is_ascii_digit()) {
@@ -1219,16 +1254,20 @@ fn extract_model_version_and_date(base: &str) -> ((u32, u32, u32), u32) {
         return ((0, 0, 0), date_stamp);
     };
 
-    // 非 claude 模型要求首个 token 即为版本号（如 gpt-5.2、gemini-2.5），claude 允许 claude-sonnet-4-6
+    // 非 claude 模型要求首个 token 即为版本号（如 gpt-5.2、gemini-2.5、grok-4.7），claude 允许 claude-sonnet-4-6
     if first_num_idx != 0 && !trimmed.starts_with("claude-") {
         return ((0, 0, 0), date_stamp);
     }
 
     let major = parse_short_version_num(parts[first_num_idx]).unwrap_or(0);
-    let minor = parts
+    let mut minor = parts
         .get(first_num_idx + 1)
         .and_then(|p| parse_strict_digits(p))
         .unwrap_or(0);
+    // xAI 历史上发布的 grok-4.20-0309-* 语义为 4.2（早于 4.5 / 4.6 / 4.7），将其归一化为 (4, 2, 0) 防止错误压过 grok-4.7
+    if is_grok && major == 4 && minor == 20 {
+        minor = 2;
+    }
     let patch = parts
         .get(first_num_idx + 2)
         .and_then(|p| parse_strict_digits(p))
@@ -1550,6 +1589,7 @@ mod tests {
                 CuratedProbeModel { id: "gemini-4-neon".into(), name: "Neon".into(), tier: "日常".into() },
                 CuratedProbeModel { id: "gemini-4-hydrogen".into(), name: "Hydrogen".into(), tier: "普通".into() },
             ],
+            ..Default::default()
         };
         apply_curated_probe_models(&mut plan, &curated);
 
@@ -1695,5 +1735,82 @@ mod tests {
         assert!(!logs.contains(valid_key));
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn plans_grok_models_with_version_ordering_curated_override_and_unauthorized_skip() {
+        // 1. 完整目录：grok-4.7 应领先于 grok-4.6 / grok-4.5 / grok-4.20-0309-reasoning / grok-4-fast
+        let catalog = json!({
+            "data": [
+                { "id": "gpt-6.3-astra", "family": "gpt", "tools": ["Codex CLI"] },
+                { "id": "grok-4-fast", "family": "grok", "tools": ["Grok Build"] },
+                { "id": "grok-4.20-0309-reasoning", "family": "grok", "tools": ["grok_cli"] },
+                { "id": "grok-4.6", "family": "grok", "tools": ["Grok Build"] },
+                { "id": "grok-4.7", "family": "grok", "tools": ["Grok Build"] }
+            ]
+        });
+        let mut plan = plan_models_from_catalog(&catalog).unwrap();
+        assert!(plan.grok.authorized);
+        assert_eq!(plan.grok.preferred_model.as_deref(), Some("grok-4.7"));
+        assert_eq!(
+            plan.grok.candidate_models,
+            vec![
+                "grok-4.7",
+                "grok-4.6",
+                "grok-4.20-0309-reasoning",
+                "grok-4-fast",
+            ]
+        );
+
+        // 2. 未来更高版本 grok-5.0 自动胜出 grok-4.7
+        let future_catalog = json!({
+            "data": [
+                { "id": "grok-4.7", "family": "grok", "tools": ["Grok Build"] },
+                { "id": "grok-5.0", "family": "grok", "tools": ["Grok Build"] }
+            ]
+        });
+        let future_plan = plan_models_from_catalog(&future_catalog).unwrap();
+        assert_eq!(future_plan.grok.preferred_model.as_deref(), Some("grok-5.0"));
+
+        // 3. 官网动态 probeModels.grok 按权限交集覆写探针与首选排序
+        let curated = ProbeModelsByFamily {
+            grok: vec![
+                CuratedProbeModel {
+                    id: "grok-4.6".into(),
+                    name: "Grok 4.6".into(),
+                    tier: "主力".into(),
+                },
+                CuratedProbeModel {
+                    id: "grok-unauth".into(),
+                    name: "Unauth".into(),
+                    tier: "旗舰".into(),
+                },
+                CuratedProbeModel {
+                    id: "grok-4.7".into(),
+                    name: "Grok 4.7".into(),
+                    tier: "旗舰".into(),
+                },
+            ],
+            ..Default::default()
+        };
+        apply_curated_probe_models(&mut plan, &curated);
+        assert_eq!(
+            plan.grok.probe_models.iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["grok-4.6", "grok-4.7"]
+        );
+        assert_eq!(plan.grok.preferred_model.as_deref(), Some("grok-4.6"));
+
+        // 4. 仅授权 Codex/Claude 时，Grok 优雅标记 unauthorized=false，不阻塞整体规划
+        let no_grok = json!({
+            "data": [
+                { "id": "gpt-6.3-astra", "family": "gpt", "tools": ["Codex CLI"] },
+                { "id": "claude-sonnet-5-5", "family": "claude", "tools": ["Claude Code"] }
+            ]
+        });
+        let no_grok_plan = plan_models_from_catalog(&no_grok).unwrap();
+        assert!(no_grok_plan.codex.authorized);
+        assert!(no_grok_plan.claude.authorized);
+        assert!(!no_grok_plan.grok.authorized);
+        assert!(no_grok_plan.grok.preferred_model.is_none());
     }
 }

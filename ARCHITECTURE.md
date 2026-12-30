@@ -11,7 +11,7 @@
 
 ```text
 构建与制品层 (scripts/)
-  ├─ bundle-catalog.json          : 5 大官方原生制品版本、URL、SHA-256 与最低版本下限
+  ├─ bundle-catalog.json          : 6 大官方原生制品版本、URL、SHA-256 与最低版本下限
   ├─ prepare-bundle.mjs           : 生成 thin（导出预压缩包 + 精简清单）或 offline（内嵌 payload/）资源
   ├─ windows-sign.mjs             : Tauri Windows signCommand（覆盖主程序、NSIS 插件、uninstall.exe 与安装包）
   ├─ generate-release-manifest.mjs: 规范化产物命名并输出 release-manifest.json / components-manifest.json
@@ -21,22 +21,22 @@
   ├─ lib.rs         : Tauri 命令入口、单实例锁、tokenmatrix:// Deep Link 导入、CI 无头 autorun 通道
   ├─ auth.rs        : 官网邮箱密码 + 2FA 登录、异常系统代理自动切直连回退
   ├─ credential.rs  : Windows Credential Manager / macOS Keychain 凭据存取
-  ├─ models.rs      : GET /v1/models 校验与三端动态模型/探针规划
-  ├─ site_config.rs : 拉取 GET /api/installer/config（精选模型/版本下限/REPAIR_SKILL）、GET /api/installer/balance 余额门槛校验、POST /api/plugin/oauth/exchange-installer 只读凭据换发、探针免扣窗生命周期与量化报告上报
+  ├─ models.rs      : GET /v1/models 校验与四端（Codex / Claude / Antigravity / Grok）动态模型/探针规划
+  ├─ site_config.rs : 拉取 GET /api/installer/config（精选模型/版本下限/REPAIR_SKILL，含未来家族动态扩展桶）、GET /api/installer/balance 余额门槛校验、POST /api/plugin/oauth/exchange-installer 只读凭据换发、探针免扣窗生命周期与量化报告上报
   ├─ state.rs       : 本地安装状态持久化与升级后延迟收敛记录
   └─ update.rs      : 携带 TokenMatrixSetup/<semver> UA 查询 GET /api/downloads 版本、后台静默下载验签、Windows NSIS / macOS 原子交换原地升级与健康握手
 
 制品下载与校验层 (src-tauri/src/bundle/)
-  ├─ mod.rs         : 解析 bundle-manifest.json，统一抽象 offline 内嵌制品与 thin 远端制品
-  └─ downloader.rs  : 4 路并发 Range 分片下载、国内加速源 → 官网 → 上游多源回退、压缩流与解压后二进制双重 SHA-256 校验、持久组件缓存
+  ├─ mod.rs         : 表驱动组件元数据描述符（COMPONENT_DESCRIPTORS）、解析 bundle-manifest.json，统一抽象 offline 内嵌制品与 thin 远端制品
+  └─ downloader.rs  : 4 路并发 Range 分片下载、国内加速源 → 官网 → 上游多源回退、gzip/zstd/raw 压缩流与解压后二进制双重 SHA-256 校验、持久组件缓存
 
 确定性安装内核 (src-tauri/src/installer/)
   ├─ mod.rs         : 安装编排状态机、并发预取、本机巡检、配置往返切换与恢复原配置
   ├─ preflight.rs   : 架构校验、官方标准 CLI 目录准备、v0.1~v0.4.2 私有目录无感迁移清理
-  ├─ cli.rs         : Codex Standalone 完整包 / Claude 官方版本布局 / Agy 单文件落盘（拒绝脚本包装器，支持 Win 热替换）
+  ├─ cli.rs         : Codex Standalone 完整包 / Claude 官方版本布局 / Agy & Grok 原生落盘（拒绝脚本包装器，支持 Win 热替换）
   ├─ desktop.rs     : Windows 注册表 DisplayVersion/UninstallString + PE + orca.exe --version 综合检测（排除微软 SDK 同名 Orca.exe）、MSI 1618 锁轮询与 NSIS 静默安装；macOS hdiutil 挂载 .dmg + ditto 提取 .app 去隔离与 ~/Applications 降级
   ├─ env.rs         : Windows HKCU\Environment\Path（严格保留 REG_EXPAND_SZ + WM_SETTINGCHANGE）与 Unix 登录 Shell PATH 置顶
-  ├─ ccswitch.rs    : 零弹窗单事务写入 cc-switch.db + 三端 Live 配置（支持自定义目录覆写、PROXY_MANAGED 拦截与孤儿代理自愈）
+  ├─ ccswitch.rs    : 零弹窗单事务写入 cc-switch.db + 四端 Live 配置（含 Grok Build `grokbuild`、`~/.grok/config.toml`、自定义目录覆写、PROXY_MANAGED 拦截与孤儿代理自愈）
   ├─ orca_plugin.rs : 内嵌 8 文件离线 Orca 钱包插件释放至 ~/.token-matrix/orca-wallet-plugin/current、双实例去重升级、fail-closed 审批与绑定 keyFingerprint 的一次性只读交接
   └─ verify.rs      : 确定性四关验收（入口一致 → 制品完整 → 配置清洁 → 隔离沙箱多模型并发探针）
 
@@ -53,8 +53,8 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
 
 ### 3.1 双形态分发：默认极速瘦包（`thin`）与全量离线包（`offline`）
 
-- **`thin` 模式（默认发版形态）**：安装包仅内嵌 `bundle-manifest.json`（记录 5 大组件原始与预压缩 SHA-256、尺寸与上游回退地址），安装包体积约 5 ~ 10 MB。安装期 `bundle/downloader.rs` 优先请求官网/COS 国内加速源，超时或异常时自动剥离坏代理并回退上游，校验通过后缓存至系统缓存目录（`$LOCALAPPDATA\token-matrix-setup\components` / `~/Library/Caches/token-matrix-setup/components`），重装或升级未变组件零重复下载。
-- **`offline` 模式（受限内网可选）**：构建期将 5 大原生制品直接打入资源目录 `payload/`，安装期零网络二进制拉取。
+- **`thin` 模式（默认发版形态）**：安装包仅内嵌 `bundle-manifest.json`（记录 6 大组件原始与预压缩 SHA-256、尺寸与上游回退地址），安装包体积约 5 ~ 10 MB。安装期 `bundle/downloader.rs` 优先请求官网/COS 国内加速源，超时或异常时自动剥离坏代理并回退上游（原生支持 `.gz` / `.zst` / raw 流式解压与双重 SHA-256 校验），校验通过后缓存至系统缓存目录（`$LOCALAPPDATA\token-matrix-setup\components` / `~/Library/Caches/token-matrix-setup/components`），重装或升级未变组件零重复下载。
+- **`offline` 模式（受限内网可选）**：构建期将 6 大原生制品直接打入资源目录 `payload/`，安装期零网络二进制拉取。
 
 ### 3.2 官方标准 CLI 落盘布局与 Windows 专项加固
 
@@ -64,6 +64,8 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
    - **Codex CLI**：完整解包官方 `codex-package`（含 `codex`、`codex-code-mode-host`、`rg`、按需 `codex-exec-server`、Windows `codex-command-runner` / `codex-windows-sandbox-setup` 沙箱伴随组件与 `codex-package.json`）至 `~/.codex/packages/standalone/current`，可见入口落盘于 Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`、macOS `~/.local/bin/codex`。
    - **Claude Code**：落盘官方版本目录 `~/.local/share/claude/versions/<ver>`，并在 `~/.local/bin/claude(.exe)` 建立入口（内置探针最低硬下限 `CLAUDE_PROBE_MIN_VERSION = 2.1.0`，叠加网关动态 `clientConstraints` 与 `scripts/bundle-catalog.json` 下限）。
    - **Antigravity CLI**：落盘 `~/.local/bin/agy(.exe)`。
+   - **Grok Build**：按 xAI 官方规范落盘 `~/.grok/bin/grok(.exe)`（macOS / Linux 同步建立 `~/.local/bin/grok -> ~/.grok/bin/grok` 符号链接），并将 `~/.grok/bin` 持久化写入用户 PATH。
+   - 接入更多未来 CLI 平台的方法详见 [docs/adding-new-cli-platform.md](./docs/adding-new-cli-platform.md)。
 2. **拒绝残缺与脚本包装复用**：本机巡检遇到 npm/PowerShell `.cmd`/`.ps1` 包装脚本、低于生效版本下限（`clientConstraints` / `bundle-catalog.json` / Claude `2.1.0` 硬下限）、或缺失 `codex-package.json` 的单文件残缺二进制时，一律判定 `NeedsInstall` 强制升级为官方原生完整包。
 3. **运行中 `.exe` 免强杀热替换**：Windows 目标 `.exe` 被其他终端持有内核 `SEC_IMAGE` 锁导致写入冲突时，利用 NTFS 允许重命名活动映像文件的特性将其原子改名为 `<name>.old.<ts>.exe`（后续预检自动回收），再落盘新版可执行文件。
 4. **注册表 `PATH` 类型与 MSI 锁保护**：更新 `HKCU\Environment\Path` 时原样保持 `REG_EXPAND_SZ`（防止 `%USERPROFILE%` 等宏失效）并广播 `WM_SETTINGCHANGE`；调用 `msiexec` 前探测 `Global\_MSIExecute` 互斥锁，避免与系统后台安装冲突报 `1618`。
@@ -71,8 +73,8 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
 ### 3.3 CC Switch 双写同步与多供应商切换
 
 1. **代理接管安全保护**：安装前检查 `~/.cc-switch/cc-switch.db`（`proxy_config`）与三端 Live 配置中的 `PROXY_MANAGED` 占位符。若 CC Switch 正在运行且开启了本地代理接管，明确提示或协调退出，绝不静默覆写破坏代理链路；若 CC Switch 未运行但残留孤儿占位符，则自动备份至 `.proxy-managed.bak`（不污染真实 `.orig` 原始备份）并复位直连。
-2. **自定义目录覆写感知**：自动读取 `~/.cc-switch/settings.json` 中的 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir`，保证落盘、探针与恢复路径和 CC Switch 完全一致。
-3. **原子落盘与往返切换**：单事务 Upsert `cc-switch.db` 供应商记录并同步更新 `~/.cc-switch/settings.json` 当前供应商指针（`currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy`）及三端 Live 配置（含 Claude `FABLE` / `OPUS` / `SONNET` / `HAIKU` 四档独立环境变量、清理废弃顶层键与未知 Schema 键）。安装后支持在 UI 内一键在 `Token Matrix` 与用户原配置间无损往返切换。
+2. **自定义目录覆写感知**：自动读取 `~/.cc-switch/settings.json` 中的 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` / `grokConfigDir`，保证落盘、探针与恢复路径和 CC Switch 完全一致。
+3. **原子落盘与往返切换**：单事务 Upsert `cc-switch.db` 供应商记录（含 `app_type = 'grokbuild'`）并同步更新 `~/.cc-switch/settings.json` 当前供应商指针（`currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy` / `currentProviderGrokbuild`）及四端 Live 配置（含 Claude `FABLE` / `OPUS` / `SONNET` / `HAIKU` 四档独立环境变量、Grok `[models].default` + `[model."<model>"]` 单表投影、清理废弃顶层键与未知 Schema 键）。安装后支持在 UI 内一键在 `Token Matrix` 与用户原配置间无损往返切换。
 
 ### 3.4 确定性四关验收与懒开启免扣探针窗
 

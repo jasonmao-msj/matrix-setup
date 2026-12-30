@@ -229,12 +229,9 @@ async fn setup_switch_cli_config(
     provider_id: Option<String>,
     coord: State<'_, Arc<SetupCoordinator>>,
 ) -> Result<SetupSnapshot, String> {
-    let id = match component.as_str() {
-        "codex" => ComponentId::Codex,
-        "claude" => ComponentId::Claude,
-        "agy" => ComponentId::Agy,
-        _ => return Err("仅支持切换命令行工具的配置".into()),
-    };
+    let id = ComponentId::from_wire_id(&component)
+        .filter(|c| c.is_cli())
+        .ok_or_else(|| "仅支持切换命令行工具的配置".to_string())?;
     coord.switch_cli_config(id, provider_id).await
 }
 
@@ -302,12 +299,9 @@ enum AutorunAction {
 }
 
 fn parse_cli_component_arg(raw: &str) -> Result<ComponentId, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "codex" => Ok(ComponentId::Codex),
-        "claude" => Ok(ComponentId::Claude),
-        "agy" | "antigravity" => Ok(ComponentId::Agy),
-        other => Err(format!("不支持的 CLI 组件参数: {other}")),
-    }
+    ComponentId::from_wire_id(raw)
+        .filter(|c| c.is_cli())
+        .ok_or_else(|| format!("不支持的 CLI 组件参数: {}", raw.trim()))
 }
 
 fn parse_autorun_action(raw: &str) -> Result<AutorunAction, String> {
@@ -1062,6 +1056,17 @@ mod acl_consistency_tests {
                 component: ComponentId::Agy,
                 target_provider_id: Some("antigravity-official".into()),
             }
+        );
+        assert_eq!(
+            parse_autorun_action("install_then_switch_roundtrip:grok:xai-official").unwrap(),
+            AutorunAction::InstallThenSwitchRoundtrip {
+                component: ComponentId::Grok,
+                target_provider_id: Some("xai-official".into()),
+            }
+        );
+        assert_eq!(
+            parse_autorun_action("repair:grok").unwrap(),
+            AutorunAction::Repair("grok".into())
         );
         assert_eq!(
             parse_autorun_action("repair:claude").unwrap(),

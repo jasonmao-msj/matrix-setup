@@ -1,0 +1,113 @@
+{
+  "schemaVersion": 1,
+  "id": "B23-grok-build-install-upgrade-and-switch",
+  "title": "Grok Build 安装、保留自定义段、CC Switch grokbuild 卡片与往返切换",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos", "linux"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/models.rs",
+    "src-tauri/src/state.rs"
+  ],
+  "tags": ["grok", "ccswitch", "upgrade", "restore"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.grok", "~/.cc-switch", "$MANAGED_BIN_DIR"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.grok/config.toml",
+      "content": "[ui]\ntheme = \"dark\"\n\n[model.\"my-local\"]\nmodel = \"local-llm\"\nbase_url = \"http://127.0.0.1:11434/v1\"\nname = \"Local\"\napi_key = \"placeholder-local-key\"\napi_backend = \"responses\"\n"
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "xai-official",
+        "appType": "grokbuild",
+        "name": "xAI Official",
+        "isCurrent": 1,
+        "settingsConfig": {
+          "config": ""
+        }
+      }
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install_then_switch_roundtrip:grok:xai-official",
+    "steps": [
+      "在 ~/.grok/config.toml 预置用户自定义 [ui] 与 [model.\"my-local\"] 表段，并在 CC Switch DB 种入 grokbuild 官方空卡片 xai-official",
+      "自动完成 Grok Build 安装、静默落盘、探针验收与往返切换（Token Matrix -> xAI Official -> Token Matrix）",
+      "验证用户自定义配置段完好保留、~/.grok/bin/grok 版本正常且 cc-switch.db 中 app_type=grokbuild 与 currentProviderGrokbuild 一致"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "cli_version_ok", "binary": "grok" },
+    { "block": "file_exists", "path": "~/.cc-switch/matrix-setup-backups/grok-config.toml.orig" },
+    {
+      "block": "toml_assert",
+      "path": "~/.grok/config.toml",
+      "presentKeys": [
+        "models.default",
+        "model.grok-4.7.model",
+        "model.grok-4.7.base_url",
+        "model.grok-4.7.api_key",
+        "model.grok-4.7.api_backend",
+        "ui.theme",
+        "model.my-local.model"
+      ],
+      "equals": {
+        "models.default": "grok-4.7",
+        "model.grok-4.7.api_backend": "responses",
+        "ui.theme": "dark",
+        "model.my-local.model": "local-llm"
+      }
+    },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "grokbuild",
+      "expectCurrentId": "token-matrix",
+      "expectPreservedIds": ["xai-official"],
+      "checkSettingsJsonPointer": true
+    },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "grok": "ready"
+      },
+      "expectMinProbes": 4
+    },
+    {
+      "block": "log_contains",
+      "patterns": [
+        "已将 Grok Build 切换为「xAI Official」",
+        "已将 Grok Build 切换为「Token Matrix」"
+      ]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "maxDoctorCalls": 0,
+      "expectProbeHeaderEngines": ["grok"],
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "确认主舞台 6 枚组件图标居中排布不拥挤，Grok Build 详情与 CC Switch grokbuild 卡片切换状态一致"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

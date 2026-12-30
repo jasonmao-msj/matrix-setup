@@ -15,7 +15,7 @@ import {
 import { basename, join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { createGzip } from "node:zlib";
+import { createGunzip, createGzip } from "node:zlib";
 
 const rootDir = fileURLToPath(new URL("../", import.meta.url));
 const catalogPath = join(rootDir, "scripts/bundle-catalog.json");
@@ -66,6 +66,14 @@ async function gzipFile(srcPath, destPath) {
   const info = await stat(destPath);
   const sha = await sha256File(destPath);
   return { size: info.size, sha256: sha };
+}
+
+async function gunzipFile(srcGzPath, destPath) {
+  await pipeline(
+    createReadStream(srcGzPath),
+    createGunzip(),
+    createWriteStream(destPath)
+  );
 }
 
 function runCommand(bin, args) {
@@ -270,7 +278,10 @@ async function prepare() {
       const isPrecompressedPackage = entry.format === "codex_package";
       const compression =
         mode === "thin" && comp.kind === "cli" && !isPrecompressedPackage ? "gzip" : "none";
-      const normalizedFormat = entry.format === "archive_binary" ? "binary" : entry.format;
+      const normalizedFormat =
+        entry.format === "archive_binary" || entry.format === "gz_binary"
+          ? "binary"
+          : entry.format;
 
       let relativePath = "";
       const compDir = join(payloadDir, id);
@@ -411,7 +422,7 @@ async function prepare() {
     return;
   }
 
-  // 5 大官方制品及独立伴随归档并发下载并校验 SHA-256
+  // 全部官方制品及独立伴随归档并发下载并校验 SHA-256
   const cachedMap = new Map();
   const extraArchiveMap = new Map();
   const downloadJobs = [];
@@ -462,6 +473,8 @@ async function prepare() {
           delete process.env.TM_STAGE;
           await rm(stage, { recursive: true, force: true });
         }
+      } else if (entry.format === "gz_binary") {
+        await gunzipFile(cachedArchive, destFile);
       } else {
         await copyFile(cachedArchive, destFile);
       }
@@ -501,9 +514,13 @@ async function prepare() {
 
       const rawInfo = await stat(destFile);
       const finalSha = await sha256File(destFile);
-      const normalizedFormat = entry.format === "archive_binary" ? "binary" : entry.format;
+      const normalizedFormat =
+        entry.format === "archive_binary" || entry.format === "gz_binary"
+          ? "binary"
+          : entry.format;
 
-      // 裸 CLI 二进制（claude / agy）在 thin 模式下采用 gzip -9 预压缩（可削减 50%-65% 流量）；
+      // 裸 CLI 二进制（claude / agy / grok）在 thin 模式下采用 gzip 预压缩（可削减 50%-65% 流量）；
+      // 若上游本身即为 gz_binary（如 grok），thin 导出直接复用上游原样 .gz 使 COS 与上游回退共享完全一致的 wire SHA-256；
       // Codex 官方整包（codex_package = .tar.gz）及桌面安装包（.msi/.dmg/.exe/.AppImage）本身已压缩，保持原样直传。
       const compression =
         mode === "thin" && comp.kind === "cli" && !isPrecompressedPackage ? "gzip" : "none";
@@ -515,7 +532,17 @@ async function prepare() {
         const exportOut = targetExportDir
           ? join(targetExportDir, assetName)
           : join(scratchRoot, assetName);
-        if (compression === "gzip") {
+        if (compression === "gzip" && entry.format === "gz_binary") {
+          const gzInfo = await stat(cachedArchive);
+          if (targetExportDir) {
+            await copyFile(cachedArchive, exportOut);
+          }
+          compressedSha = entry.sha256;
+          compressedSize = gzInfo.size;
+          console.log(
+            `[bundle] 复用上游预压缩 ${comp.title} (${target}): ${(rawInfo.size / 1048576).toFixed(1)} MiB -> ${(compressedSize / 1048576).toFixed(1)} MiB (${((compressedSize * 100) / rawInfo.size).toFixed(1)}%)`
+          );
+        } else if (compression === "gzip") {
           const gz = await gzipFile(destFile, exportOut);
           compressedSha = gz.sha256;
           compressedSize = gz.size;
@@ -641,7 +668,7 @@ async function prepare() {
       "utf8"
     );
   }
-  console.log(`[bundle] 全部 5 大官方制品准备完毕 (${target}, mode=${mode})。`);
+  console.log(`[bundle] 全部 ${entries.length} 大官方制品准备完毕 (${target}, mode=${mode})。`);
 }
 
 await prepare();
