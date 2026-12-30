@@ -464,7 +464,12 @@ pub fn default_repair_config() -> InstallerRepairConfig {
 
 ### Codex CLI（官方 Standalone 完整包、`~/.codex/config.toml`、在线模型目录）
 - **报错 `this CLI has no complete local package` 或后台 Daemon 失败**：Codex 0.157+ 要求官方完整包布局（`~/.codex/packages/standalone/<version>/` 内含 `codex-package.json`、`codex-resources` 及伴生程序），不能仅凭单个裸 `codex.exe` 运行。用 `where codex` / `which -a codex` 核对第一顺位命中路径，清理旧版私有目录（如 `%LOCALAPPDATA%\TokenMatrix\bin`）残缺单文件并确保 Windows 通过 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`（Junction）、macOS/Linux 通过 `~/.local/bin/codex`（Symlink）命中官方完整包；若存在僵死旧进程占管道，结束旧进程后复验。
-- 确保 `config.toml` 中 `model_provider = "OpenAI"`、`web_search = "live"`、`[features] api_key_model_discovery = true`，且 `[model_providers.OpenAI]` 指向 `https://token-matrix.com/v1`、`wire_api = "responses"`、`requires_openai_auth = false`、`experimental_bearer_token` 非空；移除桌面端遗留且 CLI 未识别的 `computer_use.windows.always_allowed_app_ids` 及顶层废弃键。
+- 确保 `config.toml` 中 `model_provider = "OpenAI"`、`web_search = "live"`、`[features]` 包含 `api_key_model_discovery = true` 与 `image_generation = true`，且 `[model_providers.OpenAI]` 指向 `https://token-matrix.com/v1`（必须含 `/v1`）、`wire_api = "responses"`、`requires_openai_auth = false`、`experimental_bearer_token` 非空、`http_headers` 含非空 `x-openai-actor-authorization`（如 `"x-openai-actor-authorization" = "local-image-extension"`）；移除桌面端遗留且 CLI 未识别的 `computer_use.windows.always_allowed_app_ids` 及顶层废弃键。
+- **Codex/Orca 生图提示拒绝当前密钥或缺少 `OPENAI_API_KEY`**：
+  - 按序检查并补齐 `~/.codex/config.toml` 四要素（`[model_providers.OpenAI].base_url` 含 `/v1`、`requires_openai_auth = false`、`experimental_bearer_token` 非空、`http_headers` 含非空 `x-openai-actor-authorization`）及 `[features].image_generation = true`；
+  - 检查 `~/.cc-switch/cc-switch.db` 中 `app_type = 'codex'` 是否残留历史重复的旧 Token Matrix 卡片（如 `id = "tokenmatrix-*"` 且指向 `token-matrix.com`，误切旧卡会把生图和路由洗坏），精准清理旧卡并确保唯一的 `id = "token-matrix"` 为最新配置与激活状态（**严禁删除用户第三方中转供应商卡**）；
+  - **严禁引导用户配置全局 `OPENAI_API_KEY` 环境变量，严禁修改 `.system/imagegen`**；
+  - 修复完成后提醒用户：若已打开 Codex Desktop / Orca，需重启应用以加载最新 `config.toml`。
 - 优先使用官网在线目录 `model_catalog_url = "https://www.token-matrix.com/api/catalog/codex"` 并**移除静态 `model_catalog_json`**（否则 Codex 会跳过在线发现）；仅当在线目录暂不可用时才降级保留本地 `model_catalog_json = "token-matrix-model-catalog.json"`。
 - **切勿删除或覆写 `~/.codex/auth.json`**（保留用户原有的 ChatGPT OAuth 或官方凭据，便于随时切回原配置）。
 
@@ -479,6 +484,7 @@ pub fn default_repair_config() -> InstallerRepairConfig {
 
 ### CC Switch (`~/.cc-switch/`)
 - 如 CC Switch 未运行但 Live 配置残留 `PROXY_MANAGED` 占位符，清理占位符并复位 `proxy_config` 开关。
+- 如 `cc-switch.db` 中 `app_type = 'codex'` 残留历史旧深链/旧版本重复创建的 Token Matrix 旧卡（如 `id = "tokenmatrix-*"` 且指向 `token-matrix.com`），精准清理这些重复旧卡并保持唯一 `id = "token-matrix"` 为最新完整配置（绝不误删用户自有第三方中转卡）。
 - 确保 `settings.json` 中的 `currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy` 与数据库 `providers.is_current` 一致。
 "#
         .trim()
@@ -528,7 +534,13 @@ pub fn default_repair_config() -> InstallerRepairConfig {
                         id: "codex-auth-401".into(),
                         label: "提示 401 / 要求登录 ChatGPT".into(),
                         description: "被旧 ChatGPT OAuth 凭据或 keyring 覆盖导致鉴权失败".into(),
-                        symptom_prompt: "Codex CLI 提示 401 或要求登录 ChatGPT。请检查 ~/.codex/config.toml 中 model_provider = \"OpenAI\" 且 [model_providers.OpenAI] 正确配置了 base_url、requires_openai_auth = false 与 experimental_bearer_token，并清理冲突的 profile/base_url，勿破坏用户原 auth.json。".into(),
+                        symptom_prompt: "Codex CLI 提示 401 或要求登录 ChatGPT。请检查 ~/.codex/config.toml 中 model_provider = \"OpenAI\" 且 [model_providers.OpenAI] 正确配置了 base_url（含 /v1）、requires_openai_auth = false、experimental_bearer_token 与 http_headers 中的 x-openai-actor-authorization，并清理冲突的 profile/base_url 及 cc-switch.db 历史重复 tokenmatrix-* 旧卡，勿破坏用户原 auth.json。".into(),
+                    },
+                    InstallerRepairOption {
+                        id: "codex-imagegen-auth".into(),
+                        label: "生图报错 / 提示缺少 OPENAI_API_KEY".into(),
+                        description: "Codex 或 Orca 内置生图提示拒绝当前密钥或缺少 OPENAI_API_KEY".into(),
+                        symptom_prompt: "用户在 Codex 或 Orca 内置生图时提示拒绝当前密钥或缺少 OPENAI_API_KEY。请检查并补齐 ~/.codex/config.toml 四要素（[model_providers.OpenAI].base_url 含 /v1、requires_openai_auth = false、experimental_bearer_token 非空、http_headers 含非空 x-openai-actor-authorization）以及 [features].image_generation = true，并清理 ~/.cc-switch/cc-switch.db 残留的历史重复 Token Matrix Codex 旧卡（如 tokenmatrix-*，绝不误删用户第三方中转卡）。严禁配置全局 OPENAI_API_KEY 环境变量或修改 .system/imagegen；修复后提醒用户重启已打开的 Codex Desktop / Orca 以加载最新 config.toml。".into(),
                     },
                     InstallerRepairOption {
                         id: "codex-start-fail".into(),
@@ -1361,6 +1373,21 @@ mod tests {
         for comp in &cfg.components {
             assert!(!comp.issues.is_empty(), "component {} missing issues", comp.id);
         }
+        assert!(cfg.skill_markdown.contains("x-openai-actor-authorization"));
+        assert!(cfg.skill_markdown.contains("image_generation = true"));
+        assert!(cfg.skill_markdown.contains("严禁引导用户配置全局 `OPENAI_API_KEY`"));
+        assert!(cfg.skill_markdown.contains(".system/imagegen"));
+        assert!(cfg.skill_markdown.contains("Codex Desktop / Orca"));
+        let codex_comp = cfg.components.iter().find(|c| c.id == "codex").unwrap();
+        let img_issue = codex_comp
+            .issues
+            .iter()
+            .find(|i| i.id == "codex-imagegen-auth")
+            .expect("codex preset should include codex-imagegen-auth");
+        assert!(img_issue.symptom_prompt.contains("x-openai-actor-authorization"));
+        assert!(img_issue.symptom_prompt.contains("image_generation = true"));
+        assert!(img_issue.symptom_prompt.contains("严禁配置全局 OPENAI_API_KEY"));
+        assert!(img_issue.symptom_prompt.contains(".system/imagegen"));
     }
 
     #[test]

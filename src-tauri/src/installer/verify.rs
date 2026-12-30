@@ -864,6 +864,33 @@ pub fn verify_orca_cli_readiness(
                         {
                             errors.push("Codex config.toml experimental_bearer_token 缺失或残留代理占位符".into());
                         }
+                        let has_actor_auth_header = provider_tbl
+                            .and_then(|tm| tm.get("http_headers"))
+                            .and_then(|h| h.as_table_like())
+                            .is_some_and(|tbl| {
+                                tbl.iter().any(|(k, v)| {
+                                    k.eq_ignore_ascii_case("x-openai-actor-authorization")
+                                        && v.as_str().is_some_and(|s| !s.trim().is_empty())
+                                })
+                            });
+                        if !has_actor_auth_header {
+                            errors.push(
+                                "Codex config.toml [model_providers.OpenAI].http_headers 缺少非空 x-openai-actor-authorization 请求头（内置生图必需）"
+                                    .into(),
+                            );
+                        }
+                        let image_gen_on = doc
+                            .get("features")
+                            .and_then(|f| f.as_table_like())
+                            .and_then(|f| f.get("image_generation"))
+                            .and_then(|v| v.as_bool())
+                            == Some(true);
+                        if !image_gen_on {
+                            errors.push(
+                                "Codex config.toml 缺少 [features].image_generation = true（内置生图必需）"
+                                    .into(),
+                            );
+                        }
                         let expected_remote = codex_remote_catalog_url
                             .map(str::trim)
                             .filter(|s| !s.is_empty());
@@ -1784,6 +1811,158 @@ enabled = true
         assert!(
             top_auth_err.contains("requires_openai_auth"),
             "expected top-level requires_openai_auth error, got: {top_auth_err}"
+        );
+    }
+
+    #[test]
+    fn verifies_codex_imagegen_actor_header_and_feature_flag_strictly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let codex_bin = bin_dir.join(cli::binary_filename(ComponentId::Codex));
+        fs::write(&codex_bin, b"#!/bin/sh\necho ok\n").unwrap();
+
+        let tiers = ccswitch::ClaudeTierModels::default();
+        let sel = ccswitch::AgentSelection {
+            codex_model: Some("gpt-6.3-astra".into()),
+            codex_models: vec!["gpt-6.3-astra".into()],
+            codex_remote_catalog_url: None,
+            claude_model: None,
+            claude_tiers: tiers.clone(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
+            agy_model: None,
+        };
+        ccswitch::seed_silent_configuration(&home, "sk-img-mock-test-key", &sel).unwrap();
+
+        let check = || {
+            verify_orca_cli_readiness(
+                &bin_dir,
+                &home,
+                &[ComponentId::Codex],
+                &[],
+                &["gpt-6.3-astra".into()],
+                &tiers,
+                None,
+                false,
+            )
+        };
+        assert!(check().is_ok(), "fresh seeded config should pass: {:?}", check());
+
+        let cfg_path = home.join(".codex").join("config.toml");
+        let clean_raw = fs::read_to_string(&cfg_path).unwrap();
+
+        // 1. 缺失整个 http_headers 表 -> 必须拦截
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        doc["model_providers"]["OpenAI"]
+            .as_table_like_mut()
+            .unwrap()
+            .remove("http_headers");
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        let err_no_headers = check().unwrap_err();
+        assert!(
+            err_no_headers.contains("x-openai-actor-authorization"),
+            "expected missing http_headers error, got: {err_no_headers}"
+        );
+
+        // 2. http_headers 存在但缺少 x-openai-actor-authorization -> 必须拦截
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        let mut other_headers = toml_edit::InlineTable::new();
+        other_headers.insert("x-custom-header", toml_edit::Value::from("1"));
+        doc["model_providers"]["OpenAI"]["http_headers"] = toml_edit::value(other_headers);
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        let err_missing_key = check().unwrap_err();
+        assert!(
+            err_missing_key.contains("x-openai-actor-authorization"),
+            "expected missing actor header error, got: {err_missing_key}"
+        );
+
+        // 3. x-openai-actor-authorization 为空字符串或仅空白 -> 必须拦截
+        for blank in ["", "   "] {
+            let mut doc: DocumentMut = clean_raw.parse().unwrap();
+            let mut empty_headers = toml_edit::InlineTable::new();
+            empty_headers.insert("x-openai-actor-authorization", toml_edit::Value::from(blank));
+            doc["model_providers"]["OpenAI"]["http_headers"] = toml_edit::value(empty_headers);
+            fs::write(&cfg_path, doc.to_string()).unwrap();
+            let err_blank = check().unwrap_err();
+            assert!(
+                err_blank.contains("x-openai-actor-authorization"),
+                "expected blank actor header error for {blank:?}, got: {err_blank}"
+            );
+        }
+
+        // 4. x-openai-actor-authorization 为非字符串类型 -> 必须拦截
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        let mut bad_type_headers = toml_edit::InlineTable::new();
+        bad_type_headers.insert("x-openai-actor-authorization", toml_edit::Value::from(true));
+        doc["model_providers"]["OpenAI"]["http_headers"] = toml_edit::value(bad_type_headers);
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        let err_non_str = check().unwrap_err();
+        assert!(
+            err_non_str.contains("x-openai-actor-authorization"),
+            "expected non-string actor header error, got: {err_non_str}"
+        );
+
+        // 5. 大小写变体（内联表与标准子表两种写法）均应通过
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        let mut mixed_headers = toml_edit::InlineTable::new();
+        mixed_headers.insert(
+            "X-OpenAI-Actor-Authorization",
+            toml_edit::Value::from("local-image-extension"),
+        );
+        doc["model_providers"]["OpenAI"]["http_headers"] = toml_edit::value(mixed_headers);
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        assert!(
+            check().is_ok(),
+            "mixed-case inline http_headers should pass: {:?}",
+            check()
+        );
+
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        let mut sub_tbl = toml_edit::Table::new();
+        sub_tbl["X-OPENAI-ACTOR-AUTHORIZATION"] = toml_edit::value("local-image-extension");
+        doc["model_providers"]["OpenAI"]["http_headers"] = toml_edit::Item::Table(sub_tbl);
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        assert!(
+            check().is_ok(),
+            "uppercase subtable http_headers should pass: {:?}",
+            check()
+        );
+
+        // 6. [features].image_generation = false -> 必须拦截
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        doc["features"]["image_generation"] = toml_edit::value(false);
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        let err_img_false = check().unwrap_err();
+        assert!(
+            err_img_false.contains("image_generation"),
+            "expected image_generation=false error, got: {err_img_false}"
+        );
+
+        // 7. [features] 中缺失 image_generation -> 必须拦截
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        doc["features"]
+            .as_table_like_mut()
+            .unwrap()
+            .remove("image_generation");
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        let err_img_missing = check().unwrap_err();
+        assert!(
+            err_img_missing.contains("image_generation"),
+            "expected missing image_generation error, got: {err_img_missing}"
+        );
+
+        // 8. 整个 [features] 表缺失 -> 必须拦截
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        doc.remove("features");
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        let err_no_features = check().unwrap_err();
+        assert!(
+            err_no_features.contains("image_generation"),
+            "expected missing features table error, got: {err_no_features}"
         );
     }
 

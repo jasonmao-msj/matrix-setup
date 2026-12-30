@@ -21,7 +21,9 @@ use std::path::{Path, PathBuf};
 ///   预热 `cache/gateway-models.json`）与 Codex 在线目录发现。
 /// - Rev 3：统一三端网关动态模型发现（Codex 切换至网关原生 `model_catalog_url = {gateway_v1}/models` 并校验精简主推门控，
 ///   Claude 校验精简主推门控防未配置 `client_models` 前倒灌历史模型）。
-pub const CURRENT_CONFIG_REVISION: u32 = 3;
+/// - Rev 4：补齐 Codex 内置生图配置门禁（`x-openai-actor-authorization` 与 `[features].image_generation = true`）
+///   并精准清理 `cc-switch.db` 历史重复 Token Matrix Codex 旧卡（100% 保留第三方供应商卡）。
+pub const CURRENT_CONFIG_REVISION: u32 = 4;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "setup-state.json";

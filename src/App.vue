@@ -147,7 +147,7 @@ type RepairViewMode = "none" | "pick" | "live";
 
 const SHORT_REPAIR_HINTS: Record<string, string[]> = {
   claude: ["找不到命令", "对话报错连不上", "旧配置没生效"],
-  codex: ["找不到 codex", "发消息报错", "版本冲突"],
+  codex: ["找不到 codex", "发消息报错", "生图报错"],
   agy: ["登录不上", "连接超时", "找不到 agy"],
   ccswitch: ["看不到配置", "切换没生效", "打不开"],
   orca: ["打不开", "终端找不到 CLI"],
@@ -742,6 +742,19 @@ const repairTickerMeta = computed(() => {
 
 const repairedTargetRow = computed(
   () => orderedRows.value.find((r) => r.id === activeRepairTarget.value) ?? null
+);
+
+const showCodexRestartHintForRepair = computed(() =>
+  ["codex", "orca", "ccswitch", "general"].includes(activeRepairTarget.value)
+);
+
+const showReadyRestartHint = computed(
+  () =>
+    visualStage.value === "ready" &&
+    !showWorkspaceRechargeGate.value &&
+    !showDetails.value &&
+    !showLogs.value &&
+    orderedRows.value.some((r) => r.id === "codex" && isRowReady(r))
 );
 
 const capsulePlaceholder = computed(() => {
@@ -3168,6 +3181,9 @@ async function copyText(text: string, label: string) {
                   {{ probe.model }} {{ probe.ok ? "✓" : "✕" }}
                 </span>
               </div>
+              <div v-if="showCodexRestartHintForRepair" class="done-hint">
+                若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml
+              </div>
             </div>
 
             <!-- 未通过验收摘要 -->
@@ -3556,6 +3572,10 @@ async function copyText(text: string, label: string) {
                   <path d="M4.5 6.5 8 10l3.5-3.5" />
                 </svg>
               </button>
+
+              <p v-if="showReadyRestartHint" class="ready-restart-hint">
+                若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml
+              </p>
 
               <!-- 收起后的后台修复灵动胶囊 -->
               <div v-if="repairMinimized && repairIsActive" class="mini-island-dock">
