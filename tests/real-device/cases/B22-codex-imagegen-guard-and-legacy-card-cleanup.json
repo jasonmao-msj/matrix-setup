@@ -1,0 +1,123 @@
+{
+  "schemaVersion": 1,
+  "id": "B22-codex-imagegen-guard-and-legacy-card-cleanup",
+  "title": "老用户 Codex 生图配置补齐与 CC Switch 历史重复 Token Matrix 旧卡精准清理",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos", "linux"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/repair.rs",
+    "src-tauri/src/site_config.rs",
+    "src-tauri/src/installer/mod.rs"
+  ],
+  "tags": ["codex", "ccswitch", "legacy-config", "from-feedback"],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2026-12-30",
+    "os": "windows/macos",
+    "appVersion": "0.5.22",
+    "symptom": "老用户在 Codex 或 Orca 内置生图时提示拒绝当前密钥或缺少 OPENAI_API_KEY，排查发现 cc-switch.db 残留历史旧深链创建的重复 Token Matrix 卡片（如 tokenmatrix-<ts>，base_url 缺 /v1 且缺 experimental_bearer_token 与 x-openai-actor-authorization），误点旧卡会洗坏 config.toml 生图与路由配置",
+    "rootCause": "verify_orca_cli_readiness 未强校验 [model_providers.OpenAI].http_headers 中的 x-openai-actor-authorization 与 [features].image_generation=true；sync_existing_ccswitch_db 未清理历史重复 Token Matrix Codex 旧卡",
+    "fixedIn": "v0.5.23"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": ["~/.codex", "~/.claude", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/config.toml",
+      "fixture": "codex-legacy-missing-imagegen.toml"
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "tokenmatrix-1700000000000",
+        "appType": "codex",
+        "name": "Token Matrix",
+        "isCurrent": 1,
+        "settingsConfig": {
+          "auth": {
+            "OPENAI_API_KEY": "mock-legacy-key"
+          },
+          "config": "model_provider = \"tokenmatrix\"\n\n[model_providers.tokenmatrix]\nname = \"Token Matrix\"\nbase_url = \"https://token-matrix.com\"\nwire_api = \"responses\"\n"
+        }
+      }
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "relay-b",
+        "appType": "codex",
+        "name": "Relay B",
+        "isCurrent": 0,
+        "settingsConfig": {
+          "auth": {},
+          "config": "model_provider = \"relay_b\"\n\n[model_providers.relay_b]\nname = \"Relay B\"\nbase_url = \"https://relay-b.example.invalid/v1\"\nwire_api = \"responses\"\n"
+        }
+      }
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "预置缺少 x-openai-actor-authorization 与 image_generation=false 的旧 ~/.codex/config.toml，并在 ~/.cc-switch/cc-switch.db 同时种入历史重复旧卡 tokenmatrix-1700000000000（指向 https://token-matrix.com）与用户自有第三方卡 relay-b",
+      "自动执行完整安装，确认 config.toml 补齐内置生图四要素与 [features].image_generation=true，cc-switch.db 精准清理历史旧卡 tokenmatrix-1700000000000、激活唯一 token-matrix，并 100% 完好保留第三方卡 relay-b"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "codex": "ready"
+      }
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": [
+        "model_provider",
+        "model_providers.OpenAI.base_url",
+        "model_providers.OpenAI.requires_openai_auth",
+        "model_providers.OpenAI.experimental_bearer_token",
+        "model_providers.OpenAI.http_headers.x-openai-actor-authorization",
+        "features.image_generation"
+      ],
+      "equals": {
+        "model_provider": "OpenAI",
+        "model_providers.OpenAI.requires_openai_auth": false,
+        "features.image_generation": true
+      }
+    },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "codex",
+      "expectCurrentId": "token-matrix",
+      "expectAbsentIds": ["tokenmatrix-1700000000000"],
+      "expectPreservedIds": ["relay-b"],
+      "checkSettingsJsonPointer": true
+    },
+    {
+      "block": "mock_gateway_assert",
+      "whenMockActive": true,
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "打开 CC Switch 确认 Codex 栏仅保留唯一的 Token Matrix 卡片且处于激活状态，第三方中转卡 Relay B 完好保留",
+    "若已打开 Codex Desktop / Orca，重启应用后触发内置生图，确认不再提示拒绝当前密钥或缺少 OPENAI_API_KEY"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

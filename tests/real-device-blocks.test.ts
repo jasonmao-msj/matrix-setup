@@ -135,10 +135,19 @@ test("CC Switch 脏库积木与配置清洁度核验：覆盖 SQLite、PROXY_MAN
       block: "ccswitch_db_assert",
       appType: "claude",
       expectCurrentId: "litellm",
+      expectAbsentIds: ["tokenmatrix-1700000000000"],
       expectProxyDisabled: true,
       checkSettingsJsonPointer: true,
     }, ctx);
     assert.equal(dbCheck1.ok, true, dbCheck1.detail);
+
+    const dbCheckAbsentFail = await runBlock("verifyAuto", {
+      block: "ccswitch_db_assert",
+      appType: "claude",
+      expectCurrentId: "litellm",
+      expectAbsentIds: ["litellm"],
+    }, ctx);
+    assert.equal(dbCheckAbsentFail.ok, false, "存在 expectAbsentIds 指向的记录时必须判失败");
 
     // Verify customConfigDirs persisted in ~/.cc-switch/settings.json
     const customCheck = await runBlock("verifyAuto", {
@@ -163,19 +172,29 @@ test("CC Switch 脏库积木与配置清洁度核验：覆盖 SQLite、PROXY_MAN
     }, ctx);
     assert.equal(badTomlCheck.ok, false, "含废弃顶层键时 toml_assert 必须判失败");
 
-    // Clean TOML passes assertion
+    // Clean TOML passes assertion (including inline table http_headers & features.image_generation)
     await runBlock("setup", {
       block: "write_file",
       path: "~/.codex/config.toml",
-      content: 'model_provider = "token_matrix"\nmodel_catalog_json = "token-matrix-model-catalog.json"\n[model_providers.token_matrix]\nwire_api = "responses"\n',
+      content: 'model_provider = "OpenAI"\nmodel_catalog_json = "token-matrix-model-catalog.json"\n[model_providers.OpenAI]\nwire_api = "responses"\nhttp_headers = { "x-openai-actor-authorization" = "local-image-extension" }\n[features]\nimage_generation = true\n',
     }, ctx);
     const goodTomlCheck = await runBlock("verifyAuto", {
       block: "toml_assert",
       path: "~/.codex/config.toml",
       absentTopKeys: ["disable_response_storage", "network_access", "windows_wsl_setup_acknowledged"],
       absentKeys: ["computer_use.windows.always_allowed_app_ids"],
-      presentKeys: ["model_provider", "model_catalog_json", "model_providers.token_matrix.wire_api"],
-      equals: { model_provider: "token_matrix" },
+      presentKeys: [
+        "model_provider",
+        "model_catalog_json",
+        "model_providers.OpenAI.wire_api",
+        "model_providers.OpenAI.http_headers.x-openai-actor-authorization",
+        "features.image_generation",
+      ],
+      equals: {
+        model_provider: "OpenAI",
+        "model_providers.OpenAI.http_headers.x-openai-actor-authorization": "local-image-extension",
+        "features.image_generation": true,
+      },
     }, ctx);
     assert.equal(goodTomlCheck.ok, true, goodTomlCheck.detail);
 

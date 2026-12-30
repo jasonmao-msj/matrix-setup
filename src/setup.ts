@@ -283,6 +283,12 @@ export const FALLBACK_REPAIR_COMPONENTS: InstallerRepairComponentPreset[] = [
         symptomPrompt: "",
       },
       {
+        id: "codex-imagegen-auth",
+        label: "生图报错 / 提示缺少 OPENAI_API_KEY",
+        description: "Codex 或 Orca 内置生图提示拒绝当前密钥或缺少 OPENAI_API_KEY",
+        symptomPrompt: "",
+      },
+      {
         id: "codex-start-fail",
         label: "启动报错 / 缺少运行库",
         description: "执行 codex 闪退或提示缺少伴随文件",

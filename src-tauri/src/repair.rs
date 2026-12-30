@@ -454,9 +454,10 @@ pub fn build_manual_repair_fault(
         ],
         "codex" => vec![
             format!(
-                "Codex 配置文件 {} 与 token-matrix-model-catalog.json 有效，model_provider=\"OpenAI\" 且 [model_providers.OpenAI] 指向 Token Matrix 网关（requires_openai_auth=false + experimental_bearer_token，不破坏原 auth.json），且无未识别桌面端 computer_use 键",
+                "Codex 配置文件 {} 有效：model_provider=\"OpenAI\"，[model_providers.OpenAI] 指向 Token Matrix 网关（base_url 含 /v1、requires_openai_auth=false、experimental_bearer_token 非空、http_headers 含非空 x-openai-actor-authorization），[features].image_generation=true，不破坏原 auth.json，且无未识别桌面端 computer_use 键",
                 cfg_dirs.codex_dir.join("config.toml").display()
             ),
+            "若存在 ~/.cc-switch/cc-switch.db，已清理指向 Token Matrix 的历史重复 Codex 旧卡（如 tokenmatrix-*），保留唯一最新 id=\"token-matrix\" 且绝不误删用户第三方中转卡；严禁配置全局 OPENAI_API_KEY 或修改 .system/imagegen".into(),
             "Orca 启动 PATH 优先解析到受管 codex 二进制".into(),
             "确定性探针验证 Codex CLI 精选主模型全部通过".into(),
         ],
@@ -632,5 +633,36 @@ mod tests {
             engines.iter().map(|e| e.engine).collect::<Vec<_>>(),
             vec![ComponentId::Claude, ComponentId::Agy, ComponentId::Codex]
         );
+    }
+
+    #[test]
+    fn codex_manual_repair_fault_includes_imagegen_criteria_and_strict_guardrails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repair_cfg = crate::site_config::default_repair_config();
+        let req = AiRepairRequest {
+            component: "codex".into(),
+            issue_ids: vec!["codex-imagegen-auth".into()],
+            custom_description: "生图报错缺少 OPENAI_API_KEY".into(),
+            images: Vec::new(),
+        };
+        let fault = build_manual_repair_fault(
+            "codex",
+            &req,
+            &repair_cfg,
+            &tmp.path().join("bin"),
+            tmp.path(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            ComponentId::Codex,
+        );
+        let criteria = fault.acceptance_criteria.join("\n");
+        assert!(criteria.contains("x-openai-actor-authorization"));
+        assert!(criteria.contains("image_generation=true"));
+        assert!(criteria.contains("tokenmatrix-*"));
+        assert!(criteria.contains("严禁配置全局 OPENAI_API_KEY"));
+        assert!(criteria.contains(".system/imagegen"));
+        assert!(fault.deterministic_error.contains("生图报错"));
+        assert!(fault.deterministic_error.contains("x-openai-actor-authorization"));
     }
 }

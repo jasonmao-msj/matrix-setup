@@ -188,6 +188,7 @@ pub struct SeedSummary {
     pub cleaned_orphan_proxy: bool,
     pub updated_db: bool,
     pub ccswitch_was_running: bool,
+    pub cleaned_legacy_codex_providers: usize,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -850,8 +851,9 @@ pub fn seed_silent_configuration_with_state(
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
     let settings_path = home_dir.join(".cc-switch").join("settings.json");
     let mut updated_db = false;
+    let mut cleaned_legacy_codex_providers = 0usize;
     if db_path.is_file() {
-        sync_existing_ccswitch_db(
+        cleaned_legacy_codex_providers = sync_existing_ccswitch_db(
             &db_path,
             api_key,
             selection,
@@ -870,6 +872,7 @@ pub fn seed_silent_configuration_with_state(
         cleaned_orphan_proxy: cleaning_orphan_proxy,
         updated_db,
         ccswitch_was_running: ccswitch_running,
+        cleaned_legacy_codex_providers,
     })
 }
 
@@ -3338,6 +3341,267 @@ fn preserve_prior_provider_if_untracked(
     );
 }
 
+struct CodexProviderSignals {
+    active_base_url: Option<String>,
+    uses_same_api_key: bool,
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host, "127.0.0.1" | "localhost" | "::1" | "[::1]")
+}
+
+/// 严格按 URL Host 判断目标地址是否指向我站网关（生产 `token-matrix.com` / `*.token-matrix.com`，
+/// 或当前 `gateway_v1` 同域；当 `gateway_v1` 为本机回环 Mock 时要求端口亦精确一致，绝不误伤 `127.0.0.1:15721` 本地代理或第三方域名）。
+fn url_matches_our_gateway_host(raw_url: &str, gateway_v1: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+        return false;
+    };
+    let Some(host) = parsed.host_str().map(|h| h.to_ascii_lowercase()) else {
+        return false;
+    };
+    if host == "token-matrix.com" || host.ends_with(".token-matrix.com") {
+        return true;
+    }
+    if let Ok(gw) = reqwest::Url::parse(gateway_v1.trim()) {
+        if let Some(gw_host) = gw.host_str().map(|h| h.to_ascii_lowercase()) {
+            if is_loopback_host(&gw_host) {
+                return host == gw_host
+                    && parsed.port_or_known_default() == gw.port_or_known_default();
+            }
+            return host == gw_host;
+        }
+    }
+    false
+}
+
+fn extract_codex_provider_signals(
+    settings_config: &str,
+    current_api_key: &str,
+) -> CodexProviderSignals {
+    let mut signals = CodexProviderSignals {
+        active_base_url: None,
+        uses_same_api_key: false,
+    };
+    let clean_current_key = current_api_key.trim();
+    let Ok(val) = serde_json::from_str::<Value>(settings_config.trim_start_matches('\u{feff}'))
+    else {
+        return signals;
+    };
+
+    if !clean_current_key.is_empty()
+        && val
+            .get("auth")
+            .and_then(|a| a.get("OPENAI_API_KEY"))
+            .and_then(Value::as_str)
+            .is_some_and(|k| k.trim() == clean_current_key)
+    {
+        signals.uses_same_api_key = true;
+    }
+
+    let Some(toml_raw) = val.get("config").and_then(Value::as_str) else {
+        return signals;
+    };
+    let Ok(doc) = toml_raw.parse::<DocumentMut>() else {
+        return signals;
+    };
+
+    let top_base_url = doc
+        .get("base_url")
+        .or_else(|| doc.get("openai_base_url"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let active_provider_id = doc
+        .get("model_provider")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let providers_tbl = doc.get("model_providers").and_then(|v| v.as_table_like());
+
+    let active_tbl = match (active_provider_id, providers_tbl) {
+        (Some(pid), Some(mp)) => mp.get(pid).and_then(|v| v.as_table_like()),
+        (None, Some(mp)) => {
+            let mut candidate = None;
+            for key in [CODEX_PROVIDER_ID, "token_matrix", "tokenmatrix"] {
+                if let Some(tbl) = mp.get(key).and_then(|v| v.as_table_like()) {
+                    candidate = Some(tbl);
+                    break;
+                }
+            }
+            if candidate.is_none() && mp.len() == 1 {
+                candidate = mp.iter().next().and_then(|(_, v)| v.as_table_like());
+            }
+            candidate
+        }
+        _ => None,
+    };
+
+    if let Some(tbl) = active_tbl {
+        if let Some(url) = tbl
+            .get("base_url")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            signals.active_base_url = Some(url.to_owned());
+        }
+        if !clean_current_key.is_empty()
+            && tbl
+                .get("experimental_bearer_token")
+                .and_then(|v| v.as_str())
+                .is_some_and(|k| k.trim() == clean_current_key)
+        {
+            signals.uses_same_api_key = true;
+        }
+    }
+
+    if signals.active_base_url.is_none() {
+        signals.active_base_url = top_base_url;
+    }
+
+    signals
+}
+
+/// 保守精确判定 `providers` 表中 `app_type = 'codex'` 的某条记录是否为本站历史旧深链/旧版本残留重复卡：
+/// - 绝不触碰唯一规范卡 `id = 'token-matrix'` 与安装前备份卡 `id = 'pre-install-backup'`；
+/// - 若其生效 `base_url` 指向非本站域名，一律返回 `false`（100% 保护用户自有第三方中转供应商卡）；
+/// - 仅当生效 `base_url` 明确指向本站网关域，且满足历史旧 ID（`tokenmatrix-*` 等）、同名 `Token Matrix`、
+///   CC Switch 首次自动导入的 `default` 卡、或携带本次相同 API Key 时判定为重复旧卡；
+/// - 无 `base_url` 时仅在同时满足历史 `tokenmatrix-*` ID、同名 `Token Matrix` 且 `website_url` 指向本站域名时清理（绝不误删 `openai-official` 空卡）。
+fn is_legacy_token_matrix_codex_provider(
+    id: &str,
+    name: &str,
+    settings_config: &str,
+    website_url: Option<&str>,
+    current_api_key: &str,
+    gateway_v1: &str,
+) -> bool {
+    if id == PROVIDER_ID || id == PRE_INSTALL_PROVIDER_ID {
+        return false;
+    }
+
+    let id_lower = id.trim().to_ascii_lowercase();
+    let id_is_legacy_tm = id_lower == "tokenmatrix"
+        || id_lower == "token_matrix"
+        || id_lower.starts_with("tokenmatrix-")
+        || id_lower.starts_with("token-matrix-")
+        || id_lower.starts_with("token_matrix-");
+    let norm_name: String = name
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-' && *c != '_')
+        .flat_map(|c| c.to_lowercase())
+        .collect();
+    let name_is_tm = norm_name == "tokenmatrix";
+    let is_ccswitch_default_import =
+        id_lower == "default" || id_lower.starts_with("default-");
+    let website_is_our_host = website_url
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|u| url_matches_our_gateway_host(u, gateway_v1));
+
+    let signals = extract_codex_provider_signals(settings_config, current_api_key);
+    match signals.active_base_url.as_deref() {
+        Some(base_url) => {
+            if !url_matches_our_gateway_host(base_url, gateway_v1) {
+                return false;
+            }
+            id_is_legacy_tm
+                || name_is_tm
+                || is_ccswitch_default_import
+                || signals.uses_same_api_key
+        }
+        None => id_is_legacy_tm && name_is_tm && website_is_our_host,
+    }
+}
+
+/// 清理 `cc-switch.db` 中残留的历史重复 Token Matrix Codex 旧卡及其关联 endpoints/health 记录，
+/// 防止用户在 CC Switch 界面误点旧卡把 `config.toml` 生图请求头与 `/v1` 路由洗坏。
+fn cleanup_legacy_token_matrix_codex_providers(
+    conn: &Connection,
+    current_api_key: &str,
+    gateway_v1: &str,
+) -> Result<usize, rusqlite::Error> {
+    let mut stmt = conn.prepare(
+        "SELECT id, name, settings_config, website_url
+         FROM providers
+         WHERE app_type = 'codex' AND id != ?1",
+    )?;
+    let candidates: Vec<(String, String, String, Option<String>)> = stmt
+        .query_map(params![PROVIDER_ID], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                row.get::<_, Option<String>>(3)?,
+            ))
+        })?
+        .filter_map(Result::ok)
+        .collect();
+    drop(stmt);
+
+    let to_delete: Vec<String> = candidates
+        .into_iter()
+        .filter(|(id, name, cfg, website_url)| {
+            is_legacy_token_matrix_codex_provider(
+                id,
+                name,
+                cfg,
+                website_url.as_deref(),
+                current_api_key,
+                gateway_v1,
+            )
+        })
+        .map(|(id, _, _, _)| id)
+        .collect();
+
+    if to_delete.is_empty() {
+        return Ok(0);
+    }
+
+    let has_endpoints: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_endpoints')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+    let has_health: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='provider_health')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap_or(false);
+
+    let mut deleted = 0usize;
+    for old_id in &to_delete {
+        deleted += conn.execute(
+            "DELETE FROM providers WHERE id = ?1 AND app_type = 'codex'",
+            params![old_id],
+        )?;
+        if has_endpoints {
+            let _ = conn.execute(
+                "DELETE FROM provider_endpoints WHERE provider_id = ?1 AND app_type = 'codex'",
+                params![old_id],
+            );
+        }
+        if has_health {
+            let _ = conn.execute(
+                "DELETE FROM provider_health WHERE provider_id = ?1 AND app_type = 'codex'",
+                params![old_id],
+            );
+        }
+    }
+    Ok(deleted)
+}
+
 /// 当 `~/.cc-switch/cc-switch.db` 已存在时，直接以 SQLite 事务同步供应商激活态。
 fn sync_existing_ccswitch_db(
     db_path: &Path,
@@ -3347,7 +3611,7 @@ fn sync_existing_ccswitch_db(
     gateway_v1: &str,
     reset_orphan_proxy: bool,
     prior_live: &PriorLiveConfigs,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let conn = Connection::open(db_path)
         .map_err(|e| format!("连接 CC Switch 数据库失败（若 CC Switch 正在运行请先关闭）: {e}"))?;
     conn.busy_timeout(Duration::from_secs(5))
@@ -3361,7 +3625,7 @@ fn sync_existing_ccswitch_db(
         )
         .unwrap_or(false);
     if !has_providers_table {
-        return Ok(());
+        return Ok(0);
     }
 
     let now_ms = SystemTime::now()
@@ -3372,7 +3636,8 @@ fn sync_existing_ccswitch_db(
     conn.execute_batch("SAVEPOINT matrix_setup_seed;")
         .map_err(|e| format!("开启 CC Switch 数据库写事务失败（请确认 CC Switch 未独占锁定数据库）: {e}"))?;
 
-    let tx_res = (|| -> Result<(), rusqlite::Error> {
+    let tx_res = (|| -> Result<usize, rusqlite::Error> {
+        let mut cleaned_legacy_codex = 0usize;
         if reset_orphan_proxy {
             reset_db_proxy_flags(&conn);
         }
@@ -3393,6 +3658,8 @@ fn sync_existing_ccswitch_db(
             upsert_provider_row(&conn, "claude", &cfg.to_string(), gateway_root, gateway_root, now_ms)?;
         }
         if let Some(model) = &selection.codex_model {
+            cleaned_legacy_codex =
+                cleanup_legacy_token_matrix_codex_providers(&conn, api_key, gateway_v1)?;
             if let Some(prior_codex) = &prior_live.codex_settings_json {
                 preserve_prior_provider_if_untracked(&conn, "codex", prior_codex, now_ms);
             }
@@ -3439,12 +3706,13 @@ fn sync_existing_ccswitch_db(
             });
             upsert_provider_row(&conn, "agy", &cfg.to_string(), gateway_root, gateway_root, now_ms)?;
         }
-        Ok(())
+        Ok(cleaned_legacy_codex)
     })();
 
     match tx_res {
-        Ok(()) => conn
+        Ok(cleaned) => conn
             .execute_batch("RELEASE matrix_setup_seed;")
+            .map(|()| cleaned)
             .map_err(|e| format!("提交 CC Switch 数据库同步失败: {e}")),
         Err(e) => {
             let _ = conn.execute_batch("ROLLBACK TO matrix_setup_seed; RELEASE matrix_setup_seed;");
@@ -5059,5 +5327,243 @@ command = "npx"
                 .is_some_and(|a| !a.is_empty()),
             "切回含 model_catalog_json 的旧卡片后必须自动重建非空模型目录文件"
         );
+    }
+
+    #[test]
+    fn cleans_legacy_duplicate_token_matrix_codex_cards_while_preserving_third_party_providers() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cc_dir = home.join(".cc-switch");
+        fs::create_dir_all(&cc_dir).unwrap();
+        fs::create_dir_all(home.join(".codex")).unwrap();
+
+        let db_path = cc_dir.join("cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+        fs::write(
+            cc_dir.join("settings.json"),
+            r#"{"language":"zh","currentProviderCodex":"tokenmatrix-1774855628000"}"#,
+        )
+        .unwrap();
+
+        // 1. 构造线上真实场景：旧深链残留的 tokenmatrix-* 旧卡（base_url 缺 /v1、旧 auth.OPENAI_API_KEY、缺生图头）、
+        //    以及历史重复同名 UUID 卡、第三方中转卡 relay-b、混淆命名但指向第三方的卡、含残余 TM 表段但激活为第三方的卡、
+        //    官方空卡 openai-official、以及另一独立账号卡 work-tm。
+        let legacy_deeplink_cfg = json!({
+            "auth": { "OPENAI_API_KEY": "sk-old-mock-test-key" },
+            "config": "model_provider = \"tokenmatrix\"\n\n[model_providers.tokenmatrix]\nname = \"Token Matrix\"\nbase_url = \"https://token-matrix.com\"\nwire_api = \"responses\"\n"
+        });
+        let legacy_uuid_cfg = json!({
+            "auth": {},
+            "config": "model_provider = \"OpenAI\"\n\n[model_providers.OpenAI]\nname = \"OpenAI\"\nbase_url = \"https://token-matrix.com/v1\"\nwire_api = \"responses\"\n"
+        });
+        let relay_b_cfg = json!({
+            "auth": {},
+            "config": "model_provider = \"relay_b\"\n\n[model_providers.relay_b]\nname = \"Relay B\"\nbase_url = \"https://relay-b.example/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nexperimental_bearer_token = \"sk-relay-b\"\n"
+        });
+        let deceptive_3p_cfg = json!({
+            "auth": {},
+            "config": "model_provider = \"custom\"\n\n[model_providers.custom]\nname = \"Token Matrix\"\nbase_url = \"https://other-relay.example/v1\"\nwire_api = \"responses\"\n"
+        });
+        let multi_table_3p_cfg = json!({
+            "auth": {},
+            "config": "model_provider = \"relay_c\"\n\n[model_providers.relay_c]\nname = \"Relay C\"\nbase_url = \"https://relay-c.example/v1\"\nwire_api = \"responses\"\n\n[model_providers.OpenAI]\nname = \"OpenAI\"\nbase_url = \"https://token-matrix.com/v1\"\n"
+        });
+        let second_account_cfg = json!({
+            "auth": {},
+            "config": "model_provider = \"OpenAI\"\n\n[model_providers.OpenAI]\nname = \"OpenAI\"\nbase_url = \"https://token-matrix.com/v1\"\nwire_api = \"responses\"\nrequires_openai_auth = false\nexperimental_bearer_token = \"sk-work-mock-test-key\"\n"
+        });
+
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO proxy_config (id, enabled) VALUES (1, 0)",
+                [],
+            )
+            .unwrap();
+            let rows = [
+                (
+                    "tokenmatrix-1774855628000",
+                    "codex",
+                    "Token Matrix",
+                    legacy_deeplink_cfg.to_string(),
+                    "https://www.token-matrix.com",
+                    1,
+                ),
+                (
+                    "550e8400-e29b-41d4-a716-446655440000",
+                    "codex",
+                    "Token Matrix",
+                    legacy_uuid_cfg.to_string(),
+                    "",
+                    0,
+                ),
+                (
+                    "relay-b",
+                    "codex",
+                    "Relay B",
+                    relay_b_cfg.to_string(),
+                    "https://relay-b.example",
+                    0,
+                ),
+                (
+                    "tokenmatrix-thirdparty",
+                    "codex",
+                    "Token Matrix",
+                    deceptive_3p_cfg.to_string(),
+                    "https://other-relay.example",
+                    0,
+                ),
+                (
+                    "relay-c",
+                    "codex",
+                    "Relay C",
+                    multi_table_3p_cfg.to_string(),
+                    "https://relay-c.example",
+                    0,
+                ),
+                (
+                    "openai-official",
+                    "codex",
+                    "OpenAI Official",
+                    "{}".to_owned(),
+                    "https://openai.com",
+                    0,
+                ),
+                (
+                    "work-tm",
+                    "codex",
+                    "Work Account",
+                    second_account_cfg.to_string(),
+                    "https://www.token-matrix.com",
+                    0,
+                ),
+                (
+                    "tokenmatrix-claude-old",
+                    "claude",
+                    "Token Matrix",
+                    "{}".to_owned(),
+                    "https://www.token-matrix.com",
+                    0,
+                ),
+            ];
+            for (id, app_type, name, cfg, site, is_cur) in rows {
+                conn.execute(
+                    "INSERT INTO providers (id, app_type, name, settings_config, website_url, created_at, is_current)
+                     VALUES (?1, ?2, ?3, ?4, ?5, 1000, ?6)",
+                    params![id, app_type, name, cfg, site, is_cur],
+                )
+                .unwrap();
+            }
+            conn.execute(
+                "INSERT INTO provider_endpoints (provider_id, app_type, url, added_at) VALUES ('tokenmatrix-1774855628000', 'codex', 'https://token-matrix.com', 1000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO provider_endpoints (provider_id, app_type, url, added_at) VALUES ('relay-b', 'codex', 'https://relay-b.example/v1', 1000)",
+                [],
+            )
+            .unwrap();
+        }
+
+        // 同时核验 host 匹配拒绝伪造域名与本地代理端口
+        assert!(url_matches_our_gateway_host("https://token-matrix.com", GATEWAY_OPENAI_V1));
+        assert!(url_matches_our_gateway_host("https://www.token-matrix.com/v1", GATEWAY_OPENAI_V1));
+        assert!(!url_matches_our_gateway_host("https://evil-token-matrix.com/v1", GATEWAY_OPENAI_V1));
+        assert!(!url_matches_our_gateway_host("https://token-matrix.com.evil.invalid/v1", GATEWAY_OPENAI_V1));
+        assert!(!url_matches_our_gateway_host("http://127.0.0.1:15721/v1", "http://127.0.0.1:54321/v1"));
+        assert!(url_matches_our_gateway_host("http://127.0.0.1:54321/v1", "http://127.0.0.1:54321/v1"));
+
+        let sel = AgentSelection {
+            codex_model: Some("gpt-6.3-astra".into()),
+            codex_models: vec!["gpt-6.3-astra".into(), "gpt-6.2-sol".into()],
+            codex_remote_catalog_url: None,
+            claude_model: None,
+            claude_tiers: ClaudeTierModels::default(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
+            agy_model: None,
+        };
+        let summary =
+            seed_silent_configuration_with_state(home, "sk-tm-mock-test-key", &sel, false)
+                .unwrap();
+        assert_eq!(summary.cleaned_legacy_codex_providers, 2);
+
+        let conn = Connection::open(&db_path).unwrap();
+        let mut stmt = conn
+            .prepare("SELECT id, is_current FROM providers WHERE app_type = 'codex' ORDER BY id")
+            .unwrap();
+        let remaining: Vec<(String, i32)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            remaining,
+            vec![
+                ("openai-official".to_owned(), 0),
+                ("relay-b".to_owned(), 0),
+                ("relay-c".to_owned(), 0),
+                ("token-matrix".to_owned(), 1),
+                ("tokenmatrix-thirdparty".to_owned(), 0),
+                ("work-tm".to_owned(), 0),
+            ],
+            "必须精准删除两条历史重复 TM Codex 旧卡并 100% 保留所有第三方/官方/独立账号卡"
+        );
+
+        // 校验旧卡关联 endpoint 已清理，第三方 relay-b endpoint 完好保留
+        let old_ep_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM provider_endpoints WHERE provider_id = 'tokenmatrix-1774855628000'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let relay_ep_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM provider_endpoints WHERE provider_id = 'relay-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_ep_count, 0);
+        assert_eq!(relay_ep_count, 1);
+
+        // 非 codex 的 claude 行不受影响
+        let claude_still_there: i64 = conn
+            .query_row(
+                "SELECT COUNT(1) FROM providers WHERE id = 'tokenmatrix-claude-old' AND app_type = 'claude'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(claude_still_there, 1);
+
+        // 唯一 token-matrix 卡片必须具备最新完整生图与路由配置
+        let tm_cfg_raw: String = conn
+            .query_row(
+                "SELECT settings_config FROM providers WHERE id = 'token-matrix' AND app_type = 'codex'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let tm_cfg_val: Value = serde_json::from_str(&tm_cfg_raw).unwrap();
+        let tm_toml_str = tm_cfg_val["config"].as_str().unwrap();
+        assert!(tm_toml_str.contains("base_url = \"https://token-matrix.com/v1\""));
+        assert!(tm_toml_str.contains("requires_openai_auth = false"));
+        assert!(tm_toml_str.contains("experimental_bearer_token = \"sk-tm-mock-test-key\""));
+        assert!(tm_toml_str.contains("x-openai-actor-authorization"));
+        assert!(tm_toml_str.contains("image_generation = true"));
+
+        // settings.json 指针已切到唯一 token-matrix 且保留原有语言设置；proxy_config 未被破坏
+        let cc_settings: Value =
+            serde_json::from_str(&fs::read_to_string(cc_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(cc_settings["language"], "zh");
+        assert_eq!(cc_settings["currentProviderCodex"], "token-matrix");
+        let proxy_enabled: i32 = conn
+            .query_row("SELECT enabled FROM proxy_config WHERE id = 1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(proxy_enabled, 0);
     }
 }

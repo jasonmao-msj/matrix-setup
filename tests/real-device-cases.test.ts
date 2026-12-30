@@ -90,6 +90,10 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(ccIds.has("B01-claude-legacy-litellm"), "改动 ccswitch.rs 应命中 B01");
   assert.ok(ccIds.has("B09-ccswitch-custom-config-dirs"), "改动 ccswitch.rs 应命中 B09");
   assert.ok(
+    ccIds.has("B22-codex-imagegen-guard-and-legacy-card-cleanup"),
+    "改动 ccswitch.rs 应命中 B22"
+  );
+  assert.ok(
     !ccPlan.selected.some((s) => s.caseData.aiMode === "live"),
     "未传 --include-ai-live 时绝不能选中真实 AI 付费 Case"
   );
@@ -183,6 +187,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(cloudIds.has("B19-agy-switch-to-official-card-clears-gateway"));
   assert.ok(cloudIds.has("B20-codex-dangling-model-catalog-and-conflict-heal"));
   assert.ok(cloudIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
+  assert.ok(cloudIds.has("B22-codex-imagegen-guard-and-legacy-card-cleanup"));
   assert.ok(cloudIds.has("C05-thin-cos-fallback-and-cache-integrity"));
   assert.ok(cloudIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
   assert.ok(cloudIds.has("D01-ai-heal-zero-trust-mock"));
@@ -195,6 +200,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(cloudMacIds.has("A07-wallet-min-balance-gate-block"));
   assert.ok(cloudMacIds.has("A08-subscription-zero-balance-install-pass"));
   assert.ok(cloudMacIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
+  assert.ok(cloudMacIds.has("B22-codex-imagegen-guard-and-legacy-card-cleanup"));
   assert.ok(cloudMacIds.has("C07-macos-readonly-shell-profile-atomic-replace"));
   assert.ok(!cloudMacIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
 
@@ -206,6 +212,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(cloudLinuxIds.has("B08-shadow-cli-conflict-env-and-win-hot-swap"));
   assert.ok(cloudLinuxIds.has("B16-orca-wallet-plugin-handoff-and-dedup"));
   assert.ok(cloudLinuxIds.has("B18-claude-probe-version-rejected-deterministic-upgrade"));
+  assert.ok(cloudLinuxIds.has("B22-codex-imagegen-guard-and-legacy-card-cleanup"));
   assert.ok(cloudLinuxIds.has("C05-thin-cos-fallback-and-cache-integrity"));
   assert.ok(!cloudLinuxIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
   assert.ok(!cloudLinuxIds.has("A02-os-security-gatekeeper-smartscreen"));

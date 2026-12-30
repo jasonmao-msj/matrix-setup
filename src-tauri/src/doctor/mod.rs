@@ -2015,6 +2015,12 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         .map(|n| format!("（安装诊断会话标识：`{n}`）"))
         .unwrap_or_default();
 
+    let codex_guard_clause = if fault.component == ComponentId::Codex {
+        "\n7. **Codex 生图与配置红线**：排查 Codex/Orca 生图报拒绝当前密钥或缺少 `OPENAI_API_KEY` 时，只允许检查并补齐 `~/.codex/config.toml` 四要素（`base_url` 含 `/v1`、`requires_openai_auth = false`、`experimental_bearer_token` 非空、`http_headers` 含非空 `x-openai-actor-authorization`）与 `[features].image_generation = true` 并清理 `~/.cc-switch/cc-switch.db` 历史重复 Token Matrix 旧卡（绝不删第三方中转卡）；**严禁设置全局 `OPENAI_API_KEY` 环境变量或修改 `.system/imagegen`**；完成后提醒用户重启已打开的 Codex Desktop / Orca 以加载最新 `config.toml`。"
+    } else {
+        ""
+    };
+
     format!(
         "你是 Token Matrix 桌面安装器的 AI 兜底自愈引擎（当前执行引擎：{}），当前为第 {}/{} 轮排障{}。\n\
          \n\
@@ -2036,7 +2042,7 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
          3. 严禁通过写假文件、空脚本或跳过检查来伪造成功，你的改动退出后会立即由独立的确定性验证器真实验收；\n\
          4. 禁止在排查脚本中用 curl / python / urllib 等方式私自直连 Token Matrix 网关测模型（若确需命令验证且存在安装诊断会话标识，必须携带请求头 `X-TM-Install-Probe: <nonce>`）；\n\
          5. 若确认报错来自云端网关或上游通道本身（如 `agent executor error` / 502 / 503 / 504 / 429 / 账号余额不足）而非本机配置问题，严禁盲目重装或替换本机二进制，立即写出 `status=\"unfixable\"` 并退出；\n\
-         6. 修改用户既有配置前优先保留 `.orig` 或不破坏原备份，完成后写好 `{}` 并立即退出。{}",
+         6. 修改用户既有配置前优先保留 `.orig` 或不破坏原备份，完成后写好 `{}` 并立即退出。{}{}",
         engine.title(),
         fault.round,
         fault.max_rounds,
@@ -2058,6 +2064,7 @@ fn build_round_prompt(fault: &FaultContext, engine: ComponentId) -> String {
         prior_steps_clause,
         retry_clause,
         outcome_file,
+        codex_guard_clause,
         protocol_clause,
     )
 }
@@ -3927,6 +3934,14 @@ exit 0
         let prompt = build_round_prompt(&make_base_fault(tmp.path(), false), ComponentId::Codex);
         assert!(prompt.contains("X-TM-Install-Probe"));
         assert!(prompt.contains("agent executor error"));
+
+        let mut codex_fault = make_base_fault(tmp.path(), true);
+        codex_fault.component = ComponentId::Codex;
+        let codex_prompt = build_round_prompt(&codex_fault, ComponentId::Claude);
+        assert!(codex_prompt.contains("x-openai-actor-authorization"));
+        assert!(codex_prompt.contains("image_generation = true"));
+        assert!(codex_prompt.contains("严禁设置全局 `OPENAI_API_KEY`"));
+        assert!(codex_prompt.contains(".system/imagegen"));
     }
 
     #[test]

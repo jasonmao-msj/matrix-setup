@@ -1335,7 +1335,16 @@ impl SetupCoordinator {
                         &selective,
                         effective_running,
                     ) {
-                        Ok(_) => {
+                        Ok(seed_summary) => {
+                            if seed_summary.cleaned_legacy_codex_providers > 0 {
+                                self.log.record(
+                                    format!(
+                                        "[CC Switch 清理] 已清理 {} 张历史重复 Token Matrix Codex 旧卡",
+                                        seed_summary.cleaned_legacy_codex_providers
+                                    ),
+                                    Some(&api_key),
+                                );
+                            }
                             // 若当前账号启用了 Codex/Claude 且对应在线目录服务端尚未切流就绪，
                             // 先完成其余配置同步（友好名、settings.local.json 清洗等）但暂缓推进修订号，
                             // 待官网 /api/catalog/* 与网关入口上线后下次启动自动补完动态发现切换。
@@ -1344,7 +1353,10 @@ impl SetupCoordinator {
                             let claude_discovery_pending =
                                 claude_active_tm && !selective.claude_gateway_discovery_enabled;
                             if codex_remote_pending || claude_discovery_pending {
-                                actions_done.push("已同步最新模型配置（待在线模型目录就绪后自动开启实时发现）".into());
+                                actions_done.push(
+                                    "已同步最新模型配置（若已打开 Codex Desktop / Orca，重启应用生效）"
+                                        .into(),
+                                );
                                 self.log.record(
                                     format!(
                                         "[升级收敛] 基础配置已同步；在线目录尚未全部就绪 (codex_pending={codex_remote_pending}, claude_pending={claude_discovery_pending})，暂缓推进配置修订号以便上线后自动补迁"
@@ -1353,7 +1365,10 @@ impl SetupCoordinator {
                                 );
                             } else {
                                 persisted.applied_config_revision = CURRENT_CONFIG_REVISION;
-                                actions_done.push("已无感同步最新配置规则".into());
+                                actions_done.push(
+                                    "已无感同步最新配置规则（若已打开 Codex Desktop / Orca，重启应用生效）"
+                                        .into(),
+                                );
                                 self.log.record(
                                     format!(
                                         "[升级收敛] 已完成配置修订 v{} 非破坏性增量同步",
@@ -4583,12 +4598,14 @@ impl SetupCoordinator {
                         error: None,
                         touched_files: outcome.touched_files,
                     };
-                    finalize(
-                        AiRepairPhase::Succeeded,
-                        res,
-                        format!("{comp_label} 已修复并通过验证"),
-                    )
-                    .await;
+                    let done_msg = if matches!(component_key, "codex" | "orca" | "ccswitch" | "general") {
+                        format!(
+                            "{comp_label} 已修复并通过验证；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml"
+                        )
+                    } else {
+                        format!("{comp_label} 已修复并通过验证")
+                    };
+                    finalize(AiRepairPhase::Succeeded, res, done_msg).await;
                 }
                 Err(doctor::RepairLoopError::Cancelled) => {
                     let res = AiRepairResult {
@@ -4894,8 +4911,13 @@ impl SetupCoordinator {
                     true,
                 )
                 .await;
+                let restart_note = if id == ComponentId::Codex {
+                    "；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml"
+                } else {
+                    ""
+                };
                 Ok(format!(
-                    "{} 配置清洁度检查及 {}/{} 个主模型验收全部通过",
+                    "{} 配置清洁度检查及 {}/{} 个主模型验收全部通过{restart_note}",
                     id.title(),
                     results.len(),
                     results.len()
@@ -4944,7 +4966,10 @@ impl SetupCoordinator {
                     )?;
                 }
                 self.update_row(id, StepStatus::Ready, "已完成，可直接使用");
-                Ok(format!("{} 与关联 CLI 环境校验全部通过", id.title()))
+                Ok(format!(
+                    "{} 与关联 CLI 环境校验全部通过；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml",
+                    id.title()
+                ))
             }
             _ => {
                 let cc_running = desktop::is_desktop_process_running(ComponentId::Ccswitch);
@@ -5032,7 +5057,7 @@ impl SetupCoordinator {
                     verified_titles.push(cid.title());
                 }
                 Ok(format!(
-                    "通用环境体检通过（已验证 {}）",
+                    "通用环境体检通过（已验证 {}）；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml",
                     verified_titles.join(" / ")
                 ))
             }
@@ -5716,14 +5741,23 @@ impl SetupCoordinator {
                         Some(api_key),
                     );
                 }
+                if seed_summary.cleaned_legacy_codex_providers > 0 {
+                    self.log.record(
+                        format!(
+                            "[CC Switch 清理] 已清理 {} 张历史重复 Token Matrix Codex 旧卡，保留最新唯一 token-matrix 配置",
+                            seed_summary.cleaned_legacy_codex_providers
+                        ),
+                        Some(api_key),
+                    );
+                }
                 if seed_summary.ccswitch_was_running {
                     self.log.record(
-                        "已完成配置落盘（检测到 CC Switch 正在运行，重新打开其主窗口即可刷新供应商列表）",
+                        "已完成配置落盘（检测到 CC Switch 正在运行，重新打开其主窗口即可刷新供应商列表；若已打开 Codex Desktop / Orca，重启应用即可加载最新 config.toml）",
                         Some(api_key),
                     );
                 } else {
                     self.log.record(
-                        "已完成 CC Switch 与各已授权编程助手配置落盘",
+                        "已完成 CC Switch 与各已授权编程助手配置落盘（若已打开 Codex Desktop / Orca，重启应用即可加载最新 config.toml）",
                         Some(api_key),
                     );
                 }
@@ -6027,7 +6061,7 @@ impl SetupCoordinator {
                                     vec![
                                         "Orca 启动 PATH 首位解析到受管目录中的各 CLI 可执行文件".into(),
                                         "Claude settings.json 无 ANTHROPIC_MODEL / ANTHROPIC_API_KEY / ANTHROPIC_SMALL_FAST_MODEL 等冲突键".into(),
-                                        "Codex / Antigravity 配置文件合法且指向 Token Matrix 网关".into(),
+                                        "Codex config.toml 含 [model_providers.OpenAI]（base_url 含 /v1、requires_openai_auth=false、experimental_bearer_token 非空、http_headers 含非空 x-openai-actor-authorization）与 [features].image_generation=true；Antigravity config.json 合法且指向 Token Matrix 网关；严禁配置全局 OPENAI_API_KEY 或修改 .system/imagegen".into(),
                                     ],
                                     readiness_err,
                                     None,

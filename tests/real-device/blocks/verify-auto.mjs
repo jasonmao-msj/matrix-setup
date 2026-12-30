@@ -198,6 +198,46 @@ function parseTomlValue(raw) {
   return trimmed;
 }
 
+function findTomlAssignmentIndex(text) {
+  let inSingle = false;
+  let inDouble = false;
+  let escaped = false;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inDouble) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inDouble = false;
+    } else if (inSingle) {
+      if (ch === "'") inSingle = false;
+    } else if (ch === '"') {
+      inDouble = true;
+    } else if (ch === "'") {
+      inSingle = true;
+    } else if (ch === "=") {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function expandInlineTomlTable(rawValue, prefixKey, allKeys) {
+  const trimmed = rawValue.trim();
+  if (!(trimmed.startsWith("{") && trimmed.endsWith("}"))) return;
+  const inner = trimmed.slice(1, -1).trim();
+  if (!inner) return;
+  for (const item of splitTopLevelCommas(inner)) {
+    const eqIdx = findTomlAssignmentIndex(item);
+    if (eqIdx <= 0) continue;
+    const subKey = normalizeTomlKeySegments(item.slice(0, eqIdx).trim());
+    if (!subKey) continue;
+    const subRawVal = item.slice(eqIdx + 1).trim();
+    const subFullKey = `${prefixKey}.${subKey}`;
+    allKeys.set(subFullKey, parseTomlValue(subRawVal));
+    expandInlineTomlTable(subRawVal, subFullKey, allKeys);
+  }
+}
+
 export function parseSimpleToml(rawText) {
   const topKeys = new Map();
   const allKeys = new Map();
@@ -221,39 +261,20 @@ export function parseSimpleToml(rawText) {
     }
 
     // key = value (split on first '=' outside quotes)
-    let eqIdx = -1;
-    let inSingle = false;
-    let inDouble = false;
-    let escaped = false;
-    for (let i = 0; i < cleaned.length; i += 1) {
-      const ch = cleaned[i];
-      if (inDouble) {
-        if (escaped) escaped = false;
-        else if (ch === "\\") escaped = true;
-        else if (ch === '"') inDouble = false;
-      } else if (inSingle) {
-        if (ch === "'") inSingle = false;
-      } else if (ch === '"') {
-        inDouble = true;
-      } else if (ch === "'") {
-        inSingle = true;
-      } else if (ch === "=") {
-        eqIdx = i;
-        break;
-      }
-    }
+    const eqIdx = findTomlAssignmentIndex(cleaned);
     if (eqIdx <= 0) continue;
 
     const keyPart = normalizeTomlKeySegments(cleaned.slice(0, eqIdx).trim());
-    const valPart = parseTomlValue(cleaned.slice(eqIdx + 1));
+    const rawValStr = cleaned.slice(eqIdx + 1);
+    const valPart = parseTomlValue(rawValStr);
     if (!keyPart) continue;
 
+    const fullKey = currentSection ? `${currentSection}.${keyPart}` : keyPart;
     if (!currentSection) {
       topKeys.set(keyPart, valPart);
-      allKeys.set(keyPart, valPart);
-    } else {
-      allKeys.set(`${currentSection}.${keyPart}`, valPart);
     }
+    allKeys.set(fullKey, valPart);
+    expandInlineTomlTable(rawValStr, fullKey, allKeys);
   }
 
   return { topKeys, allKeys };
@@ -900,6 +921,14 @@ export const ccswitchDbAssertBlock = {
         errors.push("expectPreservedIds 必须为非空字符串数组");
       }
     }
+    if (params.expectAbsentIds !== undefined) {
+      if (
+        !Array.isArray(params.expectAbsentIds) ||
+        params.expectAbsentIds.some((id) => typeof id !== "string" || !id.trim())
+      ) {
+        errors.push("expectAbsentIds 必须为非空字符串数组");
+      }
+    }
     if (
       params.expectProxyDisabled !== undefined &&
       typeof params.expectProxyDisabled !== "boolean"
@@ -941,6 +970,11 @@ export const ccswitchDbAssertBlock = {
         failures.push(`预期保留的旧供应商 "${preservedId}" 不存在`);
       } else if (Number(row.is_current) !== 0) {
         failures.push(`旧供应商 "${preservedId}" 应为 is_current=0，实际为 ${row.is_current}`);
+      }
+    }
+    for (const absentId of params.expectAbsentIds || []) {
+      if (rowById.has(absentId)) {
+        failures.push(`预期已清理的历史重复供应商 "${absentId}" 仍存在于数据库`);
       }
     }
 
