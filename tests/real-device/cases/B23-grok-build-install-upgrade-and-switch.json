@@ -11,12 +11,14 @@
   "watchPaths": [
     "src-tauri/src/installer/ccswitch.rs",
     "src-tauri/src/installer/cli.rs",
+    "src-tauri/src/installer/tm_media.rs",
     "src-tauri/src/installer/verify.rs",
     "src-tauri/src/installer/mod.rs",
     "src-tauri/src/models.rs",
-    "src-tauri/src/state.rs"
+    "src-tauri/src/state.rs",
+    "src-tauri/crates/tm-media/src/main.rs"
   ],
-  "tags": ["grok", "ccswitch", "upgrade", "restore"],
+  "tags": ["grok", "ccswitch", "upgrade", "restore", "mcp"],
   "accountProfile": "full",
   "setup": [
     {
@@ -46,8 +48,8 @@
     "autorunAction": "install_then_switch_roundtrip:grok:xai-official",
     "steps": [
       "在 ~/.grok/config.toml 预置用户自定义 [ui] 与 [model.\"my-local\"] 表段，并在 CC Switch DB 种入 grokbuild 官方空卡片 xai-official",
-      "自动完成 Grok Build 安装、静默落盘、探针验收与往返切换（Token Matrix -> xAI Official -> Token Matrix）",
-      "验证用户自定义配置段完好保留、~/.grok/bin/grok 版本正常且 cc-switch.db 中 app_type=grokbuild 与 currentProviderGrokbuild 一致"
+      "自动完成 Grok Build 安装、静默落盘、统一媒体 MCP 工具 tm-media 注册、探针验收与往返切换（Token Matrix -> xAI Official -> Token Matrix）",
+      "验证 Grok 模型显示名为 Grok 4.7、tm-media MCP 已自动注册、用户自定义配置段完好保留、~/.grok/bin/grok 版本正常且 cc-switch.db 中 app_type=grokbuild 与 currentProviderGrokbuild 一致"
     ]
   },
   "verifyAuto": [
@@ -59,15 +61,20 @@
       "presentKeys": [
         "models.default",
         "model.grok-4.7.model",
+        "model.grok-4.7.name",
         "model.grok-4.7.base_url",
         "model.grok-4.7.api_key",
         "model.grok-4.7.api_backend",
+        "mcp_servers.tm-media.command",
+        "mcp_servers.tm-media.enabled",
         "ui.theme",
         "model.my-local.model"
       ],
       "equals": {
         "models.default": "grok-4.7",
+        "model.grok-4.7.name": "Grok 4.7",
         "model.grok-4.7.api_backend": "responses",
+        "mcp_servers.tm-media.enabled": true,
         "ui.theme": "dark",
         "model.my-local.model": "local-llm"
       }

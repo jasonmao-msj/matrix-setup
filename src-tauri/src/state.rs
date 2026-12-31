@@ -25,7 +25,8 @@ use std::path::{Path, PathBuf};
 ///   并精准清理 `cc-switch.db` 历史重复 Token Matrix Codex 旧卡（100% 保留第三方供应商卡）。
 /// - Rev 5：接入 Grok Build CLI（`~/.grok/config.toml`、`~/.grok/bin` PATH 与 CC Switch `grokbuild` 供应商落盘），
 ///   并支持老用户升级安装器后平滑保留已有 CLI 复用、提示升级 CC Switch/Orca 及补齐安装 Grok Build。
-pub const CURRENT_CONFIG_REVISION: u32 = 5;
+/// - Rev 6：修正 Grok Build 模型显示名称为可读模型名（如 `Grok 4.7`），并自动安装与注册本地统一媒体工具 `tm-media` MCP。
+pub const CURRENT_CONFIG_REVISION: u32 = 6;
 
 const STATE_SCHEMA_VERSION: u32 = 1;
 const STATE_FILE_NAME: &str = "setup-state.json";
@@ -344,8 +345,8 @@ mod tests {
     }
 
     #[test]
-    fn infers_active_from_grok_config_and_grokbuild_db_and_revision_is_five() {
-        assert_eq!(CURRENT_CONFIG_REVISION, 5);
+    fn infers_active_from_grok_config_and_grokbuild_db_and_revision_is_six() {
+        assert_eq!(CURRENT_CONFIG_REVISION, 6);
 
         // 1. Live ~/.grok/config.toml 指向 Token Matrix 网关
         let home = TempDir::new().unwrap();

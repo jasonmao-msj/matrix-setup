@@ -77,12 +77,24 @@ export async function syncProjectVersion(versionRaw, { repoRoot = defaultRepoRoo
   const cargoTomlNext = replaceCargoTomlPackageVersion(cargoTomlRaw, version);
   await fs.writeFile(cargoTomlPath, cargoTomlNext, "utf8");
 
+  const tmMediaTomlPath = path.join(repoRoot, "src-tauri", "crates", "tm-media", "Cargo.toml");
+  let syncedTmMedia = false;
+  try {
+    const tmMediaRaw = await fs.readFile(tmMediaTomlPath, "utf8");
+    const tmMediaNext = replaceCargoTomlPackageVersion(tmMediaRaw, version);
+    await fs.writeFile(tmMediaTomlPath, tmMediaNext, "utf8");
+    syncedTmMedia = true;
+  } catch (err) {
+    if (err?.code !== "ENOENT") throw err;
+  }
+
   if (refreshCargoLock) {
-    execFileSync(
-      "cargo",
-      ["update", "-p", "matrix-setup", "--offline", "--manifest-path", cargoTomlPath],
-      { stdio: "inherit" },
-    );
+    const updateArgs = ["update", "-p", "matrix-setup"];
+    if (syncedTmMedia) {
+      updateArgs.push("-p", "tm-media");
+    }
+    updateArgs.push("--offline", "--manifest-path", cargoTomlPath);
+    execFileSync("cargo", updateArgs, { stdio: "inherit" });
   }
 
   return { version };

@@ -149,6 +149,42 @@ function resolveInstalledBundleDir(executablePath) {
   return candidates[0];
 }
 
+async function verifyBundledTmMedia(bundleDir, bundleTarget) {
+  const isWindowsTarget = String(bundleTarget || "").startsWith("windows-");
+  const binName = isWindowsTarget ? "tm-media.exe" : "tm-media";
+  const binPath = join(bundleDir, "tools", binName);
+  assert.ok(existsSync(binPath), `安装包内缺少内置统一媒体 MCP 工具: ${binPath}`);
+
+  const info = await stat(binPath);
+  assert.ok(
+    info.size > 100 * 1024,
+    `内置 tm-media 体积异常偏小 (${info.size} bytes)，疑似未嵌入真实二进制`
+  );
+  const sha = await sha256File(binPath);
+  console.log(
+    `[e2e] 已核验内置 tm-media (${(info.size / 1048576).toFixed(1)} MB, sha256=${sha.slice(0, 12)}...)`
+  );
+
+  if (hostMatchesBundleTarget(bundleTarget)) {
+    if (process.platform !== "win32") {
+      await chmod(binPath, 0o755);
+    }
+    const verRun = spawnSync(binPath, ["--version"], {
+      encoding: "utf8",
+      timeout: 15_000,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    assert.equal(
+      verRun.status,
+      0,
+      `内置 tm-media --version 启动失败 (exit=${verRun.status}): ${verRun.stderr}`
+    );
+    const out = String(verRun.stdout || "").trim();
+    assert.match(out, /^tm-media\s+\d+\.\d+\.\d+/, `tm-media --version 输出异常: ${out}`);
+    console.log(`[e2e] 原生启动核验通过 tm-media: ${out}`);
+  }
+}
+
 async function verifyEmbeddedOfflineBundle(executablePath, componentsDir = "") {
   assert.ok(executablePath && existsSync(executablePath), `未找到已安装的桌面可执行文件: ${executablePath}`);
   const bundleDir = resolveInstalledBundleDir(executablePath);
@@ -157,6 +193,7 @@ async function verifyEmbeddedOfflineBundle(executablePath, componentsDir = "") {
 
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   assert.equal(manifest.stub, false, "正式安装包严禁携带 --stub 开发占位清单");
+  await verifyBundledTmMedia(bundleDir, manifest.target);
 
   if (manifest.mode === "thin") {
     assert.ok(

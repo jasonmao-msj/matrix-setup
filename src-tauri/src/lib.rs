@@ -1201,8 +1201,10 @@ mod acl_consistency_tests {
         let sample_post_upgrade = PostUpgradeNotice {
             from_version: "0.5.8".into(),
             to_version: "0.5.9".into(),
-            summary: "已完成平滑升级".into(),
-            reconcile_status: ReconcileStatus::Completed,
+            title: "发现新版本，建议安装".into(),
+            summary: "发现新版本，建议安装".into(),
+            items: vec!["更新模型名称与客户端配置".into()],
+            reconcile_status: ReconcileStatus::PendingConfirm,
             deferred_reason: None,
             pending_components: vec!["codex".into()],
         };

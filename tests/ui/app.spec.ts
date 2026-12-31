@@ -586,8 +586,10 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
       postUpgradeNotice: null as {
         fromVersion: string;
         toVersion: string;
+        title: string;
         summary: string;
-        reconcileStatus: "running" | "completed" | "deferred" | "needsAttention";
+        items: string[];
+        reconcileStatus: "pendingConfirm" | "running" | "completed" | "deferred" | "needsAttention";
         deferredReason: string | null;
         pendingComponents: string[];
       } | null,
@@ -702,16 +704,18 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
   const banner = page.locator(".update-banner");
   await expect(banner).toBeVisible();
   await expect(banner).toContainText("发现新版本 v0.4.2");
+  await expect(banner).toContainText("建议安装新版，升级过程不影响已有配置");
 
-  // 1. 点击在线升级：进入后台静默下载（不阻塞界面）
-  await banner.getByRole("button", { name: "在线升级" }).click();
+  // 1. 点击确认：进入后台静默下载，主按钮禁用并明确展示「正在更新中…」
+  await banner.getByRole("button", { name: "确认" }).click();
   await expect(banner).toContainText("正在后台下载 v0.4.2");
   await expect(banner).toContainText("50%");
   await expect(banner).toContainText("不影响当前操作");
+  await expect(page.getByRole("button", { name: "正在更新中…" })).toBeDisabled();
 
-  // 2. 取消后可暂不升级隐藏横幅
+  // 2. 取消后可点「稍后」隐藏横幅，主按钮恢复可点击「一键安装」
   await banner.getByRole("button", { name: "取消" }).click();
-  await page.getByRole("button", { name: "暂不升级" }).click();
+  await banner.getByRole("button", { name: "稍后" }).click();
   await expect(banner).toHaveCount(0);
 
   // 3. 安装失败后展示推荐在线升级提示与浏览器兜底
@@ -771,14 +775,18 @@ test("安装进行中禁止立即重启升级 + 升级重启后展示挂起环�
       postUpgradeNotice: {
         fromVersion: "0.5.6",
         toVersion: "0.5.7",
-        summary: "已升级至 v0.5.7，有 1 项环境同步待应用",
+        title: "部分更新待完成",
+        summary: "有 1 项环境同步待应用",
+        items: ["检测到 CC Switch 本地代理正在运行，请先退出 CC Switch 后一键同步新版配置"],
         reconcileStatus: "deferred",
         deferredReason: "检测到 CC Switch 本地代理正在运行，请先退出 CC Switch 后一键同步新版配置",
         pendingComponents: ["CC Switch 配置"],
       } as null | {
         fromVersion: string;
         toVersion: string;
+        title: string;
         summary: string;
+        items: string[];
         reconcileStatus: string;
         deferredReason: string | null;
         pendingComponents: string[];
@@ -826,7 +834,9 @@ test("安装进行中禁止立即重启升级 + 升级重启后展示挂起环�
           mockState.postUpgradeNotice = {
             fromVersion: "0.5.6",
             toVersion: "0.5.7",
-            summary: "已升级至 v0.5.7：已无感同步最新配置规则",
+            title: "已更新至 v0.5.7",
+            summary: "已更新至 v0.5.7",
+            items: ["已同步最新模型与客户端配置"],
             reconcileStatus: "completed",
             deferredReason: null,
             pendingComponents: [],
@@ -2316,4 +2326,137 @@ test("6 大组件主舞台：展示 Grok Build 图标与模型探针，老用户
   await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
   await expect(page.locator(".glass-sheet")).toContainText("Grok Build");
   await expect(page.locator(".glass-sheet")).toContainText("grok-4.7");
+});
+
+test("启动只读更新说明卡片：结构化列表、零 config.toml 文案、确认/稍后与更新中禁用主按钮", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.6.1",
+      updateInfo: {
+        currentVersion: "0.6.1",
+        latestVersion: "0.6.1",
+        hasUpdate: false,
+        publishedAt: null,
+        fileSize: null,
+        installNote: null,
+        source: "website",
+      },
+      updateState: {
+        phase: "idle",
+        targetVersion: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        percent: null,
+        speedBytesPerSec: null,
+        sourceLabel: null,
+        canApplyInPlace: true,
+        inPlaceBlockReason: null,
+        error: null,
+      },
+      postUpgradeNotice: {
+        fromVersion: "0.6.0",
+        toVersion: "0.6.1",
+        title: "发现新版本，建议安装",
+        summary: "发现新版本，建议安装",
+        items: [
+          "优化 Grok 模型显示名称（如 Grok 4.7）",
+          "内置统一媒体工具（支持对话直接生图与生视频）",
+          "同步最新模型与客户端配置",
+        ],
+        reconcileStatus: "pendingConfirm",
+        deferredReason: null,
+        pendingComponents: ["统一媒体工具"],
+      },
+      connected: true,
+      accountEmail: "demo@example.com",
+      maskedKey: "sk-t••••3456",
+      planReady: true,
+      authorizedAgentCount: 4,
+      target: "windows-x64",
+      bundleMode: "thin",
+      installOrca: true,
+      hasInstalled: true,
+      installDir: "C:\\Users\\demo\\.local\\bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        { id: "codex", title: "Codex CLI", kind: "cli", status: "ready", installed: true, version: "0.178.0", selectedModel: "gpt-6.3-astra", detail: "已就绪", modelProbes: [] },
+        { id: "grok", title: "Grok Build", kind: "cli", status: "ready", installed: true, version: "1.0.122", selectedModel: "grok-4.7", detail: "已就绪", modelProbes: [] },
+        { id: "orca", title: "Orca", kind: "desktop", status: "ready", installed: true, version: "1.4.327", selectedModel: null, detail: "已就绪" },
+      ],
+      events: [],
+    };
+    let resolveConfirm: (() => void) | null = null;
+    Reflect.set(window, "__RESOLVE_RECONCILE__", () => resolveConfirm?.());
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        if (cmd === "setup_apply_deferred_reconcile") {
+          mockState.postUpgradeNotice = {
+            ...mockState.postUpgradeNotice,
+            title: "正在更新环境与配置…",
+            summary: "正在更新环境与配置…",
+            items: ["正在同步配置与组件，请稍候…"],
+            reconcileStatus: "running",
+          };
+          await new Promise<void>((resolve) => {
+            resolveConfirm = resolve;
+          });
+          mockState.postUpgradeNotice = {
+            fromVersion: "0.6.0",
+            toVersion: "0.6.1",
+            title: "已更新至 v0.6.1",
+            summary: "已更新至 v0.6.1",
+            items: [
+              "已同步最新模型与客户端配置",
+              "已配置统一媒体工具（支持对话直接生图与生视频）",
+              "若已打开 Orca，重启即可生效",
+            ],
+            reconcileStatus: "completed",
+            deferredReason: null,
+            pendingComponents: [],
+          };
+          return structuredClone(mockState);
+        }
+        if (cmd === "setup_dismiss_post_upgrade_notice") {
+          return { ...structuredClone(mockState), postUpgradeNotice: null };
+        }
+        return null;
+      },
+    });
+  });
+
+  await page.setViewportSize({ width: 600, height: 640 });
+  await page.goto("/");
+
+  // 1. 待确认更新卡片采用清晰列表布局，无 config.toml 字样
+  const card = page.locator(".post-upgrade-banner");
+  await expect(card).toBeVisible();
+  await expect(card).toContainText("发现新版本，建议安装");
+  await expect(card.locator("ul.update-banner-list li")).toHaveCount(3);
+  await expect(card.getByRole("button", { name: "确认" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "稍后" })).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("config.toml");
+
+  // 2. 点击「确认」后更新中禁用主按钮并显示「正在更新中…」
+  await card.getByRole("button", { name: "确认" }).click();
+  await expect(page.getByRole("button", { name: "正在更新中…" })).toBeDisabled();
+
+  // 3. 更新完成后展示完成列表与精简重启提示
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__RESOLVE_RECONCILE__");
+    if (typeof fn === "function") fn();
+  });
+  await expect(card).toContainText("已更新至 v0.6.1");
+  await expect(card.locator("ul.update-banner-list li")).toHaveCount(3);
+  await expect(page.locator(".ready-restart-hint")).toHaveText("若已打开 Orca，重启即可生效");
+  await expect(page.locator("body")).not.toContainText("config.toml");
 });

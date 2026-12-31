@@ -86,12 +86,19 @@ export interface UpdateDownloadState {
   error: string | null;
 }
 
-export type ReconcileStatus = "running" | "completed" | "deferred" | "needsAttention";
+export type ReconcileStatus =
+  | "pendingConfirm"
+  | "running"
+  | "completed"
+  | "deferred"
+  | "needsAttention";
 
 export interface PostUpgradeNotice {
   fromVersion: string;
   toVersion: string;
+  title: string;
   summary: string;
+  items: string[];
   reconcileStatus: ReconcileStatus;
   deferredReason: string | null;
   pendingComponents: string[];
@@ -321,7 +328,7 @@ export const FALLBACK_REPAIR_COMPONENTS: InstallerRepairComponentPreset[] = [
       {
         id: "grok-connect-fail",
         label: "Grok 对话报错 / 提示未登录",
-        description: "config.toml 路由失效、要求 xAI 登录或残留代理占位符",
+        description: "提示未登录、无法连接或配置异常",
         symptomPrompt: "",
       },
       {

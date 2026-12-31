@@ -192,6 +192,27 @@ jobs:
           "TAURI_WIN_SIGN_CONFIG=$($signCfgPath -replace '\\', '/')" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "[sign] 已接入 Tauri signCommand（将自动覆盖主程序、NSIS 插件、uninstall.exe 与最终安装包）"
 
+      - name: 构建并内嵌统一媒体 MCP 二进制 tm-media (${{ matrix.bundle_target }})
+        shell: bash
+        env:
+          WIN_CERT_PWD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p tm-media --target ${{ matrix.rust_target }}
+          bin_name="tm-media"
+          if [[ "${{ matrix.bundle_target }}" == windows-* ]]; then
+            bin_name="tm-media.exe"
+          fi
+          src="src-tauri/target/${{ matrix.rust_target }}/release/$bin_name"
+          dest_dir="src-tauri/resources/bundle/tools"
+          mkdir -p "$dest_dir"
+          cp "$src" "$dest_dir/$bin_name"
+          if [[ "${{ matrix.bundle_target }}" != windows-* ]]; then
+            chmod +x "$dest_dir/$bin_name"
+          elif [[ -n "${WIN_SIGNTOOL_PATH:-}" ]]; then
+            node scripts/windows-sign.mjs "$dest_dir/$bin_name"
+          fi
+          ls -lh "$dest_dir/$bin_name"
+
       - name: 构建桌面安装包 (${{ needs.plan_matrix.outputs.bundle_mode }} / ${{ matrix.bundle_kind }})
         shell: bash
         env:
