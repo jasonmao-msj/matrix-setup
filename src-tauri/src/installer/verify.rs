@@ -686,6 +686,8 @@ pub fn verify_orca_cli_readiness(
             .parent()
             .map(norm_path)
             .unwrap_or_else(|| norm_path(bin_dir));
+        let canon_expected =
+            fs::canonicalize(&expected_bin).unwrap_or_else(|_| expected_bin.clone());
         let first_resolved = search_dirs.iter().find_map(|dir| {
             let cand = dir.join(expected_name);
             if cand.is_file() {
@@ -695,7 +697,11 @@ pub fn verify_orca_cli_readiness(
             }
         });
         match first_resolved {
-            Some((dir_key, _)) if dir_key == expected_dir_key => {}
+            Some((dir_key, cand))
+                if dir_key == expected_dir_key
+                    || fs::canonicalize(&cand)
+                        .map(|c| c == canon_expected)
+                        .unwrap_or(false) => {}
             Some((_, other)) => {
                 errors.push(format!(
                     "Orca 启动 PATH 优先解析到了外部 {} ({})，而非标准路径 {}",

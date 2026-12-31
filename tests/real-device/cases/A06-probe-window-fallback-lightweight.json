@@ -26,7 +26,7 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.grok", "~/.cc-switch"]
     },
     {
       "block": "start_mock_gateway",
@@ -49,10 +49,11 @@
       "expectComponents": {
         "codex": "ready",
         "claude": "ready",
-        "agy": "ready"
+        "agy": "ready",
+        "grok": "ready"
       },
-      "expectMinProbes": 3,
-      "expectMaxProbes": 3
+      "expectMinProbes": 4,
+      "expectMaxProbes": 4
     },
     {
       "block": "mock_gateway_assert",

@@ -3483,12 +3483,14 @@ fn strip_tm_grok_sections(raw: &str, gw_lower: &str) -> String {
 
     let mut remove_models_root = false;
     if let Some(models_tbl) = doc.get_mut("models").and_then(|m| m.as_table_like_mut()) {
-        let default_removed = models_tbl
-            .get("default")
-            .and_then(|v| v.as_str())
-            .is_some_and(|d| removed_names.iter().any(|r| r == d));
-        if default_removed {
-            models_tbl.remove("default");
+        for role_key in ["default", "session_summary", "web_search", "image_description"] {
+            let role_removed = models_tbl
+                .get(role_key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| removed_names.iter().any(|r| r == d));
+            if role_removed {
+                models_tbl.remove(role_key);
+            }
         }
         remove_models_root = models_tbl.is_empty();
     }
@@ -3510,19 +3512,21 @@ fn merge_grok_card_into_live(live_raw: &str, card_toml: &str) -> Result<String, 
         live_raw.parse::<DocumentMut>().unwrap_or_else(|_| DocumentMut::new())
     };
 
-    if let Some(default_name) = card_doc
-        .get("models")
-        .and_then(|m| m.as_table_like())
-        .and_then(|m| m.get("default"))
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(card_models_roles) = card_doc.get("models").and_then(|m| m.as_table_like()) {
         if !live_doc.contains_table("models") {
             live_doc["models"] = Item::Table(Table::new());
         }
         if let Some(models_tbl) = live_doc["models"].as_table_mut() {
-            models_tbl["default"] = value(default_name);
+            for role_key in ["default", "session_summary", "web_search", "image_description"] {
+                if let Some(role_val) = card_models_roles
+                    .get(role_key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    models_tbl[role_key] = value(role_val);
+                }
+            }
         }
     }
 
@@ -3553,6 +3557,11 @@ pub fn build_grok_provider_config_toml(
     let mut doc = DocumentMut::new();
     let mut models_tbl = Table::new();
     models_tbl["default"] = value(model);
+    // Grok Build CLI 1.0.122 内置 session_summary/web_search/image_description 默认回落到 grok-4.6；
+    // 统一绑定到当前已授权的主模型，避免后台标题生成与辅助调用静默越权请求未配置模型。
+    models_tbl["session_summary"] = value(model);
+    models_tbl["web_search"] = value(model);
+    models_tbl["image_description"] = value(model);
     doc["models"] = Item::Table(models_tbl);
 
     let mut model_root = Table::new();
@@ -3657,6 +3666,9 @@ pub fn inject_grok_probe_header_toml(
     }
     if let Some(models_tbl) = doc["models"].as_table_mut() {
         models_tbl["default"] = value(effective_model.as_str());
+        models_tbl["session_summary"] = value(effective_model.as_str());
+        models_tbl["web_search"] = value(effective_model.as_str());
+        models_tbl["image_description"] = value(effective_model.as_str());
     }
     if !doc.contains_table("model") {
         let mut m = Table::new();
