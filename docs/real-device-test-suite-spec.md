@@ -10,7 +10,7 @@
 通过 **「标准化案例库（`cases/*.json`）+ 跨平台积木库（`blocks/*.mjs`）+ 点将与执行引擎（`run-plan.mjs`）」** 解决三个核心问题：
 1. **防假阳性**：框架与 `npm test` 静态契约强制要求所有自动验收 Case 具备真实可执行程序、显式终态断言（`autorun_result_assert`）与干净快照隔离，禁止静默跳过或仅凭进程退出码 `0` 判绿。
 2. **防复发**：每一条真实用户线上异常反馈都沉淀为独立 JSON Case，绑定源码 `watchPaths`，后续改动相关文件自动触发点将。
-3. **控成本**：公开仓 GitHub Actions 云端 VM 配合本地 0 元回环 Mock 网关自动覆盖全部无 GUI/提权依赖的核心、脏电脑与 AI 排障控制流（当前 Windows 25 条 / macOS 24 条，实时数量以 `npm run test:plan -- --preset cloud` 为准）；真机只跑物理不可替代的 `device-only` 项；真实大模型付费项默认关闭。
+3. **控成本**：公开仓 GitHub Actions 云端 VM 配合本地 0 元回环 Mock 网关自动覆盖全部无 GUI/提权依赖的核心、脏电脑与 AI 排障控制流（当前 Windows 34 条 / macOS 34 条 / Linux 33 条，实时数量以 `npm run test:plan -- --preset cloud` 为准）；真机只跑物理不可替代的 `device-only` 项；真实大模型付费项默认关闭。
 
 ```text
 tests/
@@ -45,8 +45,8 @@ tests/
 
 | `tier` | 触发时机 | 模型费用 | 职责 |
 | --- | --- | --- | --- |
-| `ci-basic` | 每次 PR / push | 0 元 | Node 契约与积木单测、前端构建、双平台 Playwright UI 回归、Rust 单测（含前后端 TS/Rust 序列化字段对齐） |
-| `bundle-check` | 打包流水线 / 升级 5 大制品 | 0 元 | 核验安装包及 `thin` 预压缩组件双重 SHA-256、伴随文件完整性与原生 CLI `--version` 启动 |
+| `ci-basic` | 每次 PR / push | 0 元 | Node 契约与积木单测、前端构建、三平台 Playwright UI 回归、Rust 单测（含前后端 TS/Rust 序列化字段对齐） |
+| `bundle-check` | 打包流水线 / 升级 6 大制品 | 0 元 | 核验安装包及 `thin` 预压缩组件双重 SHA-256、伴随文件完整性与原生 CLI `--version` 启动 |
 | `device-core` | 云端 VM 回归 / 发版前真机验收 | 0 元（云端 Mock）或极低（真机探针） | 干净安装、老用户脏配置迁移、CC Switch 联动与往返切换、PATH 置顶、Win 热替换、COS 回退与缓存校验 |
 | `ai-repair` | 改 `doctor/`、`repair.rs`、`site_config.rs` 或发大版 | 默认 0 元（`aiMode: "mock"`） | 自动 AI 兜底、多引擎顺位切换、零信任防假成功拦截、常驻「AI 修复」（含多模态截图与禁开免费窗） |
 
@@ -74,13 +74,13 @@ tests/
 ### 3.1 跨平台路径占位符（`blocks/paths.mjs`）
 
 严禁在 Case 或夹具中硬编码个人绝对路径，统一使用以下占位符：
-- `~` / `$HOME`：用户主目录（Windows `USERPROFILE` / macOS `HOME`）
-- `$MANAGED_BIN_DIR`：跨平台官方标准用户级 CLI 目录 `~/.local/bin`（Claude Code、Antigravity CLI 及 macOS Codex 入口）
-- `$CODEX_BIN_DIR`：Codex CLI 官方可见目录（Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` / macOS `~/.local/bin`；快照 `~/.codex` 或 `$MANAGED_BIN_DIR` 时在 Windows 上自动联动保护 `$CODEX_BIN_DIR`）
-- `$APP_LOG_FILE`：Windows `%APPDATA%\com.tokenmatrix.setup\logs\setup.log` / macOS `~/Library/Application Support/com.tokenmatrix.setup/logs/setup.log`
+- `~` / `$HOME`：用户主目录（Windows `USERPROFILE` / macOS & Linux `HOME`）
+- `$MANAGED_BIN_DIR`：跨平台官方标准用户级 CLI 目录 `~/.local/bin`（Claude Code、Antigravity CLI 及 macOS / Linux Codex 入口）
+- `$CODEX_BIN_DIR`：Codex CLI 官方可见目录（Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin` / macOS & Linux `~/.local/bin`；快照 `~/.codex` 或 `$MANAGED_BIN_DIR` 时在 Windows 上自动联动保护 `$CODEX_BIN_DIR`）
+- `$APP_LOG_FILE`：Windows `%APPDATA%\com.tokenmatrix.setup\logs\setup.log` / macOS `~/Library/Application Support/com.tokenmatrix.setup/logs/setup.log` / Linux `~/.local/share/com.tokenmatrix.setup/logs/setup.log`
 - `$COMPONENT_CACHE_DIR`：瘦包组件缓存目录（支持 `TOKEN_MATRIX_COMPONENT_CACHE_DIR` 隔离）
 - `$TMP_DIR`：当前 Case 专属临时目录（结束后自动清理）
-- `$EXE`：Windows `.exe` / macOS 空字符串
+- `$EXE`：Windows `.exe` / macOS & Linux 空字符串
 
 ### 3.2 `action` 自动执行能力与防假阳性门禁
 

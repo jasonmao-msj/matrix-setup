@@ -35,6 +35,10 @@ on:
         description: 可选：逗号分隔指定单条或多条 Case ID（留空则按 preset 执行）
         type: string
         default: ""
+      since_ref:
+        description: 可选增量对比基线（如 v0.6.3），传入时按 watchPaths 仅跑命中改动用例与发版必跑项；留空跑全量 preset
+        type: string
+        default: ""
       include_ai_live:
         description: 显式开启精选真实大模型付费项（需仓库已配置 TOKEN_MATRIX_E2E_KEY，默认关闭防烧钱）
         type: boolean
@@ -83,6 +87,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ inputs.since_ref != '' && 0 || 1 }}
 
       - uses: actions/setup-node@v4
         with:
@@ -93,7 +99,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config xvfb dbus-x11 gnome-keyring unzip
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config xvfb xauth dbus-x11 gnome-keyring unzip
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -202,7 +208,7 @@ jobs:
           shopt -s nullglob
           debs=(src-tauri/target/${{ matrix.rust_target }}/release/bundle/deb/*.deb)
           [[ ${#debs[@]} -eq 1 ]] || { echo "预期唯一 DEB 安装包，实际: ${#debs[@]}"; exit 1; }
-          sudo apt-get install -y "./${debs[0]}"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "./${debs[0]}"
           exe_path=$(command -v matrix-setup || command -v token-matrix || true)
           [[ -n "$exe_path" ]] || { echo "未找到已安装的 Linux 主程序"; exit 1; }
           echo "[cloud-e2e] Linux 主程序就绪: $exe_path"
@@ -218,6 +224,7 @@ jobs:
           TOKEN_MATRIX_E2E_KEY: ${{ secrets.TOKEN_MATRIX_E2E_KEY }}
           PRESET_INPUT: ${{ inputs.preset }}
           CASE_IDS_INPUT: ${{ inputs.case_ids }}
+          SINCE_REF_INPUT: ${{ inputs.since_ref }}
           INCLUDE_AI_LIVE: ${{ inputs.include_ai_live }}
         run: |
           mkdir -p tests/real-device/reports
@@ -229,6 +236,9 @@ jobs:
             cmd+=(--ids "$CASE_IDS_INPUT")
           else
             cmd+=(--preset "$PRESET_INPUT")
+            if [[ -n "$SINCE_REF_INPUT" ]]; then
+              cmd+=(--since "$SINCE_REF_INPUT")
+            fi
           fi
           if [[ -n "${TM_THIN_COMPONENTS_DIR:-}" ]]; then
             cmd+=(--components-dir "$TM_THIN_COMPONENTS_DIR")

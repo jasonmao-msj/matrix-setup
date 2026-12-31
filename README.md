@@ -1,14 +1,14 @@
 # matrix-setup（Token Matrix 安装助手）
 
-基于 Tauri 2、Vue 3、TypeScript 与 Rust 构建的 Token Matrix 桌面安装助手。当前保障目标平台为 **Windows（`x64` / `arm64`，最高优先级）** 与 **macOS（`arm64` / `x64`）**。
+基于 Tauri 2、Vue 3、TypeScript 与 Rust 构建的 Token Matrix 桌面安装助手。当前保障目标平台为 **Windows（`x64` / `arm64`，最高优先级）**、**macOS（`arm64` / `x64`）** 与 **Linux（`x64` / `arm64` `.deb`）**。
 
-目标是在 **5 分钟以内**（常规环境 **40 ~ 90 秒**）为用户一键装齐并激活 **CC Switch**、必装工作台 **Orca**，以及当前账号已授权的三大编程 Agent（**Codex CLI**、**Claude Code**、**Antigravity CLI**）。
+目标是在 **5 分钟以内**（常规环境 **40 ~ 90 秒**）为用户一键装齐并激活 **CC Switch**、必装工作台 **Orca**，以及当前账号已授权的四大编程 Agent（**Codex CLI**、**Claude Code**、**Antigravity CLI**、**Grok Build**）。
 
 详细架构见 [ARCHITECTURE.md](./ARCHITECTURE.md)，测试与验收规范见 [TESTING.md](./TESTING.md)，官网与发版对接契约见 [docs/website-release-integration.md](./docs/website-release-integration.md)。
 
 ## 核心能力
 
-- **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：默认分发约 5 ~ 10 MB 瘦安装包，面向 5 大官方原生制品（`CC Switch`、`Orca`、`Codex CLI`、`Claude Code`、`Antigravity CLI`，版本与最低下限统一以 `scripts/bundle-catalog.json` 为准），按需从国内 COS 加速源、官网镜像或上游并发分片拉取预压缩原生制品，执行传输流与解压后二进制双重 SHA-256 校验并落盘本地组件缓存（重装零重复流量）；同时保留 `--mode offline` 单文件全量离线封装模式。
+- **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：默认分发约 5 ~ 10 MB 瘦安装包，面向 6 大官方原生制品（`CC Switch`、`Orca`、`Codex CLI`、`Claude Code`、`Antigravity CLI`、`Grok Build`，版本与最低下限统一以 `scripts/bundle-catalog.json` 为准），按需从国内 COS 加速源、官网镜像或上游并发分片拉取预压缩原生制品，执行传输流与解压后二进制双重 SHA-256 校验并落盘本地组件缓存（重装零重复流量）；同时保留 `--mode offline` 单文件全量离线封装模式。
 - **账号直登、Deep Link、余额校验与动态模型规划**：支持邮箱密码 + 2FA 登录、API Key 粘贴连接及官网 `tokenmatrix://connect?key=...` 单实例唤起；结合 `GET /api/installer/balance`（¥10 最低安装门槛校验）、`GET /api/installer/config` 与 `GET /v1/models` 动态规划授权 Agent、6 档精选模型及网关 `clientConstraints` 最低版本要求，未授权组件自动标记 `skipped`；首次安装探针通过网关直免扣豁免并隔离记录至 `consumer_payg_probe_logs`，模型钱包余额与 C 端用量零变动。
 - **内嵌 Orca 钱包插件离线安装与零登录只读交接**：内置官方 `token-matrix-orca-wallet` 精简 8 文件离线包，安装 Orca 后自动释放至 `~/.token-matrix/orca-wallet-plugin/current`、对旧版或共存 `jasonmao-msj.wallet` 自动去重升级并通过 fail-closed 权限白名单审批；同时经 `POST /api/plugin/oauth/exchange-installer` 换发绑定 `keyFingerprint` 的 `wallet:read` 只读凭据实现首次零登录认领与退登/切号即时销毁，绝不向插件传递模型 API Key。
 - **Windows 优先的确定性安装内核**：
@@ -40,7 +40,7 @@ npm run bundle:prepare -- --mode offline --target windows-x64
 npm run tauri -- build --target x86_64-pc-windows-msvc --bundles nsis -- --locked
 ```
 
-3. 发版前锁步同步五处版本号：
+3. 发版前锁步同步六处版本号：
 
 ```sh
 node scripts/sync-version.mjs --version 0.6.0
@@ -56,6 +56,6 @@ cargo check --locked --manifest-path src-tauri/Cargo.toml
 cargo test --locked --manifest-path src-tauri/Cargo.toml
 ```
 
-- **日常 CI（`.github/workflows/ci.yml`）**：在 `windows-latest` 与 `macos-latest` 双平台执行 Node 单测（含真机案例契约、积木隔离单测与 PII 门禁）、前端构建、Playwright UI 回归及 Rust 编译与单测（含 Rust `serde` 与前端 `src/setup.ts` 双向接口契约校验）。
-- **云端 VM 自动 E2E（`.github/workflows/cloud-e2e.yml`）**：在一次性 Windows + macOS VM 上构建真实瘦安装包，配合本地 0 元 Mock 网关跑完 `preset=cloud` 全套自动验收案例集。
-- **打包与发布流水线（`.github/workflows/offline-bundle.yml`）**：构建四平台安装包（`windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`），执行代码签名、`e2e:verify` 制品完整性核验与 0 元 Mock `smoke` 回归门禁，直推腾讯云 COS 后原子转正 GitHub Release 并通过 Webhook 通知官网同步。
+- **日常 CI（`.github/workflows/ci.yml`）**：在 `windows-latest`、`macos-latest` 与 `ubuntu-24.04` 三平台执行 Node 单测（含真机案例契约、积木隔离单测与 PII 门禁）、前端构建、Playwright UI 回归及 Rust 编译与单测（含 Rust `serde` 与前端 `src/setup.ts` 双向接口契约校验）。
+- **云端 VM 自动 E2E（`.github/workflows/cloud-e2e.yml`）**：在一次性 Windows + macOS + Linux VM 上构建真实瘦安装包，配合本地 0 元 Mock 网关跑完 `preset=cloud` 全套自动验收案例集（支持传入 `since_ref` 按 `watchPaths` 增量验收）。
+- **打包与发布流水线（`.github/workflows/offline-bundle.yml`）**：构建 6 目标平台安装包（`windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64`），执行代码签名、`e2e:verify` 制品完整性核验与 0 元 Mock `smoke` 回归门禁，并发上传 Release 产物并直推腾讯云 COS 后原子转正 GitHub Release，再通过 Webhook 通知官网同步。

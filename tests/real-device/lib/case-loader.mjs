@@ -534,6 +534,7 @@ export function selectCases(
   {
     platform = "all",
     changedFiles = [],
+    diffMode = false,
     preset = "",
     ids = [],
     includeAiLive = false,
@@ -550,6 +551,7 @@ export function selectCases(
   }
   const filterOnlyCloud = onlyCloudAuto || Boolean(presetSpec?.onlyCloudAuto);
   const filterExcludeCloud = excludeCloudAuto || Boolean(presetSpec?.excludeCloudAuto);
+  const useDiffFilter = Boolean(diffMode || changedFiles.length > 0);
 
   const selected = [];
   const skippedLive = [];
@@ -593,27 +595,30 @@ export function selectCases(
 
     const reasons = [];
 
+    const presetReasons = [];
     if (presetSpec) {
       if (presetSpec.includeAllActive) {
-        reasons.push(`[预设:${preset}]`);
+        presetReasons.push(`[预设:${preset}]`);
       } else {
         if (presetSpec.includeAlwaysRun && c.alwaysRunOnRelease) {
-          reasons.push("[发版必跑]");
+          presetReasons.push("[发版必跑]");
         }
         if (Array.isArray(presetSpec.tiers) && presetSpec.tiers.includes(c.tier)) {
-          reasons.push(`[档位:${c.tier}]`);
+          presetReasons.push(`[档位:${c.tier}]`);
         }
         if (Array.isArray(presetSpec.tags) && Array.isArray(c.tags)) {
           const hitTags = c.tags.filter((t) => presetSpec.tags.includes(t));
           if (hitTags.length > 0) {
-            reasons.push(`[标签:${hitTags.slice(0, 2).join(",")}]`);
+            presetReasons.push(`[标签:${hitTags.slice(0, 2).join(",")}]`);
           }
         }
       }
-    } else {
-      // Default diff-based selection mode
-      if (c.alwaysRunOnRelease) {
-        reasons.push("[发版必跑]");
+    }
+
+    const diffReasons = [];
+    if (!presetSpec || useDiffFilter) {
+      if ((!presetSpec || presetSpec.includeAllActive || presetSpec.includeAlwaysRun) && c.alwaysRunOnRelease) {
+        diffReasons.push("[发版必跑]");
       }
       if (changedFiles.length > 0) {
         const hitFiles = [];
@@ -624,9 +629,22 @@ export function selectCases(
         }
         if (hitFiles.length > 0) {
           const unique = [...new Set(hitFiles)].slice(0, 3);
-          reasons.push(`[命中改动:${unique.join(",")}]`);
+          diffReasons.push(`[命中改动:${unique.join(",")}]`);
         }
       }
+    }
+
+    if (presetSpec && useDiffFilter) {
+      // 同时指定 --preset 与 --since/--changed-files 时：在预设范围内按改动增量筛查并保留发版必跑项
+      if (presetReasons.length > 0 && diffReasons.length > 0) {
+        for (const r of [...presetReasons, ...diffReasons]) {
+          if (!reasons.includes(r)) reasons.push(r);
+        }
+      }
+    } else if (presetSpec) {
+      reasons.push(...presetReasons);
+    } else {
+      reasons.push(...diffReasons);
     }
 
     if (reasons.length === 0) continue;

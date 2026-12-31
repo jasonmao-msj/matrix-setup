@@ -59,38 +59,37 @@ jobs:
           scope="${{ inputs.targets || (startsWith(github.ref, 'refs/tags/v') && 'all-desktop' || 'priority') }}"
           if [[ "$scope" == "windows-x64" ]]; then
             matrix='[
-              {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true}
+              {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""}
             ]'
           elif [[ "$scope" == "linux-x64" ]]; then
             matrix='[
-              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""}
             ]'
           elif [[ "$scope" == "linux" ]]; then
             matrix='[
-              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true},
-              {"runner":"ubuntu-24.04-arm","bundle_target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""},
+              {"runner":"ubuntu-24.04-arm","bundle_target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""}
             ]'
           elif [[ "$scope" == "all-desktop" ]]; then
             matrix='[
-              {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true},
-              {"runner":"macos-15","bundle_target":"macos-arm64","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":true},
-              {"runner":"macos-15","bundle_target":"macos-x64","rust_target":"x86_64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":false},
-              {"runner":"windows-2022","bundle_target":"windows-arm64","rust_target":"aarch64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":false},
-              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true},
-              {"runner":"ubuntu-24.04-arm","bundle_target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
+              {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""},
+              {"runner":"macos-15","bundle_target":"macos-arm64","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":true,"extra_bundle_target":"macos-x64","extra_rust_target":"x86_64-apple-darwin"},
+              {"runner":"windows-2022","bundle_target":"windows-arm64","rust_target":"aarch64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":false,"extra_bundle_target":"","extra_rust_target":""},
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""},
+              {"runner":"ubuntu-24.04-arm","bundle_target":"linux-arm64","rust_target":"aarch64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""}
             ]'
           else
             matrix='[
-              {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true},
-              {"runner":"macos-15","bundle_target":"macos-arm64","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":true},
-              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true}
+              {"runner":"windows-2022","bundle_target":"windows-x64","rust_target":"x86_64-pc-windows-msvc","bundle_kind":"nsis","ext":"exe","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""},
+              {"runner":"macos-15","bundle_target":"macos-arm64","rust_target":"aarch64-apple-darwin","bundle_kind":"dmg","ext":"dmg","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""},
+              {"runner":"ubuntu-24.04","bundle_target":"linux-x64","rust_target":"x86_64-unknown-linux-gnu","bundle_kind":"deb","ext":"deb","native_e2e":true,"extra_bundle_target":"","extra_rust_target":""}
             ]'
           fi
           echo "matrix=$(jq -c . <<< "$matrix")" >> "$GITHUB_OUTPUT"
 
   package_and_verify:
     needs: plan_matrix
-    name: 全量离线包 (${{ matrix.bundle_target }})
+    name: 全量离线包 (${{ matrix.extra_bundle_target != '' && format('{0} + {1}', matrix.bundle_target, matrix.extra_bundle_target) || matrix.bundle_target }})
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     strategy:
@@ -113,16 +112,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config xvfb dbus-x11 gnome-keyring unzip
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libdbus-1-dev libssl-dev pkg-config xvfb xauth dbus-x11 gnome-keyring unzip
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.rust_target }}
+          targets: ${{ matrix.extra_rust_target != '' && format('{0},{1}', matrix.rust_target, matrix.extra_rust_target) || matrix.rust_target }}
 
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: src-tauri -> target
-          key: ${{ matrix.rust_target }}
+          key: ${{ matrix.extra_rust_target != '' && format('{0}-{1}', matrix.rust_target, matrix.extra_rust_target) || matrix.rust_target }}
 
       - name: 缓存 5 大官方上游离线制品摘要包
         uses: actions/cache@v4
@@ -326,7 +325,7 @@ jobs:
           debs=(src-tauri/target/${{ matrix.rust_target }}/release/bundle/deb/*.deb)
           [[ ${#debs[@]} -eq 1 ]] || { echo "预期唯一 DEB 安装包，实际: ${#debs[@]}"; exit 1; }
           dpkg-deb -I "${debs[0]}"
-          sudo apt-get install -y "./${debs[0]}"
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "./${debs[0]}"
           exe_path=$(command -v matrix-setup || command -v token-matrix || true)
           [[ -n "$exe_path" ]] || { echo "未找到已安装的 Linux 主程序"; exit 1; }
           echo "[e2e] Linux 主程序就绪: $exe_path"
@@ -390,6 +389,89 @@ jobs:
         with:
           name: ${{ needs.plan_matrix.outputs.bundle_mode }}-installer-${{ matrix.bundle_target }}
           path: src-tauri/target/${{ matrix.rust_target }}/release/bundle/${{ matrix.bundle_kind }}/*.${{ matrix.ext }}
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+      - name: 缓存伴随交叉目标上游离线制品摘要包 (${{ matrix.extra_bundle_target }})
+        if: matrix.extra_bundle_target != ''
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/matrix-bundle-cache-extra
+          key: offline-payload-${{ matrix.extra_bundle_target }}-${{ hashFiles('scripts/bundle-catalog.json') }}
+
+      - name: 清理并准备伴随交叉目标原生制品 (${{ matrix.extra_bundle_target }} / ${{ needs.plan_matrix.outputs.bundle_mode }})
+        if: matrix.extra_bundle_target != ''
+        shell: bash
+        env:
+          MATRIX_BUNDLE_CACHE_DIR: ${{ runner.temp }}/matrix-bundle-cache-extra
+          BUNDLE_MODE: ${{ needs.plan_matrix.outputs.bundle_mode }}
+        run: |
+          rm -rf src-tauri/resources/bundle
+          if [[ "$BUNDLE_MODE" == "thin" ]]; then
+            export_dir="${{ runner.temp }}/thin-components-extra"
+            npm run bundle:prepare -- --mode thin --target ${{ matrix.extra_bundle_target }} --export-components "$export_dir"
+          else
+            npm run bundle:prepare -- --mode offline --target ${{ matrix.extra_bundle_target }}
+          fi
+
+      - name: 上传伴随交叉目标预压缩组件包 (${{ matrix.extra_bundle_target }})
+        if: matrix.extra_bundle_target != '' && needs.plan_matrix.outputs.bundle_mode == 'thin'
+        uses: actions/upload-artifact@v4
+        with:
+          name: thin-components-${{ matrix.extra_bundle_target }}
+          path: ${{ runner.temp }}/thin-components-extra/${{ matrix.extra_bundle_target }}
+          if-no-files-found: error
+          retention-days: 5
+          compression-level: 0
+
+      - name: 构建并内嵌伴随交叉目标统一媒体 MCP 二进制 tm-media (${{ matrix.extra_bundle_target }})
+        if: matrix.extra_bundle_target != ''
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p tm-media --target ${{ matrix.extra_rust_target }}
+          bin_name="tm-media"
+          if [[ "${{ matrix.extra_bundle_target }}" == windows-* ]]; then
+            bin_name="tm-media.exe"
+          fi
+          src="src-tauri/target/${{ matrix.extra_rust_target }}/release/$bin_name"
+          dest_dir="src-tauri/resources/bundle/tools"
+          mkdir -p "$dest_dir"
+          cp "$src" "$dest_dir/$bin_name"
+          if [[ "${{ matrix.extra_bundle_target }}" != windows-* ]]; then
+            chmod +x "$dest_dir/$bin_name"
+          fi
+          ls -lh "$dest_dir/$bin_name"
+
+      - name: 构建伴随交叉目标桌面安装包 (${{ needs.plan_matrix.outputs.bundle_mode }} / ${{ matrix.extra_bundle_target }})
+        if: matrix.extra_bundle_target != ''
+        shell: bash
+        env:
+          RAW_APPLE_CERT: ${{ secrets.APPLE_CERTIFICATE }}
+          RAW_APPLE_CERT_PWD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          RAW_APPLE_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
+          RAW_APPLE_PWD: ${{ secrets.APPLE_PASSWORD }}
+          RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          if [[ -n "$RAW_APPLE_CERT" ]]; then
+            export APPLE_CERTIFICATE="$RAW_APPLE_CERT"
+            export APPLE_CERTIFICATE_PASSWORD="$RAW_APPLE_CERT_PWD"
+            export APPLE_SIGNING_IDENTITY="$RAW_APPLE_IDENTITY"
+          fi
+          if [[ -n "$RAW_APPLE_ID" && -n "$RAW_APPLE_PWD" && -n "$RAW_APPLE_TEAM_ID" ]]; then
+            export APPLE_ID="$RAW_APPLE_ID"
+            export APPLE_PASSWORD="$RAW_APPLE_PWD"
+            export APPLE_TEAM_ID="$RAW_APPLE_TEAM_ID"
+          fi
+          npm run tauri -- build --ci --target ${{ matrix.extra_rust_target }} --bundles ${{ matrix.bundle_kind }} -- --locked
+
+      - name: 上传伴随交叉目标安装包产物 (${{ needs.plan_matrix.outputs.bundle_mode }} / ${{ matrix.extra_bundle_target }})
+        if: matrix.extra_bundle_target != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ needs.plan_matrix.outputs.bundle_mode }}-installer-${{ matrix.extra_bundle_target }}
+          path: src-tauri/target/${{ matrix.extra_rust_target }}/release/bundle/${{ matrix.bundle_kind }}/*.${{ matrix.ext }}
           if-no-files-found: error
           retention-days: 5
           compression-level: 0
@@ -460,18 +542,6 @@ jobs:
           assets=(release-dist/*)
           [[ ${#assets[@]} -gt 0 ]] || { echo "未找到待发布的离线安装包产物"; exit 1; }
 
-          retry_cmd() {
-            local max=4 delay=2 attempt=1 rc=0
-            while :; do
-              if "$@"; then return 0; else rc=$?; fi
-              ((attempt >= max)) && return "$rc"
-              echo "::warning::[release-net] attempt $attempt/$max failed (exit $rc), retrying in ${delay}s..." >&2
-              sleep "$delay"
-              delay=$((delay * 2))
-              attempt=$((attempt + 1))
-            done
-          }
-
           # 先以草稿态上传全部安装包与清单，待 COS 同步就绪后再原子转正，杜绝官网轮询读到半成品或跨洋拉取
           if ! gh release view "$tag" --repo "$GH_REPO" >/dev/null 2>&1; then
             created=false
@@ -490,7 +560,7 @@ jobs:
             done
             $created || { echo "::error::failed to create draft release $tag"; exit 1; }
           fi
-          retry_cmd gh release upload "$tag" "${assets[@]}" --repo "$GH_REPO" --clobber
+          node scripts/upload-release-assets.mjs --tag "$tag" --dir release-dist --repo "$GH_REPO" --concurrency 6
 
           is_prerelease="$(jq -r '.prerelease' release-dist/release-manifest.json)"
           echo "tag=$tag" >> "$GITHUB_OUTPUT"

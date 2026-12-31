@@ -4,7 +4,7 @@
 - 技术栈固定为 Tauri 2、Vue 3、TypeScript、Vite，使用 npm 管理依赖。
 - 项目定位为 Token Matrix 桌面安装助手，当前保障目标平台为 **Windows（最高优先级）**、**macOS** 与 **Linux（`x64` / `arm64` `.deb`）**。
 - 核心架构原则：
-  1. **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：面向 5 大官方原生制品（`CC Switch`、强制必装 `Orca`、`Codex CLI`、`Claude Code`、`Antigravity CLI`），默认以约 10MB 瘦安装器按需拉取预压缩组件并做双重 SHA-256 校验与本地缓存，同时保留全量离线单文件打包模式。
+  1. **默认极速瘦包（`thin`）+ 可选全量离线包（`offline`）**：面向 6 大官方原生制品（`CC Switch`、强制必装 `Orca`、`Codex CLI`、`Claude Code`、`Antigravity CLI`、`Grok Build`），默认以约 10MB 瘦安装器按需拉取预压缩组件并做双重 SHA-256 校验与本地缓存，同时保留全量离线单文件打包模式。
   2. **确定性引擎优先**：常规安装、环境变量与 PATH 注入、CC Switch 供应商静默落盘（SQLite `cc-switch.db` + Live 配置同步 + 自定义目录覆写）、内嵌 Orca 钱包插件离线去重安装与绑定 `keyFingerprint` 的只读凭据交接（`orca_plugin.rs`），以及 6 档多模型并发探针验证（含首次网关直免扣探针窗口与 `consumer_payg_probe_logs` 审计隔离，余额与 C 端用量零变动），全部由 Rust 确定性状态机完成，全程无需用户点击导入确认弹窗。
   3. **多 CLI 顺位 AI 兜底与常驻「AI 修复」**：仅在确定性引擎遭遇环境异常或用户主动发起常驻「AI 修复」时，按 `Codex → Claude Code → Antigravity` 顺位在隔离沙箱中结合服务端 SKILL 靶向排障（最多 3 轮），结束后必须由确定性验证器独立复验，绝不采信模型口头成功。
 - 优先使用 Tauri 官方 API 和插件；系统权限按实际功能最小化配置。
@@ -21,7 +21,7 @@
 - **修复真实用户线上异常必须沉淀 Case**：每次修复来自用户反馈、`/api/admin/downloads/metrics` 或 `/v1/feedback` 的真实线上问题时，应在**同一个 PR** 中新增或加强 `tests/real-device/cases/` 下的对应 Case JSON（优先用 `npm run test:draft-case` 起草脱敏草稿后人工完善转正），并补齐精准的 `watchPaths` 与 `fromFeedback` 溯源。若 `tests/real-device/blocks/registry.mjs` 现有积木无法表达新环境故障，在 `tests/real-device/blocks/` 新增跨平台积木、注册到 `registry.mjs` 并补隔离单测。
 - **改源码后必须过静态契约门禁**：重构、重命名或删除被 `watchPaths` 引用的文件后，运行 `npm test` 确保全部 Case Schema、积木参数、夹具与 `watchPaths` 存在性校验通过。
 - **发版前点将与 CI / AI 控费**：
-  - 发版前优先按需触发 GitHub Actions 工作流 `.github/workflows/cloud-e2e.yml`（公开仓托管 VM 免费，默认 0 元本地 Mock 网关自动跑完 `preset=cloud` 全部 `cloudAuto: true` 项，支持 Windows / macOS / Linux），随后仅在真机过完 `npm run test:plan -- --preset device-only` 的不可替代项（或按代码变动运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos|linux`）。
+  - 发版前优先按需触发 GitHub Actions 工作流 `.github/workflows/cloud-e2e.yml`（公开仓托管 VM 免费，默认 0 元本地 Mock 网关自动跑完 `preset=cloud` 全部 `cloudAuto: true` 项，支持 Windows / macOS / Linux，也可传 `since_ref` 按 `watchPaths` 走增量点将），随后仅在真机过完 `npm run test:plan -- --preset device-only` 的不可替代项（或按代码变动运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos|linux`）。
   - AI 救火编排测试默认通过本地 0 元 Mock HTTP 网关（`TOKEN_MATRIX_GATEWAY_URL` / `TOKEN_MATRIX_SITE_URL`）执行；真实大模型付费项仅在大版本且显式加 `--include-ai-live` 时运行。
   - 严守案例库控费上限：`alwaysRunOnRelease <= 10`、`liveSelected <= 3`（由 `npm test` 强制校验）。
 - **公开仓库 PII 与密钥防泄露红线**：本仓为**公开仓库**，严禁向 `tests/real-device/cases/`、`fixtures/`、测试或 PR 提交任何真实 `userId`、`userEmail`、`keyFingerprint`、原始运行日志、`sk-` 密钥、Bearer Token 或个人本机绝对路径（路径一律使用 `~` / `$MANAGED_BIN_DIR` / `$APP_LOG_FILE` 占位符）。

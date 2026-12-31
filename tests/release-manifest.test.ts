@@ -414,18 +414,19 @@ test("sync-release-to-cos.mjs 在 uploadEndpoint 返回 BucketAccelerateNotEnabl
   }
 });
 
-test("sync-version.mjs 原子同步五处锁步版本号并拒绝非法版本", async () => {
+test("sync-version.mjs 原子同步六处锁步版本号并拒绝非法版本", async () => {
   assert.equal(normalizeVersionArg("v0.5.7"), "0.5.7");
   assert.throws(() => normalizeVersionArg("not-a-semver"));
 
   const sampleToml = `[package]\nname = "matrix-setup"\nversion = "0.5.6"\n\n[dependencies]\nserde = { version = "1" }\n`;
+  const sampleTmMediaToml = `[package]\nname = "tm-media"\nversion = "0.5.6"\n\n[dependencies]\nserde = { version = "1" }\n`;
   const replaced = replaceCargoTomlPackageVersion(sampleToml, "0.5.7");
   assert.match(replaced, /\[package\]\nname = "matrix-setup"\nversion = "0\.5\.7"/);
   assert.match(replaced, /serde = \{ version = "1" \}/, "不应改动依赖段版本号");
 
   const tmpRoot = await fs.mkdtemp(path.join(os.tmpdir(), "tm-sync-ver-"));
   try {
-    await fs.mkdir(path.join(tmpRoot, "src-tauri"), { recursive: true });
+    await fs.mkdir(path.join(tmpRoot, "src-tauri", "crates", "tm-media"), { recursive: true });
     await fs.writeFile(path.join(tmpRoot, "package.json"), JSON.stringify({ name: "matrix-setup", version: "0.5.6" }));
     await fs.writeFile(
       path.join(tmpRoot, "package-lock.json"),
@@ -436,6 +437,10 @@ test("sync-version.mjs 原子同步五处锁步版本号并拒绝非法版本", 
       JSON.stringify({ productName: "Token Matrix", version: "0.5.6" }),
     );
     await fs.writeFile(path.join(tmpRoot, "src-tauri", "Cargo.toml"), sampleToml);
+    await fs.writeFile(
+      path.join(tmpRoot, "src-tauri", "crates", "tm-media", "Cargo.toml"),
+      sampleTmMediaToml,
+    );
 
     const { version } = await syncProjectVersion("v0.6.0", {
       repoRoot: tmpRoot,
@@ -452,6 +457,10 @@ test("sync-version.mjs 原子同步五处锁步版本号并拒绝非法版本", 
     );
     assert.match(
       await fs.readFile(path.join(tmpRoot, "src-tauri", "Cargo.toml"), "utf8"),
+      /version = "0\.6\.0"/,
+    );
+    assert.match(
+      await fs.readFile(path.join(tmpRoot, "src-tauri", "crates", "tm-media", "Cargo.toml"), "utf8"),
       /version = "0\.6\.0"/,
     );
   } finally {

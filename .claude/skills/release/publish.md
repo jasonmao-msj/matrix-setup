@@ -72,7 +72,7 @@ R=jasonmao-msj/matrix-setup
 在打 `v*` 标签之前完成下列检查：
 
 1. **关键路径 diff 核查：**
-   - `scripts/bundle-catalog.json`：5 大组件版本/URL/SHA-256 是否符合 `tests/manifest.test.ts` 契约（Codex 必须为 `codex_package`，Antigravity Unix 成员名 `antigravity` → 落盘 `agy`）；
+   - `scripts/bundle-catalog.json`：6 大组件版本/URL/SHA-256 是否符合 `tests/manifest.test.ts` 契约（Codex 必须为 `codex_package`，Antigravity Unix 成员名 `antigravity` → 落盘 `agy`，Grok 为 `gz_binary`）；
    - `src-tauri/capabilities/` 与 `src-tauri/gen/schemas/`：若有新 `#[tauri::command]`，ACL 权限是否已同步生成并授权；
    - `src-tauri/nsis/` 与 `scripts/windows-sign.mjs`：Windows 升级/卸载钩子与签名逻辑；
    - `tests/real-device/cases/` 与 `fixtures/`：是否有新防回归 Case，且公开仓 PII 门禁无违例。
@@ -85,31 +85,36 @@ R=jasonmao-msj/matrix-setup
    ```
 3. **触发云端 VM 自动 E2E 验收（强烈建议，公开仓托管机免费，0 元 Mock 网关）：**
    ```bash
+   # 全量云端验收（覆盖全部 cloudAuto=true 用例）
    gh workflow run cloud-e2e.yml --repo $R --ref main \
      -f targets=all -f preset=cloud -f bundle_mode=thin -f include_ai_live=false
+
+   # 增量点将验收（常规补丁发版推荐：传入 since_ref 按 watchPaths 仅跑命中改动用例与发版必跑项）
+   gh workflow run cloud-e2e.yml --repo $R --ref main \
+     -f targets=all -f preset=cloud -f since_ref="${prev_tag}" -f bundle_mode=thin -f include_ai_live=false
    ```
-   拿到 run id 后放后台等待：`gh run watch <id> --repo $R --exit-status`（约 14–20 分钟）。全绿后再看 Job Summary 里列出的「剩余建议发版前真机手工核对项」。
-   - 紧急小修且未改动安装器核心/UI 流程时，可在汇报中说明为何只跑定点 `case_ids` 或跳过部分 `device-only` 项，但绝不跳过 `CI` 双平台绿灯。
+   拿到 run id 后放后台等待：`gh run watch <id> --repo $R --exit-status`（增量约 8–12 分钟，全量约 14–20 分钟）。全绿后再看 Job Summary 里列出的「剩余建议发版前真机手工核对项」。
+   - 紧急小修且未改动安装器核心/UI 流程时，可在汇报中说明为何使用 `since_ref` / 定点 `case_ids` 或跳过部分 `device-only` 项，但绝不跳过 `CI` 三平台绿灯。
    - 若改动了 Windows NSIS 钩子、签名脚本或跨平台打包配置，可在合并前于 PR 分支先试跑一次 `offline-bundle.yml`（`targets=priority`、`publish_release=false`），确认安装包可正常构建与静默释放。
 4. **确认 `main` 上最新 CI 全绿：**
    ```bash
    gh run list --repo $R --workflow ci.yml --branch main -L 3
    ```
 
-## 5. 同步五处版本号、打标签与触发发版
+## 5. 同步六处版本号、打标签与触发发版
 
-1. **同步并核对 5 处锁步版本号为目标 `X.Y.Z`（不带 `v`）：**
-   统一使用内置脚本原子同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 与 `src-tauri/Cargo.lock`：
+1. **同步并核对 6 处锁步版本号为目标 `X.Y.Z`（不带 `v`）：**
+   统一使用内置脚本原子同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/crates/tm-media/Cargo.toml` 与 `src-tauri/Cargo.lock`：
    ```bash
    node scripts/sync-version.mjs --version X.Y.Z
    ```
-   **缺改 `Cargo.lock` 会导致 `--locked` 构建直接报错；`tauri.conf.json` 与 tag 不一致会导致客户端在线升级版本比对异常。**
+   **缺改 `Cargo.lock` 或 `tm-media/Cargo.toml` 会导致 `--locked` 构建直接报错；`tauri.conf.json` 与 tag 不一致会导致客户端在线升级版本比对异常。**
 
 2. **若 `origin/main` 尚未升至 `X.Y.Z`：**
    - 在自己的 worktree 从 `origin/main` 切分支 `chore/release-vX.Y.Z`；
    - 运行 `node scripts/sync-version.mjs --version X.Y.Z`；
-   - 本地跑：`npm run bundle:stub && npm test && npm run build && cargo check --locked --manifest-path src-tauri/Cargo.toml`；
-   - 开 PR，等 GitHub `CI`（Windows + macOS）全绿，以 `--merge` 合入 `main`。
+   - 本地跑：`npm run bundle:stub && npm test && npm run build && cargo check --locked --workspace --manifest-path src-tauri/Cargo.toml`；
+   - 开 PR，等 GitHub `CI`（Windows + macOS + Ubuntu）全绿，以 `--merge` 合入 `main`。
 
 3. **推标签前确认租约仍在手上：** `.claude/skills/release/lease.sh` 必须返回「租约在你手上」。确认目标 tag 尚不存在且 `origin/main` 最新 commit 的 CI 已绿：
    ```bash
@@ -120,7 +125,7 @@ R=jasonmao-msj/matrix-setup
    ```
    > 说明：推送 `v*` 标签会自动触发 `.github/workflows/offline-bundle.yml`（默认 `bundle_mode=thin`、`targets=all-desktop` 覆盖 `windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64` 六个目标，自动执行 `publish_release`）。不要手动改 workflow 参数用 `targets=priority` 勾 `publish_release=true`，会缺 `macos-x64`、`windows-arm64` 与 `linux-arm64` 包。
 
-4. **盯打包与发布流水线（约 14–22 分钟）：**
+4. **盯打包与发布流水线（约 10–15 分钟）：**
    ```bash
    gh run list --repo $R --workflow offline-bundle.yml -L 3 --json databaseId,headBranch,status,conclusion
    ```
@@ -138,7 +143,7 @@ R=jasonmao-msj/matrix-setup
    ```
    确认：
    - `isDraft == false`，`isPrerelease` 与预期一致；
-   - `thin` 六目标模式下总产物应为 **39 个**（6 个规范化安装包 + 30 个 `component-*` 预压缩组件 + `release-manifest.json` + `components-manifest.json` + `SHA256SUMS.txt`）。
+   - `thin` 6 目标平台模式下总产物应为 **45 个**（6 个规范化安装包 + 36 个 `component-*` 预压缩组件 + `release-manifest.json` + `components-manifest.json` + `SHA256SUMS.txt`）。
 
 2. **核对签名状态、COS 直推与 Webhook 推送日志：**
    查看本次 `offline-bundle.yml` 日志：
@@ -147,7 +152,7 @@ R=jasonmao-msj/matrix-setup
    - 「主动推送 Release 清单至管理后台 Webhook」检查响应码与 JSON 体：**HTTP 202 且 `"triggered":true`** 才表示官网已触发立即同步；**HTTP 200 且 `"triggered":false`** 表示请求被官网按策略忽略（例如关闭了「自动同步」、仓库不匹配、后台锁定了指定 Tag，或预发布被跳过），不能报成“已即时同步”；若返回 4xx/5xx 或超时按 `scenarios.md` 排查。
 
 3. **核对官网实际同步结果：**
-   - 携带自更新 UA 查询官网 `/api/downloads`（`-H "User-Agent: TokenMatrixSetup/<semver>"`，仅返回 `matrix-setup` 条目）或按私有官网仓库文档提供的只读管理接口（不读密钥文件），确认官网已收录 `vX.Y.Z` 及 4 平台 COS/下载地址（若后台手动锁定了旧版，在汇报中注明）。
+   - 携带自更新 UA 查询官网 `/api/downloads`（`-H "User-Agent: TokenMatrixSetup/<semver>"`，仅返回 `matrix-setup` 条目）或按私有官网仓库文档提供的只读管理接口（不读密钥文件），确认官网已收录 `vX.Y.Z` 及 6 目标平台 COS/下载地址（若后台手动锁定了旧版，在汇报中注明）。
 
 4. **按 `notes.md` 补写面向用户的中文 Release 说明：**
    流水线默认用 `--generate-notes` 生成英文标题列表，核对通过后用 `gh release edit vX.Y.Z --repo $R --notes-file ...` 替换为规范、脱敏的中文说明（不会重新触发构建或 Webhook）。
@@ -163,8 +168,8 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 ## 修改前后对比
 | 方面 | 修改前 | 修改后 |          ← 每个对用户安装/升级/排障有影响的变化一行；纯内部重构不写
 
-## 内置 5 大组件版本
-<无变化 / 列出本次发生版本升级的组件：ccswitch / orca / codex / claude / agy>
+## 内置 6 大组件版本
+<无变化 / 列出本次发生版本升级的组件：ccswitch / orca / codex / claude / agy / grok>
 
 ## 打包与代码签名状态
 - 模式与目标：thin（约 10MB 瘦安装包 + 预压缩组件），windows-x64 / windows-arm64 / macos-arm64 / macos-x64 / linux-x64 / linux-arm64
@@ -174,7 +179,7 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 ## 验收与分发核对
 - CI（Windows + macOS + Ubuntu）：通过（<链接或结论>）
 - 云端 VM E2E（0 元 Mock）：<通过（报告摘要） / 本次未跑及原因>
-- 产物与 COS：GitHub Release 已原子转正（39 个产物齐全），COS 同步成功（上传 N / 跳过 M）
+- 产物与 COS：GitHub Release 已原子转正（45 个产物齐全），COS 同步成功（上传 N / 跳过 M）
 - 官网同步：<Webhook 202（triggered=true）即时同步，官网当前生效版本已切至 vX.Y.Z / Webhook 200（triggered=false，原因：如后台锁定 vPrev 或关闭自动同步）/ Webhook 异常已改由轮询或待手动同步>
 - 真机功能验证：已通知 <会话名> 按「上线验证」在真机核对（<要看什么>），结果由其回复；我只核对包与分发。
 
@@ -185,7 +190,7 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 <异常、剩余 device-only 建议手工项、观察重点、需要运维操作或决定的事>
 ```
 
-核对通过后，通知这次带上的每个 PR 的负责会话：「#N 已随 `vX.Y.Z` 发版，Release 产物、COS 与官网同步均已核对（<摘要>）。请按自己的『上线验证』在真机（Windows 优先 + macOS）验证并盯后台安装量化；若发现严重回归，立刻取证并联系运维在官网后台锁定回 `<vPrev>`。」核对未通过时先报问题，不通知去验功能。确认无阻塞后通知等待合入的会话可以继续合入 PR，最后 `.claude/skills/release/lease.sh give`。
+核对通过后，通知这次带上的每个 PR 的负责会话：「#N 已随 `vX.Y.Z` 发版，Release 产物、COS 与官网同步均已核对（<摘要>）。请按自己的『上线验证』在真机（Windows 优先 + macOS + Linux）验证并盯后台安装量化；若发现严重回归，立刻取证并联系运维在官网后台锁定回 `<vPrev>`。」核对未通过时先报问题，不通知去验功能。确认无阻塞后通知等待合入的会话可以继续合入 PR，最后 `.claude/skills/release/lease.sh give`。
 
 **回退（止损）：** 桌面端已下载出去的安装包无法远程回收，因此**没有“改一行重新部署”的瞬间回滚**。发现新版本导致大面积安装失败、升级卡死或严重安全/扣费问题时：
 ```
@@ -217,10 +222,10 @@ Commit <sha12>；上一版本 <vPrev>（官网后台锁定回退点）
 
 | 做法 | 原因 |
 |---|---|
-| 合并多个待发 PR 后统一升版打一次 tag | `offline-bundle.yml` 四平台编译+打包约需 14–22 分钟，合并一批发一次最省等待且减少用户反复更新提示 |
-| 发版前优先跑 `cloud-e2e.yml`（默认 `include_ai_live=false`） | 公开仓云端 VM 免费、0 元 Mock 网关覆盖约七成案例（当前 Windows 25 条 / macOS 24 条），远比发版后靠真机踩坑成本低 |
-| 合并前试打安装包用 `workflow_dispatch` 且保持 `targets=priority`、`publish_release=false` | 仅构 win-x64 + mac-arm64 并上传 Artifact，不污染 Release 和 COS |
-| 仅在 `publish_release` 失败且 Release 仍处于草稿态时用 `gh run rerun <id> --failed` | `sync-release-to-cos.mjs` 幂等跳过已存在文件，避免重编译 4 个平台 |
+| 合并多个待发 PR 后统一升版打一次 tag | `offline-bundle.yml` 6 目标平台编译+打包约需 10–15 分钟，合并一批发一次最省等待且减少用户反复更新提示 |
+| 发版前优先跑 `cloud-e2e.yml`（默认 `include_ai_live=false`） | 公开仓云端 VM 免费、0 元 Mock 网关覆盖全部自动验收用例（当前 Windows 34 条 / macOS 34 条 / Linux 33 条），日常小修可传 `since_ref=<上个tag>` 增量点将提速 |
+| 合并前试打安装包用 `workflow_dispatch` 且保持 `targets=priority`、`publish_release=false` | 仅构 `windows-x64` + `macos-arm64` + `linux-x64` 并上传 Artifact，不污染 Release 和 COS |
+| 仅在 `publish_release` 失败且 Release 仍处于草稿态时用 `gh run rerun <id> --failed` | `sync-release-to-cos.mjs` 幂等跳过已存在文件，避免重编译 6 个目标平台 |
 | 不开启 `include_ai_live` / `live=true` 做常规巡检 | 两者消耗 `TOKEN_MATRIX_E2E_KEY` 真实余额，仅大版本或运维批准时开启 |
 
 ## 10. 你的位置

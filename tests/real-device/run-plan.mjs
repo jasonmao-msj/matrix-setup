@@ -826,7 +826,7 @@ function printHelp() {
   --since <git-ref>          对比 <git-ref>..HEAD 变动文件自动点将（如 v0.4.0）
   --changed-files <a,b>      显式传入变动文件列表（跳过 git diff）
   --preset <name>            预设套餐: ${Object.keys(PRESETS).join(" | ")}
-  --platform <os>            目标平台: windows | macos | all（plan 默认 all，run 默认当前系统）
+  --platform <os>            目标平台: windows | macos | linux | all（plan 默认 all，run 默认当前系统）
   --id <case-id>             指定单条 Case ID（可重复）
   --ids <id1,id2>            逗号分隔指定多条 Case ID
   --include-ai-live          显式开启真实大模型付费验收用例（默认关闭防烧钱）
@@ -861,12 +861,14 @@ async function main() {
   const platform =
     opts.platform || (opts.command === "run" ? normalizePlatformName(process.platform) : "all");
 
+  const hasDiffScope = Boolean(opts.since || opts.changedFiles.length > 0);
   const effectivePreset =
-    opts.preset || (opts.cloudMode && opts.ids.length === 0 && changedFiles.length === 0 ? "cloud" : "");
+    opts.preset || (opts.cloudMode && opts.ids.length === 0 && !hasDiffScope ? "cloud" : "");
 
   const plan = selectCases(allCases, {
     platform,
     changedFiles,
+    diffMode: hasDiffScope,
     preset: effectivePreset,
     ids: opts.ids,
     includeAiLive: opts.includeAiLive,
@@ -942,16 +944,17 @@ async function main() {
     const reportPath =
       opts.report || path.join(REPORTS_DIR, `report-${plan.platform}-${stamp}.md`);
     await fs.mkdir(path.dirname(path.resolve(reportPath)), { recursive: true });
+    const filterParts = [];
+    if (effectivePreset) filterParts.push(`preset=${effectivePreset}`);
+    if (opts.since) filterParts.push(`since=${opts.since}`);
+    if (opts.changedFiles.length > 0) filterParts.push(`changedFiles=${opts.changedFiles.length}`);
+    if (opts.ids.length > 0) filterParts.push(`ids=${opts.ids.join(",")}`);
     const reportMd = renderRunReportMarkdown(results, {
       cloudMode: opts.cloudMode,
       liveGateway: opts.liveGateway,
       executable: opts.executable,
       executableSha256: exeSha,
-      filterSummary: effectivePreset
-        ? `preset=${effectivePreset}`
-        : opts.since
-          ? `since=${opts.since}`
-          : `ids=${opts.ids.join(",")}`,
+      filterSummary: filterParts.join(", "),
     });
     await fs.writeFile(reportPath, reportMd, "utf8");
     console.log(`[run-plan] 验收报告已写入 -> ${reportPath}`);

@@ -6,15 +6,15 @@
 
 ## 一、发版产物、COS 直推与 Webhook 同步契约
 
-在 `jasonmao-msj/matrix-setup` 推送 `v*` 附注标签（如 `v0.5.15`）时，`.github/workflows/offline-bundle.yml` 自动以默认 **`thin` 瘦包模式** 构建四平台目标（`windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`）：
+在 `jasonmao-msj/matrix-setup` 推送 `v*` 附注标签（如 `v0.6.3`）时，`.github/workflows/offline-bundle.yml` 自动以默认 **`thin` 瘦包模式** 构建 6 目标平台（`windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64`）：
 
-1. **构建期验证**：对 Windows（Authenticode）与 macOS（Developer ID / ad-hoc）产物签名后，在原生运行机静默释放并依次通过 `scripts/e2e-verify-installer.mjs`（5 大预压缩组件 wire/raw 双重 SHA-256 与原生 CLI `--version` 启动校验）和 `tests/real-device/run-plan.mjs`（0 元 Mock 网关 `smoke` 端到端回归）。
-2. **27 个标准化 Release 产物**：
-   - 4 个无空格安装包：`token-matrix-setup-<ver>-<target>.<ext>`（`.exe` / `.dmg`）；
-   - 20 个预压缩组件包：`component-<comp>-<compVer>-<target>-<filename>[.gz]`（原始单二进制如 `claude`/`agy` 加 `.gz`，已压缩包 `.tar.gz`/`.dmg`/`.msi`/`.exe` 原样直传）；
+1. **构建期验证**：对 Windows（Authenticode）与 macOS（Developer ID / ad-hoc）产物签名并在 Windows / macOS / Linux 原生运行机释放安装后，依次通过 `scripts/e2e-verify-installer.mjs`（6 大预压缩组件 wire/raw 双重 SHA-256 与原生 CLI `--version` 启动校验）和 `tests/real-device/run-plan.mjs`（0 元 Mock 网关 `smoke` 端到端回归）。
+2. **45 个标准化 Release 产物**：
+   - 6 个无空格安装包：`token-matrix-setup-<ver>-<target>.<ext>`（`.exe` / `.dmg` / `.deb`）；
+   - 36 个预压缩组件包：`component-<comp>-<compVer>-<target>-<filename>[.gz]`（原始单二进制如 `claude`/`agy` 加 `.gz`，上游 `.gz` 二进制如 `grok` 原样复用，已压缩包 `.tar.gz`/`.dmg`/`.msi`/`.exe`/`.AppImage` 原样直传）；
    - 3 份校验清单：`release-manifest.json`（含 `bundleMode: "thin"`、`deepLink`、`bundledComponents`、`packages`）、`components-manifest.json` 与 `SHA256SUMS.txt`。
-3. **草稿上传 → COS 直推 → 原子转正 → 最新页刷新等待 → Webhook 推送**：
-   - 全部 27 个产物先上传至 **Draft Release**；
+3. **草稿并发上传 → COS 直推 → 原子转正 → 最新页刷新等待 → Webhook 推送**：
+   - 全部 45 个产物先由 `scripts/upload-release-assets.mjs` 并发上传至 **Draft Release**；
    - `scripts/sync-release-to-cos.mjs` 以 2 MiB 分片并发直推腾讯云 COS，安装包落盘 `installers/matrix-setup/<ver>/matrix-setup-<ver>-<os>-<arch>.<ext>`，预压缩组件落盘 `installers/components/<compId>/<compVer>/<target>/<assetName>`，按文件大小 `HEAD` 幂等跳过已存在对象；
    - COS 全部就绪后才将 GitHub Release **原子转正（`--draft=false`）**，杜绝官网或客户端读到半成品；
    - 正式版转正后轮询确认 GitHub `/releases/latest` 已指向当前 Tag，再向 `RELEASE_WEBHOOK_URL`（官网 `POST /api/installer/release-webhook`）发送 `release-manifest.json` 原文并附 `X-Matrix-Signature-256: sha256=<HMAC-SHA256>`。
@@ -55,5 +55,5 @@
    - **macOS**：前置检查可写性与签名一致性（拦截只读卷、App Translocation 或 ad-hoc 签名以防击穿 Keychain）；满足原地条件时静默提取 `.app` 同目录原子交换并执行 10 秒启动健康握手（新版未签收自动回滚旧版），不满足时直接打开已校验的本地 `.dmg`。
    - **升级后收敛**：新版启动后通过 `reconcile_after_upgrade_inner` 自动对仍处于 `Token Matrix` 模式的受管 CLI 执行配置增量同步、按需单组件补齐，以及内嵌 Orca 钱包插件核验与宿主就绪监听。
 
-3. **五处版本号锁步工具**：
-   - 发版前统一执行 `node scripts/sync-version.mjs --version <X.Y.Z>`，原子同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 与 `src-tauri/Cargo.lock`，避免 `--locked` 构建失败或客户端更新检测死循环。
+3. **六处版本号锁步工具**：
+   - 发版前统一执行 `node scripts/sync-version.mjs --version <X.Y.Z>`，原子同步 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/crates/tm-media/Cargo.toml` 与 `src-tauri/Cargo.lock`，避免 `--locked` 构建失败或客户端更新检测死循环。

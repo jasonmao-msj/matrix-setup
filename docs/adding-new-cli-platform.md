@@ -29,7 +29,7 @@
    - [src-tauri/src/site_config.rs](../src-tauri/src/site_config.rs)：`ProbeModelsByFamily` 与 `ClientConstraintsConfig` 已内置 `#[serde(flatten)] extra` 动态扩展桶；若需强类型字段，直接追加具名字段并在 `default_repair_config()` 补充 SKILL 章节与故障预设。
    - [src-tauri/src/models.rs](../src-tauri/src/models.rs)：在 `ModelPlan` 增加字段（通过 `build_agent_plan_from_descriptor` 构建），按需在 `extract_model_version_and_date` / `candidate_rank_key` 补充该家族版本号与档位排序规则。
 3. **制品清单与构建脚本（Node + Rust 下载器）**
-   - [scripts/bundle-catalog.json](../scripts/bundle-catalog.json)：追加新组件全部 6 个目标平台（含 `linux-*` 预留位）的 `version`、`format`（支持 `binary` / `gz_binary` / `archive_binary` / `codex_package`）、`filename`、`url` 与真实 `sha256`。
+   - [scripts/bundle-catalog.json](../scripts/bundle-catalog.json)：追加新组件全部 6 个目标平台（`windows-x64` / `windows-arm64` / `macos-arm64` / `macos-x64` / `linux-x64` / `linux-arm64`）的 `version`、`format`（支持 `binary` / `gz_binary` / `archive_binary` / `codex_package`）、`filename`、`url` 与真实 `sha256`。
    - [scripts/update-catalog.mjs](../scripts/update-catalog.mjs)：新增 `resolve<Platform>` 自动巡检解析器。
    - [src-tauri/src/bundle/downloader.rs](../src-tauri/src/bundle/downloader.rs)：已原生支持 `gzip`（`flate2`）、`zstd`（纯 Rust `ruzstd`）与 `none` 原样流的双重 SHA-256 校验，一般无需改动。
 4. **官方原生落盘与 PATH（Rust）**
