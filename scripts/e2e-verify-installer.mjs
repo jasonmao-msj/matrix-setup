@@ -166,22 +166,35 @@ async function verifyBundledTmMedia(bundleDir, bundleTarget) {
   );
 
   if (hostMatchesBundleTarget(bundleTarget)) {
-    if (process.platform !== "win32") {
-      await chmod(binPath, 0o755);
+    let runPath = binPath;
+    let scratchDir = "";
+    try {
+      if (process.platform !== "win32") {
+        // Linux DEB 等系统级安装目录（如 /usr/lib/...）归 root 所有，非 root 用户
+        // 对原文件 chmod 会触发 EPERM；拷贝至临时目录再赋权可同时验证真实可执行性。
+        scratchDir = await mkdtemp(join(tmpdir(), "tm-e2e-tm-media-"));
+        runPath = join(scratchDir, binName);
+        await copyFile(binPath, runPath);
+        await chmod(runPath, 0o755);
+      }
+      const verRun = spawnSync(runPath, ["--version"], {
+        encoding: "utf8",
+        timeout: 15_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      assert.equal(
+        verRun.status,
+        0,
+        `内置 tm-media --version 启动失败 (exit=${verRun.status}): ${verRun.stderr}`
+      );
+      const out = String(verRun.stdout || "").trim();
+      assert.match(out, /^tm-media\s+\d+\.\d+\.\d+/, `tm-media --version 输出异常: ${out}`);
+      console.log(`[e2e] 原生启动核验通过 tm-media: ${out}`);
+    } finally {
+      if (scratchDir) {
+        await rm(scratchDir, { recursive: true, force: true });
+      }
     }
-    const verRun = spawnSync(binPath, ["--version"], {
-      encoding: "utf8",
-      timeout: 15_000,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    assert.equal(
-      verRun.status,
-      0,
-      `内置 tm-media --version 启动失败 (exit=${verRun.status}): ${verRun.stderr}`
-    );
-    const out = String(verRun.stdout || "").trim();
-    assert.match(out, /^tm-media\s+\d+\.\d+\.\d+/, `tm-media --version 输出异常: ${out}`);
-    console.log(`[e2e] 原生启动核验通过 tm-media: ${out}`);
   }
 }
 
