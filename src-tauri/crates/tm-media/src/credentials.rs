@@ -365,6 +365,16 @@ fn parse_url_origin(raw: &str) -> Option<(String, String, String, Option<u16>)> 
     Some((scheme_lower, host_port.to_string(), host, port))
 }
 
+pub fn current_home_dir() -> Option<PathBuf> {
+    if let Ok(custom) = std::env::var("TM_MEDIA_HOME") {
+        let trimmed = custom.trim();
+        if !trimmed.is_empty() {
+            return Some(PathBuf::from(trimmed));
+        }
+    }
+    dirs::home_dir()
+}
+
 fn resolve_home_dir(env: &dyn EnvLookup) -> Option<PathBuf> {
     if let Some(custom) = non_empty_env(env, "TM_MEDIA_HOME") {
         return Some(PathBuf::from(custom));

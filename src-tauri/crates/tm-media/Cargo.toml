@@ -1,6 +1,6 @@
 [package]
 name = "tm-media"
-version = "0.6.4"
+version = "0.6.5"
 description = "Token Matrix native universal multimodal MCP stdio server"
 authors = ["Token Matrix"]
 edition = "2024"
