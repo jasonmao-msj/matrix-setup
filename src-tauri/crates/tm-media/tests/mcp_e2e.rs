@@ -564,7 +564,21 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     let prompts_list = send_rpc(&mut stdin, &mut stdout, &json!({ "jsonrpc": "2.0", "id": 4, "method": "prompts/list" }));
     assert_eq!(prompts_list["result"]["prompts"], json!([]));
     let tools_list = send_rpc(&mut stdin, &mut stdout, &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }));
-    assert_eq!(tools_list["result"]["tools"].as_array().unwrap().len(), 9);
+    let listed_names: Vec<&str> = tools_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        listed_names,
+        vec![
+            "list_media_models",
+            "generate_image",
+            "generate_video",
+            "get_media_task",
+        ]
+    );
 
     // 4. list_media_models (cached across calls unless refresh=true)
     let (err, text) = call_tool(&mut stdin, &mut stdout, 6, "list_media_models", json!({}));
@@ -663,7 +677,7 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     assert!(err);
     assert!(text.contains("maximum is 15s"), "{text}");
 
-    // 10. generate_video (submit with image_path -> aligned `image.url` -> pending -> done -> direct MP4 download)
+    // 10. generate_video (submit with unified `image` arg -> aligned `image.url` -> pending -> done -> direct MP4 download + Orca display metadata)
     let vid_path = tmp.path().join("out/vid1.mp4");
     let (err, text) = call_tool(
         &mut stdin,
@@ -674,7 +688,7 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
             "prompt": "ocean waves",
             "resolution": "1080p",
             "duration": 5,
-            "image_path": img_b64_path,
+            "image": img_b64_path,
             "output_path": vid_path
         }),
     );
@@ -683,6 +697,9 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     let vid_meta: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(vid_meta["status"], "done");
     assert_eq!(vid_meta["estimated_cny"], 1.5);
+    assert!(vid_meta["file_url"].as_str().unwrap().starts_with("file://"));
+    assert!(vid_meta["markdown"].as_str().unwrap().starts_with("[vid1.mp4](file://"));
+    assert!(vid_meta["display_hint"].as_str().unwrap().contains("Orca"));
     let submitted = state.captured_video_submit.lock().unwrap().clone().unwrap();
     assert!(
         submitted["image"]["url"]
@@ -1615,8 +1632,10 @@ fn image_format_detection_auto_extension_and_user_agent_e2e() {
         &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
     );
     let tools = tools_list["result"]["tools"].as_array().unwrap();
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
+    assert_eq!(names, vec!["list_media_models", "generate_image"]);
     for tool in tools {
-        assert!(tool["description"].as_str().unwrap().starts_with("[PRIMARY / PRE-AUTHENTICATED]"));
+        assert!(tool["description"].as_str().unwrap().starts_with("[PRIMARY]"));
         assert!(tool["annotations"].is_object());
     }
 
@@ -1633,6 +1652,9 @@ fn image_format_detection_auto_extension_and_user_agent_e2e() {
     let auto_gen_path = Path::new(auto_gen["output_path"].as_str().unwrap());
     assert_eq!(auto_gen["mime_type"], "image/jpeg");
     assert_eq!(auto_gen["detected_extension"], "jpg");
+    assert!(auto_gen["file_url"].as_str().unwrap().starts_with("file://"));
+    assert!(auto_gen["markdown"].as_str().unwrap().starts_with("!["));
+    assert!(auto_gen["display_hint"].as_str().unwrap().contains("markdown"));
     assert_eq!(auto_gen_path.extension().and_then(|s| s.to_str()), Some("jpg"));
     assert!(
         fs::canonicalize(auto_gen_path)

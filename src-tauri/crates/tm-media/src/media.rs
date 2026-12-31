@@ -87,6 +87,12 @@ impl MediaRuntime {
         }
     }
 
+    pub fn catalog_for_discovery(&self) -> Option<MediaCatalog> {
+        let creds = resolve_credentials();
+        self.catalog_cache
+            .get_for_discovery(&|u| self.client_for(u), &creds)
+    }
+
     pub fn list_media_models(&self, args: &Value) -> Result<Value, String> {
         let kind_filter = opt_string(args, "kind").unwrap_or_else(|| "all".to_string());
         let kind_lower = kind_filter.to_ascii_lowercase();
@@ -189,6 +195,13 @@ impl MediaRuntime {
             remote_image_urls.push(u);
         }
         remote_image_urls.extend(opt_string_array(args, "image_urls")?);
+
+        if let Some(single) = opt_string(args, "image") {
+            push_media_ref(single, &mut local_image_paths, &mut remote_image_urls);
+        }
+        for entry in opt_string_array(args, "images")? {
+            push_media_ref(entry, &mut local_image_paths, &mut remote_image_urls);
+        }
 
         let mask_path = opt_string(args, "mask_path");
 
@@ -420,14 +433,26 @@ impl MediaRuntime {
         let requested_resolution = opt_string(args, "resolution");
         let requested_duration = opt_u64(args, "duration")?;
         let aspect_ratio = opt_string(args, "aspect_ratio");
-        let image_path = opt_string(args, "image_path");
-        let image_url = opt_string(args, "image_url");
-        let end_image_path = opt_string(args, "end_image_path");
-        let end_image_url = opt_string(args, "end_image_url");
-        let reference_image_paths = opt_string_array(args, "reference_image_paths")?;
-        let reference_image_urls = opt_string_array(args, "reference_image_urls")?;
-        let video_path = opt_string(args, "video_path");
-        let video_url = opt_string(args, "video_url");
+        let mut image_path = opt_string(args, "image_path");
+        let mut image_url = opt_string(args, "image_url");
+        let mut end_image_path = opt_string(args, "end_image_path");
+        let mut end_image_url = opt_string(args, "end_image_url");
+        let mut reference_image_paths = opt_string_array(args, "reference_image_paths")?;
+        let mut reference_image_urls = opt_string_array(args, "reference_image_urls")?;
+        let mut video_path = opt_string(args, "video_path");
+        let mut video_url = opt_string(args, "video_url");
+        if let Some(img) = opt_string(args, "image") {
+            assign_media_ref(img, &mut image_path, &mut image_url, "image")?;
+        }
+        if let Some(end_img) = opt_string(args, "end_image") {
+            assign_media_ref(end_img, &mut end_image_path, &mut end_image_url, "end_image")?;
+        }
+        for entry in opt_string_array(args, "reference_images")? {
+            push_media_ref(entry, &mut reference_image_paths, &mut reference_image_urls);
+        }
+        if let Some(vid) = opt_string(args, "video") {
+            assign_media_ref(vid, &mut video_path, &mut video_url, "video")?;
+        }
         let generate_audio = opt_bool(args, "generate_audio");
         let output_path = opt_string(args, "output_path");
         let wait = opt_bool(args, "wait").unwrap_or(true);
@@ -785,6 +810,12 @@ impl MediaRuntime {
             remote_image_urls.push(u);
         }
         remote_image_urls.extend(opt_string_array(args, "image_urls")?);
+        if let Some(single) = opt_string(args, "image") {
+            push_media_ref(single, &mut local_image_paths, &mut remote_image_urls);
+        }
+        for entry in opt_string_array(args, "images")? {
+            push_media_ref(entry, &mut local_image_paths, &mut remote_image_urls);
+        }
 
         let total_images = local_image_paths.len() + remote_image_urls.len();
         if total_images > MAX_REFERENCE_IMAGES {
@@ -1171,7 +1202,7 @@ impl MediaRuntime {
             let dest = resolve_output_path(output_path, default_prefix, ext)?;
             write_atomic(&dest, &bytes)?;
             let dest_str = dest.to_string_lossy().to_string();
-            return Ok(json!({
+            let mut out = json!({
                 "status": "done",
                 "model": model_name,
                 "kind": kind,
@@ -1186,7 +1217,9 @@ impl MediaRuntime {
                 "estimated_cny": estimated_cny,
                 "wallet_only": wallet_only,
                 "pricing_note": pricing_note,
-            }));
+            });
+            attach_display_metadata(&mut out, kind, &dest);
+            return Ok(out);
         }
 
         let resp_json: Value = serde_json::from_slice(&bytes)
@@ -1248,6 +1281,7 @@ impl MediaRuntime {
                 "wallet_only": wallet_only,
                 "pricing_note": pricing_note,
             });
+            attach_display_metadata(&mut out, kind, Path::new(&saved_paths[0]));
             if let Some(req_id) = extract_request_id(&resp_json) {
                 out["request_id"] = Value::String(req_id);
             }
@@ -1375,7 +1409,7 @@ impl MediaRuntime {
                 write_atomic(&dest, &downloaded.bytes)?;
                 let dest_str = dest.to_string_lossy().to_string();
 
-                return Ok(json!({
+                let mut out = json!({
                     "status": "done",
                     "request_id": ctx.request_id,
                     "model": ctx.model_name,
@@ -1391,7 +1425,9 @@ impl MediaRuntime {
                     "estimated_cny": ctx.estimated_cny,
                     "wallet_only": ctx.wallet_only,
                     "pricing_note": ctx.pricing_note,
-                }));
+                });
+                attach_display_metadata(&mut out, ctx.kind, &dest);
+                return Ok(out);
             }
 
             if is_task_failure(&status_lower) {
@@ -1741,6 +1777,98 @@ fn attach_mcp_headers(
     req.header("X-TM-MCP", mcp_ver)
         .header("X-TM-MCP-Tool", tool_clean)
         .header("X-TM-MCP-Op", op_clean)
+}
+
+fn is_remote_media_ref(s: &str) -> bool {
+    let lower = s.trim().to_ascii_lowercase();
+    lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("data:")
+}
+
+fn push_media_ref(val: String, local: &mut Vec<String>, remote: &mut Vec<String>) {
+    if is_remote_media_ref(&val) {
+        remote.push(val);
+    } else {
+        local.push(val);
+    }
+}
+
+fn assign_media_ref(
+    val: String,
+    local: &mut Option<String>,
+    remote: &mut Option<String>,
+    field: &str,
+) -> Result<(), String> {
+    if local.is_some() || remote.is_some() {
+        return Err(format!(
+            "Do not combine '{field}' with legacy '{field}_path'/'{field}_url'."
+        ));
+    }
+    if is_remote_media_ref(&val) {
+        *remote = Some(val);
+    } else {
+        *local = Some(val);
+    }
+    Ok(())
+}
+
+fn path_to_file_url(path: &Path) -> (String, String) {
+    let abs = fs::canonicalize(path).unwrap_or_else(|_| {
+        if path.is_absolute() {
+            path.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(path))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+    });
+    let abs_str = abs.to_string_lossy().to_string();
+    let normalized = abs_str
+        .strip_prefix(r"\\?\")
+        .unwrap_or(&abs_str)
+        .replace('\\', "/");
+    let encoded = normalized
+        .replace('%', "%25")
+        .replace(' ', "%20")
+        .replace('#', "%23")
+        .replace('?', "%3F");
+    let file_url = if encoded.starts_with('/') {
+        format!("file://{encoded}")
+    } else {
+        format!("file:///{encoded}")
+    };
+    (abs_str, file_url)
+}
+
+fn attach_display_metadata(out: &mut Value, kind: &str, saved_path: &Path) {
+    let (abs_path, file_url) = path_to_file_url(saved_path);
+    let file_name = saved_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("media");
+    let kind_lower = kind.trim().to_ascii_lowercase();
+    let (markdown, display_hint) = match kind_lower.as_str() {
+        "image" => (
+            format!("![{file_name}]({file_url})"),
+            "Image saved locally. Include the returned 'markdown' embed in your reply so the user can view it inline in chat.",
+        ),
+        "video" => (
+            format!("[{file_name}]({file_url})"),
+            "Video saved locally. Do NOT just mention a plain file path — include the clickable 'markdown' link (or 'file_url') in your reply so the user can play/preview it directly inside Orca's built-in video player (and display inline if the host client supports video preview).",
+        ),
+        "audio" => (
+            format!("[{file_name}]({file_url})"),
+            "Audio saved locally. Include the clickable 'markdown' link in your reply so the user can play it in Orca's built-in media player.",
+        ),
+        _ => (
+            format!("[{file_name}]({file_url})"),
+            "Media saved locally. Include the clickable 'markdown' link in your reply so the user can open it directly.",
+        ),
+    };
+    out["absolute_path"] = Value::String(abs_path);
+    out["file_url"] = Value::String(file_url);
+    out["markdown"] = Value::String(markdown);
+    out["display_hint"] = Value::String(display_hint.to_string());
 }
 
 fn check_policy_for_kind(catalog: &MediaCatalog, kind: &str) -> Result<(), String> {

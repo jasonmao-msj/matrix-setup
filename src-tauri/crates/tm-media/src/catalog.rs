@@ -1,14 +1,18 @@
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::credentials::{ResolvedCredentials, redact_optional_secret};
+use crate::credentials::{ResolvedCredentials, current_home_dir, redact_optional_secret};
 
 pub const CATALOG_TTL: Duration = Duration::from_secs(60);
+const DISK_CATALOG_FRESH_SECS: u64 = 300;
+const DISCOVERY_TIMEOUT: Duration = Duration::from_millis(1500);
 
 const VIDEO_PREFIXES: &[&str] = &[
     "grok-imagine-video",
@@ -256,6 +260,24 @@ fn default_true() -> bool {
     true
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpToolOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct McpCatalogMetadata {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub tools: BTreeMap<String, McpToolOverride>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MediaCatalog {
@@ -278,10 +300,74 @@ pub struct MediaCatalog {
     pub api_base_url: Option<String>,
     #[serde(default)]
     pub items: Vec<MediaModelItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mcp: Option<McpCatalogMetadata>,
     #[serde(default)]
     pub source: String,
     #[serde(default)]
     pub pricing_note: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DiskCatalogEnvelope {
+    site_url: String,
+    gateway_base_url: String,
+    saved_at_unix: u64,
+    catalog: MediaCatalog,
+}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+fn disk_cache_path() -> Option<PathBuf> {
+    Some(
+        current_home_dir()?
+            .join(".cache")
+            .join("token-matrix")
+            .join("tm-media-catalog.json"),
+    )
+}
+
+fn load_disk_catalog(creds: &ResolvedCredentials) -> Option<(MediaCatalog, bool)> {
+    let path = disk_cache_path()?;
+    let bytes = fs::read(path).ok()?;
+    let env: DiskCatalogEnvelope = serde_json::from_slice(&bytes).ok()?;
+    if env.site_url != creds.site_url || env.gateway_base_url != creds.gateway_base_url {
+        return None;
+    }
+    let age = now_unix_secs().saturating_sub(env.saved_at_unix);
+    Some((env.catalog, age <= DISK_CATALOG_FRESH_SECS))
+}
+
+fn save_disk_catalog(creds: &ResolvedCredentials, catalog: &MediaCatalog) {
+    let Some(path) = disk_cache_path() else {
+        return;
+    };
+    let Some(parent) = path.parent() else {
+        return;
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return;
+    }
+    let env = DiskCatalogEnvelope {
+        site_url: creds.site_url.clone(),
+        gateway_base_url: creds.gateway_base_url.clone(),
+        saved_at_unix: now_unix_secs(),
+        catalog: catalog.clone(),
+    };
+    let Ok(bytes) = serde_json::to_vec(&env) else {
+        return;
+    };
+    let tmp = parent.join(format!(".tm-media-catalog.tmp.{}", std::process::id()));
+    if fs::write(&tmp, &bytes).is_ok() {
+        let _ = fs::rename(&tmp, &path);
+        let _ = fs::remove_file(&tmp);
+    }
 }
 
 struct CachedEntry {
@@ -320,6 +406,9 @@ impl CatalogCache {
         }
 
         let catalog = fetch_catalog(client_for_url, creds)?;
+        if catalog.source == "media-pricing" {
+            save_disk_catalog(creds, &catalog);
+        }
         if let Ok(mut guard) = self.inner.lock() {
             *guard = Some(CachedEntry {
                 cache_key: key,
@@ -328,6 +417,54 @@ impl CatalogCache {
             });
         }
         Ok(catalog)
+    }
+
+    /// Fast, non-blocking-friendly catalog lookup for `initialize` and `tools/list`.
+    /// Order: in-memory cache (60s) -> fresh disk cache (5m) -> 1.5s live fetch -> stale disk cache -> None.
+    pub fn get_for_discovery<'a>(
+        &self,
+        client_for_url: &dyn Fn(&str) -> &'a Client,
+        creds: &ResolvedCredentials,
+    ) -> Option<MediaCatalog> {
+        let key = (creds.site_url.clone(), creds.gateway_base_url.clone());
+        if let Ok(guard) = self.inner.lock()
+            && let Some(entry) = guard.as_ref()
+            && entry.cache_key == key
+            && entry.fetched_at.elapsed() < CATALOG_TTL
+        {
+            return Some(entry.catalog.clone());
+        }
+
+        let disk_hit = load_disk_catalog(creds);
+        if let Some((ref cat, true)) = disk_hit {
+            if let Ok(mut guard) = self.inner.lock() {
+                *guard = Some(CachedEntry {
+                    cache_key: key,
+                    fetched_at: Instant::now(),
+                    catalog: cat.clone(),
+                });
+            }
+            return Some(cat.clone());
+        }
+
+        let pricing_url = format!("{}/api/media-pricing", creds.site_url.trim_end_matches('/'));
+        if let Ok(catalog) = fetch_pricing_endpoint_with_timeout(
+            client_for_url(&pricing_url),
+            &pricing_url,
+            DISCOVERY_TIMEOUT,
+        ) {
+            save_disk_catalog(creds, &catalog);
+            if let Ok(mut guard) = self.inner.lock() {
+                *guard = Some(CachedEntry {
+                    cache_key: key,
+                    fetched_at: Instant::now(),
+                    catalog: catalog.clone(),
+                });
+            }
+            return Some(catalog);
+        }
+
+        disk_hit.map(|(cat, _)| cat)
     }
 }
 
@@ -362,9 +499,17 @@ fn fetch_catalog<'a>(
 }
 
 fn fetch_pricing_endpoint(client: &Client, url: &str) -> Result<MediaCatalog, String> {
+    fetch_pricing_endpoint_with_timeout(client, url, Duration::from_secs(15))
+}
+
+fn fetch_pricing_endpoint_with_timeout(
+    client: &Client,
+    url: &str,
+    timeout: Duration,
+) -> Result<MediaCatalog, String> {
     let resp = client
         .get(url)
-        .timeout(Duration::from_secs(15))
+        .timeout(timeout)
         .send()
         .map_err(|e| format!("request failed: {e}"))?;
     let status = resp.status();
@@ -430,6 +575,7 @@ fn fetch_models_fallback(
         schema_version: None,
         api_base_url: None,
         items,
+        mcp: None,
         source: "models-fallback".to_string(),
         pricing_note: Some(format!(
             "Live pricing endpoint was unreachable ({pricing_err}); synthesized media models from /v1/models without prices."
