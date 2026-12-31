@@ -7,6 +7,7 @@
 
 use crate::bundle::{sha256_file, BundleManifest, BundleMode, BundledArtifact, ComponentId};
 use flate2::read::GzDecoder;
+use ruzstd::StreamingDecoder;
 use reqwest::header::{ACCEPT_RANGES, CONTENT_LENGTH, CONTENT_RANGE, RANGE};
 use reqwest::Client;
 use serde::Deserialize;
@@ -372,6 +373,8 @@ fn select_newer_remote_artifact(
     }
     updated.compression = if remote_entry.compression == "gzip" {
         "gzip".into()
+    } else if remote_entry.compression == "zstd" {
+        "zstd".into()
     } else {
         "none".into()
     };
@@ -400,21 +403,23 @@ fn resolve_sources_for_spec(
     if let Some(entry) = remote.and_then(|r| r.components.get(&spec.remote_key)) {
         // 仅采信与安装包清单最终制品 SHA-256 完全一致的远端加速源，防供应链降级/篡改
         if entry.sha256.is_empty() || entry.sha256.eq_ignore_ascii_case(&spec.expected_sha256) {
-            let comp = if entry.compression == "gzip" {
-                "gzip".to_owned()
-            } else {
-                "none".to_owned()
+            let comp = match entry.compression.as_str() {
+                "gzip" => "gzip".to_owned(),
+                "zstd" => "zstd".to_owned(),
+                _ => "none".to_owned(),
             };
             let wire_sha = if !entry.compressed_sha256.is_empty() {
                 entry.compressed_sha256.clone()
-            } else if comp == "gzip" && !spec.compressed_sha256.is_empty() {
+            } else if comp == spec.compression && !spec.compressed_sha256.is_empty() {
                 spec.compressed_sha256.clone()
-            } else {
+            } else if comp == "none" {
                 spec.expected_sha256.clone()
+            } else {
+                String::new()
             };
             let wire_size = if entry.compressed_size > 0 {
                 entry.compressed_size
-            } else if spec.compressed_size > 0 {
+            } else if comp == spec.compression && spec.compressed_size > 0 {
                 spec.compressed_size
             } else {
                 spec.expected_size
@@ -446,17 +451,17 @@ fn resolve_sources_for_spec(
             "{base_url}/api/downloads/component/{}/{}",
             manifest.target, spec.remote_key
         );
-        let comp = if spec.compression == "gzip" {
-            "gzip".to_owned()
-        } else {
-            "none".to_owned()
+        let comp = match spec.compression.as_str() {
+            "gzip" => "gzip".to_owned(),
+            "zstd" => "zstd".to_owned(),
+            _ => "none".to_owned(),
         };
-        let wire_sha = if comp == "gzip" && !spec.compressed_sha256.is_empty() {
+        let wire_sha = if comp != "none" && !spec.compressed_sha256.is_empty() {
             spec.compressed_sha256.clone()
         } else {
             spec.expected_sha256.clone()
         };
-        let wire_size = if comp == "gzip" && spec.compressed_size > 0 {
+        let wire_size = if comp != "none" && spec.compressed_size > 0 {
             spec.compressed_size
         } else {
             spec.expected_size
@@ -470,18 +475,47 @@ fn resolve_sources_for_spec(
         });
     }
 
-    // 若清单本身提供了直接的原始上游 URL（直接二进制、桌面安装包，或整包透传的 codex_package .tar.gz）
+    // 若清单本身提供了直接的原始上游 URL（直接二进制、.gz/.zst 单文件预压缩二进制、桌面安装包，或整包透传的 codex_package .tar.gz）
     if !spec.upstream_url.is_empty()
         && (spec.allow_archive_upstream
             || (!spec.upstream_url.ends_with(".tar.gz") && !spec.upstream_url.ends_with(".zip")))
         && !sources.iter().any(|s| s.url == spec.upstream_url)
     {
+        let upstream_lower = spec.upstream_url.to_ascii_lowercase();
+        let (upstream_comp, upstream_wire_sha, upstream_wire_size) =
+            if !spec.allow_archive_upstream && upstream_lower.ends_with(".gz") {
+                let wire_sha = if spec.compression == "gzip" && !spec.compressed_sha256.is_empty() {
+                    spec.compressed_sha256.clone()
+                } else {
+                    String::new()
+                };
+                let wire_size = if spec.compression == "gzip" && spec.compressed_size > 0 {
+                    spec.compressed_size
+                } else {
+                    spec.expected_size
+                };
+                ("gzip".to_owned(), wire_sha, wire_size)
+            } else if !spec.allow_archive_upstream && upstream_lower.ends_with(".zst") {
+                let wire_sha = if spec.compression == "zstd" && !spec.compressed_sha256.is_empty() {
+                    spec.compressed_sha256.clone()
+                } else {
+                    String::new()
+                };
+                let wire_size = if spec.compression == "zstd" && spec.compressed_size > 0 {
+                    spec.compressed_size
+                } else {
+                    spec.expected_size
+                };
+                ("zstd".to_owned(), wire_sha, wire_size)
+            } else {
+                ("none".to_owned(), spec.expected_sha256.clone(), spec.expected_size)
+            };
         sources.push(ResolvedSource {
             url: spec.upstream_url.clone(),
             label: source_label_for_url(&spec.upstream_url),
-            compression: "none".into(),
-            expected_wire_sha256: spec.expected_sha256.clone(),
-            expected_wire_size: spec.expected_size,
+            compression: upstream_comp,
+            expected_wire_sha256: upstream_wire_sha,
+            expected_wire_size: upstream_wire_size,
         });
     }
 
@@ -912,6 +946,25 @@ fn decompress_gzip_and_hash(src_gz: &Path, dest_raw: &Path) -> io::Result<String
     Ok(format!("{:x}", hasher.finalize()))
 }
 
+fn decompress_zstd_and_hash(src_zst: &Path, dest_raw: &Path) -> io::Result<String> {
+    let input = File::open(src_zst)?;
+    let mut decoder = StreamingDecoder::new(input)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("zstd header error: {e}")))?;
+    let mut out = File::create(dest_raw)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = decoder.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&buf[..n])?;
+        hasher.update(&buf[..n]);
+    }
+    out.flush()?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 #[allow(unused_variables)]
 fn verify_and_finalize(
     downloaded_part: &Path,
@@ -936,6 +989,16 @@ fn verify_and_finalize(
     if compression == "gzip" {
         let actual_raw = decompress_gzip_and_hash(downloaded_part, &staged_final)
             .map_err(|e| format!("流式解压 gzip 组件失败: {e}"))?;
+        if !actual_raw.eq_ignore_ascii_case(expected_final_sha256) {
+            let _ = fs::remove_file(&staged_final);
+            return Err(format!(
+                "解压后组件 SHA-256 不匹配（期望 {}，实际 {}）",
+                expected_final_sha256, actual_raw
+            ));
+        }
+    } else if compression == "zstd" {
+        let actual_raw = decompress_zstd_and_hash(downloaded_part, &staged_final)
+            .map_err(|e| format!("流式解压 zstd 组件失败: {e}"))?;
         if !actual_raw.eq_ignore_ascii_case(expected_final_sha256) {
             let _ = fs::remove_file(&staged_final);
             return Err(format!(
@@ -1155,7 +1218,7 @@ async fn download_single_spec(
             total_bytes: source.expected_wire_size,
             speed_bps: 0,
             source_label: source.label.clone(),
-            phase: if source.compression == "gzip" {
+            phase: if source.compression == "gzip" || source.compression == "zstd" {
                 "decompressing"
             } else {
                 "verifying"
@@ -2019,5 +2082,87 @@ mod tests {
             Some(226_825_488)
         );
         assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+    }
+
+    #[test]
+    fn decompresses_zstd_and_gzip_with_dual_sha256_and_detects_upstream_compression() {
+        let tmp = tempfile::tempdir().unwrap();
+        let raw_payload = b"#!/bin/sh\necho grok 1.0.122\n";
+        let raw_sha = format!("{:x}", Sha256::digest(raw_payload));
+
+        // 1. 构造 RFC 8878 标准 zstd 单段未压缩帧（magic + FHD + FCS + 3B raw block header + payload）
+        let mut zst_frame = Vec::new();
+        zst_frame.extend_from_slice(&[0x28, 0xB5, 0x2F, 0xFD]); // magic
+        zst_frame.push(0x20); // Single_Segment_Flag=1, FCS_Field_Size=0 (1 byte)
+        zst_frame.push(raw_payload.len() as u8);
+        let bh: u32 = ((raw_payload.len() as u32) << 3) | 1; // last_block=1, type=0 (raw)
+        zst_frame.extend_from_slice(&bh.to_le_bytes()[..3]);
+        zst_frame.extend_from_slice(raw_payload);
+        let zst_sha = format!("{:x}", Sha256::digest(&zst_frame));
+
+        let zst_part = tmp.path().join("grok.zst.part");
+        let zst_out = tmp.path().join("grok-from-zst");
+        fs::write(&zst_part, &zst_frame).unwrap();
+        verify_and_finalize(&zst_part, &zst_out, "zstd", &zst_sha, &raw_sha, true).unwrap();
+        assert_eq!(fs::read(&zst_out).unwrap(), raw_payload);
+
+        // 校验 zstd 传输层 SHA-256 篡改必拦
+        let bad_part = tmp.path().join("grok-bad.zst.part");
+        fs::write(&bad_part, &zst_frame).unwrap();
+        let err = verify_and_finalize(
+            &bad_part,
+            &tmp.path().join("grok-bad-out"),
+            "zstd",
+            &"f".repeat(64),
+            &raw_sha,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("完整性校验失败"),
+            "expected sha mismatch, got: {err}"
+        );
+
+        // 2. 验证上游 .gz / .zst URL 自动识别传输压缩格式（Grok x.ai/cli/*.gz 直连回退）
+        let manifest = BundleManifest {
+            schema_version: 2,
+            target: "macos-arm64".into(),
+            mode: BundleMode::Thin,
+            stub: false,
+            download_base_url: None,
+            components: BTreeMap::new(),
+        };
+        let gz_spec = FileDownloadSpec {
+            remote_key: "grok".into(),
+            display_name: "Grok Build".into(),
+            filename: "grok".into(),
+            expected_sha256: raw_sha.clone(),
+            expected_size: raw_payload.len() as u64,
+            compression: "gzip".into(),
+            compressed_sha256: zst_sha.clone(),
+            compressed_size: 42,
+            upstream_url: "https://x.ai/cli/grok-1.0.122-macos-aarch64.gz".into(),
+            make_executable: true,
+            allow_archive_upstream: false,
+        };
+        let sources = resolve_sources_for_spec(&manifest, None, &gz_spec);
+        let upstream_gz = sources
+            .iter()
+            .find(|s| s.url == gz_spec.upstream_url)
+            .expect("upstream .gz source should be resolved");
+        assert_eq!(upstream_gz.compression, "gzip");
+        assert_eq!(upstream_gz.expected_wire_sha256, zst_sha);
+
+        let zst_spec = FileDownloadSpec {
+            compression: "zstd".into(),
+            upstream_url: "https://example.invalid/cli/tool-1.0.0.zst".into(),
+            ..gz_spec
+        };
+        let zst_sources = resolve_sources_for_spec(&manifest, None, &zst_spec);
+        let upstream_zst = zst_sources
+            .iter()
+            .find(|s| s.url == zst_spec.upstream_url)
+            .expect("upstream .zst source should be resolved");
+        assert_eq!(upstream_zst.compression, "zstd");
     }
 }

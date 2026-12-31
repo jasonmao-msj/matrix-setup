@@ -31,6 +31,7 @@ const CODEX_PROVIDER_ID: &str = "OpenAI";
 const CODEX_ACTOR_AUTH_HEADER: &str = "x-openai-actor-authorization";
 const CODEX_ACTOR_AUTH_VALUE: &str = "local-image-extension";
 const DEFAULT_CODEX_CONTEXT_WINDOW: u64 = 200_000;
+const DEFAULT_GROK_CONTEXT_WINDOW: i64 = 500_000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ClaudeCatalogItem {
@@ -58,6 +59,7 @@ pub struct CcSwitchConfigDirs {
     pub claude_dir: PathBuf,
     pub codex_dir: PathBuf,
     pub agy_config_dir: PathBuf,
+    pub grok_dir: PathBuf,
 }
 
 fn expand_tilde_path(raw: &str, home_dir: &Path) -> Option<PathBuf> {
@@ -77,13 +79,14 @@ fn expand_tilde_path(raw: &str, home_dir: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(trimmed))
 }
 
-/// 读取 `~/.cc-switch/settings.json` 中的自定义客户端配置目录覆写（`claudeConfigDir` / `codexConfigDir` / `agyConfigDir`），
-/// 未配置或无效时自动回落至默认 `~/.claude`、`~/.codex`、`~/.gemini/config`。
+/// 读取 `~/.cc-switch/settings.json` 中的自定义客户端配置目录覆写（`claudeConfigDir` / `codexConfigDir` / `agyConfigDir` / `grokConfigDir`），
+/// 未配置或无效时自动回落至默认 `~/.claude`、`~/.codex`、`~/.gemini/config`、`~/.grok`。
 pub fn resolve_ccswitch_config_dir_overrides(home_dir: &Path) -> CcSwitchConfigDirs {
     let mut dirs = CcSwitchConfigDirs {
         claude_dir: home_dir.join(".claude"),
         codex_dir: home_dir.join(".codex"),
         agy_config_dir: home_dir.join(".gemini").join("config"),
+        grok_dir: home_dir.join(".grok"),
     };
     let settings_path = home_dir.join(".cc-switch").join("settings.json");
     let Ok(raw) = fs::read_to_string(&settings_path) else {
@@ -113,6 +116,13 @@ pub fn resolve_ccswitch_config_dir_overrides(home_dir: &Path) -> CcSwitchConfigD
     {
         dirs.agy_config_dir = custom;
     }
+    if let Some(custom) = doc
+        .get("grokConfigDir")
+        .and_then(Value::as_str)
+        .and_then(|s| expand_tilde_path(s, home_dir))
+    {
+        dirs.grok_dir = custom;
+    }
     dirs
 }
 
@@ -134,6 +144,7 @@ pub struct AgentSelection {
     /// 确保服务端尚未切流前绝不把主站几十个历史 Claude 模型倒灌进用户 Orca 下拉列表。
     pub claude_gateway_discovery_enabled: bool,
     pub agy_model: Option<String>,
+    pub grok_model: Option<String>,
 }
 
 impl Default for AgentSelection {
@@ -147,6 +158,7 @@ impl Default for AgentSelection {
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-2.5-pro".into()),
+            grok_model: Some("grok-4.7".into()),
         }
     }
 }
@@ -156,12 +168,16 @@ pub struct ProxyManagedState {
     pub claude_placeholder: bool,
     pub codex_placeholder: bool,
     pub agy_placeholder: bool,
+    pub grok_placeholder: bool,
     pub db_proxy_enabled: bool,
 }
 
 impl ProxyManagedState {
     pub fn has_live_placeholder(&self) -> bool {
-        self.claude_placeholder || self.codex_placeholder || self.agy_placeholder
+        self.claude_placeholder
+            || self.codex_placeholder
+            || self.agy_placeholder
+            || self.grok_placeholder
     }
 
     pub fn is_active_or_residual(&self) -> bool {
@@ -178,6 +194,9 @@ impl ProxyManagedState {
         }
         if self.agy_placeholder {
             out.push("Antigravity CLI");
+        }
+        if self.grok_placeholder {
+            out.push("Grok Build");
         }
         out
     }
@@ -296,10 +315,40 @@ fn is_agy_json_token_matrix(raw: &str, gw_lower: &str) -> bool {
         .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
 }
 
+/// 判断 Grok Build `~/.grok/config.toml` 当前默认模型表是否指向 Token Matrix 网关。
+pub(crate) fn is_grok_toml_token_matrix(raw: &str, gw_lower: &str) -> bool {
+    if raw.trim().is_empty() {
+        return false;
+    }
+    let Ok(doc) = raw.parse::<DocumentMut>() else {
+        return raw.to_ascii_lowercase().contains(gw_lower);
+    };
+    let default_name = doc
+        .get("models")
+        .and_then(|m| m.as_table_like())
+        .and_then(|m| m.get("default"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Some(model_tbl) = doc.get("model").and_then(|m| m.as_table_like()) else {
+        return false;
+    };
+    if let Some(name) = default_name {
+        if let Some(entry) = model_tbl.get(name).and_then(|v| v.as_table_like()) {
+            return entry
+                .get("base_url")
+                .and_then(|b| b.as_str())
+                .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower));
+        }
+        return false;
+    }
+    false
+}
+
 /// 清理所有缓存的 `.tm` 临时配置快照（在退出账号时调用，确保磁盘不残留上一账号的密钥快照）。
 pub fn clear_cached_tm_snapshots(home_dir: &Path) {
     let backup_dir = home_dir.join(".cc-switch").join("matrix-setup-backups");
-    for id in [ComponentId::Codex, ComponentId::Claude, ComponentId::Agy] {
+    for id in ComponentId::CLIS {
         clear_cached_tm_snapshots_for_cli(&backup_dir, id);
     }
 }
@@ -313,6 +362,7 @@ fn clear_cached_tm_snapshots_for_cli(backup_dir: &Path, id: ComponentId) {
         ],
         ComponentId::Claude => &["claude-settings.json"],
         ComponentId::Agy => &["agy-config.json", "agy-cli-settings.json"],
+        ComponentId::Grok => &["grok-config.toml"],
         _ => return,
     };
     for label in labels {
@@ -384,27 +434,24 @@ fn snapshot_live_tm_files_for_cli(
                 }
             }
         }
+        ComponentId::Grok => {
+            let grok_path = cfg_dirs.grok_dir.join("config.toml");
+            let raw = fs::read_to_string(&grok_path).unwrap_or_default();
+            if is_grok_toml_token_matrix(&raw, gw_lower) {
+                atomic_write_bytes(&backup_dir.join("grok-config.toml.tm"), raw.as_bytes())?;
+            }
+        }
         _ => {}
     }
     Ok(())
 }
 
 fn app_type_for_cli(id: ComponentId) -> Option<&'static str> {
-    match id {
-        ComponentId::Codex => Some("codex"),
-        ComponentId::Claude => Some("claude"),
-        ComponentId::Agy => Some("agy"),
-        _ => None,
-    }
+    id.descriptor().ccswitch_app_type
 }
 
 fn settings_pointer_for_cli(id: ComponentId) -> Option<&'static str> {
-    match id {
-        ComponentId::Codex => Some("currentProviderCodex"),
-        ComponentId::Claude => Some("currentProviderClaude"),
-        ComponentId::Agy => Some("currentProviderAgy"),
-        _ => None,
-    }
+    id.descriptor().ccswitch_pointer_key
 }
 
 fn provider_settings_points_to_tm(app_type: &str, settings_config: &str, gw_lower: &str) -> bool {
@@ -418,6 +465,10 @@ fn provider_settings_points_to_tm(app_type: &str, settings_config: &str, gw_lowe
             .is_some_and(|raw| is_codex_toml_token_matrix(raw, gw_lower)),
         "claude" => is_claude_json_token_matrix(settings_config, gw_lower),
         "agy" => is_agy_json_token_matrix(settings_config, gw_lower),
+        "grokbuild" => val
+            .get("config")
+            .and_then(Value::as_str)
+            .is_some_and(|raw| is_grok_toml_token_matrix(raw, gw_lower)),
         _ => settings_config.to_ascii_lowercase().contains(gw_lower),
     }
 }
@@ -558,6 +609,21 @@ pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigSt
             (
                 agy_orig_valid || cli_orig_valid,
                 is_agy_json_token_matrix(&live, &gw_lower),
+                matches_orig,
+                !live.trim().is_empty(),
+            )
+        }
+        ComponentId::Grok => {
+            let orig = backup_dir.join("grok-config.toml.orig");
+            let orig_raw = fs::read_to_string(&orig).unwrap_or_default();
+            let orig_valid = !orig_raw.trim().is_empty()
+                && !is_grok_toml_token_matrix(&orig_raw, &gw_lower);
+            let live = fs::read_to_string(cfg_dirs.grok_dir.join("config.toml"))
+                .unwrap_or_default();
+            let matches_orig = orig_valid && live.trim() == orig_raw.trim();
+            (
+                orig_valid,
+                is_grok_toml_token_matrix(&live, &gw_lower),
                 matches_orig,
                 !live.trim().is_empty(),
             )
@@ -737,6 +803,13 @@ pub fn inspect_proxy_managed_state(home_dir: &Path) -> ProxyManagedState {
         }
     }
 
+    let grok_path = cfg_dirs.grok_dir.join("config.toml");
+    if let Ok(raw) = fs::read_to_string(&grok_path) {
+        if contains_proxy_placeholder(&raw) {
+            state.grok_placeholder = true;
+        }
+    }
+
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
     if db_path.is_file() {
         state.db_proxy_enabled = query_db_proxy_enabled(&db_path);
@@ -847,6 +920,15 @@ pub fn seed_silent_configuration_with_state(
             &gateway_root,
         )?;
     }
+    if let Some(model) = &selection.grok_model {
+        write_grok_live(
+            &cfg_dirs.grok_dir,
+            &backup_dir,
+            api_key,
+            model,
+            &gateway_v1,
+        )?;
+    }
 
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
     let settings_path = home_dir.join(".cc-switch").join("settings.json");
@@ -915,11 +997,12 @@ pub fn restore_original_configs_with_state(
                 .join("antigravity-cli")
                 .join("settings.json"),
         ),
+        ("grok-config.toml", cfg_dirs.grok_dir.join("config.toml")),
         ("cc-switch-settings.json", ccswitch_settings_path.clone()),
     ];
 
     let gw_lower = effective_gateway_root().to_ascii_lowercase();
-    for cli_id in [ComponentId::Claude, ComponentId::Codex, ComponentId::Agy] {
+    for cli_id in ComponentId::CLIS {
         let _ = snapshot_live_tm_files_for_cli(home_dir, &cfg_dirs, &backup_dir, cli_id, &gw_lower);
     }
 
@@ -966,10 +1049,26 @@ pub fn restore_original_configs_with_state(
         let _ = fs::remove_file(&managed_catalog);
     }
 
+    // 若用户安装前无 ~/.grok/config.toml，还原时仅剥离 Token Matrix 写入的模型段落（无其他段落则删除文件）
+    let grok_cfg_orig = backup_dir.join("grok-config.toml.orig");
+    let grok_live_cfg = cfg_dirs.grok_dir.join("config.toml");
+    if !grok_cfg_orig.is_file() && grok_live_cfg.is_file() {
+        let raw = fs::read_to_string(&grok_live_cfg).unwrap_or_default();
+        if is_grok_toml_token_matrix(&raw, &gw_lower) {
+            let stripped = strip_tm_grok_sections(&raw, &gw_lower);
+            if stripped.trim().is_empty() {
+                let _ = fs::remove_file(&grok_live_cfg);
+            } else {
+                let _ = atomic_write_bytes(&grok_live_cfg, stripped.as_bytes());
+            }
+        }
+    }
+
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
     let mut restored_claude_id: Option<String> = None;
     let mut restored_codex_id: Option<String> = None;
     let mut restored_agy_id: Option<String> = None;
+    let mut restored_grok_id: Option<String> = None;
     if db_path.is_file() {
         let conn = Connection::open(&db_path)
             .map_err(|e| format!("连接 CC Switch 数据库失败: {e}"))?;
@@ -990,7 +1089,7 @@ pub fn restore_original_configs_with_state(
                     "DELETE FROM providers WHERE id = ?1",
                     params![PROVIDER_ID],
                 )?;
-                for app_type in ["claude", "codex", "agy", "gemini"] {
+                for app_type in ["claude", "codex", "agy", "gemini", "grokbuild"] {
                     let has_current: bool = conn.query_row(
                         "SELECT EXISTS(SELECT 1 FROM providers WHERE app_type = ?1 AND is_current = 1)",
                         params![app_type],
@@ -1038,6 +1137,13 @@ pub fn restore_original_configs_with_state(
                             |r| r.get(0),
                         )
                         .ok();
+                    restored_grok_id = conn
+                        .query_row(
+                            "SELECT id FROM providers WHERE app_type = 'grokbuild' AND is_current = 1 LIMIT 1",
+                            [],
+                            |r| r.get(0),
+                        )
+                        .ok();
                 }
                 Err(err) => {
                     let _ = conn.execute_batch(
@@ -1056,6 +1162,7 @@ pub fn restore_original_configs_with_state(
             restored_claude_id.as_deref(),
             restored_codex_id.as_deref(),
             restored_agy_id.as_deref(),
+            restored_grok_id.as_deref(),
         );
     }
 
@@ -1238,17 +1345,34 @@ pub fn cleanup_cli_config_with_state(
                 summary.restored_backup = true;
             }
         }
+        ComponentId::Grok => {
+            let grok_path = cfg_dirs.grok_dir.join("config.toml");
+            let grok_orig = backup_dir.join("grok-config.toml.orig");
+            if grok_orig.is_file() {
+                let bytes = fs::read(&grok_orig)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", grok_orig.display()))?;
+                atomic_write_bytes(&grok_path, &bytes)?;
+                summary.restored_backup = true;
+            } else if grok_path.is_file() {
+                if let Ok(raw) = fs::read_to_string(&grok_path) {
+                    if is_grok_toml_token_matrix(&raw, &gw_lower) {
+                        let stripped = strip_tm_grok_sections(&raw, &gw_lower);
+                        if stripped.trim().is_empty() {
+                            let _ = fs::remove_file(&grok_path);
+                        } else {
+                            atomic_write_bytes(&grok_path, stripped.as_bytes())?;
+                        }
+                        summary.cleaned_live = true;
+                    }
+                }
+            }
+        }
         _ => unreachable!(),
     }
 
     clear_cached_tm_snapshots_for_cli(&backup_dir, id);
 
-    let app_type = match id {
-        ComponentId::Codex => "codex",
-        ComponentId::Claude => "claude",
-        ComponentId::Agy => "agy",
-        _ => unreachable!(),
-    };
+    let app_type = app_type_for_cli(id).expect("CLI component must declare ccswitch_app_type");
 
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
     let mut fallback_provider_id: Option<String> = None;
@@ -1330,29 +1454,12 @@ pub fn cleanup_cli_config_with_state(
 
     let ccswitch_settings_path = home_dir.join(".cc-switch").join("settings.json");
     if ccswitch_settings_path.is_file() {
-        match id {
-            ComponentId::Claude => {
-                let _ = revert_single_ccswitch_settings_pointer(
-                    &ccswitch_settings_path,
-                    "currentProviderClaude",
-                    fallback_provider_id.as_deref(),
-                );
-            }
-            ComponentId::Codex => {
-                let _ = revert_single_ccswitch_settings_pointer(
-                    &ccswitch_settings_path,
-                    "currentProviderCodex",
-                    fallback_provider_id.as_deref(),
-                );
-            }
-            ComponentId::Agy => {
-                let _ = revert_single_ccswitch_settings_pointer(
-                    &ccswitch_settings_path,
-                    "currentProviderAgy",
-                    fallback_provider_id.as_deref(),
-                );
-            }
-            _ => {}
+        if let Some(pointer_field) = settings_pointer_for_cli(id) {
+            let _ = revert_single_ccswitch_settings_pointer(
+                &ccswitch_settings_path,
+                pointer_field,
+                fallback_provider_id.as_deref(),
+            );
         }
     }
 
@@ -1563,6 +1670,17 @@ pub fn switch_cli_provider_with_state(
                     )?;
                     applied_live = true;
                 }
+                ComponentId::Grok => {
+                    let model = selection.grok_model.as_deref().unwrap_or("grok-4.7");
+                    write_grok_live(
+                        &cfg_dirs.grok_dir,
+                        &backup_dir,
+                        api_key,
+                        model,
+                        &gateway_v1,
+                    )?;
+                    applied_live = true;
+                }
                 _ => unreachable!(),
             }
         } else if let Some((_, ref settings_cfg)) = db_target_row {
@@ -1688,6 +1806,7 @@ fn single_cli_selection(id: ComponentId, selection: &AgentSelection) -> AgentSel
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: None,
+            grok_model: None,
         },
         ComponentId::Claude => AgentSelection {
             codex_model: None,
@@ -1703,6 +1822,7 @@ fn single_cli_selection(id: ComponentId, selection: &AgentSelection) -> AgentSel
             claude_catalog: selection.claude_catalog.clone(),
             claude_gateway_discovery_enabled: selection.claude_gateway_discovery_enabled,
             agy_model: None,
+            grok_model: None,
         },
         ComponentId::Agy => AgentSelection {
             codex_model: None,
@@ -1717,6 +1837,23 @@ fn single_cli_selection(id: ComponentId, selection: &AgentSelection) -> AgentSel
                     .agy_model
                     .clone()
                     .unwrap_or_else(|| "gemini-2.5-pro".into()),
+            ),
+            grok_model: None,
+        },
+        ComponentId::Grok => AgentSelection {
+            codex_model: None,
+            codex_models: Vec::new(),
+            codex_remote_catalog_url: None,
+            claude_model: None,
+            claude_tiers: ClaudeTierModels::default(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
+            agy_model: None,
+            grok_model: Some(
+                selection
+                    .grok_model
+                    .clone()
+                    .unwrap_or_else(|| "grok-4.7".into()),
             ),
         },
         _ => AgentSelection::default(),
@@ -1844,6 +1981,7 @@ fn snapshot_before_restore_live(
             "agy-config.json",
             cfg_dirs.agy_config_dir.join("config.json"),
         )],
+        ComponentId::Grok => vec![("grok-config.toml", cfg_dirs.grok_dir.join("config.toml"))],
         _ => Vec::new(),
     };
     for (label, src) in pairs {
@@ -1934,6 +2072,17 @@ fn restore_orig_files_for_cli(
                     .map_err(|e| format!("读取备份文件 {} 失败: {e}", agy_cli_orig.display()))?;
                 atomic_write_bytes(&agy_cli_settings, &bytes)?;
             }
+            Ok(true)
+        }
+        ComponentId::Grok => {
+            let grok_path = cfg_dirs.grok_dir.join("config.toml");
+            let orig_path = backup_dir.join("grok-config.toml.orig");
+            if !orig_path.is_file() {
+                return Ok(false);
+            }
+            let bytes = fs::read(&orig_path)
+                .map_err(|e| format!("读取备份文件 {} 失败: {e}", orig_path.display()))?;
+            atomic_write_bytes(&grok_path, &bytes)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -2158,6 +2307,28 @@ fn apply_ccswitch_provider_settings_to_live(
             }
             Ok(())
         }
+        ComponentId::Grok => {
+            let grok_path = cfg_dirs.grok_dir.join("config.toml");
+            let existing_raw = fs::read_to_string(&grok_path).unwrap_or_default();
+            let gw_lower = effective_gateway_root().to_ascii_lowercase();
+            let stripped = strip_tm_grok_sections(&existing_raw, &gw_lower);
+            let card_toml = val
+                .get("config")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(target_toml) = card_toml {
+                let merged = merge_grok_card_into_live(&stripped, target_toml)?;
+                atomic_write_bytes(&grok_path, merged.as_bytes())?;
+            } else if stripped.trim().is_empty() {
+                if grok_path.is_file() {
+                    let _ = fs::remove_file(&grok_path);
+                }
+            } else {
+                atomic_write_bytes(&grok_path, stripped.as_bytes())?;
+            }
+            Ok(())
+        }
         _ => Err("仅支持切换命令行工具的配置".into()),
     }
 }
@@ -2274,6 +2445,16 @@ fn restore_tm_snapshot_for_cli(
                     atomic_write_bytes(&cli_dst, &cli_bytes)?;
                 }
             }
+            Ok(true)
+        }
+        ComponentId::Grok => {
+            let grok_tm = backup_dir.join("grok-config.toml.tm");
+            if !grok_tm.is_file() {
+                return Ok(false);
+            }
+            let bytes = fs::read(&grok_tm)
+                .map_err(|e| format!("读取缓存配置 {} 失败: {e}", grok_tm.display()))?;
+            atomic_write_bytes(&cfg_dirs.grok_dir.join("config.toml"), &bytes)?;
             Ok(true)
         }
         _ => Ok(false),
@@ -3149,6 +3330,9 @@ fn sync_ccswitch_settings_json(
     if selection.agy_model.is_some() {
         map.insert("currentProviderAgy".into(), json!(PROVIDER_ID));
     }
+    if selection.grok_model.is_some() {
+        map.insert("currentProviderGrokbuild".into(), json!(PROVIDER_ID));
+    }
     let bytes = serde_json::to_vec_pretty(&doc)
         .map_err(|e| format!("序列化 CC Switch settings.json 失败: {e}"))?;
     atomic_write_bytes(settings_path, &bytes)
@@ -3187,6 +3371,7 @@ fn revert_ccswitch_settings_pointers(
     fallback_claude: Option<&str>,
     fallback_codex: Option<&str>,
     fallback_agy: Option<&str>,
+    fallback_grok: Option<&str>,
 ) -> Result<(), String> {
     let raw = fs::read_to_string(settings_path).unwrap_or_default();
     let Ok(mut doc) = serde_json::from_str::<Value>(&raw) else {
@@ -3200,6 +3385,7 @@ fn revert_ccswitch_settings_pointers(
         ("currentProviderClaude", fallback_claude),
         ("currentProviderCodex", fallback_codex),
         ("currentProviderAgy", fallback_agy),
+        ("currentProviderGrokbuild", fallback_grok),
     ] {
         if map.get(field).and_then(Value::as_str) == Some(PROVIDER_ID) {
             match fallback {
@@ -3262,10 +3448,265 @@ fn write_agy_live(
     Ok(())
 }
 
+/// 剥离 `~/.grok/config.toml` 中指向 Token Matrix 网关或失效本地代理 (`PROXY_MANAGED` / `127.0.0.1:15721`)
+/// 的 `[model.*]` 表与指向它们的 `[models].default`，100% 保留用户其他 `[cli]` / `[ui]` / `[mcp_servers]` 与自定义模型表。
+fn strip_tm_grok_sections(raw: &str, gw_lower: &str) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    let Ok(mut doc) = raw.parse::<DocumentMut>() else {
+        return String::new();
+    };
+    let mut removed_names: Vec<String> = Vec::new();
+    let mut remove_model_root = false;
+    if let Some(model_tbl) = doc.get_mut("model").and_then(|m| m.as_table_like_mut()) {
+        let to_remove: Vec<String> = model_tbl
+            .iter()
+            .filter_map(|(k, v)| {
+                let tbl = v.as_table_like()?;
+                let base_url = tbl.get("base_url").and_then(|b| b.as_str()).unwrap_or("");
+                let api_key = tbl.get("api_key").and_then(|b| b.as_str()).unwrap_or("");
+                let is_tm = !gw_lower.is_empty() && base_url.to_ascii_lowercase().contains(gw_lower);
+                let is_proxy = contains_proxy_placeholder(base_url) || contains_proxy_placeholder(api_key);
+                (is_tm || is_proxy).then(|| k.to_owned())
+            })
+            .collect();
+        for key in to_remove {
+            model_tbl.remove(&key);
+            removed_names.push(key);
+        }
+        remove_model_root = model_tbl.is_empty();
+    }
+    if remove_model_root {
+        doc.remove("model");
+    }
+
+    let mut remove_models_root = false;
+    if let Some(models_tbl) = doc.get_mut("models").and_then(|m| m.as_table_like_mut()) {
+        for role_key in ["default", "session_summary", "web_search", "image_description"] {
+            let role_removed = models_tbl
+                .get(role_key)
+                .and_then(|v| v.as_str())
+                .is_some_and(|d| removed_names.iter().any(|r| r == d));
+            if role_removed {
+                models_tbl.remove(role_key);
+            }
+        }
+        remove_models_root = models_tbl.is_empty();
+    }
+    if remove_models_root {
+        doc.remove("models");
+    }
+    doc.to_string()
+}
+
+/// 将 CC Switch `grokbuild` 供应商卡片 TOML（`[models].default` + `[model."<name>"]`）无损合并进用户现有 Live `config.toml`，
+/// 严格对齐 CC Switch v4.0.65 `live/project/grok.rs` 的单表投影语义，不破坏用户其余段落。
+fn merge_grok_card_into_live(live_raw: &str, card_toml: &str) -> Result<String, String> {
+    let card_doc: DocumentMut = card_toml
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("解析 Grok Build 供应商 TOML 失败: {e}"))?;
+    let mut live_doc: DocumentMut = if live_raw.trim().is_empty() {
+        DocumentMut::new()
+    } else {
+        live_raw.parse::<DocumentMut>().unwrap_or_else(|_| DocumentMut::new())
+    };
+
+    if let Some(card_models_roles) = card_doc.get("models").and_then(|m| m.as_table_like()) {
+        if !live_doc.contains_table("models") {
+            live_doc["models"] = Item::Table(Table::new());
+        }
+        if let Some(models_tbl) = live_doc["models"].as_table_mut() {
+            for role_key in ["default", "session_summary", "web_search", "image_description"] {
+                if let Some(role_val) = card_models_roles
+                    .get(role_key)
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    models_tbl[role_key] = value(role_val);
+                }
+            }
+        }
+    }
+
+    if let Some(card_models) = card_doc.get("model").and_then(|m| m.as_table_like()) {
+        if !live_doc.contains_table("model") {
+            let mut m = Table::new();
+            m.set_implicit(true);
+            live_doc["model"] = Item::Table(m);
+        }
+        if let Some(live_models) = live_doc["model"].as_table_mut() {
+            live_models.set_implicit(true);
+            for (k, v) in card_models.iter() {
+                live_models.insert(k, v.clone());
+            }
+        }
+    }
+
+    Ok(live_doc.to_string())
+}
+
+/// 生成严格对齐 CC Switch v4.0.65 `grok_config::validate_config_toml` 契约的标准单表 Grok Build TOML：
+/// `[models].default = "<model>"` + `[model."<model>"]`（含 `model` / `base_url` / `name` / `api_key` / `api_backend` / `context_window`）。
+pub fn build_grok_provider_config_toml(
+    api_key: &str,
+    model: &str,
+    gateway_v1: &str,
+) -> String {
+    let mut doc = DocumentMut::new();
+    let mut models_tbl = Table::new();
+    models_tbl["default"] = value(model);
+    // Grok Build CLI 1.0.122 内置 session_summary/web_search/image_description 默认回落到 grok-4.6；
+    // 统一绑定到当前已授权的主模型，避免后台标题生成与辅助调用静默越权请求未配置模型。
+    models_tbl["session_summary"] = value(model);
+    models_tbl["web_search"] = value(model);
+    models_tbl["image_description"] = value(model);
+    doc["models"] = Item::Table(models_tbl);
+
+    let mut model_root = Table::new();
+    model_root.set_implicit(true);
+    let mut entry = Table::new();
+    entry["model"] = value(model);
+    entry["base_url"] = value(gateway_v1);
+    entry["name"] = value(PROVIDER_NAME);
+    entry["api_key"] = value(api_key);
+    entry["api_backend"] = value("responses");
+    entry["context_window"] = value(DEFAULT_GROK_CONTEXT_WINDOW);
+    model_root.insert(model, Item::Table(entry));
+    doc["model"] = Item::Table(model_root);
+    doc.to_string()
+}
+
+/// 构建合并后的 Grok Build Live `~/.grok/config.toml`：
+/// 保留用户既有的 `[cli]` / `[ui]` / `[mcp_servers]` 与非本站第三方 `[model.*]` 表，
+/// 清理旧版 Token Matrix 模型表及失效本地代理占位表，再写入当前激活主模型表。
+pub fn build_grok_config_toml(
+    existing_raw: &str,
+    api_key: &str,
+    model: &str,
+    gateway_v1: &str,
+) -> Result<String, String> {
+    let gw_root_lower = gateway_v1
+        .trim_end_matches("/v1")
+        .to_ascii_lowercase();
+    let cleaned = strip_tm_grok_sections(existing_raw, &gw_root_lower);
+    let card_toml = build_grok_provider_config_toml(api_key, model, gateway_v1);
+    merge_grok_card_into_live(&cleaned, &card_toml)
+}
+
+/// 为隔离探针准备 `~/.grok/config.toml`：
+/// 1. 清除与模型连通性无关的 `[mcp_servers]` / `[plugins]`；
+/// 2. 确保目标探测模型 `target_model` 在 `[model."<target_model>"]` 中存在（若 Live 仅写了默认模型则自动继承其 `base_url` / `api_key`）；
+/// 3. 在存在 `probe_nonce` 时写入 `[model."<target_model>".extra_headers]` `"X-TM-Install-Probe" = "<nonce>"`（经实测 Grok CLI 1.0.122 会随每次 `/v1/responses` 请求透传）。
+pub fn inject_grok_probe_header_toml(
+    raw_toml: &str,
+    target_model: Option<&str>,
+    probe_nonce: Option<&str>,
+) -> Result<String, String> {
+    let mut doc: DocumentMut = raw_toml
+        .parse::<DocumentMut>()
+        .map_err(|e| format!("解析 Grok Build config.toml 失败: {e}"))?;
+
+    for noisy_key in ["mcp_servers", "plugins", "mcp"] {
+        doc.remove(noisy_key);
+    }
+
+    let existing_default = doc
+        .get("models")
+        .and_then(|m| m.as_table_like())
+        .and_then(|m| m.get("default"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    let effective_model = target_model
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| existing_default.clone())
+        .ok_or_else(|| "Grok Build config.toml 缺少默认模型配置".to_string())?;
+
+    // 确保目标探测模型表存在：若探测次选模型且 Live 仅配置了默认模型，则复制默认表的网关与鉴权凭据
+    let base_entry_clone: Option<Table> = doc
+        .get("model")
+        .and_then(|m| m.as_table_like())
+        .and_then(|models| {
+            models
+                .get(&effective_model)
+                .or_else(|| existing_default.as_deref().and_then(|d| models.get(d)))
+                .or_else(|| models.iter().next().map(|(_, v)| v))
+        })
+        .and_then(|item| item.as_table().cloned());
+
+    let mut target_entry = base_entry_clone
+        .ok_or_else(|| "Grok Build config.toml 缺少有效的 [model.*] 配置表".to_string())?;
+    target_entry["model"] = value(effective_model.as_str());
+
+    if let Some(nonce) = probe_nonce.map(str::trim).filter(|s| !s.is_empty()) {
+        if !target_entry.contains_table("extra_headers") {
+            target_entry["extra_headers"] = Item::Table(Table::new());
+        }
+        if let Some(hdrs) = target_entry["extra_headers"].as_table_like_mut() {
+            let dup_keys: Vec<String> = hdrs
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("x-tm-install-probe"))
+                .map(|(k, _)| k.to_owned())
+                .collect();
+            for k in dup_keys {
+                hdrs.remove(&k);
+            }
+            hdrs.insert("X-TM-Install-Probe", value(nonce));
+        }
+    }
+
+    if !doc.contains_table("models") {
+        doc["models"] = Item::Table(Table::new());
+    }
+    if let Some(models_tbl) = doc["models"].as_table_mut() {
+        models_tbl["default"] = value(effective_model.as_str());
+        models_tbl["session_summary"] = value(effective_model.as_str());
+        models_tbl["web_search"] = value(effective_model.as_str());
+        models_tbl["image_description"] = value(effective_model.as_str());
+    }
+    if !doc.contains_table("model") {
+        let mut m = Table::new();
+        m.set_implicit(true);
+        doc["model"] = Item::Table(m);
+    }
+    if let Some(model_root) = doc["model"].as_table_mut() {
+        model_root.set_implicit(true);
+        model_root.insert(&effective_model, Item::Table(target_entry));
+    }
+
+    Ok(doc.to_string())
+}
+
+fn write_grok_live(
+    grok_dir: &Path,
+    backup_dir: &Path,
+    api_key: &str,
+    model: &str,
+    gateway_v1: &str,
+) -> Result<(), String> {
+    let config_path = grok_dir.join("config.toml");
+    let existing_raw = fs::read_to_string(&config_path).unwrap_or_default();
+    let gw_root_lower = gateway_v1
+        .trim_end_matches("/v1")
+        .to_ascii_lowercase();
+    if !existing_raw.trim().is_empty() && !is_grok_toml_token_matrix(&existing_raw, &gw_root_lower) {
+        backup_once(&config_path, backup_dir, "grok-config.toml")?;
+    }
+    let updated = build_grok_config_toml(&existing_raw, api_key, model, gateway_v1)?;
+    atomic_write_bytes(&config_path, updated.as_bytes())
+}
+
 #[derive(Default)]
 struct PriorLiveConfigs {
     claude_settings_json: Option<String>,
     codex_settings_json: Option<String>,
+    grok_settings_json: Option<String>,
 }
 
 /// 捕获安装前已存在的非 Token Matrix、非代理占位符的第三方 Live 配置，供写入 CC Switch DB 保留切回能力。
@@ -3306,6 +3747,20 @@ fn capture_prior_live_configs(cfg_dirs: &CcSwitchConfigDirs, gateway_root: &str)
             "config": cfg_raw,
         });
         out.codex_settings_json = Some(cfg_obj.to_string());
+    }
+
+    let grok_cfg_path = cfg_dirs.grok_dir.join("config.toml");
+    if let Ok(raw) = fs::read_to_string(&grok_cfg_path) {
+        if !raw.trim().is_empty()
+            && !contains_proxy_placeholder(&raw)
+            && !is_grok_toml_token_matrix(&raw, &gw_lower)
+        {
+            if let Ok(doc) = raw.parse::<DocumentMut>() {
+                if doc.get("model").and_then(|m| m.as_table_like()).is_some_and(|t| !t.is_empty()) {
+                    out.grok_settings_json = Some(json!({ "config": raw }).to_string());
+                }
+            }
+        }
     }
 
     out
@@ -3706,6 +4161,14 @@ fn sync_existing_ccswitch_db(
             });
             upsert_provider_row(&conn, "agy", &cfg.to_string(), gateway_root, gateway_root, now_ms)?;
         }
+        if let Some(model) = &selection.grok_model {
+            if let Some(prior_grok) = &prior_live.grok_settings_json {
+                preserve_prior_provider_if_untracked(&conn, "grokbuild", prior_grok, now_ms);
+            }
+            let toml_str = build_grok_provider_config_toml(api_key, model, gateway_v1);
+            let cfg = json!({ "config": toml_str });
+            upsert_provider_row(&conn, "grokbuild", &cfg.to_string(), gateway_v1, gateway_root, now_ms)?;
+        }
         Ok(cleaned_legacy_codex)
     })();
 
@@ -3938,6 +4401,7 @@ mod tests {
                 claude_catalog: Vec::new(),
                 claude_gateway_discovery_enabled: false,
                 agy_model: None,
+                grok_model: None,
             },
             false,
         )
@@ -4206,6 +4670,7 @@ mod tests {
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-4-carbon".into()),
+            grok_model: None,
         };
 
         seed_silent_configuration(home, "sk-tm-latest-models", &selection).unwrap();
@@ -4352,6 +4817,7 @@ mod tests {
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-4-carbon".into()),
+            grok_model: None,
         };
 
         seed_silent_configuration(home, "sk-tm-clean-v2", &selection).unwrap();
@@ -4949,6 +5415,7 @@ command = "npx"
             ],
             claude_gateway_discovery_enabled: true,
             agy_model: Some("gemini-4-carbon".into()),
+            grok_model: None,
         };
 
         // 额外写入含冲突供应商键与用户 permissions 的 settings.local.json，验证会被备份清洗且不丢用户权限
@@ -5143,6 +5610,7 @@ command = "npx"
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-4-carbon".into()),
+            grok_model: None,
         };
         seed_silent_configuration(home, "sk-tm-agy-official-test", &sel).unwrap();
         let state_after_seed = inspect_cli_config_state(home, ComponentId::Agy);
@@ -5260,6 +5728,7 @@ command = "npx"
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: None,
+            grok_model: None,
         };
         seed_silent_configuration(home, "sk-tm-codex-clean", &sel).unwrap();
 
@@ -5483,6 +5952,7 @@ command = "npx"
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: None,
+            grok_model: None,
         };
         let summary =
             seed_silent_configuration_with_state(home, "sk-tm-mock-test-key", &sel, false)
@@ -5565,5 +6035,189 @@ command = "npx"
             .query_row("SELECT enabled FROM proxy_config WHERE id = 1", [], |r| r.get(0))
             .unwrap();
         assert_eq!(proxy_enabled, 0);
+    }
+
+    #[test]
+    fn grok_live_write_preserves_user_sections_honors_custom_dir_switches_and_restores() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let cc_dir = home.join(".cc-switch");
+        let custom_grok_dir = home.join("custom-grok");
+        fs::create_dir_all(&cc_dir).unwrap();
+        fs::create_dir_all(&custom_grok_dir).unwrap();
+
+        let db_path = cc_dir.join("cc-switch.db");
+        init_mock_ccswitch_db(&db_path);
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, created_at, is_current)
+                 VALUES ('xai-official', 'grokbuild', 'xAI Official', '{\"config\":\"\"}', 1000, 1)",
+                [],
+            )
+            .unwrap();
+        }
+        fs::write(
+            cc_dir.join("settings.json"),
+            r#"{"grokConfigDir":"~/custom-grok","currentProviderGrokbuild":"xai-official"}"#,
+        )
+        .unwrap();
+
+        // 预置用户自定义 [ui] / [mcp_servers] / [model."my-local"] 配置段
+        let user_orig_toml = concat!(
+            "[ui]\n",
+            "theme = \"dark\"\n\n",
+            "[mcp_servers.local_demo]\n",
+            "command = \"demo-mcp\"\n\n",
+            "[model.\"my-local\"]\n",
+            "model = \"local-llm\"\n",
+            "base_url = \"http://127.0.0.1:11434/v1\"\n",
+            "name = \"Local\"\n",
+            "api_key = \"local-placeholder\"\n",
+            "api_backend = \"responses\"\n",
+        );
+        fs::write(custom_grok_dir.join("config.toml"), user_orig_toml).unwrap();
+
+        // 1. 静默落盘 Grok Build：遵守 grokConfigDir、留存 .orig、写入单表投影、保留用户段、激活 grokbuild DB 卡片
+        let sel = AgentSelection {
+            codex_model: None,
+            codex_models: Vec::new(),
+            codex_remote_catalog_url: None,
+            claude_model: None,
+            claude_tiers: ClaudeTierModels::default(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
+            agy_model: None,
+            grok_model: Some("grok-4.7".into()),
+        };
+        seed_silent_configuration(home, "sk-tm-grok-mock-key", &sel).unwrap();
+
+        let backup_orig = cc_dir.join("matrix-setup-backups").join("grok-config.toml.orig");
+        assert!(backup_orig.is_file());
+        assert_eq!(fs::read_to_string(&backup_orig).unwrap(), user_orig_toml);
+
+        let live_raw = fs::read_to_string(custom_grok_dir.join("config.toml")).unwrap();
+        let live_doc: DocumentMut = live_raw.parse().unwrap();
+        assert_eq!(live_doc["models"]["default"].as_str(), Some("grok-4.7"));
+        assert_eq!(live_doc["model"]["grok-4.7"]["model"].as_str(), Some("grok-4.7"));
+        assert_eq!(
+            live_doc["model"]["grok-4.7"]["api_backend"].as_str(),
+            Some("responses")
+        );
+        assert_eq!(
+            live_doc["model"]["grok-4.7"]["context_window"].as_integer(),
+            Some(500_000)
+        );
+        assert_eq!(
+            live_doc["model"]["grok-4.7"]["api_key"].as_str(),
+            Some("sk-tm-grok-mock-key")
+        );
+        // 用户自定义段 100% 完好保留
+        assert_eq!(live_doc["ui"]["theme"].as_str(), Some("dark"));
+        assert_eq!(
+            live_doc["mcp_servers"]["local_demo"]["command"].as_str(),
+            Some("demo-mcp")
+        );
+        assert_eq!(
+            live_doc["model"]["my-local"]["model"].as_str(),
+            Some("local-llm")
+        );
+
+        // CC Switch DB 中 app_type = 'grokbuild' 且 settings.json 指针同步更新
+        let conn = Connection::open(&db_path).unwrap();
+        let grok_rows: Vec<(String, i32)> = conn
+            .prepare("SELECT id, is_current FROM providers WHERE app_type = 'grokbuild' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert_eq!(
+            grok_rows,
+            vec![
+                ("token-matrix".to_owned(), 1),
+                ("xai-official".to_owned(), 0),
+            ]
+        );
+        drop(conn);
+        let cc_settings: Value =
+            serde_json::from_str(&fs::read_to_string(cc_dir.join("settings.json")).unwrap())
+                .unwrap();
+        assert_eq!(cc_settings["currentProviderGrokbuild"], "token-matrix");
+
+        // 2. 注入探针请求头（覆盖默认模型与次级模型）
+        let probe_primary = inject_grok_probe_header_toml(
+            &live_raw,
+            Some("grok-4.7"),
+            Some("tmprobe-grok-111"),
+        )
+        .unwrap();
+        let p_doc: DocumentMut = probe_primary.parse().unwrap();
+        assert_eq!(
+            p_doc["model"]["grok-4.7"]["extra_headers"]["X-TM-Install-Probe"].as_str(),
+            Some("tmprobe-grok-111")
+        );
+        let probe_secondary = inject_grok_probe_header_toml(
+            &live_raw,
+            Some("grok-4.20-0309-reasoning"),
+            Some("tmprobe-grok-222"),
+        )
+        .unwrap();
+        let s_doc: DocumentMut = probe_secondary.parse().unwrap();
+        assert_eq!(
+            s_doc["models"]["default"].as_str(),
+            Some("grok-4.20-0309-reasoning")
+        );
+        assert_eq!(
+            s_doc["model"]["grok-4.20-0309-reasoning"]["extra_headers"]["X-TM-Install-Probe"]
+                .as_str(),
+            Some("tmprobe-grok-222")
+        );
+
+        // 3. 切向官方空卡片 xai-official：剥离 TM 表段但保留用户 [ui]/[model."my-local"]，状态为 External
+        let out_off = switch_cli_provider_with_state(
+            home,
+            ComponentId::Grok,
+            Some("xai-official"),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_off.mode, CliConfigMode::External);
+        let off_doc: DocumentMut = fs::read_to_string(custom_grok_dir.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(off_doc["model"].get("grok-4.7").is_none());
+        assert_eq!(off_doc["ui"]["theme"].as_str(), Some("dark"));
+        assert_eq!(off_doc["model"]["my-local"]["model"].as_str(), Some("local-llm"));
+
+        // 4. 冷启动切回 Token Matrix：无损恢复 grok-4.7
+        let out_tm = switch_cli_provider_with_state(
+            home,
+            ComponentId::Grok,
+            Some(PROVIDER_ID),
+            None,
+            false,
+        )
+        .unwrap();
+        assert_eq!(out_tm.mode, CliConfigMode::TokenMatrix);
+        let back_doc: DocumentMut = fs::read_to_string(custom_grok_dir.join("config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(back_doc["models"]["default"].as_str(), Some("grok-4.7"));
+        assert_eq!(
+            back_doc["model"]["grok-4.7"]["api_key"].as_str(),
+            Some("sk-tm-grok-mock-key")
+        );
+
+        // 5. 恢复原配置备份：完整还原用户初始 config.toml
+        let restored = restore_original_configs(home).unwrap();
+        assert!(restored >= 1);
+        assert_eq!(
+            fs::read_to_string(custom_grok_dir.join("config.toml")).unwrap(),
+            user_orig_toml
+        );
     }
 }

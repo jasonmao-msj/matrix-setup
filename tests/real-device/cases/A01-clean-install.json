@@ -21,7 +21,7 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"],
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.grok", "~/.cc-switch", "$MANAGED_BIN_DIR"],
       "includeUserPath": true
     },
     {
@@ -33,13 +33,14 @@
     "steps": [
       "在干净环境启动 Token Matrix 瘦包安装助手并登录全权限测试账号",
       "确认 Orca 为必装组件（不可取消勾选），点击「一键安装」并记录总耗时",
-      "等待 5 大工具安装、配置写入与全 6 档多模型探针全部通过且未触发 AI 救火"
+      "等待 6 大工具安装、配置写入与全模型探针全部通过且未触发 AI 救火"
     ]
   },
   "verifyAuto": [
     { "block": "cli_version_ok", "binary": "claude" },
     { "block": "cli_version_ok", "binary": "codex" },
     { "block": "cli_version_ok", "binary": "agy" },
+    { "block": "cli_version_ok", "binary": "grok" },
     { "block": "file_exists", "path": "~/.codex/packages/standalone/current/codex-package.json" },
     { "block": "file_exists", "path": "~/.claude/cache/gateway-models.json" },
     {
@@ -83,6 +84,20 @@
       }
     },
     {
+      "block": "toml_assert",
+      "path": "~/.grok/config.toml",
+      "presentKeys": [
+        "models.default",
+        "model.grok-4.7.base_url",
+        "model.grok-4.7.api_key",
+        "model.grok-4.7.api_backend"
+      ],
+      "equals": {
+        "models.default": "grok-4.7",
+        "model.grok-4.7.api_backend": "responses"
+      }
+    },
+    {
       "block": "windows_registry_path_type_ok",
       "platforms": ["windows"],
       "expectContains": "OpenAI\\Codex\\bin"
@@ -93,9 +108,10 @@
       "expectComponents": {
         "claude": "ready",
         "codex": "ready",
-        "agy": "ready"
+        "agy": "ready",
+        "grok": "ready"
       },
-      "expectMinProbes": 3
+      "expectMinProbes": 4
     },
     {
       "block": "mock_gateway_assert",

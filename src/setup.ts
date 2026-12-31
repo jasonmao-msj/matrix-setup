@@ -1,7 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 
-export type ComponentId = "ccswitch" | "orca" | "codex" | "claude" | "agy";
-export type CliComponentId = "codex" | "claude" | "agy";
+export type ComponentId = "ccswitch" | "orca" | "codex" | "claude" | "agy" | "grok";
+export type CliComponentId = "codex" | "claude" | "agy" | "grok";
 export type CliConfigMode = "tokenMatrix" | "original" | "external";
 export type BundleMode = "offline" | "thin";
 export type OrcaWalletPluginUiStatus = "none" | "pending" | "activating" | "ready";
@@ -310,6 +310,30 @@ export const FALLBACK_REPAIR_COMPONENTS: InstallerRepairComponentPreset[] = [
         id: "agy-mcp-broken",
         label: "提示 MCP 工具 Schema 报错",
         description: "第三方 mcp_config.json 导致无法正常对话",
+        symptomPrompt: "",
+      },
+    ],
+  },
+  {
+    id: "grok",
+    label: "Grok Build",
+    issues: [
+      {
+        id: "grok-connect-fail",
+        label: "Grok 对话报错 / 提示未登录",
+        description: "config.toml 路由失效、要求 xAI 登录或残留代理占位符",
+        symptomPrompt: "",
+      },
+      {
+        id: "grok-model-missing",
+        label: "看不到最新 Grok 模型 / 报 unknown model id",
+        description: "Grok CLI 或 Orca 中找不到 grok-4.7 等最新模型",
+        symptomPrompt: "",
+      },
+      {
+        id: "grok-not-found",
+        label: "找不到 grok 命令或启动报错",
+        description: "Orca 或终端里提示未安装 grok 或命中旧版",
         symptomPrompt: "",
       },
     ],

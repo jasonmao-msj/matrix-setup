@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 
-test("bundle-catalog.json 覆盖全部 6 个目标平台与 5 大核心原生组件且归档成员配置有效", async () => {
+test("bundle-catalog.json 覆盖全部 6 个目标平台与 6 大核心原生组件且归档成员配置有效", async () => {
   const raw = await readFile(join(root, "scripts/bundle-catalog.json"), "utf8");
   const catalog = JSON.parse(raw);
   const expectedTargets = [
@@ -20,7 +20,7 @@ test("bundle-catalog.json 覆盖全部 6 个目标平台与 5 大核心原生组
     "linux-x64",
     "linux-arm64",
   ];
-  const expectedComponents = ["ccswitch", "orca", "codex", "claude", "agy"];
+  const expectedComponents = ["ccswitch", "orca", "codex", "claude", "agy", "grok"];
 
   assert.deepEqual(Object.keys(catalog.components), expectedComponents);
   for (const compId of expectedComponents) {
@@ -54,6 +54,14 @@ test("bundle-catalog.json 覆盖全部 6 个目标平台与 5 大核心原生组
     assert.equal(entry.extraMembers, undefined, `${target} 不应再保留手工 extraMembers 白名单`);
     assert.equal(entry.extraArchives, undefined, `${target} 不应再保留手工 extraArchives 白名单`);
   }
+
+  // 防回归：全部 6 个平台的 Grok Build CLI 均使用 x.ai 官方 gzip 原生单文件分发格式 gz_binary
+  for (const target of expectedTargets) {
+    const entry = catalog.components.grok.targets[target];
+    assert.equal(entry.format, "gz_binary", `${target} Grok Build 必须使用 gz_binary`);
+    assert.equal(entry.filename, target.startsWith("windows-") ? "grok.exe" : "grok");
+    assert.match(entry.url, /^https:\/\/.*\.gz$/);
+  }
 });
 
 test("prepare-bundle.mjs --stub 可为 Windows x64 生成完整离线清单", async () => {
@@ -74,7 +82,10 @@ test("prepare-bundle.mjs --stub 可为 Windows x64 生成完整离线清单", as
   assert.equal(manifest.components.codex.format, "codex_package");
   assert.equal(manifest.components.codex.filename, "codex-package.tar.gz");
   assert.equal(manifest.components.codex.companions, undefined);
+  assert.equal(manifest.components.grok.format, "binary");
+  assert.equal(manifest.components.grok.filename, "grok.exe");
   assert.ok(existsSync(join(root, "src-tauri/resources/bundle/payload/codex/codex-package.tar.gz")));
+  assert.ok(existsSync(join(root, "src-tauri/resources/bundle/payload/grok/grok.exe")));
 
   // 恢复当前宿主平台的 stub 清单，避免影响后续 cargo test
   const restore = spawnSync(process.execPath, [join(root, "scripts/prepare-bundle.mjs"), "--stub"], {
@@ -106,6 +117,9 @@ test("prepare-bundle.mjs --mode thin --stub 生成瘦安装器清单并导出预
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     assert.equal(manifest.mode, "thin");
     assert.equal(manifest.components.claude.compression, "gzip");
+    assert.equal(manifest.components.grok.format, "binary");
+    assert.equal(manifest.components.grok.compression, "gzip");
+    assert.equal(manifest.components.grok.relativePath, "");
     assert.equal(manifest.components.codex.compression, "none");
     assert.equal(manifest.components.codex.format, "codex_package");
     assert.equal(manifest.components.orca.compression, "none");
@@ -118,6 +132,8 @@ test("prepare-bundle.mjs --mode thin --stub 生成瘦安装器清单并导出预
     assert.equal(targetMeta.target, "windows-x64");
     assert.ok(targetMeta.components.claude.assetName.endsWith(".gz"));
     assert.ok(existsSync(join(exportDir, "windows-x64", targetMeta.components.claude.assetName)));
+    assert.ok(targetMeta.components.grok.assetName.endsWith(".gz"));
+    assert.ok(existsSync(join(exportDir, "windows-x64", targetMeta.components.grok.assetName)));
     assert.ok(targetMeta.components.codex.assetName.endsWith("codex-package.tar.gz"));
     assert.equal(manifest.components.codex.companions, undefined);
     assert.ok(existsSync(join(exportDir, "windows-x64", targetMeta.components.codex.assetName)));

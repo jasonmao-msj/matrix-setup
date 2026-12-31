@@ -2235,3 +2235,85 @@ test("服务端自定义门禁 notice（不含硬编码关键词）：startInsta
   });
   expect(paths).toEqual(["/console/subscription?from=installer"]);
 });
+
+test("6 大组件主舞台：展示 Grok Build 图标与模型探针，老用户增量补齐不遮挡窗口", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.5.24",
+      connected: true,
+      accountEmail: "grok-user@example.com",
+      accountNickname: "GrokUser",
+      maskedKey: "sk-t••••4747",
+      planReady: true,
+      needsRecharge: false,
+      rechargeNotice: null,
+      rechargeActionPath: null,
+      authorizedAgentCount: 4,
+      target: "macos-arm64",
+      bundleMode: "thin" as const,
+      installOrca: true,
+      hasInstalled: true,
+      aiRepair: {
+        running: false,
+        phase: "idle" as const,
+        component: null,
+        engine: null,
+        round: 0,
+        maxRounds: 3,
+        startedAt: 0,
+        elapsedMs: 0,
+        message: "",
+        steps: [],
+        touchedFiles: [],
+        pendingQuestion: null,
+        hasPendingNote: false,
+        lastResult: null,
+      },
+      installDir: "~/.local/bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        { id: "codex", title: "Codex CLI", kind: "cli", status: "ready", installed: true, version: "0.178.0", selectedModel: "gpt-6.3-astra", detail: "已就绪", modelProbes: [] },
+        { id: "claude", title: "Claude Code", kind: "cli", status: "ready", installed: true, version: "2.1.334", selectedModel: "claude-sonnet-5-5", detail: "已就绪", modelProbes: [] },
+        { id: "agy", title: "Antigravity CLI", kind: "cli", status: "ready", installed: true, version: "1.5.30", selectedModel: "gemini-4-carbon", detail: "已就绪", modelProbes: [] },
+        {
+          id: "grok",
+          title: "Grok Build",
+          kind: "cli",
+          status: "ready",
+          installed: true,
+          version: "1.0.122",
+          selectedModel: "grok-4.7",
+          detail: "已就绪",
+          modelProbes: [{ model: "grok-4.7", tier: "旗舰", ok: true, elapsedMs: 650, error: null }],
+        },
+        { id: "ccswitch", title: "CC Switch", kind: "desktop", status: "ready", installed: true, version: "4.0.65", selectedModel: null, detail: "已就绪" },
+        { id: "orca", title: "Orca", kind: "desktop", status: "ready", installed: true, version: "1.4.327", selectedModel: null, detail: "已就绪" },
+      ],
+      events: [],
+    };
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return null;
+        return null;
+      },
+    });
+  });
+
+  await page.setViewportSize({ width: 600, height: 640 });
+  await page.goto("/");
+
+  await expect(page.locator(".logo-dock .logo-orb")).toHaveCount(6);
+  await page.locator(".status-line-btn").click();
+  await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
+  await expect(page.locator(".glass-sheet")).toContainText("Grok Build");
+  await expect(page.locator(".glass-sheet")).toContainText("grok-4.7");
+});

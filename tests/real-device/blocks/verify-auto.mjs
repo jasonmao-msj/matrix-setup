@@ -11,6 +11,7 @@ const APP_TYPE_TO_POINTER_KEY = {
   claude: "currentProviderClaude",
   codex: "currentProviderCodex",
   agy: "currentProviderAgy",
+  grokbuild: "currentProviderGrokbuild",
 };
 
 function isPlainObject(val) {
@@ -1063,10 +1064,13 @@ export const cliVersionOkBlock = {
           ? [rawBinary]
           : [`${rawBinary}.exe`, `${rawBinary}.cmd`, `${rawBinary}.bat`, rawBinary]
         : [rawBinary];
+      const lowerBare = rawBinary.toLowerCase().replace(/\.exe$/i, "");
       const primaryDir =
-        rawBinary.toLowerCase().replace(/\.exe$/i, "") === "codex" && ctx.codexBinDir
+        lowerBare === "codex" && ctx.codexBinDir
           ? ctx.codexBinDir
-          : ctx.managedBinDir;
+          : lowerBare === "grok"
+            ? path.join(ctx.homeDir, ".grok", "bin")
+            : ctx.managedBinDir;
       const searchDirs =
         primaryDir === ctx.managedBinDir ? [ctx.managedBinDir] : [primaryDir, ctx.managedBinDir];
       binaryPath =
@@ -1091,6 +1095,7 @@ export const cliVersionOkBlock = {
         DISABLE_AUTOUPDATER: "1",
         CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: "1",
         AGY_CLI_DISABLE_AUTO_UPDATE: "true",
+        GROK_STORAGE_MODE: "local",
       },
       shell: useShell,
       windowsHide: true,

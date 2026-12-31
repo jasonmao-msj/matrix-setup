@@ -9,17 +9,18 @@ pub fn ensure_user_paths(bin_dirs: &[PathBuf]) -> Result<(), String> {
     if bin_dirs.is_empty() {
         return Ok(());
     }
-    // 反向置顶使 bin_dirs[0] 最终位于 PATH 最前面
+    // 反向置顶使 bin_dirs[0] 最终位于当前进程与 Windows 注册表 PATH 最前面
     for dir in bin_dirs.iter().rev() {
         prepend_current_process_path(dir)?;
         #[cfg(windows)]
         {
             ensure_windows_user_path(dir)?;
         }
-        #[cfg(not(windows))]
-        {
-            ensure_unix_shell_profiles(dir)?;
-        }
+    }
+    // Unix Shell Profile 仅维护单个 `# >>> token-matrix setup >>>` 区块，须一次性写入全部目录以防相互覆盖
+    #[cfg(not(windows))]
+    {
+        ensure_unix_shell_profiles_for_dirs(bin_dirs)?;
     }
 
     #[cfg(target_os = "macos")]
@@ -158,6 +159,7 @@ pub fn build_desktop_launch_path(
         let mut standard = Vec::new();
         if let Some(home) = dirs::home_dir() {
             standard.push(home.join(".local/bin"));
+            standard.push(home.join(".grok/bin"));
         }
         for sys in ["/opt/homebrew/bin", "/usr/local/bin"] {
             let p = PathBuf::from(sys);
@@ -316,6 +318,23 @@ pub fn detect_shadowed_clis_in_dirs(
             for fname in candidates {
                 let p = dir.join(&fname);
                 if p.is_file() {
+                    // 若前置目录中的符号链接指向受管目录内的同一个物理目标（例如 ~/.local/bin/grok -> ~/.grok/bin/grok），不算遮蔽
+                    let expected_target = managed_dir.join(&fname);
+                    if expected_target.is_file() {
+                        let canon_p = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+                        let canon_exp = std::fs::canonicalize(&expected_target)
+                            .unwrap_or_else(|_| expected_target.clone());
+                        let same_file = if case_insensitive {
+                            canon_p
+                                .to_string_lossy()
+                                .eq_ignore_ascii_case(&canon_exp.to_string_lossy())
+                        } else {
+                            canon_p == canon_exp
+                        };
+                        if same_file {
+                            break;
+                        }
+                    }
                     found.push(ShadowedCli {
                         binary_name: base.to_owned(),
                         shadowing_path: p,
@@ -373,12 +392,16 @@ pub fn detect_shadowed_cli_binaries(bin_dir: &Path) -> Vec<ShadowedCli> {
             crate::installer::preflight::codex_visible_bin_dir(&h, local_app.as_deref())
         })
         .unwrap_or_else(|| bin_dir.to_path_buf());
+    let grok_expected_dir = dirs::home_dir()
+        .map(|h| crate::installer::preflight::grok_bin_dir(&h))
+        .unwrap_or_else(|| bin_dir.to_path_buf());
 
     detect_shadowed_clis_by_expected_dir(
         &[
             ("codex", codex_expected_dir.as_path()),
             ("claude", bin_dir),
             ("agy", bin_dir),
+            ("grok", grok_expected_dir.as_path()),
         ],
         &search_dirs,
         cfg!(windows),
@@ -636,11 +659,25 @@ fn sync_macos_launchctl_path(joined_path: &OsStr) {
 }
 
 pub fn upsert_posix_profile_block(existing: &str, bin_dir: &Path) -> String {
-    let escaped = bin_dir.display().to_string().replace('"', "\\\"");
-    let block = format!("{BLOCK_START}\nexport PATH=\"{escaped}:$PATH\"\n{BLOCK_END}");
+    upsert_posix_profile_block_dirs(existing, &[bin_dir.to_path_buf()])
+}
+
+pub fn upsert_posix_profile_block_dirs(existing: &str, bin_dirs: &[PathBuf]) -> String {
+    let mut unique: Vec<String> = Vec::new();
+    for dir in bin_dirs {
+        let escaped = dir.display().to_string().replace('"', "\\\"");
+        if !escaped.is_empty() && !unique.contains(&escaped) {
+            unique.push(escaped);
+        }
+    }
+    if unique.is_empty() {
+        return existing.to_owned();
+    }
+    let joined = unique.join(":");
+    let block = format!("{BLOCK_START}\nexport PATH=\"{joined}:$PATH\"\n{BLOCK_END}");
     // 总是先移除旧区块再追加至文件末尾：
     // 若用户后来在 `.zprofile`/`.zshrc` 末尾添加了 `eval "$(/opt/homebrew/bin/brew shellenv)"` 或 `nvm`/`oh-my-zsh`，
-    // 原地替换会导致 `~/.local/bin` 永久被 Homebrew/nvm 反超遮蔽；置尾可确保官方受管目录始终压顶且无需 sudo。
+    // 原地替换会导致 `~/.local/bin` 与 `~/.grok/bin` 永久被 Homebrew/nvm 反超遮蔽；置尾可确保官方受管目录始终压顶且无需 sudo。
     let cleaned = remove_posix_profile_block(existing);
     let mut out = cleaned.trim_end().to_owned();
     if !out.is_empty() {
@@ -713,9 +750,19 @@ fn primary_shell_profiles_for_login(login_shell: Option<&str>) -> &'static [&'st
 }
 
 #[cfg(not(windows))]
+#[allow(dead_code)]
 fn ensure_unix_shell_profiles_in_home(
     home: &Path,
     bin_dir: &Path,
+    login_shell: Option<&str>,
+) -> Result<Vec<String>, String> {
+    ensure_unix_shell_profiles_dirs_in_home(home, &[bin_dir.to_path_buf()], login_shell)
+}
+
+#[cfg(not(windows))]
+fn ensure_unix_shell_profiles_dirs_in_home(
+    home: &Path,
+    bin_dirs: &[PathBuf],
     login_shell: Option<&str>,
 ) -> Result<Vec<String>, String> {
     let primary_set = primary_shell_profiles_for_login(login_shell);
@@ -745,7 +792,7 @@ fn ensure_unix_shell_profiles_in_home(
             continue;
         }
         let current = std::fs::read_to_string(&path).unwrap_or_default();
-        let next = upsert_posix_profile_block(&current, bin_dir);
+        let next = upsert_posix_profile_block_dirs(&current, bin_dirs);
         if next == current {
             if is_primary {
                 primary_ok = true;
@@ -769,19 +816,22 @@ fn ensure_unix_shell_profiles_in_home(
         }
     }
 
-    // Linux/macOS fish 用户：若当前登录 Shell 为 fish 或 `~/.config/fish` 已存在，写入独立 conf.d 片段置顶 PATH
+    // Linux/macOS fish 用户：若当前登录 Shell 为 fish 或 `~/.config/fish` 已存在，写入独立 conf.d 片段置顶全部官方目录
     let fish_dir = home.join(".config/fish");
     if is_fish_login || fish_dir.is_dir() {
         let conf_d = fish_dir.join("conf.d");
         let snippet_path = conf_d.join("token-matrix.fish");
-        let escaped = bin_dir
-            .display()
-            .to_string()
-            .replace('\\', "\\\\")
-            .replace('"', "\\\"");
-        let content = format!(
-            "{BLOCK_START}\nfish_add_path --prepend \"{escaped}\"\n{BLOCK_END}\n"
-        );
+        let mut fish_lines = vec![BLOCK_START.to_owned()];
+        for dir in bin_dirs.iter().rev() {
+            let escaped = dir
+                .display()
+                .to_string()
+                .replace('\\', "\\\\")
+                .replace('"', "\\\"");
+            fish_lines.push(format!("fish_add_path --prepend \"{escaped}\""));
+        }
+        fish_lines.push(BLOCK_END.to_owned());
+        let content = format!("{}\n", fish_lines.join("\n"));
         match std::fs::create_dir_all(&conf_d)
             .map_err(|e| e.to_string())
             .and_then(|()| {
@@ -811,10 +861,11 @@ fn ensure_unix_shell_profiles_in_home(
 }
 
 #[cfg(not(windows))]
-fn ensure_unix_shell_profiles(bin_dir: &Path) -> Result<(), String> {
+fn ensure_unix_shell_profiles_for_dirs(bin_dirs: &[PathBuf]) -> Result<(), String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
     let login_shell = std::env::var("SHELL").ok();
-    let _warnings = ensure_unix_shell_profiles_in_home(&home, bin_dir, login_shell.as_deref())?;
+    let _warnings =
+        ensure_unix_shell_profiles_dirs_in_home(&home, bin_dirs, login_shell.as_deref())?;
     Ok(())
 }
 
@@ -1041,6 +1092,52 @@ mod tests {
         .unwrap();
         assert!(fish_conf.contains("fish_add_path --prepend"));
         assert!(fish_conf.contains(&fish_bin.display().to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn posix_multi_dir_block_keeps_local_and_grok_bin_and_ignores_same_canonical_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let local_bin = home.join(".local").join("bin");
+        let grok_bin = home.join(".grok").join("bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&grok_bin).unwrap();
+
+        let dirs = vec![local_bin.clone(), grok_bin.clone()];
+        let once = upsert_posix_profile_block_dirs("export EXISTING=1\n", &dirs);
+        let twice = upsert_posix_profile_block_dirs(&once, &dirs);
+        assert_eq!(once, twice);
+        assert_eq!(once.matches(BLOCK_START).count(), 1);
+        assert!(once.contains(&local_bin.display().to_string()));
+        assert!(once.contains(&grok_bin.display().to_string()));
+
+        // ~/.local/bin/grok -> ~/.grok/bin/grok 指向同一真实文件时不应误报遮蔽
+        let real_grok = grok_bin.join("grok");
+        std::fs::write(&real_grok, b"grok-real").unwrap();
+        std::os::unix::fs::symlink(&real_grok, local_bin.join("grok")).unwrap();
+
+        let shadowed = detect_shadowed_clis_by_expected_dir(
+            &[("grok", grok_bin.as_path())],
+            &[local_bin.clone(), grok_bin.clone()],
+            false,
+        );
+        assert!(
+            shadowed.is_empty(),
+            "指向同一真实文件的 ~/.local/bin/grok 软链不得误报遮蔽: {shadowed:?}"
+        );
+
+        // 独立旧版二进制位于前方目录时必须检出遮蔽
+        let stale_dir = tmp.path().join("old-grok");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        std::fs::write(stale_dir.join("grok"), b"old-grok").unwrap();
+        let real_shadow = detect_shadowed_clis_by_expected_dir(
+            &[("grok", grok_bin.as_path())],
+            &[stale_dir.clone(), local_bin, grok_bin.clone()],
+            false,
+        );
+        assert_eq!(real_shadow.len(), 1);
+        assert_eq!(real_shadow[0].shadowing_path, stale_dir.join("grok"));
     }
 }
 

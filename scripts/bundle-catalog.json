@@ -4,98 +4,98 @@
     "ccswitch": {
       "title": "CC Switch",
       "kind": "desktop",
-      "minimumVersion": "4.0.45",
+      "minimumVersion": "4.0.65",
       "targets": {
         "windows-x64": {
-          "version": "4.0.51",
+          "version": "4.0.65",
           "format": "msi",
           "filename": "ccswitch.msi",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Windows.msi",
-          "sha256": "01e4872affe99a504bd04cc48205c36de296f7de6aee23cece5ce5cf14caad75"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.65/CC-Switch-v4.0.65-Windows.msi",
+          "sha256": "0e80539a356f379b5d41bb377df19e04b440a5497c3936594fbece031dff3efa"
         },
         "windows-arm64": {
-          "version": "4.0.51",
+          "version": "4.0.65",
           "format": "msi",
           "filename": "ccswitch.msi",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Windows-arm64.msi",
-          "sha256": "be760a200642c2d00fbf1a6e578273ede3c8c7992b3f9a52159132937346b453"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.65/CC-Switch-v4.0.65-Windows-arm64.msi",
+          "sha256": "438d4e9fd9a8cf75a510f39088fe86355e35aad372e22347d4d009365fdb089b"
         },
         "macos-arm64": {
-          "version": "4.0.51",
+          "version": "4.0.65",
           "format": "dmg",
           "filename": "ccswitch.dmg",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-macOS.dmg",
-          "sha256": "3cdab9f340c132f02fe54ebf9cbf2ba713d8ec2e0823e15b1c39ef5e52a61d86"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.65/CC-Switch-v4.0.65-macOS.dmg",
+          "sha256": "417b9eb6db991388e34518d0eb56e8ddc05d3319aab8b964c6c870e3fa1eafa5"
         },
         "macos-x64": {
-          "version": "4.0.51",
+          "version": "4.0.65",
           "format": "dmg",
           "filename": "ccswitch.dmg",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-macOS.dmg",
-          "sha256": "3cdab9f340c132f02fe54ebf9cbf2ba713d8ec2e0823e15b1c39ef5e52a61d86"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.65/CC-Switch-v4.0.65-macOS.dmg",
+          "sha256": "417b9eb6db991388e34518d0eb56e8ddc05d3319aab8b964c6c870e3fa1eafa5"
         },
         "linux-x64": {
-          "version": "4.0.51",
+          "version": "4.0.65",
           "format": "appimage",
           "filename": "CC-Switch.AppImage",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Linux-x86_64.AppImage",
-          "sha256": "3fe6aa461ae0f7a4be777eceaca737dc2531713d06b423aa27128d0c1c66126d"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.65/CC-Switch-v4.0.65-Linux-x86_64.AppImage",
+          "sha256": "8cefd5abb3753d4c8b8b16ed620ab7448b28161ee2478cecda6489fa87b7d388"
         },
         "linux-arm64": {
-          "version": "4.0.51",
+          "version": "4.0.65",
           "format": "appimage",
           "filename": "CC-Switch.AppImage",
-          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.51/CC-Switch-v4.0.51-Linux-arm64.AppImage",
-          "sha256": "3d26496e999c5e79a33c3b140b91eda0f9a14167b6f10c1f5c7cddc17ebf44b0"
+          "url": "https://github.com/farion1231/cc-switch/releases/download/v4.0.65/CC-Switch-v4.0.65-Linux-arm64.AppImage",
+          "sha256": "e7e4ac562d536d11317531d7f507d43b57439d991d0d787d372dd14e155a5dee"
         }
       }
     },
     "orca": {
       "title": "Orca",
       "kind": "desktop",
-      "minimumVersion": "1.4.300",
+      "minimumVersion": "1.4.327",
       "targets": {
         "windows-x64": {
-          "version": "1.4.314",
+          "version": "1.4.327",
           "format": "nsis",
           "filename": "orca-setup.exe",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-windows-setup.exe",
-          "sha256": "243381ab3caa115ebe28a5279788dcb6c6e1b0093a29f5248bd1aa09f97fec9a"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.327/orca-windows-setup.exe",
+          "sha256": "6a28720fcc6c147d77760b6a1737f7894b121107bdfa073e88977d9d0d021b80"
         },
         "windows-arm64": {
-          "version": "1.4.314",
+          "version": "1.4.327",
           "format": "nsis",
           "filename": "orca-setup.exe",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-windows-setup-arm64.exe",
-          "sha256": "b9f849cd89f39add629171f6657cc20240d97a73e3c86357b21a79183bf9503f"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.327/orca-windows-setup-arm64.exe",
+          "sha256": "776c2c324b84459bc1e7821802e446ffc2bddd740addedc820f67adf7397f44b"
         },
         "macos-arm64": {
-          "version": "1.4.314",
+          "version": "1.4.327",
           "format": "dmg",
           "filename": "orca.dmg",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-macos-arm64.dmg",
-          "sha256": "82e58bb16eca9e6997f28939686de31adf420018ce85063f7379c3f127310f49"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.327/orca-macos-arm64.dmg",
+          "sha256": "0933ee3fe471bc762415fb48d50549c0bbb01a9aa53c15a258587aeff7f5df9e"
         },
         "macos-x64": {
-          "version": "1.4.314",
+          "version": "1.4.327",
           "format": "dmg",
           "filename": "orca.dmg",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-macos-x64.dmg",
-          "sha256": "7491fef98b1ad4f6dae013903c2b959c231a01d1b51d859dab53f5736805b828"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.327/orca-macos-x64.dmg",
+          "sha256": "6bf0e645d38d902cec9fc841ff62c52f50eeb48721998ef14990ab1f375c289a"
         },
         "linux-x64": {
-          "version": "1.4.314",
+          "version": "1.4.327",
           "format": "appimage",
           "filename": "Orca.AppImage",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-linux.AppImage",
-          "sha256": "9c627cf7421918520133b13b37b7859071810e880efe8d6d2bcf3ec18ce6bfaf"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.327/orca-linux.AppImage",
+          "sha256": "c5b5323b294d79e96aa4caf37d8a66051a874134f21b9900cbb950f993b02128"
         },
         "linux-arm64": {
-          "version": "1.4.314",
+          "version": "1.4.327",
           "format": "appimage",
           "filename": "Orca.AppImage",
-          "url": "https://github.com/stablyai/orca/releases/download/v1.4.314/orca-linux-arm64.AppImage",
-          "sha256": "edcd3c4eefdda61a16c52bf5dd49e73df58ca39e47834e60c9b96e262f347f09"
+          "url": "https://github.com/stablyai/orca/releases/download/v1.4.327/orca-linux-arm64.AppImage",
+          "sha256": "628aaa7d659b3498ca53647aa440a91302967e3dc33dd26c2925e929d2d78862"
         }
       }
     },
@@ -249,7 +249,56 @@
           "sha256": "7e03cd5ba796e4ee2c961e3085a1fe6561e7bb554e5f27f4c7535171c33ed192"
         }
       }
+    },
+    "grok": {
+      "title": "Grok Build",
+      "kind": "cli",
+      "minimumVersion": "1.0.122",
+      "targets": {
+        "windows-x64": {
+          "version": "1.0.122",
+          "format": "gz_binary",
+          "filename": "grok.exe",
+          "url": "https://x.ai/cli/grok-1.0.122-windows-x86_64.exe.gz",
+          "sha256": "640f6d0e52d3e9ffe632e99e0a0a79d0a1f298398232743e01de1fa668dd2b92"
+        },
+        "windows-arm64": {
+          "version": "1.0.122",
+          "format": "gz_binary",
+          "filename": "grok.exe",
+          "url": "https://x.ai/cli/grok-1.0.122-windows-aarch64.exe.gz",
+          "sha256": "bdf1f4755ecaa8244b4c038b1cb123d461c169df71daa8ac95734ebf3ab89e10"
+        },
+        "macos-arm64": {
+          "version": "1.0.122",
+          "format": "gz_binary",
+          "filename": "grok",
+          "url": "https://x.ai/cli/grok-1.0.122-macos-aarch64.gz",
+          "sha256": "17ea93137bcd1a1658c3f28d00845bcf7506e5bab4956082a1b0e8266508cd1f"
+        },
+        "macos-x64": {
+          "version": "1.0.122",
+          "format": "gz_binary",
+          "filename": "grok",
+          "url": "https://x.ai/cli/grok-1.0.122-macos-x86_64.gz",
+          "sha256": "06f819e173c1035e7d43c4bebf027eae8fc78961d7789708ebe7af98cfc2a681"
+        },
+        "linux-x64": {
+          "version": "1.0.122",
+          "format": "gz_binary",
+          "filename": "grok",
+          "url": "https://x.ai/cli/grok-1.0.122-linux-x86_64.gz",
+          "sha256": "9262e819e7f808cbadb291d89b26162dd05cbb2c70c7e8e1b0cb792c7219108d"
+        },
+        "linux-arm64": {
+          "version": "1.0.122",
+          "format": "gz_binary",
+          "filename": "grok",
+          "url": "https://x.ai/cli/grok-1.0.122-linux-aarch64.gz",
+          "sha256": "e2451e67f38d1268e1fa716b800ad1c5c458e119fa9f09ccc3340c06bedbf91b"
+        }
+      }
     }
   },
-  "updatedAt": "2026-12-19"
+  "updatedAt": "2026-12-30"
 }

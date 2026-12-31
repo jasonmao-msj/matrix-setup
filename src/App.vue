@@ -49,7 +49,7 @@ import {
   reorderItems,
 } from "./feedback-images";
 
-const DOCK_ORDER: ComponentId[] = ["codex", "claude", "agy", "ccswitch", "orca"];
+const DOCK_ORDER: ComponentId[] = ["codex", "claude", "agy", "grok", "ccswitch", "orca"];
 
 const state = ref<SetupSnapshot | null>(null);
 const emailInput = ref("");
@@ -149,6 +149,7 @@ const SHORT_REPAIR_HINTS: Record<string, string[]> = {
   claude: ["找不到命令", "对话报错连不上", "旧配置没生效"],
   codex: ["找不到 codex", "发消息报错", "生图报错"],
   agy: ["登录不上", "连接超时", "找不到 agy"],
+  grok: ["提示未登录", "看不到新模型", "找不到 grok"],
   ccswitch: ["看不到配置", "切换没生效", "打不开"],
   orca: ["打不开", "终端找不到 CLI"],
 };
@@ -157,6 +158,7 @@ const TOOL_SHORT_TITLES: Record<string, string> = {
   codex: "Codex",
   claude: "Claude Code",
   agy: "Antigravity",
+  grok: "Grok Build",
   ccswitch: "CC Switch",
   orca: "Orca",
 };
@@ -498,7 +500,7 @@ const orcaWalletTooltip = computed(() => {
 // 安装进行中的动态轮播步骤计数与活泼播报短句
 const runningStepCount = computed(() => {
   const rows = activeRows.value;
-  const total = rows.length || 5;
+  const total = rows.length || DOCK_ORDER.length;
   const done = rows.filter((r) => r.status === "ready").length;
   const working = rows.some((r) => isRowActive(r));
   return `${Math.min(total, done + (working ? 1 : 0))} / ${total}`;
@@ -601,7 +603,7 @@ const statusLineText = computed(() => {
     if (un.length === 1) return `还差 ${un[0].title}`;
     return `还差 ${un.length} 个组件`;
   }
-  return `${activeRows.value.length || 5} 个组件待就绪`;
+  return `${activeRows.value.length || DOCK_ORDER.length} 个组件待就绪`;
 });
 
 const aiRepairState = computed(() => state.value?.aiRepair ?? null);
@@ -3946,6 +3948,7 @@ async function copyText(text: string, label: string) {
             <option value="codex">Codex CLI</option>
             <option value="claude">Claude Code</option>
             <option value="agy">Antigravity CLI</option>
+            <option value="grok">Grok Build</option>
             <option value="ccswitch">CC Switch</option>
             <option value="orca">Orca</option>
           </select>

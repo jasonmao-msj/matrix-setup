@@ -20,11 +20,15 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.cc-switch"]
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.grok", "~/.cc-switch"]
     },
     {
       "block": "delete_file",
       "path": "~/.gemini/config/config.json"
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.grok/config.toml"
     }
   ],
   "action": {
@@ -42,7 +46,8 @@
       "expectComponents": {
         "claude": "ready",
         "codex": "ready",
-        "agy": "skipped"
+        "agy": "skipped",
+        "grok": "skipped"
       }
     },
     {
@@ -66,6 +71,10 @@
     {
       "block": "file_absent",
       "path": "~/.gemini/config/config.json"
+    },
+    {
+      "block": "file_absent",
+      "path": "~/.grok/config.toml"
     },
     {
       "block": "toml_assert",

@@ -63,6 +63,13 @@ pub fn claude_versions_dir(home: &Path) -> PathBuf {
         .join("versions")
 }
 
+/// xAI Grok Build 官方标准可见命令目录（对齐 `https://x.ai/cli/install.sh` 与 `install.ps1`）：
+/// - macOS / Linux：`~/.grok/bin`
+/// - Windows：`%USERPROFILE%\.grok\bin`
+pub fn grok_bin_dir(home: &Path) -> PathBuf {
+    home.join(".grok").join("bin")
+}
+
 /// 获取默认用户级标准 CLI 主目录（`~/.local/bin`）。
 pub fn managed_bin_dir() -> Result<PathBuf, String> {
     let home = dirs::home_dir().ok_or_else(|| "无法定位用户主目录".to_string())?;
@@ -70,16 +77,19 @@ pub fn managed_bin_dir() -> Result<PathBuf, String> {
 }
 
 /// 返回需要注入到用户 PATH 的全部官方标准 CLI 目录（按优先级排序）：
-/// - Windows: `[%LOCALAPPDATA%\Programs\OpenAI\Codex\bin, %USERPROFILE%\.local\bin]`
-/// - macOS / Linux: `[~/.local/bin]`
+/// - Windows: `[%LOCALAPPDATA%\Programs\OpenAI\Codex\bin, %USERPROFILE%\.local\bin, %USERPROFILE%\.grok\bin]`
+/// - macOS / Linux: `[~/.local/bin, ~/.grok/bin]`
 pub fn official_cli_path_dirs(home: &Path, local_app_data: Option<&Path>) -> Vec<PathBuf> {
     let local_bin = user_local_bin_dir(home);
     let codex_bin = codex_visible_bin_dir(home, local_app_data);
-    if codex_bin == local_bin {
-        vec![local_bin]
-    } else {
-        vec![codex_bin, local_bin]
+    let grok_bin = grok_bin_dir(home);
+    let mut dirs_out = Vec::with_capacity(3);
+    for dir in [codex_bin, local_bin, grok_bin] {
+        if !dirs_out.iter().any(|existing| existing == &dir) {
+            dirs_out.push(dir);
+        }
     }
+    dirs_out
 }
 
 /// 旧版 v0.1~v0.4.2 私有隔离目录（仅 Windows 使用过 `%LOCALAPPDATA%\TokenMatrix\bin`）。

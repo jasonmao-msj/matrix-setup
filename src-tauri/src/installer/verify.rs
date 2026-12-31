@@ -50,6 +50,9 @@ pub async fn verify_cli_version(id: ComponentId, binary: &Path) -> Result<String
             // Antigravity CLI (Go) 内部严格校验 `os.Getenv("AGY_CLI_DISABLE_AUTO_UPDATE") == "true"`
             cmd.env("AGY_CLI_DISABLE_AUTO_UPDATE", "true");
         }
+        ComponentId::Grok => {
+            cmd.env("GROK_STORAGE_MODE", "local");
+        }
         _ => {}
     }
     #[cfg(windows)]
@@ -226,6 +229,7 @@ fn expected_config_path(id: ComponentId, home_dir: &Path) -> Option<PathBuf> {
         ComponentId::Codex => Some(dirs.codex_dir.join("config.toml")),
         ComponentId::Claude => Some(dirs.claude_dir.join("settings.json")),
         ComponentId::Agy => Some(dirs.agy_config_dir.join("config.json")),
+        ComponentId::Grok => Some(dirs.grok_dir.join("config.toml")),
         _ => None,
     }
 }
@@ -308,6 +312,15 @@ fn format_probe_env_context(
                 if has_mcp { "present(isolated)" } else { "none" }
             )
         }
+        ComponentId::Grok => {
+            let has_xai_env = std::env::var("XAI_API_KEY")
+                .ok()
+                .is_some_and(|v| !v.trim().is_empty());
+            format!(
+                " env_xai_key={}",
+                if has_xai_env { "set(scrubbed)" } else { "none" }
+            )
+        }
         _ => String::new(),
     };
     format!(
@@ -387,6 +400,29 @@ fn prepare_isolated_codex_probe_home(
         .map_err(|e| format!("复制 Codex 模型目录用于验证失败: {e}"))?;
     }
     Ok(isolated_dir)
+}
+
+/// 为 Grok Build 探针构造隔离临时 HOME 目录：
+/// 读取真实落盘的 `{src_grok_dir}/config.toml`，剔除 `[mcp_servers]` / `[plugins]`，
+/// 确保目标探测模型存在并在存在 `probe_nonce` 时写入 `[model."<model>".extra_headers]."X-TM-Install-Probe"`。
+fn prepare_isolated_grok_probe_home(
+    src_grok_dir: &Path,
+    sandbox_root: &Path,
+    target_model: Option<&str>,
+    probe_nonce: Option<&str>,
+) -> Result<PathBuf, String> {
+    let isolated_home = sandbox_root.join("grok-home");
+    let dst_grok_dir = isolated_home.join(".grok");
+    fs::create_dir_all(&dst_grok_dir)
+        .map_err(|e| format!("创建 Grok Build 验证隔离目录失败: {e}"))?;
+
+    let src_cfg = src_grok_dir.join("config.toml");
+    let raw_cfg = fs::read_to_string(&src_cfg)
+        .map_err(|e| format!("读取 Grok Build 配置文件 {} 失败: {e}", src_cfg.display()))?;
+    let sanitized = ccswitch::inject_grok_probe_header_toml(&raw_cfg, target_model, probe_nonce)?;
+    fs::write(dst_grok_dir.join("config.toml"), sanitized)
+        .map_err(|e| format!("写入 Grok Build 隔离验证配置失败: {e}"))?;
+    Ok(isolated_home)
 }
 
 fn friendly_probe_error_hint(id: ComponentId, raw_err: &str) -> Option<String> {
@@ -478,6 +514,14 @@ pub fn detect_cli_version_too_old_probe_error(
         ComponentId::Codex => {
             if (lower.contains("unknown field") || lower.contains("unrecognized"))
                 && (lower.contains("model_catalog_url") || lower.contains("api_key_model_discovery"))
+            {
+                return Some(None);
+            }
+        }
+        ComponentId::Grok => {
+            if lower.contains("unexpected argument '--no-subagents'")
+                || lower.contains("unexpected argument '--disable-web-search'")
+                || lower.contains("unexpected argument '--output-format'")
             {
                 return Some(None);
             }
@@ -642,6 +686,8 @@ pub fn verify_orca_cli_readiness(
             .parent()
             .map(norm_path)
             .unwrap_or_else(|| norm_path(bin_dir));
+        let canon_expected =
+            fs::canonicalize(&expected_bin).unwrap_or_else(|_| expected_bin.clone());
         let first_resolved = search_dirs.iter().find_map(|dir| {
             let cand = dir.join(expected_name);
             if cand.is_file() {
@@ -651,7 +697,11 @@ pub fn verify_orca_cli_readiness(
             }
         });
         match first_resolved {
-            Some((dir_key, _)) if dir_key == expected_dir_key => {}
+            Some((dir_key, cand))
+                if dir_key == expected_dir_key
+                    || fs::canonicalize(&cand)
+                        .map(|c| c == canon_expected)
+                        .unwrap_or(false) => {}
             Some((_, other)) => {
                 errors.push(format!(
                     "Orca 启动 PATH 优先解析到了外部 {} ({})，而非标准路径 {}",
@@ -1044,6 +1094,76 @@ pub fn verify_orca_cli_readiness(
                     }
                 }
             }
+            ComponentId::Grok => {
+                let cfg_path = cfg_dirs.grok_dir.join("config.toml");
+                match fs::read_to_string(&cfg_path)
+                    .ok()
+                    .and_then(|raw| raw.parse::<DocumentMut>().ok())
+                {
+                    None => errors.push(format!(
+                        "Grok Build config.toml 缺失或 TOML 无效: {}",
+                        cfg_path.display()
+                    )),
+                    Some(doc) => {
+                        let default_name = doc
+                            .get("models")
+                            .and_then(|m| m.as_table_like())
+                            .and_then(|m| m.get("default"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty());
+                        let Some(model_name) = default_name else {
+                            errors.push("Grok Build config.toml 缺少 [models].default 配置".into());
+                            continue;
+                        };
+                        let Some(entry) = doc
+                            .get("model")
+                            .and_then(|m| m.as_table_like())
+                            .and_then(|m| m.get(model_name))
+                            .and_then(|v| v.as_table_like())
+                        else {
+                            errors.push(format!(
+                                "Grok Build config.toml 缺少默认模型定义表 [model.\"{model_name}\"]"
+                            ));
+                            continue;
+                        };
+                        let base_url = entry
+                            .get("base_url")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if ccswitch::contains_ccswitch_local_proxy_url(base_url) {
+                            errors.push("Grok Build config.toml base_url 仍指向失效本地代理 127.0.0.1:15721".into());
+                        } else if !base_url.to_ascii_lowercase().starts_with(&gw_v1_lower) {
+                            errors.push("Grok Build config.toml base_url 未指向 Token Matrix 网关".into());
+                        }
+                        let api_key_str = entry
+                            .get("api_key")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if api_key_str.trim().is_empty()
+                            || api_key_str
+                                .to_ascii_uppercase()
+                                .contains(ccswitch::PROXY_PLACEHOLDER)
+                        {
+                            errors.push("Grok Build config.toml api_key 缺失或残留代理占位符".into());
+                        }
+                        let backend = entry
+                            .get("api_backend")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        if !backend.eq_ignore_ascii_case("responses") {
+                            errors.push("Grok Build config.toml api_backend 未设置为 responses".into());
+                        }
+                        let ctx_ok = entry
+                            .get("context_window")
+                            .and_then(|v| v.as_integer())
+                            .is_some_and(|n| n > 0);
+                        if !ctx_ok {
+                            errors.push("Grok Build config.toml 缺少正整数 context_window".into());
+                        }
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -1065,6 +1185,9 @@ pub fn verify_orca_cli_readiness(
                     | "CLAUDE_CONFIG_DIR"
                     | "GEMINI_API_KEY"
                     | "GOOGLE_API_KEY"
+                    | "XAI_API_KEY"
+                    | "XAI_BASE_URL"
+                    | "GROK_API_KEY"
             )
     };
     let mut shadowing_env_keys: std::collections::BTreeSet<String> = std::env::vars()
@@ -1280,6 +1403,45 @@ pub async fn probe_agent_connection(
                 cmd.args(["--model", model]);
             }
             // 为 agy 自身的 60s --print-timeout 预留 15s 刷新 JSON 错误与 stderr 的缓冲时间
+            Duration::from_secs(75)
+        }
+        ComponentId::Grok => {
+            for var in [
+                "XAI_API_KEY",
+                "XAI_BASE_URL",
+                "GROK_API_KEY",
+                "GROK_BASE_URL",
+                "GROK_MODEL",
+            ] {
+                cmd.env_remove(var);
+            }
+            let isolated_home = prepare_isolated_grok_probe_home(
+                &cfg_dirs.grok_dir,
+                dir.path(),
+                explicit_model,
+                clean_nonce,
+            )
+            .map_err(|e| make_fail(e.clone(), None, format!("grok_isolate_err={e}")))?;
+            cmd.env("HOME", &isolated_home)
+                .env("USERPROFILE", &isolated_home)
+                .env("GROK_STORAGE_MODE", "local");
+            cmd.args([
+                "-p",
+                &prompt,
+                "--output-format",
+                "plain",
+                "--tools",
+                "",
+                "--no-memory",
+                "--no-plan",
+                "--no-subagents",
+                "--disable-web-search",
+                "--max-turns",
+                "1",
+            ]);
+            if let Some(model) = explicit_model {
+                cmd.args(["--model", model]);
+            }
             Duration::from_secs(75)
         }
         _ => {
@@ -1675,6 +1837,7 @@ enabled = true
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: Some("gemini-4-carbon".into()),
+            grok_model: None,
         };
         ccswitch::seed_silent_configuration(&home, "sk-tm-ready-check", &sel).unwrap();
 
@@ -1835,6 +1998,7 @@ enabled = true
             claude_catalog: Vec::new(),
             claude_gateway_discovery_enabled: false,
             agy_model: None,
+            grok_model: None,
         };
         ccswitch::seed_silent_configuration(&home, "sk-img-mock-test-key", &sel).unwrap();
 
@@ -2010,6 +2174,92 @@ enabled = true
             ),
             None
         );
+    }
+
+    #[test]
+    fn verifies_grok_readiness_and_prepares_isolated_grok_probe_home() {
+        let tmp = tempfile::tempdir().unwrap();
+        let bin_dir = tmp.path().join("bin");
+        let home = tmp.path().join("home");
+        let grok_bin_dir = home.join(".grok").join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::create_dir_all(&grok_bin_dir).unwrap();
+        fs::write(
+            grok_bin_dir.join(cli::binary_filename(ComponentId::Grok)),
+            b"#!/bin/sh\necho 'grok 1.0.122'\n",
+        )
+        .unwrap();
+
+        let tiers = ccswitch::ClaudeTierModels::default();
+        let sel = ccswitch::AgentSelection {
+            codex_model: None,
+            codex_models: Vec::new(),
+            codex_remote_catalog_url: None,
+            claude_model: None,
+            claude_tiers: tiers.clone(),
+            claude_catalog: Vec::new(),
+            claude_gateway_discovery_enabled: false,
+            agy_model: None,
+            grok_model: Some("grok-4.7".into()),
+        };
+        ccswitch::seed_silent_configuration(&home, "sk-tm-grok-verify", &sel).unwrap();
+
+        let check = || {
+            verify_orca_cli_readiness(
+                &bin_dir,
+                &home,
+                &[ComponentId::Grok],
+                &[],
+                &[],
+                &tiers,
+                None,
+                false,
+            )
+        };
+        assert!(check().is_ok(), "seeded Grok config should pass: {:?}", check());
+
+        // 校验隔离探针沙箱生成：同时覆盖主模型与次级模型
+        let sandbox = tmp.path().join("probe-sandbox");
+        fs::create_dir_all(&sandbox).unwrap();
+        let isolated = prepare_isolated_grok_probe_home(
+            &home.join(".grok"),
+            &sandbox,
+            Some("grok-4.20-0309-reasoning"),
+            Some("tmprobe-verify-99"),
+        )
+        .unwrap();
+        let iso_toml: DocumentMut = fs::read_to_string(isolated.join(".grok/config.toml"))
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_eq!(
+            iso_toml["models"]["default"].as_str(),
+            Some("grok-4.20-0309-reasoning")
+        );
+        assert_eq!(
+            iso_toml["model"]["grok-4.20-0309-reasoning"]["extra_headers"]["X-TM-Install-Probe"]
+                .as_str(),
+            Some("tmprobe-verify-99")
+        );
+
+        // 破坏 api_backend 必须拦截
+        let cfg_path = home.join(".grok").join("config.toml");
+        let clean_raw = fs::read_to_string(&cfg_path).unwrap();
+        let mut doc: DocumentMut = clean_raw.parse().unwrap();
+        doc["model"]["grok-4.7"]["api_backend"] = toml_edit::value("chat");
+        fs::write(&cfg_path, doc.to_string()).unwrap();
+        assert!(check().unwrap_err().contains("api_backend"));
+
+        // 写入 PROXY_MANAGED 占位符或 127.0.0.1:15721 必须拦截
+        let mut doc2: DocumentMut = clean_raw.parse().unwrap();
+        doc2["model"]["grok-4.7"]["api_key"] = toml_edit::value("PROXY_MANAGED");
+        fs::write(&cfg_path, doc2.to_string()).unwrap();
+        assert!(check().unwrap_err().contains("代理占位符"));
+
+        let mut doc3: DocumentMut = clean_raw.parse().unwrap();
+        doc3["model"]["grok-4.7"]["base_url"] = toml_edit::value("http://127.0.0.1:15721/v1");
+        fs::write(&cfg_path, doc3.to_string()).unwrap();
+        assert!(check().unwrap_err().contains("127.0.0.1:15721"));
     }
 }
 

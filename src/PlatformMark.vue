@@ -4,9 +4,10 @@ import orca from "./assets/platforms/orca.svg";
 import codex from "./assets/platforms/codex-mark.png";
 import claude from "./assets/platforms/claude-code.svg";
 import agy from "./assets/platforms/antigravity.png";
+import grok from "./assets/platforms/grok.svg";
 
 defineProps<{ platform: string }>();
-const marks: Record<string, string> = { ccswitch, orca, codex, claude, agy };
+const marks: Record<string, string> = { ccswitch, orca, codex, claude, agy, grok };
 </script>
 
 <template>

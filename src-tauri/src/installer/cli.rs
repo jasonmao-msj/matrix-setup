@@ -36,6 +36,7 @@ pub fn binary_filename(id: ComponentId) -> &'static str {
             ComponentId::Codex => "codex.exe",
             ComponentId::Claude => "claude.exe",
             ComponentId::Agy => "agy.exe",
+            ComponentId::Grok => "grok.exe",
             _ => unreachable!("only CLI components use managed binary filenames"),
         }
     }
@@ -45,6 +46,7 @@ pub fn binary_filename(id: ComponentId) -> &'static str {
             ComponentId::Codex => "codex",
             ComponentId::Claude => "claude",
             ComponentId::Agy => "agy",
+            ComponentId::Grok => "grok",
             _ => unreachable!("only CLI components use managed binary filenames"),
         }
     }
@@ -100,6 +102,7 @@ pub fn official_cli_binary_path(
         ComponentId::Claude | ComponentId::Agy => {
             preflight::user_local_bin_dir(home).join(binary_filename(id))
         }
+        ComponentId::Grok => preflight::grok_bin_dir(home).join(binary_filename(id)),
         _ => unreachable!("only CLI components have official binary paths"),
     }
 }
@@ -121,7 +124,7 @@ pub fn detect_official_cli(
 }
 
 /// 探测指定 CLI：优先检查传入 `bin_dir`（保障隔离目录与测试不串读宿主机），
-/// 在 Windows 上当 `bin_dir` 为当前用户默认 `~/.local/bin` 时同步探测官方 `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`。
+/// 当 `bin_dir` 为当前用户默认 `~/.local/bin` 时同步探测 Grok (`~/.grok/bin`) 与 Windows Codex (`%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`) 官方目录。
 pub fn detect_managed_cli(id: ComponentId, bin_dir: &Path) -> Option<PathBuf> {
     if !id.is_cli() {
         return None;
@@ -129,6 +132,15 @@ pub fn detect_managed_cli(id: ComponentId, bin_dir: &Path) -> Option<PathBuf> {
     let direct = bin_dir.join(binary_filename(id));
     if direct.is_file() {
         return Some(direct);
+    }
+    if id == ComponentId::Grok {
+        if let Some(home) = dirs::home_dir() {
+            if bin_dir == preflight::user_local_bin_dir(&home) {
+                if let Some(official) = detect_official_cli(id, &home, None) {
+                    return Some(official);
+                }
+            }
+        }
     }
     #[cfg(windows)]
     if id == ComponentId::Codex {
@@ -808,6 +820,35 @@ pub fn install_agy_official_native(
     })
 }
 
+/// 按 xAI 官方标准布局（对齐 `https://x.ai/cli/install.sh` 与 `install.ps1`）安装 Grok Build CLI：
+/// - 主二进制原子落盘至 `~/.grok/bin/grok`（Windows 为 `%USERPROFILE%\.grok\bin\grok.exe`，支持运行中热替换）；
+/// - macOS / Linux 同步在 `~/.local/bin/grok` 建立指向 `~/.grok/bin/grok` 的原子符号链接，确保只加载 `~/.local/bin` 的终端与 Orca 亦可立即发现 `grok`。
+pub fn install_grok_official_native(
+    verified_source: &Path,
+    version: &str,
+    home: &Path,
+) -> Result<InstalledCli, String> {
+    let grok_bin = preflight::grok_bin_dir(home);
+    let target_path = install_single_binary(
+        verified_source,
+        &grok_bin,
+        binary_filename(ComponentId::Grok),
+        "grok",
+        "Grok Build",
+    )?;
+    #[cfg(unix)]
+    {
+        let local_bin = preflight::user_local_bin_dir(home);
+        let _ = atomic_replace_symlink(&local_bin.join("grok"), &target_path);
+    }
+    Ok(InstalledCli {
+        id: ComponentId::Grok,
+        binary_path: target_path,
+        version: version.to_owned(),
+        install_method: "official_native",
+    })
+}
+
 /// 统一官方标准 CLI 安装入口。
 pub fn install_cli_official(
     id: ComponentId,
@@ -830,6 +871,7 @@ pub fn install_cli_official(
         }
         ComponentId::Claude => install_claude_official_native(verified_source, version, home),
         ComponentId::Agy => install_agy_official_native(verified_source, version, home),
+        ComponentId::Grok => install_grok_official_native(verified_source, version, home),
         ComponentId::Codex => Err(
             "Codex CLI 必须使用官方完整包（codex_package），拒绝安装不完整的单文件二进制".into(),
         ),
@@ -1090,5 +1132,60 @@ mod tests {
             matches!(rejected_by_remote, CliReuseDecision::NeedsInstall { ref reason, .. } if reason.contains("低于最低要求 v2.1.300"))
         );
 
+    }
+
+    #[test]
+    fn installs_grok_official_native_and_evaluates_version_reuse() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        let grok_src = tmp.path().join(binary_filename(ComponentId::Grok));
+        fs::write(&grok_src, b"#!/bin/sh\necho 'grok 1.0.122 (6601fc1d2a9d)'\n").unwrap();
+
+        let installed = install_grok_official_native(&grok_src, "1.0.122", &home).unwrap();
+        assert_eq!(installed.install_method, "official_native");
+        assert_eq!(installed.binary_path, home.join(".grok").join("bin").join(binary_filename(ComponentId::Grok)));
+        assert!(installed.binary_path.is_file());
+
+        #[cfg(unix)]
+        {
+            let link = home.join(".local").join("bin").join("grok");
+            assert!(
+                fs::symlink_metadata(&link)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false),
+                "Unix 安装 Grok Build 应在 ~/.local/bin/grok 创建软链"
+            );
+        }
+
+        let reuse = evaluate_cli_reuse(
+            ComponentId::Grok,
+            &installed.binary_path,
+            "grok 1.0.122 (6601fc1d2a9d)",
+            Some("1.0.122"),
+            None,
+            "official_native",
+        );
+        assert!(matches!(reuse, CliReuseDecision::Reuse { ref version, .. } if version == "1.0.122"));
+
+        let upgrade = evaluate_cli_reuse(
+            ComponentId::Grok,
+            &installed.binary_path,
+            "grok 1.0.110 (000000000000)",
+            Some("1.0.122"),
+            None,
+            "official_native",
+        );
+        assert!(matches!(upgrade, CliReuseDecision::NeedsInstall { .. }));
+
+        let too_new = evaluate_cli_reuse(
+            ComponentId::Grok,
+            &installed.binary_path,
+            "grok 2.0.0 (ffffffffffff)",
+            Some("1.0.122"),
+            Some("1.9.0"),
+            "official_native",
+        );
+        assert!(matches!(too_new, CliReuseDecision::NeedsInstall { .. }));
     }
 }
