@@ -25,6 +25,9 @@ const TINY_JPEG: &[u8] = &[
 ];
 const TINY_WEBP: &[u8] = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00";
 const FAKE_MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+const FAKE_MP3: &[u8] = b"ID3\x04\x00\x00\x00\x00\x00\x00fake-mp3-audio-frames";
+const FAKE_WAV: &[u8] = b"RIFF\x24\x00\x00\x00WAVEfmt \x10\x00\x00\x00";
+const FAKE_GLB: &[u8] = b"glTF\x02\x00\x00\x00\x1c\x00\x00\x00\x00\x00\x00\x00JSON{}";
 
 #[derive(Default)]
 struct MockState {
@@ -40,7 +43,9 @@ struct MockState {
     captured_edit_body: Mutex<Vec<u8>>,
     captured_edit_ct: Mutex<String>,
     captured_video_submit: Mutex<Option<Value>>,
+    captured_mcp_headers: Mutex<Vec<(String, String, Option<String>, Option<String>, Option<String>)>>,
     cdn_saw_auth: AtomicBool,
+    cdn_saw_mcp_headers: AtomicBool,
 }
 
 impl MockState {
@@ -296,6 +301,9 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
         if headers.contains_key("authorization") {
             st_cdn.cdn_saw_auth.store(true, Ordering::SeqCst);
         }
+        if headers.keys().any(|k| k.starts_with("x-tm-mcp")) {
+            st_cdn.cdn_saw_mcp_headers.store(true, Ordering::SeqCst);
+        }
         if path == "/cdn/img.png" {
             return (200, "image/png".to_string(), TINY_PNG.to_vec());
         }
@@ -382,6 +390,8 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
                 "data": [
                     { "id": "grok-imagine-image-9.9" },
                     { "id": "seedance-2.0" },
+                    { "id": "elevenlabs-multilingual-v2" },
+                    { "id": "tripo-v2.5" },
                     { "id": "gpt-5" }
                 ]
             });
@@ -421,10 +431,24 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
         }
 
         if method == "GET" && path == "/same-origin/img.png" {
+            st.captured_mcp_headers.lock().unwrap().push((
+                method.to_string(),
+                path.to_string(),
+                headers.get("x-tm-mcp").cloned(),
+                headers.get("x-tm-mcp-tool").cloned(),
+                headers.get("x-tm-mcp-op").cloned(),
+            ));
             return (200, "image/png".to_string(), TINY_PNG.to_vec());
         }
 
         if method == "POST" && path == "/v1/images/edits" {
+            st.captured_mcp_headers.lock().unwrap().push((
+                method.to_string(),
+                path.to_string(),
+                headers.get("x-tm-mcp").cloned(),
+                headers.get("x-tm-mcp-tool").cloned(),
+                headers.get("x-tm-mcp-op").cloned(),
+            ));
             *st.captured_edit_ct.lock().unwrap() =
                 headers.get("content-type").cloned().unwrap_or_default();
             *st.captured_edit_body.lock().unwrap() = body.to_vec();
@@ -450,6 +474,13 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
         }
 
         if method == "GET" && path == "/v1/videos/vid-req-42" {
+            st.captured_mcp_headers.lock().unwrap().push((
+                method.to_string(),
+                path.to_string(),
+                headers.get("x-tm-mcp").cloned(),
+                headers.get("x-tm-mcp-tool").cloned(),
+                headers.get("x-tm-mcp-op").cloned(),
+            ));
             let poll = st.video_polls.fetch_add(1, Ordering::SeqCst);
             let status = if poll == 0 { "pending" } else { "done" };
             let payload = json!({ "status": status });
@@ -461,6 +492,13 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
         }
 
         if method == "GET" && path == "/v1/videos/vid-req-42/content" {
+            st.captured_mcp_headers.lock().unwrap().push((
+                method.to_string(),
+                path.to_string(),
+                headers.get("x-tm-mcp").cloned(),
+                headers.get("x-tm-mcp-tool").cloned(),
+                headers.get("x-tm-mcp-op").cloned(),
+            ));
             if let Some(redirect) = st.video_content_redirect.lock().unwrap().clone() {
                 let payload = json!({ "url": redirect });
                 return (
@@ -526,7 +564,7 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     let prompts_list = send_rpc(&mut stdin, &mut stdout, &json!({ "jsonrpc": "2.0", "id": 4, "method": "prompts/list" }));
     assert_eq!(prompts_list["result"]["prompts"], json!([]));
     let tools_list = send_rpc(&mut stdin, &mut stdout, &json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/list" }));
-    assert_eq!(tools_list["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(tools_list["result"]["tools"].as_array().unwrap().len(), 9);
 
     // 4. list_media_models (cached across calls unless refresh=true)
     let (err, text) = call_tool(&mut stdin, &mut stdout, 6, "list_media_models", json!({}));
@@ -625,7 +663,7 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     assert!(err);
     assert!(text.contains("maximum is 15s"), "{text}");
 
-    // 10. generate_video (submit with image_path -> pending -> done -> direct MP4 download)
+    // 10. generate_video (submit with image_path -> aligned `image.url` -> pending -> done -> direct MP4 download)
     let vid_path = tmp.path().join("out/vid1.mp4");
     let (err, text) = call_tool(
         &mut stdin,
@@ -646,7 +684,14 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     assert_eq!(vid_meta["status"], "done");
     assert_eq!(vid_meta["estimated_cny"], 1.5);
     let submitted = state.captured_video_submit.lock().unwrap().clone().unwrap();
-    assert!(submitted["image_url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    assert!(
+        submitted["image"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"),
+        "expected image.url data URL, got: {submitted}"
+    );
+    assert!(submitted.get("image_url").is_none());
 
     // 11. generate_video (wait: false) -> get_video_task (wait: true) via JSON redirect to cross-origin CDN
     *state.video_content_redirect.lock().unwrap() = Some(format!("{}/cdn/video.mp4", cdn.base_url));
@@ -677,6 +722,52 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     assert!(!err, "{text}");
     assert_eq!(fs::read(&vid2_path).unwrap(), FAKE_MP4);
     assert!(!state.cdn_saw_auth.load(Ordering::SeqCst), "Bearer token leaked to CDN video redirect!");
+    assert!(
+        !state.cdn_saw_mcp_headers.load(Ordering::SeqCst),
+        "X-TM-MCP telemetry headers leaked to cross-origin CDN!"
+    );
+
+    // Verify telemetry headers on same-origin download, edit_image, and get_video_task poll/download
+    {
+        let expected_mcp = format!("tm-media/{}", env!("CARGO_PKG_VERSION"));
+        let hdrs = state.captured_mcp_headers.lock().unwrap();
+        assert!(
+            hdrs.iter().any(|(_, p, m, t, o)| {
+                p == "/same-origin/img.png"
+                    && m.as_deref() == Some(expected_mcp.as_str())
+                    && t.as_deref() == Some("generate_image")
+                    && o.as_deref() == Some("download")
+            }),
+            "missing X-TM-MCP headers on same-origin image download: {hdrs:?}"
+        );
+        assert!(
+            hdrs.iter().any(|(_, p, m, t, o)| {
+                p == "/v1/images/edits"
+                    && m.as_deref() == Some(expected_mcp.as_str())
+                    && t.as_deref() == Some("edit_image")
+                    && o.as_deref() == Some("image_to_image")
+            }),
+            "missing X-TM-MCP headers on edit_image: {hdrs:?}"
+        );
+        assert!(
+            hdrs.iter().any(|(_, p, m, t, o)| {
+                p == "/v1/videos/vid-req-42"
+                    && m.as_deref() == Some(expected_mcp.as_str())
+                    && t.as_deref() == Some("get_video_task")
+                    && o.as_deref() == Some("poll")
+            }),
+            "missing X-TM-MCP headers on get_video_task poll: {hdrs:?}"
+        );
+        assert!(
+            hdrs.iter().any(|(_, p, m, t, o)| {
+                p == "/v1/videos/vid-req-42/content"
+                    && m.as_deref() == Some(expected_mcp.as_str())
+                    && t.as_deref() == Some("get_video_task")
+                    && o.as_deref() == Some("download")
+            }),
+            "missing X-TM-MCP headers on get_video_task download: {hdrs:?}"
+        );
+    }
 
     // 12. secret redaction on upstream error echoing API key
     state.echo_secret_error.store(true, Ordering::SeqCst);
@@ -704,13 +795,13 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     assert!(err);
     assert!(text.contains("allowVideos=false"), "{text}");
 
-    // 14. /v1/models fallback when /api/media-pricing returns 503
+    // 14. /v1/models fallback when /api/media-pricing returns 503 (now also synthesizes audio & 3d)
     state.pricing_unavailable.store(true, Ordering::SeqCst);
     let (err, text) = call_tool(&mut stdin, &mut stdout, 21, "list_media_models", json!({ "refresh": true }));
     assert!(!err, "{text}");
     let fb: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(fb["source"], "models-fallback");
-    assert_eq!(fb["count"], 2);
+    assert_eq!(fb["count"], 4);
     assert!(fb["pricingNote"].as_str().unwrap().contains("unreachable"));
     assert!(fb["models"][0]["priceCny"].is_null());
 
@@ -721,6 +812,710 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     let status = child.wait().unwrap();
     assert!(status.success(), "expected exit 0, got {status}, stderr: {stderr_out}");
     assert!(!stderr_out.contains(TEST_SECRET));
+}
+
+#[test]
+fn universal_multimodal_v2_e2e_covers_all_modalities_routing_and_security() {
+    #[derive(Default)]
+    struct V2State {
+        allow_audio: AtomicBool,
+        allow_3d: AtomicBool,
+        audio_return_json: AtomicBool,
+        polls_3d: AtomicUsize,
+        requests_log: Mutex<Vec<(String, String, Value)>>,
+        headers_log: Mutex<Vec<(String, String, Option<String>, Option<String>, Option<String>)>>,
+        cdn_saw_auth: AtomicBool,
+        cdn_saw_mcp_headers: AtomicBool,
+    }
+
+    let state = Arc::new(V2State {
+        allow_audio: AtomicBool::new(true),
+        allow_3d: AtomicBool::new(true),
+        ..Default::default()
+    });
+
+    let cdn_st = state.clone();
+    let cdn = spawn_mock_server(move |_method, path, headers, _body| {
+        if headers.contains_key("authorization") {
+            cdn_st.cdn_saw_auth.store(true, Ordering::SeqCst);
+        }
+        if headers.keys().any(|k| k.starts_with("x-tm-mcp")) {
+            cdn_st.cdn_saw_mcp_headers.store(true, Ordering::SeqCst);
+        }
+        if path == "/assets/mesh.glb" {
+            return (200, "model/gltf-binary".to_string(), FAKE_GLB.to_vec());
+        }
+        (404, "text/plain".to_string(), b"not found".to_vec())
+    });
+    let cdn_base = cdn.base_url.clone();
+
+    let st = state.clone();
+    let gateway = spawn_mock_server(move |method, path, headers, body| {
+        if method == "GET" && path == "/api/media-pricing" {
+            let payload = json!({
+                "schemaVersion": 2,
+                "allowImages": true,
+                "allowVideos": true,
+                "allowAudio": st.allow_audio.load(Ordering::SeqCst),
+                "allow3d": st.allow_3d.load(Ordering::SeqCst),
+                "items": [
+                    {
+                        "model": "gpt-image-2.6-sunburst",
+                        "name": "GPT Image 2.6",
+                        "family": "openai",
+                        "kind": "image",
+                        "unit": "per_image",
+                        "tiersCny": { "1K": 0.05, "2K": 0.12, "4K": 0.25 },
+                        "operations": ["text_to_image", "image_to_image", "image_upscale"],
+                        "default": true,
+                        "enabled": true,
+                        "endpoints": {
+                            "generate": "/v1/images/generations",
+                            "edit": "/v1/images/edits",
+                            "upscale": "/v1/images/upscale"
+                        }
+                    },
+                    {
+                        "model": "seedance-2.0",
+                        "name": "Seedance 2.0",
+                        "family": "seed",
+                        "kind": "video",
+                        "unit": "per_second",
+                        "tiersCny": { "720p": 0.25, "1080p": 0.4 },
+                        "minDurationSeconds": 2,
+                        "maxDurationSeconds": 12,
+                        "defaultDurationSeconds": 5,
+                        "operations": ["text_to_video", "image_to_video", "first_last_frame_to_video"],
+                        "default": true,
+                        "enabled": true,
+                        "endpoints": {
+                            "generate": "/v1/videos/generations",
+                            "status": "/v1/videos/{request_id}",
+                            "content": "/v1/videos/{request_id}/content"
+                        }
+                    },
+                    {
+                        "model": "grok-imagine-video-1.5",
+                        "name": "Grok Video 1.5",
+                        "family": "grok",
+                        "kind": "video",
+                        "unit": "per_second",
+                        "tiersCny": { "720p": 0.24, "1080p": 0.3 },
+                        "minDurationSeconds": 1,
+                        "maxDurationSeconds": 15,
+                        "defaultDurationSeconds": 6,
+                        "operations": ["text_to_video", "video_to_video", "video_extend"],
+                        "default": false,
+                        "enabled": true,
+                        "endpoints": {
+                            "generate": "/v1/videos/generations",
+                            "edit": "/v1/videos/edits",
+                            "extend": "/v1/videos/extensions",
+                            "status": "/v1/videos/{request_id}",
+                            "content": "/v1/videos/{request_id}/content"
+                        }
+                    },
+                    {
+                        "model": "elevenlabs-multilingual-v2",
+                        "name": "ElevenLabs v2",
+                        "family": "elevenlabs",
+                        "kind": "audio",
+                        "unit": "per_100_chars",
+                        "priceCny": 0.02,
+                        "operations": ["text_to_speech"],
+                        "default": true,
+                        "enabled": true,
+                        "endpoints": {
+                            "generate": "/v1/audio/speech"
+                        }
+                    },
+                    {
+                        "model": "tripo-v2.5",
+                        "name": "Tripo 2.5",
+                        "family": "tripo",
+                        "kind": "3d",
+                        "unit": "per_request",
+                        "tiersCny": { "standard": 1.5, "pbr": 2.8 },
+                        "operations": ["text_to_3d", "image_to_3d"],
+                        "default": true,
+                        "enabled": true,
+                        "endpoints": {
+                            "generate": "/v1/3d/generations",
+                            "status": "/v1/3d/{request_id}"
+                        }
+                    },
+                    {
+                        "model": "future-avatar-v1",
+                        "name": "Future Avatar",
+                        "family": "future",
+                        "kind": "avatar",
+                        "unit": "per_request",
+                        "priceCny": 0.9,
+                        "operations": ["lip_sync"],
+                        "default": true,
+                        "enabled": true,
+                        "endpoints": {
+                            "lip_sync": "/v1/avatar/lipsync"
+                        }
+                    }
+                ]
+            });
+            return (200, "application/json".to_string(), payload.to_string().into_bytes());
+        }
+
+        let expected_auth = format!("Bearer {TEST_SECRET}");
+        if headers.get("authorization").map(String::as_str) != Some(expected_auth.as_str()) {
+            return (
+                401,
+                "application/json".to_string(),
+                json!({ "error": { "message": "unauthorized" } }).to_string().into_bytes(),
+            );
+        }
+
+        let parsed_body: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+        st.requests_log
+            .lock()
+            .unwrap()
+            .push((method.to_string(), path.to_string(), parsed_body.clone()));
+        st.headers_log.lock().unwrap().push((
+            method.to_string(),
+            path.to_string(),
+            headers.get("x-tm-mcp").cloned(),
+            headers.get("x-tm-mcp-tool").cloned(),
+            headers.get("x-tm-mcp-op").cloned(),
+        ));
+
+        if method == "POST" && path == "/v1/images/generations" {
+            let n = parsed_body.get("n").and_then(Value::as_u64).unwrap_or(1);
+            let items: Vec<Value> = (0..n)
+                .map(|i| {
+                    let raw = if i % 2 == 0 { TINY_PNG } else { TINY_JPEG };
+                    json!({ "b64_json": BASE64_STANDARD.encode(raw) })
+                })
+                .collect();
+            return (
+                200,
+                "application/json".to_string(),
+                json!({ "data": items }).to_string().into_bytes(),
+            );
+        }
+
+        if method == "POST" && path == "/v1/images/upscale" {
+            return (
+                200,
+                "application/json".to_string(),
+                json!({ "data": [{ "b64_json": BASE64_STANDARD.encode(TINY_PNG) }] })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+
+        if method == "POST"
+            && matches!(
+                path,
+                "/v1/videos/generations" | "/v1/videos/edits" | "/v1/videos/extensions"
+            )
+        {
+            return (
+                200,
+                "application/json".to_string(),
+                json!({ "request_id": "vid-v2-1" }).to_string().into_bytes(),
+            );
+        }
+
+        if method == "GET" && path == "/v1/videos/vid-v2-1" {
+            return (
+                200,
+                "application/json".to_string(),
+                json!({ "status": "done" }).to_string().into_bytes(),
+            );
+        }
+
+        if method == "GET" && path == "/v1/videos/vid-v2-1/content" {
+            return (200, "video/mp4".to_string(), FAKE_MP4.to_vec());
+        }
+
+        if method == "POST" && path == "/v1/audio/speech" {
+            if st.audio_return_json.load(Ordering::SeqCst) {
+                return (
+                    200,
+                    "application/json".to_string(),
+                    json!({ "audio_base64": BASE64_STANDARD.encode(FAKE_WAV) })
+                        .to_string()
+                        .into_bytes(),
+                );
+            }
+            return (200, "audio/mpeg".to_string(), FAKE_MP3.to_vec());
+        }
+
+        if method == "POST" && path == "/v1/3d/generations" {
+            st.polls_3d.store(0, Ordering::SeqCst);
+            return (
+                200,
+                "application/json".to_string(),
+                json!({ "task_id": "mesh-task-7" }).to_string().into_bytes(),
+            );
+        }
+
+        if method == "GET" && path == "/v1/3d/mesh-task-7" {
+            let p = st.polls_3d.fetch_add(1, Ordering::SeqCst);
+            if p == 0 {
+                return (
+                    200,
+                    "application/json".to_string(),
+                    json!({ "status": "running" }).to_string().into_bytes(),
+                );
+            }
+            return (
+                200,
+                "application/json".to_string(),
+                json!({
+                    "status": "succeeded",
+                    "model_url": format!("{cdn_base}/assets/mesh.glb")
+                })
+                .to_string()
+                .into_bytes(),
+            );
+        }
+
+        if method == "POST" && path == "/v1/avatar/lipsync" {
+            return (200, "video/mp4".to_string(), FAKE_MP4.to_vec());
+        }
+
+        (404, "text/plain".to_string(), b"not found".to_vec())
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let work_dir = tmp.path().join("work");
+    fs::create_dir_all(&work_dir).unwrap();
+    write_grok_config(tmp.path(), &gateway.base_url);
+
+    let sample_img = tmp.path().join("ref.png");
+    let sample_end_img = tmp.path().join("end.jpg");
+    let sample_vid = tmp.path().join("clip.mp4");
+    let sample_wav = tmp.path().join("voice.wav");
+    fs::write(&sample_img, TINY_PNG).unwrap();
+    fs::write(&sample_end_img, TINY_JPEG).unwrap();
+    fs::write(&sample_vid, FAKE_MP4).unwrap();
+    fs::write(&sample_wav, FAKE_WAV).unwrap();
+
+    let mut child = Command::new(bin_path())
+        .current_dir(&work_dir)
+        .env("TM_MEDIA_HOME", tmp.path())
+        .env("TM_MEDIA_POLL_INTERVAL_MS", "20")
+        .env("TM_MEDIA_MAX_WAIT_SECS", "5")
+        .env_remove("TM_MEDIA_API_KEY")
+        .env_remove("TM_MEDIA_GATEWAY_URL")
+        .env_remove("TM_MEDIA_SITE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tm-media");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. list_media_models: all kinds (image, video, audio, 3d, future custom 'avatar') + operation filter
+    let (err, text) = call_tool(&mut stdin, &mut stdout, 1, "list_media_models", json!({}));
+    assert!(!err, "{text}");
+    let all: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(all["count"], 6);
+    assert_eq!(all["schemaVersion"], 2);
+    assert_eq!(all["allowAudio"], true);
+    assert_eq!(all["allow3d"], true);
+
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "list_media_models",
+        json!({ "kind": "avatar" }),
+    );
+    assert!(!err, "{text}");
+    let avatar_list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(avatar_list["count"], 1);
+    assert_eq!(avatar_list["models"][0]["model"], "future-avatar-v1");
+
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "list_media_models",
+        json!({ "operation": "video_extend" }),
+    );
+    assert!(!err, "{text}");
+    let ext_list: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(ext_list["count"], 1);
+    assert_eq!(ext_list["models"][0]["model"], "grok-imagine-video-1.5");
+
+    // 2. generate_image: tiered pricing (2048x2048 -> 2K = 0.12), n=2 -> 0.24, extra_params passthrough, multi output_paths
+    let multi_out = tmp.path().join("out/batch.png");
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "generate_image",
+        json!({
+            "prompt": "cyberpunk skyline",
+            "size": "2048x2048",
+            "n": 2,
+            "output_path": multi_out,
+            "extra_params": { "seed": 777, "quality": "hd" }
+        }),
+    );
+    assert!(!err, "{text}");
+    let img_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(img_meta["model"], "gpt-image-2.6-sunburst");
+    assert_eq!(img_meta["estimated_cny"], 0.24);
+    let paths = img_meta["output_paths"].as_array().unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_eq!(img_meta["output_path"], paths[0]);
+    assert_eq!(fs::read(paths[0].as_str().unwrap()).unwrap(), TINY_PNG);
+    assert_eq!(fs::read(paths[1].as_str().unwrap()).unwrap(), TINY_JPEG);
+    {
+        let log = state.requests_log.lock().unwrap();
+        let (_, path, body) = log.last().unwrap();
+        assert_eq!(path, "/v1/images/generations");
+        assert_eq!(body["n"], 2);
+        assert_eq!(body["seed"], 777);
+        assert_eq!(body["quality"], "hd");
+    }
+
+    // 3. generate_image with operation=image_upscale routes to endpoints.upscale (/v1/images/upscale)
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "generate_image",
+        json!({
+            "operation": "image_upscale",
+            "image_path": sample_img,
+            "resolution": "4K"
+        }),
+    );
+    assert!(!err, "{text}");
+    let up_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(up_meta["estimated_cny"], 0.25);
+    {
+        let log = state.requests_log.lock().unwrap();
+        let (_, path, body) = log.last().unwrap();
+        assert_eq!(path, "/v1/images/upscale");
+        assert!(body["image"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    }
+
+    // 4. generate_video: first/last frame + reference_images + generate_audio + extra_params
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "generate_video",
+        json!({
+            "prompt": "smooth transition",
+            "image_path": sample_img,
+            "end_image_path": sample_end_img,
+            "reference_image_paths": [sample_img],
+            "generate_audio": true,
+            "duration": 5,
+            "extra_params": { "fps": 24 }
+        }),
+    );
+    assert!(!err, "{text}");
+    let flf_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(flf_meta["model"], "seedance-2.0");
+    assert_eq!(flf_meta["operation"], "first_last_frame_to_video");
+    {
+        let log = state.requests_log.lock().unwrap();
+        let (_, path, body) = log
+            .iter()
+            .rev()
+            .find(|(m, _, _)| m == "POST")
+            .unwrap();
+        assert_eq!(path, "/v1/videos/generations");
+        assert!(body["image"]["url"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(body["end_image"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,"));
+        assert_eq!(body["reference_images"].as_array().unwrap().len(), 1);
+        assert_eq!(body["generate_audio"], true);
+        assert_eq!(body["fps"], 24);
+    }
+
+    // 5. generate_video: video_to_video auto-selects model supporting video_to_video & routes to /v1/videos/edits with video.url
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        7,
+        "generate_video",
+        json!({
+            "prompt": "turn into watercolor anime",
+            "video_path": sample_vid,
+            "duration": 4
+        }),
+    );
+    assert!(!err, "{text}");
+    let v2v_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(v2v_meta["model"], "grok-imagine-video-1.5");
+    assert_eq!(v2v_meta["operation"], "video_to_video");
+    {
+        let log = state.requests_log.lock().unwrap();
+        let (_, path, body) = log
+            .iter()
+            .rev()
+            .find(|(m, _, _)| m == "POST")
+            .unwrap();
+        assert_eq!(path, "/v1/videos/edits");
+        assert!(body["video"]["url"].as_str().unwrap().starts_with("data:video/mp4;base64,"));
+    }
+
+    // 6. generate_video: video_extend routes to /v1/videos/extensions with video.url (prompt optional)
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        8,
+        "generate_video",
+        json!({
+            "operation": "video_extend",
+            "video_path": sample_vid,
+            "duration": 5
+        }),
+    );
+    assert!(!err, "{text}");
+    let vext_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(vext_meta["model"], "grok-imagine-video-1.5");
+    assert_eq!(vext_meta["operation"], "video_extend");
+    {
+        let log = state.requests_log.lock().unwrap();
+        let (_, path, body) = log
+            .iter()
+            .rev()
+            .find(|(m, _, _)| m == "POST")
+            .unwrap();
+        assert_eq!(path, "/v1/videos/extensions");
+        assert!(body["video"]["url"].as_str().unwrap().starts_with("data:video/mp4;base64,"));
+    }
+
+    // 7. generate_audio: direct binary MP3 stream + per_100_chars estimate (120 chars -> 2 * 0.02 = 0.04)
+    let long_text = "a".repeat(120);
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        9,
+        "generate_audio",
+        json!({
+            "text": long_text,
+            "voice": "nova",
+            "speed": 1.1,
+            "response_format": "mp3"
+        }),
+    );
+    assert!(!err, "{text}");
+    let mp3_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(mp3_meta["model"], "elevenlabs-multilingual-v2");
+    assert_eq!(mp3_meta["detected_extension"], "mp3");
+    assert_eq!(mp3_meta["mime_type"], "audio/mpeg");
+    assert_eq!(mp3_meta["estimated_cny"], 0.04);
+    let mp3_path = Path::new(mp3_meta["output_path"].as_str().unwrap());
+    assert_eq!(mp3_path.extension().and_then(|s| s.to_str()), Some("mp3"));
+    assert_eq!(fs::read(mp3_path).unwrap(), FAKE_MP3);
+
+    // 8. generate_audio: JSON audio_base64 response returning WAV magic -> .wav
+    state.audio_return_json.store(true, Ordering::SeqCst);
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        10,
+        "generate_audio",
+        json!({ "text": "hello wav" }),
+    );
+    assert!(!err, "{text}");
+    let wav_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(wav_meta["detected_extension"], "wav");
+    assert_eq!(wav_meta["mime_type"], "audio/wav");
+    assert_eq!(fs::read(wav_meta["output_path"].as_str().unwrap()).unwrap(), FAKE_WAV);
+
+    // 9. generate_3d: async polling -> .glb magic detection -> cross-origin CDN download without Bearer auth
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        11,
+        "generate_3d",
+        json!({
+            "prompt": "low-poly ceramic mug",
+            "tier": "pbr",
+            "format": "glb"
+        }),
+    );
+    assert!(!err, "{text}");
+    let glb_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(glb_meta["status"], "done");
+    assert_eq!(glb_meta["model"], "tripo-v2.5");
+    assert_eq!(glb_meta["estimated_cny"], 2.8);
+    assert_eq!(glb_meta["detected_extension"], "glb");
+    assert_eq!(glb_meta["mime_type"], "model/gltf-binary");
+    let glb_path = Path::new(glb_meta["output_path"].as_str().unwrap());
+    assert_eq!(glb_path.extension().and_then(|s| s.to_str()), Some("glb"));
+    assert_eq!(fs::read(glb_path).unwrap(), FAKE_GLB);
+    assert!(!state.cdn_saw_auth.load(Ordering::SeqCst), "Bearer token leaked to 3D CDN!");
+    assert!(
+        !state.cdn_saw_mcp_headers.load(Ordering::SeqCst),
+        "X-TM-MCP headers leaked to cross-origin 3D CDN!"
+    );
+
+    // 10. get_media_task generic async query for 3D task
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        12,
+        "generate_3d",
+        json!({ "prompt": "async vase", "wait": false }),
+    );
+    assert!(!err, "{text}");
+    let pending_3d: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(pending_3d["status"], "pending");
+    assert_eq!(pending_3d["request_id"], "mesh-task-7");
+
+    let glb_task_out = tmp.path().join("out/vase.glb");
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        13,
+        "get_media_task",
+        json!({
+            "request_id": "mesh-task-7",
+            "model": "tripo-v2.5",
+            "kind": "3d",
+            "output_path": glb_task_out,
+            "wait": true
+        }),
+    );
+    assert!(!err, "{text}");
+    let task_done: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(task_done["status"], "done");
+    assert_eq!(task_done["detected_extension"], "glb");
+    assert_eq!(fs::read(&glb_task_out).unwrap(), FAKE_GLB);
+
+    // 11. invoke_media_model: future custom modality ('avatar' / 'lip_sync') + local_files dot-path injection
+    let avatar_out = tmp.path().join("out/avatar.mp4");
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        14,
+        "invoke_media_model",
+        json!({
+            "model": "future-avatar-v1",
+            "operation": "lip_sync",
+            "payload": { "sync_mode": "precise" },
+            "local_files": {
+                "video.url": sample_vid,
+                "audio.url": sample_wav
+            },
+            "output_path": avatar_out
+        }),
+    );
+    assert!(!err, "{text}");
+    let av_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(av_meta["status"], "done");
+    assert_eq!(av_meta["kind"], "avatar");
+    assert_eq!(av_meta["detected_extension"], "mp4");
+    assert_eq!(fs::read(&avatar_out).unwrap(), FAKE_MP4);
+    {
+        let log = state.requests_log.lock().unwrap();
+        let (_, path, body) = log.last().unwrap();
+        assert_eq!(path, "/v1/avatar/lipsync");
+        assert_eq!(body["model"], "future-avatar-v1");
+        assert_eq!(body["sync_mode"], "precise");
+        assert!(body["video"]["url"].as_str().unwrap().starts_with("data:video/mp4;base64,"));
+        assert!(body["audio"]["url"].as_str().unwrap().starts_with("data:audio/wav;base64,"));
+    }
+
+    // Verify X-TM-MCP / X-TM-MCP-Tool / X-TM-MCP-Op telemetry headers across all v2 tools
+    {
+        let expected_mcp = format!("tm-media/{}", env!("CARGO_PKG_VERSION"));
+        let hlog = state.headers_log.lock().unwrap();
+        // Every business /v1 gateway request MUST carry all 3 telemetry headers.
+        assert!(!hlog.is_empty());
+        for (m, p, ver, tool, op) in hlog.iter() {
+            assert_eq!(
+                ver.as_deref(),
+                Some(expected_mcp.as_str()),
+                "{m} {p} missing/wrong X-TM-MCP"
+            );
+            assert!(tool.is_some(), "{m} {p} missing X-TM-MCP-Tool");
+            assert!(op.is_some(), "{m} {p} missing X-TM-MCP-Op");
+        }
+        let has = |path: &str, tool: &str, op: &str| {
+            hlog.iter().any(|(_, p, _, t, o)| {
+                p == path && t.as_deref() == Some(tool) && o.as_deref() == Some(op)
+            })
+        };
+        assert!(has("/v1/images/generations", "generate_image", "text_to_image"));
+        assert!(has("/v1/images/upscale", "generate_image", "image_upscale"));
+        assert!(has("/v1/videos/generations", "generate_video", "first_last_frame_to_video"));
+        assert!(has("/v1/videos/edits", "generate_video", "video_to_video"));
+        assert!(has("/v1/videos/extensions", "generate_video", "video_extend"));
+        assert!(has("/v1/videos/vid-v2-1", "generate_video", "poll"));
+        assert!(has("/v1/videos/vid-v2-1/content", "generate_video", "download"));
+        assert!(has("/v1/audio/speech", "generate_audio", "text_to_speech"));
+        assert!(has("/v1/3d/generations", "generate_3d", "text_to_3d"));
+        assert!(has("/v1/3d/mesh-task-7", "generate_3d", "poll"));
+        assert!(has("/v1/3d/mesh-task-7", "get_media_task", "poll"));
+        assert!(has("/v1/avatar/lipsync", "invoke_media_model", "lip_sync"));
+    }
+
+    // 12. invoke_media_model & get_media_task security: reject external URLs & path traversal with ZERO HTTP calls
+    let req_count_before = state.requests_log.lock().unwrap().len();
+    for bad_ep in [
+        "https://evil.test/steal",
+        "http://evil.test/steal",
+        "//evil.test/steal",
+        "../admin/keys",
+        "/v1/../admin",
+        "v1/no-leading-slash",
+    ] {
+        let (err, text) = call_tool(
+            &mut stdin,
+            &mut stdout,
+            15,
+            "invoke_media_model",
+            json!({
+                "model": "future-avatar-v1",
+                "endpoint": bad_ep,
+                "payload": {}
+            }),
+        );
+        assert!(err, "expected error for unsafe endpoint '{bad_ep}', got: {text}");
+    }
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        16,
+        "get_media_task",
+        json!({
+            "request_id": "mesh-task-7",
+            "status_endpoint": "https://evil.test/{request_id}"
+        }),
+    );
+    assert!(err, "expected error for unsafe status_endpoint, got: {text}");
+    assert_eq!(
+        state.requests_log.lock().unwrap().len(),
+        req_count_before,
+        "unsafe endpoints must be blocked before making any network request"
+    );
+
+    // 13. Policy switches allowAudio=false and allow3d=false
+    state.allow_audio.store(false, Ordering::SeqCst);
+    state.allow_3d.store(false, Ordering::SeqCst);
+    let (err, _) = call_tool(&mut stdin, &mut stdout, 17, "list_media_models", json!({ "refresh": true }));
+    assert!(!err);
+    let (err, text) = call_tool(&mut stdin, &mut stdout, 18, "generate_audio", json!({ "text": "blocked" }));
+    assert!(err);
+    assert!(text.contains("allowAudio=false"), "{text}");
+    let (err, text) = call_tool(&mut stdin, &mut stdout, 19, "generate_3d", json!({ "prompt": "blocked" }));
+    assert!(err);
+    assert!(text.contains("allow3d=false"), "{text}");
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
 }
 
 #[test]
