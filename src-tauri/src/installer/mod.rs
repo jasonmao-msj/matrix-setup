@@ -1093,7 +1093,7 @@ impl SetupCoordinator {
         authorized_clis: &[ComponentId],
         rows_snapshot: &[ComponentRow],
         bundle_manifest: &crate::bundle::BundleManifest,
-        tm_media_pending: bool,
+        tm_media_pending: tm_media::TmMediaPendingKind,
     ) -> Option<PostUpgradeNotice> {
         let mut items: Vec<String> = Vec::new();
         let mut pending_components: Vec<String> = Vec::new();
@@ -1136,9 +1136,16 @@ impl SetupCoordinator {
             }
         }
 
-        if tm_media_pending {
-            items.push("内置统一媒体工具（支持对话直接生图与生视频）".into());
-            pending_components.push("统一媒体工具".into());
+        match tm_media_pending {
+            tm_media::TmMediaPendingKind::Install => {
+                items.push("内置统一媒体工具（支持对话直接生图与生视频）".into());
+                pending_components.push("统一媒体工具".into());
+            }
+            tm_media::TmMediaPendingKind::Upgrade => {
+                items.push("升级内置统一媒体工具（优化生图与生视频体验）".into());
+                pending_components.push("统一媒体工具".into());
+            }
+            tm_media::TmMediaPendingKind::None => {}
         }
 
         if items.is_empty() {
@@ -1148,8 +1155,8 @@ impl SetupCoordinator {
         Some(PostUpgradeNotice {
             from_version: from_version.to_owned(),
             to_version: to_version.to_owned(),
-            title: "发现新版本，建议安装".into(),
-            summary: "发现新版本，建议安装".into(),
+            title: "新功能待同步".into(),
+            summary: "新功能待同步".into(),
             items,
             reconcile_status: ReconcileStatus::PendingConfirm,
             deferred_reason: None,
@@ -1161,7 +1168,7 @@ impl SetupCoordinator {
     /// 1. 透出可能被系统钥匙串拦截的凭据读取异常至脱敏日志；
     /// 2. 初始化或反推 `setup-state.json` 三态生命周期；
     /// 3. 仅在已安装（`Active`）用户存在待同步配置、待升级组件、新增授权 CLI 或待同步 `tm-media` 时，
-    ///    展示「发现新版本，建议安装」结构化确认卡片，等待用户点击「确认」或「稍后」。
+    ///    展示「新功能待同步」结构化确认卡片，等待用户点击「立即同步」或「稍后」。
     pub async fn handle_post_upgrade_startup(&self, handoff: Option<UpdateHandoff>) {
         if let Some(kr_err) = credential::take_last_keyring_error() {
             self.log
@@ -1223,23 +1230,31 @@ impl SetupCoordinator {
             (auth_list, guard.rows.values().cloned().collect())
         };
 
-        let tm_media_pending = preflight::managed_bin_dir().ok().is_some_and(|bin_dir| {
-            let target_clis: Vec<ComponentId> = authorized_clis
-                .iter()
-                .copied()
-                .filter(|&cid| {
-                    let st = ccswitch::inspect_cli_config_state(&home, cid);
-                    st.mode == ccswitch::CliConfigMode::TokenMatrix
-                        && st.active_provider_id.is_some()
-                })
-                .collect();
-            let effective_targets = if target_clis.is_empty() {
-                authorized_clis.as_slice()
-            } else {
-                target_clis.as_slice()
-            };
-            tm_media::needs_tm_media_update(&self.bundle.root, &bin_dir, &home, effective_targets)
-        });
+        let tm_media_pending = preflight::managed_bin_dir()
+            .ok()
+            .map(|bin_dir| {
+                let target_clis: Vec<ComponentId> = authorized_clis
+                    .iter()
+                    .copied()
+                    .filter(|&cid| {
+                        let st = ccswitch::inspect_cli_config_state(&home, cid);
+                        st.mode == ccswitch::CliConfigMode::TokenMatrix
+                            && st.active_provider_id.is_some()
+                    })
+                    .collect();
+                let effective_targets = if target_clis.is_empty() {
+                    authorized_clis.as_slice()
+                } else {
+                    target_clis.as_slice()
+                };
+                tm_media::inspect_tm_media_pending_kind(
+                    &self.bundle.root,
+                    &bin_dir,
+                    &home,
+                    effective_targets,
+                )
+            })
+            .unwrap_or(tm_media::TmMediaPendingKind::None);
 
         let from_label = upgraded_from.unwrap_or_else(|| cur_ver.to_owned());
         let notice = Self::build_pending_confirm_notice(
@@ -1385,8 +1400,8 @@ impl SetupCoordinator {
             guard.post_upgrade_notice = Some(PostUpgradeNotice {
                 from_version: from_version.to_owned(),
                 to_version: cur_ver.to_owned(),
-                title: "正在更新环境与配置…".into(),
-                summary: "正在更新环境与配置…".into(),
+                title: "正在同步环境与配置…".into(),
+                summary: "正在同步环境与配置…".into(),
                 items: vec!["正在同步配置与组件，请稍候…".into()],
                 reconcile_status: ReconcileStatus::Running,
                 deferred_reason: None,
@@ -1405,8 +1420,8 @@ impl SetupCoordinator {
                 Some(PostUpgradeNotice {
                     from_version: from_version.to_owned(),
                     to_version: cur_ver.to_owned(),
-                    title: format!("已更新至 v{cur_ver}"),
-                    summary: format!("已更新至 v{cur_ver}"),
+                    title: "已完成本机同步".into(),
+                    summary: "已完成本机同步".into(),
                     items: vec!["当前本机配置未受影响".into()],
                     reconcile_status: ReconcileStatus::Completed,
                     deferred_reason: None,
@@ -1877,11 +1892,7 @@ impl SetupCoordinator {
             if items.is_empty() {
                 items.push("本机工具与配置均已就绪".into());
             }
-            let title = if is_version_jump {
-                format!("已更新至 v{cur_ver}")
-            } else {
-                "环境与配置已更新".into()
-            };
+            let title = "已完成本机同步".to_owned();
             PostUpgradeNotice {
                 from_version: from_version.to_owned(),
                 to_version: cur_ver.to_owned(),
@@ -9803,23 +9814,48 @@ mod tests {
             &[ComponentId::Codex, ComponentId::Grok],
             &rows,
             &manifest,
-            true,
+            tm_media::TmMediaPendingKind::Install,
         )
         .expect("should emit pendingConfirm notice");
         assert_eq!(notice.reconcile_status, ReconcileStatus::PendingConfirm);
-        assert_eq!(notice.title, "发现新版本，建议安装");
+        assert_eq!(notice.title, "新功能待同步");
+        assert_eq!(notice.summary, "新功能待同步");
+        assert!(!notice.title.contains("发现新版本"));
         assert!(notice.items.iter().any(|s| s.contains("Grok 4.7")));
         assert!(notice.items.iter().any(|s| s.contains("CC Switch 至 v4.1.0")));
         assert!(notice.items.iter().any(|s| s.contains("新增支持 Grok Build")));
-        assert!(notice.items.iter().any(|s| s.contains("统一媒体工具")));
+        assert!(
+            notice
+                .items
+                .iter()
+                .any(|s| s == "内置统一媒体工具（支持对话直接生图与生视频）")
+        );
         assert!(!notice.items.iter().any(|s| s.contains("config.toml")));
 
-        // 全部已最新时返回 None，不打扰用户
+        // 本地已有旧版 tm-media 二进制仅需升级时，文案精准提示升级统一媒体工具
         let up_to_date = SetupStateFile {
             managed_lifecycle: ManagedLifecycle::Active,
             applied_config_revision: CURRENT_CONFIG_REVISION,
             ..SetupStateFile::default()
         };
+        let upgrade_only = SetupCoordinator::build_pending_confirm_notice(
+            "0.6.1",
+            "0.6.1",
+            &up_to_date,
+            &[ComponentId::Codex],
+            &[make_row(ComponentId::Codex, true, false)],
+            &manifest,
+            tm_media::TmMediaPendingKind::Upgrade,
+        )
+        .expect("should emit pendingConfirm notice for tm-media upgrade");
+        assert_eq!(upgrade_only.title, "新功能待同步");
+        assert_eq!(upgrade_only.summary, "新功能待同步");
+        assert_eq!(
+            upgrade_only.items,
+            vec!["升级内置统一媒体工具（优化生图与生视频体验）".to_string()]
+        );
+
+        // 全部已最新时返回 None，不打扰用户
         let none_notice = SetupCoordinator::build_pending_confirm_notice(
             "0.6.1",
             "0.6.1",
@@ -9827,7 +9863,7 @@ mod tests {
             &[ComponentId::Codex],
             &[make_row(ComponentId::Codex, true, false)],
             &manifest,
-            false,
+            tm_media::TmMediaPendingKind::None,
         );
         assert!(none_notice.is_none());
     }

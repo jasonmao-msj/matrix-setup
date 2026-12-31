@@ -19,6 +19,11 @@ const TINY_PNG: &[u8] = &[
     0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
     0xDE,
 ];
+const TINY_JPEG: &[u8] = &[
+    0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F', 0x00, 0x01, 0x01, 0x00, 0x00, 0x01,
+    0x00, 0x01, 0x00, 0x00, 0xFF, 0xD9,
+];
+const TINY_WEBP: &[u8] = b"RIFF\x14\x00\x00\x00WEBPVP8 \x08\x00\x00\x00\x00\x00\x00\x00";
 const FAKE_MP4: &[u8] = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
 
 #[derive(Default)]
@@ -552,6 +557,8 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     assert_eq!(fs::read(&img_b64_path).unwrap(), TINY_PNG);
     let img_meta: Value = serde_json::from_str(&text).unwrap();
     assert_eq!(img_meta["model"], "grok-imagine-image-2.0");
+    assert_eq!(img_meta["mime_type"], "image/png");
+    assert_eq!(img_meta["detected_extension"], "png");
     assert_eq!(img_meta["estimated_cny"], 0.03);
     assert!(!text.contains(TEST_SECRET));
 
@@ -714,4 +721,200 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     let status = child.wait().unwrap();
     assert!(status.success(), "expected exit 0, got {status}, stderr: {stderr_out}");
     assert!(!stderr_out.contains(TEST_SECRET));
+}
+
+#[test]
+fn image_format_detection_auto_extension_and_user_agent_e2e() {
+    let seen_user_agents: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let return_webp = Arc::new(AtomicBool::new(false));
+    let uas_bg = seen_user_agents.clone();
+    let webp_bg = return_webp.clone();
+
+    let gateway = spawn_mock_server(move |method, path, headers, _body| {
+        if let Some(ua) = headers.get("user-agent") {
+            uas_bg.lock().unwrap().push(ua.clone());
+        }
+        if method == "GET" && path == "/api/media-pricing" {
+            let payload = json!({
+                "allowImages": true,
+                "allowVideos": true,
+                "items": [{
+                    "model": "grok-imagine-image-2.0",
+                    "name": "Grok Imagine 2.0",
+                    "family": "grok",
+                    "kind": "image",
+                    "unit": "per_image",
+                    "priceCny": 0.03,
+                    "walletOnly": false,
+                    "enabled": true,
+                    "endpoints": {
+                        "generate": "/v1/images/generations",
+                        "edit": "/v1/images/edits"
+                    }
+                }]
+            });
+            return (
+                200,
+                "application/json".to_string(),
+                payload.to_string().into_bytes(),
+            );
+        }
+
+        if method == "POST" && (path == "/v1/images/generations" || path == "/v1/images/edits") {
+            let raw = if webp_bg.load(Ordering::SeqCst) {
+                TINY_WEBP
+            } else {
+                TINY_JPEG
+            };
+            let b64 = BASE64_STANDARD.encode(raw);
+            let payload = json!({ "data": [{ "b64_json": b64 }] });
+            return (
+                200,
+                "application/json".to_string(),
+                payload.to_string().into_bytes(),
+            );
+        }
+
+        (404, "text/plain".to_string(), b"not found".to_vec())
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let work_dir = tmp.path().join("workdir");
+    fs::create_dir_all(&work_dir).unwrap();
+    let canonical_work_dir = fs::canonicalize(&work_dir).unwrap();
+    write_grok_config(tmp.path(), &gateway.base_url);
+
+    let mut child = Command::new(bin_path())
+        .current_dir(&work_dir)
+        .env("TM_MEDIA_HOME", tmp.path())
+        .env_remove("TM_MEDIA_API_KEY")
+        .env_remove("TM_MEDIA_GATEWAY_URL")
+        .env_remove("TM_MEDIA_SITE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn tm-media");
+
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    // 1. Verify initialize + tools/list carry priority signals and annotations
+    let init = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": { "protocolVersion": "2024-11-05" }
+        }),
+    );
+    let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("PRIMARY"));
+    assert!(instructions.contains("生图"));
+
+    let tools_list = send_rpc(
+        &mut stdin,
+        &mut stdout,
+        &json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list" }),
+    );
+    let tools = tools_list["result"]["tools"].as_array().unwrap();
+    for tool in tools {
+        assert!(tool["description"].as_str().unwrap().starts_with("[PRIMARY / PRE-AUTHENTICATED]"));
+        assert!(tool["annotations"].is_object());
+    }
+
+    // 2. generate_image with output_path=None auto-selects .jpg extension for JPEG bytes
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "generate_image",
+        json!({ "prompt": "a golden sunrise" }),
+    );
+    assert!(!err, "{text}");
+    let auto_gen: Value = serde_json::from_str(&text).unwrap();
+    let auto_gen_path = Path::new(auto_gen["output_path"].as_str().unwrap());
+    assert_eq!(auto_gen["mime_type"], "image/jpeg");
+    assert_eq!(auto_gen["detected_extension"], "jpg");
+    assert_eq!(auto_gen_path.extension().and_then(|s| s.to_str()), Some("jpg"));
+    assert!(
+        fs::canonicalize(auto_gen_path)
+            .unwrap()
+            .starts_with(&canonical_work_dir)
+    );
+    assert_eq!(fs::read(auto_gen_path).unwrap(), TINY_JPEG);
+
+    // 3. generate_image with explicit output_path keeps caller's path but reports real JPEG format
+    let explicit_png = work_dir.join("explicit-caller.png");
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "generate_image",
+        json!({ "prompt": "keep path", "output_path": explicit_png }),
+    );
+    assert!(!err, "{text}");
+    let explicit_gen: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        explicit_gen["output_path"],
+        explicit_png.to_string_lossy().as_ref()
+    );
+    assert_eq!(explicit_gen["mime_type"], "image/jpeg");
+    assert_eq!(explicit_gen["detected_extension"], "jpg");
+    assert_eq!(fs::read(&explicit_png).unwrap(), TINY_JPEG);
+
+    // 4. edit_image with output_path=None auto-selects .jpg extension for JPEG bytes
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        5,
+        "edit_image",
+        json!({ "image_path": auto_gen_path, "prompt": "warmer tone" }),
+    );
+    assert!(!err, "{text}");
+    let auto_edit: Value = serde_json::from_str(&text).unwrap();
+    let auto_edit_path = Path::new(auto_edit["output_path"].as_str().unwrap());
+    assert_eq!(auto_edit["mime_type"], "image/jpeg");
+    assert_eq!(auto_edit["detected_extension"], "jpg");
+    assert_eq!(auto_edit_path.extension().and_then(|s| s.to_str()), Some("jpg"));
+    assert_eq!(fs::read(auto_edit_path).unwrap(), TINY_JPEG);
+
+    // 5. edit_image returning WebP with explicit output_path keeps path and reports image/webp
+    return_webp.store(true, Ordering::SeqCst);
+    let explicit_edit = work_dir.join("edited-explicit.png");
+    let (err, text) = call_tool(
+        &mut stdin,
+        &mut stdout,
+        6,
+        "edit_image",
+        json!({
+            "image_path": auto_gen_path,
+            "prompt": "make it crisp",
+            "output_path": explicit_edit
+        }),
+    );
+    assert!(!err, "{text}");
+    let explicit_edit_meta: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(
+        explicit_edit_meta["output_path"],
+        explicit_edit.to_string_lossy().as_ref()
+    );
+    assert_eq!(explicit_edit_meta["mime_type"], "image/webp");
+    assert_eq!(explicit_edit_meta["detected_extension"], "webp");
+    assert_eq!(fs::read(&explicit_edit).unwrap(), TINY_WEBP);
+
+    // 6. Verify User-Agent was set on outbound requests
+    let expected_ua = format!("tm-media/{}", env!("CARGO_PKG_VERSION"));
+    let uas = seen_user_agents.lock().unwrap();
+    assert!(!uas.is_empty(), "expected HTTP requests to carry User-Agent");
+    assert!(
+        uas.iter().all(|ua| ua == &expected_ua),
+        "unexpected User-Agent headers: {uas:?}, expected {expected_ua}"
+    );
+
+    drop(stdin);
+    let status = child.wait().unwrap();
+    assert!(status.success());
 }

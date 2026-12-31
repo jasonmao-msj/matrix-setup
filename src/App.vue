@@ -632,6 +632,15 @@ const statusLineRatio = computed(() => {
   return "";
 });
 
+const hasPendingPostUpgradeSync = computed(() => {
+  const status = postUpgradeNotice.value?.reconcileStatus;
+  return (
+    status === "pendingConfirm" ||
+    status === "deferred" ||
+    status === "needsAttention"
+  );
+});
+
 const statusLineText = computed(() => {
   if (visualStage.value === "running") return currentTickerMessage.value;
   if (showWorkspaceRechargeGate.value) {
@@ -641,7 +650,11 @@ const statusLineText = computed(() => {
     const first = failedRows.value[0];
     return first ? `${first.title} 待处理` : "安装未完成";
   }
-  if (visualStage.value === "ready") return "全部已就绪";
+  if (visualStage.value === "ready") {
+    if (hasPendingPostUpgradeSync.value) return "已安装 · 有新功能待同步";
+    if (postUpgradeNotice.value?.reconcileStatus === "running") return "已安装 · 正在同步中…";
+    return "全部已就绪";
+  }
   if (visualStage.value === "partial") {
     const up = upgradeRows.value;
     const un = uninstalledRows.value;
@@ -2578,7 +2591,7 @@ async function copyText(text: string, label: string) {
               <span class="update-cur-tag">v{{ updateTargetVersion }}</span>
             </template>
             <template v-else>
-              <span>发现新版本 v{{ updateInfo.latestVersion }}</span>
+              <span>安装器有新版本 v{{ updateInfo.latestVersion }}</span>
               <span class="update-cur-tag">v{{ updateInfo.currentVersion }}</span>
               <span v-if="updateSizeLabel" class="update-cur-tag">{{ updateSizeLabel }}</span>
             </template>
@@ -2694,7 +2707,7 @@ async function copyText(text: string, label: string) {
               :disabled="updateActionBusy"
               @click="startOnlineUpdate"
             >
-              确认
+              立即升级
             </button>
             <button
               type="button"
@@ -2767,7 +2780,7 @@ async function copyText(text: string, label: string) {
           <template v-if="postUpgradeNotice.reconcileStatus === 'running'">
             <span class="update-running-chip">
               <span class="spinner update-inline-spinner" aria-hidden="true" />
-              <span>正在更新中…</span>
+              <span>正在同步中…</span>
             </span>
           </template>
           <template v-else-if="postUpgradeNotice.reconcileStatus === 'pendingConfirm'">
@@ -2777,7 +2790,7 @@ async function copyText(text: string, label: string) {
               :disabled="isInstallOrUpdateBusy"
               @click="applyDeferredReconcileAction"
             >
-              确认
+              立即同步
             </button>
             <button
               type="button"

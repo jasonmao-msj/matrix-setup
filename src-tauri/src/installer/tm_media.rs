@@ -423,18 +423,31 @@ fn cli_mcp_config_matches(home_dir: &Path, cli: ComponentId, cmd_str: &str) -> b
     }
 }
 
-/// 纯只读检测：安装包内置有效 `tm-media` 且本地二进制缺失/版本不同步，或任一目标 CLI 尚未注册时返回 `true`。
-pub fn needs_tm_media_update(
+/// 纯只读检测 `tm-media` 的同步需求类型：
+/// - 未内置有效二进制或本地与全部目标 CLI 均已同步 -> `None`
+/// - 本地二进制已存在但哈希落后于内置版本 -> `Upgrade`
+/// - 本地二进制缺失，或仅目标 CLI 尚未完成 MCP 注册 -> `Install`
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TmMediaPendingKind {
+    None,
+    Install,
+    Upgrade,
+}
+
+pub fn inspect_tm_media_pending_kind(
     bundle_root: &Path,
     managed_bin_dir: &Path,
     home_dir: &Path,
     target_clis: &[ComponentId],
-) -> bool {
+) -> TmMediaPendingKind {
     let src = bundled_tm_media_path(bundle_root);
     if !has_valid_bundled_binary(&src) {
-        return false;
+        return TmMediaPendingKind::None;
     }
     let dest = managed_tm_media_path(managed_bin_dir);
+    if !dest.is_file() {
+        return TmMediaPendingKind::Install;
+    }
     let binary_current = if let (Ok(src_hash), Ok(dest_hash)) =
         (sha256_file(&src), sha256_file(&dest))
     {
@@ -443,14 +456,30 @@ pub fn needs_tm_media_update(
         false
     };
     if !binary_current {
-        return true;
+        return TmMediaPendingKind::Upgrade;
     }
     let cmd_str = dest.to_string_lossy().to_string();
-    target_clis
+    let missing_mcp = target_clis
         .iter()
         .copied()
         .filter(|c| c.is_cli())
-        .any(|cli| !cli_mcp_config_matches(home_dir, cli, &cmd_str))
+        .any(|cli| !cli_mcp_config_matches(home_dir, cli, &cmd_str));
+    if missing_mcp {
+        TmMediaPendingKind::Install
+    } else {
+        TmMediaPendingKind::None
+    }
+}
+
+/// 纯只读检测：安装包内置有效 `tm-media` 且本地二进制缺失/版本不同步，或任一目标 CLI 尚未注册时返回 `true`。
+pub fn needs_tm_media_update(
+    bundle_root: &Path,
+    managed_bin_dir: &Path,
+    home_dir: &Path,
+    target_clis: &[ComponentId],
+) -> bool {
+    inspect_tm_media_pending_kind(bundle_root, managed_bin_dir, home_dir, target_clis)
+        != TmMediaPendingKind::None
 }
 
 fn remove_toml_mcp_entry(path: &Path) -> Result<bool, String> {
@@ -738,5 +767,48 @@ mod tests {
         .unwrap();
         assert_eq!(res.warnings.len(), 1);
         assert_eq!(fs::read_to_string(&claude_path).unwrap(), "{broken json");
+    }
+
+    #[test]
+    fn inspects_tm_media_pending_kind_install_vs_upgrade_vs_none() {
+        let bundle = TempDir::new().unwrap();
+        let bin_dir = TempDir::new().unwrap();
+        let home = TempDir::new().unwrap();
+
+        // 无内置二进制 -> None
+        assert_eq!(
+            inspect_tm_media_pending_kind(bundle.path(), bin_dir.path(), home.path(), &[ComponentId::Codex]),
+            TmMediaPendingKind::None
+        );
+
+        // 内置存在但本地未装 -> Install
+        write_fake_bundle_binary(bundle.path(), b"tm-media-v1");
+        assert_eq!(
+            inspect_tm_media_pending_kind(bundle.path(), bin_dir.path(), home.path(), &[ComponentId::Codex]),
+            TmMediaPendingKind::Install
+        );
+
+        // 二进制已装但 MCP 未注册 -> Install
+        let tm_path = install_tm_media_binary(bundle.path(), bin_dir.path())
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            inspect_tm_media_pending_kind(bundle.path(), bin_dir.path(), home.path(), &[ComponentId::Codex]),
+            TmMediaPendingKind::Install
+        );
+
+        // MCP 注册完成 -> None
+        sync_tm_media_mcp_configs(home.path(), &tm_path, &[ComponentId::Codex]).unwrap();
+        assert_eq!(
+            inspect_tm_media_pending_kind(bundle.path(), bin_dir.path(), home.path(), &[ComponentId::Codex]),
+            TmMediaPendingKind::None
+        );
+
+        // 内置替换为新版二进制且本地已有旧版 -> Upgrade
+        write_fake_bundle_binary(bundle.path(), b"tm-media-v2-upgraded");
+        assert_eq!(
+            inspect_tm_media_pending_kind(bundle.path(), bin_dir.path(), home.path(), &[ComponentId::Codex]),
+            TmMediaPendingKind::Upgrade
+        );
     }
 }
