@@ -129,6 +129,23 @@ jobs:
             npm run bundle:prepare -- --mode offline --target ${{ matrix.bundle_target }}
           fi
 
+      - name: 构建并内嵌统一媒体 MCP 二进制 tm-media (${{ matrix.bundle_target }})
+        shell: bash
+        run: |
+          cargo build --release --locked --manifest-path src-tauri/Cargo.toml -p tm-media --target ${{ matrix.rust_target }}
+          bin_name="tm-media"
+          if [[ "${{ matrix.bundle_target }}" == windows-* ]]; then
+            bin_name="tm-media.exe"
+          fi
+          src="src-tauri/target/${{ matrix.rust_target }}/release/$bin_name"
+          dest_dir="src-tauri/resources/bundle/tools"
+          mkdir -p "$dest_dir"
+          cp "$src" "$dest_dir/$bin_name"
+          if [[ "${{ matrix.bundle_target }}" != windows-* ]]; then
+            chmod +x "$dest_dir/$bin_name"
+          fi
+          ls -lh "$dest_dir/$bin_name"
+
       - name: 构建真实桌面安装包 (${{ inputs.bundle_mode }} / ${{ matrix.bundle_kind }})
         shell: bash
         run: |

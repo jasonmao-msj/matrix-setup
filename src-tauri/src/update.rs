@@ -108,6 +108,7 @@ pub struct UpdateDownloadState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ReconcileStatus {
+    PendingConfirm,
     Running,
     Completed,
     Deferred,
@@ -119,7 +120,10 @@ pub enum ReconcileStatus {
 pub struct PostUpgradeNotice {
     pub from_version: String,
     pub to_version: String,
+    pub title: String,
     pub summary: String,
+    #[serde(default)]
+    pub items: Vec<String>,
     pub reconcile_status: ReconcileStatus,
     pub deferred_reason: Option<String>,
     #[serde(default)]

@@ -1166,6 +1166,9 @@ pub fn restore_original_configs_with_state(
         );
     }
 
+    // 移除自动注册的 tm-media MCP 条目，保留用户全部自有 MCP 服务
+    super::tm_media::remove_tm_media_mcp_configs(home_dir, &ComponentId::CLIS);
+
     Ok(restored_count)
 }
 
@@ -3547,6 +3550,40 @@ fn merge_grok_card_into_live(live_raw: &str, card_toml: &str) -> Result<String, 
     Ok(live_doc.to_string())
 }
 
+/// 将 Grok Build 模型 ID 格式化为与官方内置条目一致的可读模型显示名：
+/// 如 `"grok-4.7"` -> `"Grok 4.7"`，`"grok-4.20-0309-reasoning"` -> `"Grok 4.20 0309 Reasoning"`，`"grok-5-fast"` -> `"Grok 5 Fast"`。
+pub fn format_grok_model_display_name(model_id: &str) -> String {
+    let trimmed = model_id.trim();
+    if trimmed.is_empty() {
+        return PROVIDER_NAME.to_owned();
+    }
+    let parts: Vec<String> = trimmed
+        .split('-')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| {
+            let mut chars = seg.chars();
+            let Some(first) = chars.next() else {
+                return String::new();
+            };
+            if first.is_ascii_alphabetic() {
+                let mut out = String::with_capacity(seg.len());
+                out.push(first.to_ascii_uppercase());
+                for ch in chars {
+                    out.push(ch.to_ascii_lowercase());
+                }
+                out
+            } else {
+                seg.to_owned()
+            }
+        })
+        .collect();
+    if parts.is_empty() {
+        PROVIDER_NAME.to_owned()
+    } else {
+        parts.join(" ")
+    }
+}
+
 /// 生成严格对齐 CC Switch v4.0.65 `grok_config::validate_config_toml` 契约的标准单表 Grok Build TOML：
 /// `[models].default = "<model>"` + `[model."<model>"]`（含 `model` / `base_url` / `name` / `api_key` / `api_backend` / `context_window`）。
 pub fn build_grok_provider_config_toml(
@@ -3569,7 +3606,7 @@ pub fn build_grok_provider_config_toml(
     let mut entry = Table::new();
     entry["model"] = value(model);
     entry["base_url"] = value(gateway_v1);
-    entry["name"] = value(PROVIDER_NAME);
+    entry["name"] = value(format_grok_model_display_name(model));
     entry["api_key"] = value(api_key);
     entry["api_backend"] = value("responses");
     entry["context_window"] = value(DEFAULT_GROK_CONTEXT_WINDOW);
@@ -6100,6 +6137,7 @@ command = "npx"
         let live_doc: DocumentMut = live_raw.parse().unwrap();
         assert_eq!(live_doc["models"]["default"].as_str(), Some("grok-4.7"));
         assert_eq!(live_doc["model"]["grok-4.7"]["model"].as_str(), Some("grok-4.7"));
+        assert_eq!(live_doc["model"]["grok-4.7"]["name"].as_str(), Some("Grok 4.7"));
         assert_eq!(
             live_doc["model"]["grok-4.7"]["api_backend"].as_str(),
             Some("responses")
@@ -6123,20 +6161,20 @@ command = "npx"
             Some("local-llm")
         );
 
-        // CC Switch DB 中 app_type = 'grokbuild' 且 settings.json 指针同步更新
+        // CC Switch DB 中 app_type = 'grokbuild' 且 settings.json 指针同步更新，供应商名称仍保持 Token Matrix
         let conn = Connection::open(&db_path).unwrap();
-        let grok_rows: Vec<(String, i32)> = conn
-            .prepare("SELECT id, is_current FROM providers WHERE app_type = 'grokbuild' ORDER BY id")
+        let grok_rows: Vec<(String, String, i32)> = conn
+            .prepare("SELECT id, name, is_current FROM providers WHERE app_type = 'grokbuild' ORDER BY id")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .map(Result::unwrap)
             .collect();
         assert_eq!(
             grok_rows,
             vec![
-                ("token-matrix".to_owned(), 1),
-                ("xai-official".to_owned(), 0),
+                ("token-matrix".to_owned(), "Token Matrix".to_owned(), 1),
+                ("xai-official".to_owned(), "xAI Official".to_owned(), 0),
             ]
         );
         drop(conn);
@@ -6219,5 +6257,22 @@ command = "npx"
             fs::read_to_string(custom_grok_dir.join("config.toml")).unwrap(),
             user_orig_toml
         );
+    }
+
+    #[test]
+    fn formats_grok_model_display_names_for_picker() {
+        assert_eq!(format_grok_model_display_name("grok-4.7"), "Grok 4.7");
+        assert_eq!(
+            format_grok_model_display_name("grok-4.20-0309-reasoning"),
+            "Grok 4.20 0309 Reasoning"
+        );
+        assert_eq!(format_grok_model_display_name("grok-5-fast"), "Grok 5 Fast");
+        assert_eq!(format_grok_model_display_name("grok-code-mini"), "Grok Code Mini");
+        assert_eq!(format_grok_model_display_name("  "), "Token Matrix");
+
+        let toml_str =
+            build_grok_provider_config_toml("sk-test", "grok-4.7", "https://token-matrix.com/v1");
+        let doc: DocumentMut = toml_str.parse().unwrap();
+        assert_eq!(doc["model"]["grok-4.7"]["name"].as_str(), Some("Grok 4.7"));
     }
 }

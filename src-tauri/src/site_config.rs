@@ -604,7 +604,7 @@ pub fn default_repair_config() -> InstallerRepairConfig {
                     InstallerRepairOption {
                         id: "grok-connect-fail".into(),
                         label: "Grok 对话报错 / 提示未登录".into(),
-                        description: "config.toml 路由失效、要求 xAI 登录或残留代理占位符".into(),
+                        description: "提示未登录、无法连接或配置异常".into(),
                         symptom_prompt: "Grok Build 无法通过 Token Matrix 网关调用 Grok 模型或弹出 xAI 登录。请检查 ~/.grok/config.toml（及 ~/.cc-switch/settings.json 中 grokConfigDir）是否包含完整的 [models].default 与 [model.\"<default>\"] 配置（base_url 指向 Token Matrix /v1、api_key 非空且非 PROXY_MANAGED、api_backend = \"responses\"、context_window > 0），并核对宿主是否存在冲突的 XAI_API_KEY / XAI_BASE_URL 环境变量。".into(),
                     },
                     InstallerRepairOption {

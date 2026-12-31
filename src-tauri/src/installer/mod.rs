@@ -6,6 +6,7 @@ pub mod fs_ops;
 pub mod orca_plugin;
 pub mod preflight;
 pub mod proc_exec;
+pub mod tm_media;
 pub mod verify;
 
 use crate::auth::{self, EmailLoginRequest, LoginErrorPayload};
@@ -1084,10 +1085,83 @@ impl SetupCoordinator {
         }
     }
 
-    /// 新版启动后执行升级收敛入口：
+    /// 供启动只读检测与单测共用的待确认更新说明构造器（零副作用、不下载、不改写配置）。
+    fn build_pending_confirm_notice(
+        from_version: &str,
+        to_version: &str,
+        persisted: &SetupStateFile,
+        authorized_clis: &[ComponentId],
+        rows_snapshot: &[ComponentRow],
+        bundle_manifest: &crate::bundle::BundleManifest,
+        tm_media_pending: bool,
+    ) -> Option<PostUpgradeNotice> {
+        let mut items: Vec<String> = Vec::new();
+        let mut pending_components: Vec<String> = Vec::new();
+
+        let needs_config_migration = persisted.applied_config_revision < CURRENT_CONFIG_REVISION
+            || persisted.pending_reconcile;
+        if needs_config_migration {
+            if persisted.applied_config_revision < 6
+                && (authorized_clis.is_empty() || authorized_clis.contains(&ComponentId::Grok))
+            {
+                items.push("优化 Grok 模型显示名称（如 Grok 4.7）".into());
+            }
+            items.push("同步最新模型与客户端配置".into());
+        }
+
+        for row in rows_snapshot {
+            if row.needs_upgrade {
+                if row.id.is_cli()
+                    && !authorized_clis.is_empty()
+                    && !authorized_clis.contains(&row.id)
+                {
+                    continue;
+                }
+                let ver_suffix = bundle_manifest
+                    .components
+                    .get(&row.id)
+                    .map(|m| m.version.trim())
+                    .filter(|v| !v.is_empty())
+                    .map(|v| format!(" 至 v{v}"))
+                    .unwrap_or_default();
+                items.push(format!("升级 {}{ver_suffix}", row.id.title()));
+                pending_components.push(row.id.title().to_owned());
+            } else if row.id.is_cli()
+                && !row.installed
+                && row.status != StepStatus::Skipped
+                && authorized_clis.contains(&row.id)
+            {
+                items.push(format!("新增支持 {}（可一键安装）", row.id.title()));
+                pending_components.push(row.id.title().to_owned());
+            }
+        }
+
+        if tm_media_pending {
+            items.push("内置统一媒体工具（支持对话直接生图与生视频）".into());
+            pending_components.push("统一媒体工具".into());
+        }
+
+        if items.is_empty() {
+            return None;
+        }
+
+        Some(PostUpgradeNotice {
+            from_version: from_version.to_owned(),
+            to_version: to_version.to_owned(),
+            title: "发现新版本，建议安装".into(),
+            summary: "发现新版本，建议安装".into(),
+            items,
+            reconcile_status: ReconcileStatus::PendingConfirm,
+            deferred_reason: None,
+            pending_components,
+        })
+    }
+
+    /// 新版启动后执行纯只读更新检测（绝不获取安装锁、绝不静默下载组件或覆写配置）：
     /// 1. 透出可能被系统钥匙串拦截的凭据读取异常至脱敏日志；
     /// 2. 初始化或反推 `setup-state.json` 三态生命周期；
-    /// 3. 仅在版本发生升级、配置修订号递增或上次收敛挂起时触发无感收敛（绝不篡改未安装/已还原用户）。
+    /// 3. 仅在已安装（`Active`）用户存在待同步配置、待升级组件、新增授权 CLI 或待同步 `tm-media` 时，
+    ///    展示「发现新版本，建议安装」结构化确认卡片，等待用户点击「确认」或「稍后」。
     pub async fn handle_post_upgrade_startup(&self, handoff: Option<UpdateHandoff>) {
         if let Some(kr_err) = credential::take_last_keyring_error() {
             self.log
@@ -1120,25 +1194,79 @@ impl SetupCoordinator {
                 .filter(|prev| update::is_newer_version(prev, cur_ver))
         });
 
-        let needs_config_migration = persisted.managed_lifecycle == ManagedLifecycle::Active
-            && persisted.applied_config_revision < CURRENT_CONFIG_REVISION;
-        let needs_reconcile =
-            upgraded_from.is_some() || needs_config_migration || persisted.pending_reconcile;
-
-        if !needs_reconcile {
-            if persisted.last_app_version.as_deref() != Some(cur_ver) {
+        // 未完成首装或用户主动恢复过原配置：仅记录版本号，不弹更新提示、不动任何文件
+        if persisted.managed_lifecycle != ManagedLifecycle::Active || key_opt.is_none() {
+            if persisted.last_app_version.as_deref() != Some(cur_ver)
+                || persisted.pending_reconcile
+            {
                 persisted.last_app_version = Some(cur_ver.to_owned());
+                if persisted.managed_lifecycle != ManagedLifecycle::Active {
+                    persisted.pending_reconcile = false;
+                }
                 let _ = state::save_state(&state_dir, &persisted);
             }
             return;
         }
 
+        let api_key_fp = key_fp.unwrap_or_default();
+        let (authorized_clis, rows_snapshot): (Vec<ComponentId>, Vec<ComponentRow>) = {
+            let guard = self.state.lock().unwrap();
+            let auth_list = if let Some(plan) = &guard.active_plan {
+                plan.authorized_agents()
+            } else if persisted.key_fingerprint.as_deref() == Some(api_key_fp.as_str())
+                && !persisted.last_authorized_agents.is_empty()
+            {
+                persisted.last_authorized_agents.clone()
+            } else {
+                Vec::new()
+            };
+            (auth_list, guard.rows.values().cloned().collect())
+        };
+
+        let tm_media_pending = preflight::managed_bin_dir().ok().is_some_and(|bin_dir| {
+            let target_clis: Vec<ComponentId> = authorized_clis
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    let st = ccswitch::inspect_cli_config_state(&home, cid);
+                    st.mode == ccswitch::CliConfigMode::TokenMatrix
+                        && st.active_provider_id.is_some()
+                })
+                .collect();
+            let effective_targets = if target_clis.is_empty() {
+                authorized_clis.as_slice()
+            } else {
+                target_clis.as_slice()
+            };
+            tm_media::needs_tm_media_update(&self.bundle.root, &bin_dir, &home, effective_targets)
+        });
+
         let from_label = upgraded_from.unwrap_or_else(|| cur_ver.to_owned());
-        self.reconcile_after_upgrade_inner(&state_dir, &home, &from_label, persisted)
-            .await;
+        let notice = Self::build_pending_confirm_notice(
+            &from_label,
+            cur_ver,
+            &persisted,
+            &authorized_clis,
+            &rows_snapshot,
+            &self.bundle.manifest,
+            tm_media_pending,
+        );
+
+        match notice {
+            Some(n) => {
+                let mut guard = self.state.lock().unwrap();
+                guard.post_upgrade_notice = Some(n);
+            }
+            None => {
+                if persisted.last_app_version.as_deref() != Some(cur_ver) {
+                    persisted.last_app_version = Some(cur_ver.to_owned());
+                    let _ = state::save_state(&state_dir, &persisted);
+                }
+            }
+        }
     }
 
-    /// 用户退出阻塞的 CC Switch / Orca 后点击「一键应用」，重新执行之前挂起的升级后收敛。
+    /// 用户点击「确认」或退出阻塞的 CC Switch / Orca 后点击「一键应用」，执行环境同步与组件升级。
     pub async fn apply_deferred_reconcile(&self) -> Result<SetupSnapshot, String> {
         let Some(state_dir) = self.effective_state_dir() else {
             return Err("无法定位安装器状态目录".into());
@@ -1166,7 +1294,7 @@ impl SetupCoordinator {
                 .unwrap_or_else(|| cur_ver.to_owned())
         };
         self.reconcile_after_upgrade_inner(&state_dir, &home, &from_label, persisted)
-            .await;
+            .await?;
         Ok(self.snapshot())
     }
 
@@ -1178,26 +1306,88 @@ impl SetupCoordinator {
         self.snapshot()
     }
 
+    fn sync_tm_media_non_fatal(
+        &self,
+        bin_dir: &std::path::Path,
+        home: &std::path::Path,
+        target_clis: &[ComponentId],
+        api_key: &str,
+    ) -> bool {
+        let before_hash = crate::bundle::sha256_file(&tm_media::managed_tm_media_path(bin_dir)).ok();
+        let tm_path = match tm_media::install_tm_media_binary(&self.bundle.root, bin_dir) {
+            Ok(Some(p)) => p,
+            Ok(None) => return false,
+            Err(err) => {
+                self.log.write_stage(
+                    "WARN",
+                    "tm_media.install",
+                    format!("安装统一媒体工具 tm-media 未完成（不影响主流程）: {err}"),
+                    Some(api_key),
+                );
+                return false;
+            }
+        };
+        let after_hash = crate::bundle::sha256_file(&tm_path).ok();
+        let binary_changed = before_hash != after_hash;
+        if target_clis.is_empty() {
+            return binary_changed;
+        }
+        match tm_media::sync_tm_media_mcp_configs(home, &tm_path, target_clis) {
+            Ok(summary) => {
+                for warn in &summary.warnings {
+                    self.log.write_stage(
+                        "WARN",
+                        "tm_media.mcp",
+                        format!("注册统一媒体工具 MCP 跳过: {warn}"),
+                        Some(api_key),
+                    );
+                }
+                if !summary.updated.is_empty() {
+                    let labels: Vec<&str> = summary.updated.iter().map(|c| c.title()).collect();
+                    self.log.record(
+                        format!(
+                            "已为 {} 自动配置统一媒体工具（支持对话直接生图与生视频）",
+                            labels.join(" / ")
+                        ),
+                        Some(api_key),
+                    );
+                }
+                binary_changed || !summary.updated.is_empty()
+            }
+            Err(err) => {
+                self.log.write_stage(
+                    "WARN",
+                    "tm_media.mcp",
+                    format!("注册统一媒体工具 MCP 未完成（不影响主流程）: {err}"),
+                    Some(api_key),
+                );
+                binary_changed
+            }
+        }
+    }
+
     async fn reconcile_after_upgrade_inner(
         &self,
         state_dir: &PathBuf,
         home: &PathBuf,
         from_version: &str,
         mut persisted: SetupStateFile,
-    ) {
+    ) -> Result<(), String> {
         let Ok(_gate_guard) = self.gate.try_lock() else {
-            return;
+            return Err("当前有其他安装或更新任务正在执行，请稍后再试".into());
         };
 
         let cur_ver = env!("CARGO_PKG_VERSION");
         let is_version_jump = from_version != cur_ver;
 
-        if is_version_jump {
+        {
             let mut guard = self.state.lock().unwrap();
             guard.post_upgrade_notice = Some(PostUpgradeNotice {
                 from_version: from_version.to_owned(),
                 to_version: cur_ver.to_owned(),
-                summary: format!("已升级至 v{cur_ver}，正在检查本机环境与配置…"),
+                title: "正在更新环境与配置…".into(),
+                summary: "正在更新环境与配置…".into(),
+                items: vec!["正在同步配置与组件，请稍候…".into()],
                 reconcile_status: ReconcileStatus::Running,
                 deferred_reason: None,
                 pending_components: Vec::new(),
@@ -1210,18 +1400,22 @@ impl SetupCoordinator {
             persisted.last_app_version = Some(cur_ver.to_owned());
             persisted.pending_reconcile = false;
             let _ = state::save_state(state_dir, &persisted);
-            if is_version_jump {
-                let mut guard = self.state.lock().unwrap();
-                guard.post_upgrade_notice = Some(PostUpgradeNotice {
+            let mut guard = self.state.lock().unwrap();
+            guard.post_upgrade_notice = if is_version_jump {
+                Some(PostUpgradeNotice {
                     from_version: from_version.to_owned(),
                     to_version: cur_ver.to_owned(),
-                    summary: format!("已无缝升级至安装器 v{cur_ver}"),
+                    title: format!("已更新至 v{cur_ver}"),
+                    summary: format!("已更新至 v{cur_ver}"),
+                    items: vec!["当前本机配置未受影响".into()],
                     reconcile_status: ReconcileStatus::Completed,
                     deferred_reason: None,
                     pending_components: Vec::new(),
-                });
-            }
-            return;
+                })
+            } else {
+                None
+            };
+            return Ok(());
         }
 
         let api_key = key_opt.unwrap();
@@ -1359,10 +1553,7 @@ impl SetupCoordinator {
                             let claude_discovery_pending =
                                 claude_active_tm && !selective.claude_gateway_discovery_enabled;
                             if codex_remote_pending || claude_discovery_pending {
-                                actions_done.push(
-                                    "已同步最新模型配置（若已打开 Codex Desktop / Orca，重启应用生效）"
-                                        .into(),
-                                );
+                                actions_done.push("已同步最新模型与客户端配置".into());
                                 self.log.record(
                                     format!(
                                         "[升级收敛] 基础配置已同步；在线目录尚未全部就绪 (codex_pending={codex_remote_pending}, claude_pending={claude_discovery_pending})，暂缓推进配置修订号以便上线后自动补迁"
@@ -1371,10 +1562,7 @@ impl SetupCoordinator {
                                 );
                             } else {
                                 persisted.applied_config_revision = CURRENT_CONFIG_REVISION;
-                                actions_done.push(
-                                    "已无感同步最新配置规则（若已打开 Codex Desktop / Orca，重启应用生效）"
-                                        .into(),
-                                );
+                                actions_done.push("已同步最新模型与客户端配置".into());
                                 self.log.record(
                                     format!(
                                         "[升级收敛] 已完成配置修订 v{} 非破坏性增量同步",
@@ -1562,7 +1750,32 @@ impl SetupCoordinator {
             }
         }
 
-        // 阶段 2B：升级收敛后同步核验并安装/补装 Token Matrix Orca 钱包插件（支持 COS 优先离线兜底与打开 Orca 后自动补装）
+        // 阶段 2B：升级收敛后同步安装/更新内置统一媒体工具 tm-media 并幂等注册至活跃 Token Matrix CLI
+        let mut config_or_mcp_updated = actions_done
+            .iter()
+            .any(|s| s.contains("配置"));
+        if let Ok(bin_dir) = preflight::managed_bin_dir() {
+            let active_tm_clis: Vec<ComponentId> = authorized_clis
+                .iter()
+                .copied()
+                .filter(|&cid| {
+                    let st = ccswitch::inspect_cli_config_state(home, cid);
+                    st.mode == ccswitch::CliConfigMode::TokenMatrix
+                        && st.active_provider_id.is_some()
+                })
+                .collect();
+            let mcp_targets = if active_tm_clis.is_empty() {
+                authorized_clis.as_slice()
+            } else {
+                active_tm_clis.as_slice()
+            };
+            if self.sync_tm_media_non_fatal(&bin_dir, home, mcp_targets, &api_key) {
+                actions_done.push("已配置统一媒体工具（支持对话直接生图与生视频）".into());
+                config_or_mcp_updated = true;
+            }
+        }
+
+        // 阶段 2C：升级收敛后同步核验并安装/补装 Token Matrix Orca 钱包插件（支持 COS 优先离线兜底与打开 Orca 后自动补装）
         let orca_floor = self.effective_desktop_floor(ComponentId::Orca);
         if let DesktopInspection::Satisfied(orca_app) =
             desktop::inspect_installed_desktop(ComponentId::Orca, &orca_floor)
@@ -1629,10 +1842,19 @@ impl SetupCoordinator {
         let _ = state::save_state(state_dir, &persisted);
 
         let notice = if still_pending {
+            let mut items = deferred_reasons.clone();
+            if items.is_empty() {
+                items.push("部分环境更新尚未完成，请稍后重试".into());
+            }
             PostUpgradeNotice {
                 from_version: from_version.to_owned(),
                 to_version: cur_ver.to_owned(),
-                summary: format!("已升级至 v{cur_ver}，有 {} 项环境同步待应用", pending_components.len().max(1)),
+                title: "部分更新待完成".into(),
+                summary: format!(
+                    "有 {} 项环境同步待应用",
+                    pending_components.len().max(1)
+                ),
+                items,
                 reconcile_status: if has_error {
                     ReconcileStatus::NeedsAttention
                 } else {
@@ -1642,32 +1864,43 @@ impl SetupCoordinator {
                 pending_components,
             }
         } else if is_version_jump || !actions_done.is_empty() || !newly_available_clis.is_empty() {
-            let mut segments = actions_done;
+            let mut items = actions_done;
             if !newly_available_clis.is_empty() {
-                segments.push(format!(
-                    "新增支持 {}（点击主界面按钮即可一键补齐安装与配置）",
+                items.push(format!(
+                    "新增支持 {}（点击主按钮即可补齐安装）",
                     newly_available_clis.join("、")
                 ));
             }
-            let detail = if segments.is_empty() {
-                format!("已无缝升级至 v{cur_ver}，本机工具与配置均已兼容就绪")
+            if config_or_mcp_updated {
+                items.push("若已打开 Orca，重启即可生效".into());
+            }
+            if items.is_empty() {
+                items.push("本机工具与配置均已就绪".into());
+            }
+            let title = if is_version_jump {
+                format!("已更新至 v{cur_ver}")
             } else {
-                format!("已升级至 v{cur_ver}：{}", segments.join("；"))
+                "环境与配置已更新".into()
             };
             PostUpgradeNotice {
                 from_version: from_version.to_owned(),
                 to_version: cur_ver.to_owned(),
-                summary: detail,
+                summary: title.clone(),
+                title,
+                items,
                 reconcile_status: ReconcileStatus::Completed,
                 deferred_reason: None,
                 pending_components: Vec::new(),
             }
         } else {
-            return;
+            let mut guard = self.state.lock().unwrap();
+            guard.post_upgrade_notice = None;
+            return Ok(());
         };
 
         let mut guard = self.state.lock().unwrap();
         guard.post_upgrade_notice = Some(notice);
+        Ok(())
     }
 
 
@@ -4630,9 +4863,9 @@ impl SetupCoordinator {
                         error: None,
                         touched_files: outcome.touched_files,
                     };
-                    let done_msg = if matches!(component_key, "codex" | "orca" | "ccswitch" | "general") {
+                    let done_msg = if matches!(component_key, "codex" | "grok" | "orca" | "ccswitch" | "general") {
                         format!(
-                            "{comp_label} 已修复并通过验证；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml"
+                            "{comp_label} 已修复并通过验证；若已打开 Orca，重启即可生效"
                         )
                     } else {
                         format!("{comp_label} 已修复并通过验证")
@@ -4943,8 +5176,8 @@ impl SetupCoordinator {
                     true,
                 )
                 .await;
-                let restart_note = if id == ComponentId::Codex {
-                    "；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml"
+                let restart_note = if id == ComponentId::Codex || id == ComponentId::Grok {
+                    "；若已打开 Orca，重启即可生效"
                 } else {
                     ""
                 };
@@ -4999,7 +5232,7 @@ impl SetupCoordinator {
                 }
                 self.update_row(id, StepStatus::Ready, "已完成，可直接使用");
                 Ok(format!(
-                    "{} 与关联 CLI 环境校验全部通过；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml",
+                    "{} 与关联 CLI 环境校验全部通过；若已打开 Orca，重启即可生效",
                     id.title()
                 ))
             }
@@ -5089,7 +5322,7 @@ impl SetupCoordinator {
                     verified_titles.push(cid.title());
                 }
                 Ok(format!(
-                    "通用环境体检通过（已验证 {}）；若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml",
+                    "通用环境体检通过（已验证 {}）；若已打开 Orca，重启即可生效",
                     verified_titles.join(" / ")
                 ))
             }
@@ -5825,15 +6058,17 @@ impl SetupCoordinator {
                 }
                 if seed_summary.ccswitch_was_running {
                     self.log.record(
-                        "已完成配置落盘（检测到 CC Switch 正在运行，重新打开其主窗口即可刷新供应商列表；若已打开 Codex Desktop / Orca，重启应用即可加载最新 config.toml）",
+                        "已完成配置落盘（检测到 CC Switch 正在运行，重新打开其主窗口即可刷新供应商列表；若已打开 Orca，重启即可生效）",
                         Some(api_key),
                     );
                 } else {
                     self.log.record(
-                        "已完成 CC Switch 与各已授权编程助手配置落盘（若已打开 Codex Desktop / Orca，重启应用即可加载最新 config.toml）",
+                        "已完成 CC Switch 与各已授权编程助手配置落盘（若已打开 Orca，重启即可生效）",
                         Some(api_key),
                     );
                 }
+                let authorized_clis = plan.authorized_agents();
+                let _ = self.sync_tm_media_non_fatal(&bin_dir, &home, &authorized_clis, api_key);
                 true
             }
             Err(err) => {
@@ -9496,6 +9731,105 @@ mod tests {
         let grok_skipped = snap2.rows.iter().find(|r| r.id == ComponentId::Grok).unwrap();
         assert_eq!(grok_skipped.status, StepStatus::Skipped);
         assert_eq!(grok_skipped.selected_model, None);
+    }
+
+    #[test]
+    fn builds_readonly_pending_confirm_notice_with_structured_items() {
+        let mut manifest_components = BTreeMap::new();
+        manifest_components.insert(
+            ComponentId::Ccswitch,
+            crate::bundle::BundledArtifact {
+                id: "ccswitch".into(),
+                title: "CC Switch".into(),
+                kind: "desktop".into(),
+                version: "4.1.0".into(),
+                minimum_version: "4.1.0".into(),
+                format: "msi".into(),
+                relative_path: String::new(),
+                filename: String::new(),
+                sha256: "0".repeat(64),
+                size: 0,
+                compression: String::new(),
+                compressed_sha256: String::new(),
+                compressed_size: 0,
+                upstream_url: String::new(),
+                companions: Vec::new(),
+            },
+        );
+        let manifest = crate::bundle::BundleManifest {
+            schema_version: 1,
+            target: "windows-x64".into(),
+            mode: BundleMode::Thin,
+            stub: false,
+            download_base_url: None,
+            components: manifest_components,
+        };
+        let persisted = SetupStateFile {
+            managed_lifecycle: ManagedLifecycle::Active,
+            applied_config_revision: 5,
+            ..SetupStateFile::default()
+        };
+        let make_row = |id: ComponentId, installed: bool, needs_upgrade: bool| ComponentRow {
+            id,
+            title: id.title(),
+            kind: if id.is_cli() { "cli" } else { "desktop" },
+            status: StepStatus::Pending,
+            installed,
+            installed_version: installed.then(|| "1.0.0".into()),
+            needs_upgrade,
+            upgrade_reason: None,
+            has_original_config: false,
+            config_mode: None,
+            active_provider_id: None,
+            active_provider_name: None,
+            providers: Vec::new(),
+            version: None,
+            selected_model: None,
+            progress_percent: None,
+            install_path: None,
+            detail: String::new(),
+            model_probes: Vec::new(),
+        };
+        let rows = vec![
+            make_row(ComponentId::Ccswitch, true, true),
+            make_row(ComponentId::Grok, false, false),
+        ];
+
+        // 存在配置修订、组件升级、新授权 CLI 与 tm-media 待同步时，生成 PendingConfirm 结构化提示
+        let notice = SetupCoordinator::build_pending_confirm_notice(
+            "0.6.0",
+            "0.6.1",
+            &persisted,
+            &[ComponentId::Codex, ComponentId::Grok],
+            &rows,
+            &manifest,
+            true,
+        )
+        .expect("should emit pendingConfirm notice");
+        assert_eq!(notice.reconcile_status, ReconcileStatus::PendingConfirm);
+        assert_eq!(notice.title, "发现新版本，建议安装");
+        assert!(notice.items.iter().any(|s| s.contains("Grok 4.7")));
+        assert!(notice.items.iter().any(|s| s.contains("CC Switch 至 v4.1.0")));
+        assert!(notice.items.iter().any(|s| s.contains("新增支持 Grok Build")));
+        assert!(notice.items.iter().any(|s| s.contains("统一媒体工具")));
+        assert!(!notice.items.iter().any(|s| s.contains("config.toml")));
+
+        // 全部已最新时返回 None，不打扰用户
+        let up_to_date = SetupStateFile {
+            managed_lifecycle: ManagedLifecycle::Active,
+            applied_config_revision: CURRENT_CONFIG_REVISION,
+            ..SetupStateFile::default()
+        };
+        let none_notice = SetupCoordinator::build_pending_confirm_notice(
+            "0.6.1",
+            "0.6.1",
+            &up_to_date,
+            &[ComponentId::Codex],
+            &[make_row(ComponentId::Codex, true, false)],
+            &manifest,
+            false,
+        );
+        assert!(none_notice.is_none());
     }
 }
 

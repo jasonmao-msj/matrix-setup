@@ -235,6 +235,54 @@ const postUpgradeNotice = computed<PostUpgradeNotice | null>(
   () => state.value?.postUpgradeNotice ?? null
 );
 
+const postUpgradeTitle = computed(() => {
+  const n = postUpgradeNotice.value;
+  if (!n) return "";
+  return n.title?.trim() || n.summary;
+});
+
+const postUpgradeDisplayItems = computed<string[]>(() => {
+  const n = postUpgradeNotice.value;
+  if (!n) return [];
+  if (Array.isArray(n.items) && n.items.length > 0) {
+    return n.items.map((item) => item.trim()).filter(Boolean);
+  }
+  if (n.deferredReason?.trim()) {
+    return n.deferredReason
+      .split(/[；;]/)
+      .map((item) => item.trim())
+      .filter(Boolean);
+  }
+  return [];
+});
+
+const isUpdateReconciling = computed(
+  () =>
+    postUpgradeNotice.value?.reconcileStatus === "running" ||
+    reconcileBusy.value
+);
+
+const isAppUpdating = computed(
+  () =>
+    updatePhase.value === "downloading" ||
+    updatePhase.value === "verifying" ||
+    updatePhase.value === "applying"
+);
+
+const isInstallOrUpdateBusy = computed(
+  () =>
+    busy.value ||
+    Boolean(state.value?.running) ||
+    isUpdateReconciling.value ||
+    isAppUpdating.value
+);
+
+const mainCtaBusyLabel = computed(() => {
+  if (isUpdateReconciling.value || isAppUpdating.value) return "正在更新中…";
+  if (busy.value || state.value?.running) return "正在安装中…";
+  return "";
+});
+
 const showUpdateBanner = computed(() => {
   if (!updateAvailable.value) return false;
   if (updatePhase.value !== "idle") return true;
@@ -242,7 +290,10 @@ const showUpdateBanner = computed(() => {
 });
 
 const isTaskBusyForRestart = computed(
-  () => Boolean(state.value?.running) || repairIsActive.value
+  () =>
+    Boolean(state.value?.running) ||
+    repairIsActive.value ||
+    isUpdateReconciling.value
 );
 
 const isWindowsTarget = computed(() =>
@@ -756,7 +807,7 @@ const showReadyRestartHint = computed(
     !showWorkspaceRechargeGate.value &&
     !showDetails.value &&
     !showLogs.value &&
-    orderedRows.value.some((r) => r.id === "codex" && isRowReady(r))
+    orderedRows.value.some((r) => (r.id === "codex" || r.id === "grok") && isRowReady(r))
 );
 
 const capsulePlaceholder = computed(() => {
@@ -1162,6 +1213,7 @@ function observeRowTransitions(snap: SetupSnapshot) {
 function nextPollDelayMs(): number {
   if (state.value?.running) return 350;
   if (state.value?.orcaWalletPluginStatus === "activating") return 450;
+  if (postUpgradeNotice.value?.reconcileStatus === "running") return 350;
   const updPhase = state.value?.updateState?.phase;
   if (updPhase === "downloading" || updPhase === "verifying" || updPhase === "applying") {
     return 350;
@@ -1273,13 +1325,16 @@ async function downloadUpdateFallback() {
 }
 
 async function applyDeferredReconcileAction() {
-  if (reconcileBusy.value) return;
+  if (reconcileBusy.value || isInstallOrUpdateBusy.value) return;
   reconcileBusy.value = true;
   errorText.value = "";
   try {
     state.value = await api.applyDeferredReconcile();
     if (state.value.postUpgradeNotice?.reconcileStatus === "completed") {
-      showToast(state.value.postUpgradeNotice.summary);
+      showToast(
+        state.value.postUpgradeNotice.title ||
+          state.value.postUpgradeNotice.summary
+      );
     }
   } catch (err) {
     errorText.value = formatError(err);
@@ -1721,7 +1776,7 @@ async function logout() {
 }
 
 async function startInstall() {
-  if (busy.value || state.value?.running || aiRepairRunning.value) return;
+  if (isInstallOrUpdateBusy.value || aiRepairRunning.value) return;
   busy.value = true;
   errorText.value = "";
   try {
@@ -2561,7 +2616,7 @@ async function copyText(text: string, label: string) {
               {{ updateBrowserFallbackDesc }}
             </template>
             <template v-else>
-              后台静默下载不影响使用，下好后一键重启即可完成升级
+              建议安装新版，升级过程不影响已有配置
             </template>
           </div>
 
@@ -2639,51 +2694,43 @@ async function copyText(text: string, label: string) {
               :disabled="updateActionBusy"
               @click="startOnlineUpdate"
             >
-              在线升级
+              确认
             </button>
             <button
               type="button"
-              class="icon-close"
-              aria-label="暂不升级"
-              title="暂不升级"
+              class="btn-glass-subtle"
+              aria-label="稍后"
               @click="updateDismissed = true"
             >
-              ×
+              稍后
             </button>
           </template>
         </div>
       </section>
 
-      <!-- 升级重启后的环境无感收敛状态条 -->
+      <!-- 更新说明与环境同步卡片（纯只读探测 + 用户显式确认，杜绝后台静默安装） -->
       <section
         v-if="postUpgradeNotice"
         class="glass-surface update-banner post-upgrade-banner"
         :class="{
           'is-ready': postUpgradeNotice.reconcileStatus === 'completed',
-          'is-warn': postUpgradeNotice.reconcileStatus === 'deferred' || postUpgradeNotice.reconcileStatus === 'needsAttention',
+          'is-warn':
+            postUpgradeNotice.reconcileStatus === 'pendingConfirm' ||
+            postUpgradeNotice.reconcileStatus === 'deferred' ||
+            postUpgradeNotice.reconcileStatus === 'needsAttention',
         }"
         role="status"
         aria-live="polite"
       >
-        <div class="update-banner-main">
+        <div class="post-upgrade-head">
           <div class="update-banner-title">
-            <span>{{ postUpgradeNotice.summary }}</span>
+            <span>{{ postUpgradeTitle }}</span>
+            <span v-if="postUpgradeNotice.toVersion" class="update-ver-pill">
+              v{{ postUpgradeNotice.toVersion }}
+            </span>
           </div>
-          <div v-if="postUpgradeNotice.deferredReason" class="update-banner-desc">
-            {{ postUpgradeNotice.deferredReason }}
-          </div>
-        </div>
-        <div class="update-banner-actions">
           <button
-            v-if="postUpgradeNotice.reconcileStatus === 'deferred' || postUpgradeNotice.reconcileStatus === 'needsAttention'"
-            type="button"
-            class="btn-glass-accent"
-            :disabled="reconcileBusy || state?.running"
-            @click="applyDeferredReconcileAction"
-          >
-            {{ reconcileBusy ? "应用中…" : "一键应用" }}
-          </button>
-          <button
+            v-if="postUpgradeNotice.reconcileStatus !== 'running'"
             type="button"
             class="icon-close"
             aria-label="关闭升级提示"
@@ -2692,6 +2739,73 @@ async function copyText(text: string, label: string) {
           >
             ×
           </button>
+        </div>
+
+        <ul v-if="postUpgradeDisplayItems.length > 0" class="update-banner-list">
+          <li
+            v-for="(item, idx) in postUpgradeDisplayItems"
+            :key="`${idx}-${item}`"
+            class="update-banner-list-item"
+            :class="{ 'is-done': postUpgradeNotice.reconcileStatus === 'completed' }"
+          >
+            <span class="update-list-marker" aria-hidden="true">
+              {{ postUpgradeNotice.reconcileStatus === 'completed' ? '✓' : '·' }}
+            </span>
+            <span>{{ item }}</span>
+          </li>
+        </ul>
+
+        <div
+          v-if="
+            postUpgradeNotice.reconcileStatus === 'pendingConfirm' ||
+            postUpgradeNotice.reconcileStatus === 'deferred' ||
+            postUpgradeNotice.reconcileStatus === 'needsAttention' ||
+            postUpgradeNotice.reconcileStatus === 'running'
+          "
+          class="post-upgrade-actions"
+        >
+          <template v-if="postUpgradeNotice.reconcileStatus === 'running'">
+            <span class="update-running-chip">
+              <span class="spinner update-inline-spinner" aria-hidden="true" />
+              <span>正在更新中…</span>
+            </span>
+          </template>
+          <template v-else-if="postUpgradeNotice.reconcileStatus === 'pendingConfirm'">
+            <button
+              type="button"
+              class="btn-glass-accent"
+              :disabled="isInstallOrUpdateBusy"
+              @click="applyDeferredReconcileAction"
+            >
+              确认
+            </button>
+            <button
+              type="button"
+              class="btn-glass-subtle"
+              :disabled="isUpdateReconciling"
+              @click="dismissPostUpgradeNoticeAction"
+            >
+              稍后
+            </button>
+          </template>
+          <template v-else>
+            <button
+              type="button"
+              class="btn-glass-accent"
+              :disabled="isInstallOrUpdateBusy"
+              @click="applyDeferredReconcileAction"
+            >
+              {{ isUpdateReconciling ? "正在更新中…" : "一键应用" }}
+            </button>
+            <button
+              type="button"
+              class="btn-glass-subtle"
+              :disabled="isUpdateReconciling"
+              @click="dismissPostUpgradeNoticeAction"
+            >
+              稍后
+            </button>
+          </template>
         </div>
       </section>
 
@@ -3184,7 +3298,7 @@ async function copyText(text: string, label: string) {
                 </span>
               </div>
               <div v-if="showCodexRestartHintForRepair" class="done-hint">
-                若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml
+                若已打开 Orca，重启即可生效
               </div>
             </div>
 
@@ -3465,18 +3579,23 @@ async function copyText(text: string, label: string) {
                       type="button"
                       class="liquid-cta"
                       :class="{
-                        'is-orca-shimmer': showOrcaWalletHighlight,
+                        'is-orca-shimmer': showOrcaWalletHighlight && !isUpdateReconciling && !isAppUpdating,
                         'is-orca-activating': orcaWalletBadgeMode === 'activating',
                       }"
-                      :title="orcaWalletTooltip"
+                      :disabled="isUpdateReconciling || isAppUpdating"
+                      :title="isUpdateReconciling || isAppUpdating ? undefined : orcaWalletTooltip"
                       @click="openTarget(primaryLaunchApp)"
                     >
                       <span
-                        v-if="showOrcaWalletHighlight"
+                        v-if="showOrcaWalletHighlight && !isUpdateReconciling && !isAppUpdating"
                         class="cta-shimmer-track"
                         aria-hidden="true"
                       />
-                      <span class="cta-label">
+                      <span v-if="isUpdateReconciling || isAppUpdating" class="cta-busy-inner">
+                        <span class="spinner" aria-hidden="true" />
+                        <span>正在更新中…</span>
+                      </span>
+                      <span v-else class="cta-label">
                         {{ primaryLaunchApp === "orca" ? "打开 Orca" : "打开 CC Switch" }}
                       </span>
                     </button>
@@ -3517,7 +3636,7 @@ async function copyText(text: string, label: string) {
                   <button
                     type="button"
                     class="liquid-cta"
-                    :disabled="busy || switchingCli !== null"
+                    :disabled="isInstallOrUpdateBusy || switchingCli !== null"
                     @click="enterRepairPick"
                   >
                     <span aria-hidden="true">✦</span>
@@ -3526,10 +3645,14 @@ async function copyText(text: string, label: string) {
                   <button
                     type="button"
                     class="glass-pill liquid-cta-ghost"
-                    :disabled="busy || aiRepairRunning"
+                    :disabled="isInstallOrUpdateBusy || aiRepairRunning"
                     @click="startInstall"
                   >
-                    重试安装
+                    <span v-if="isInstallOrUpdateBusy" class="cta-busy-inner">
+                      <span class="spinner" aria-hidden="true" />
+                      <span>{{ mainCtaBusyLabel }}</span>
+                    </span>
+                    <template v-else>重试安装</template>
                   </button>
                 </template>
 
@@ -3537,10 +3660,14 @@ async function copyText(text: string, label: string) {
                   <button
                     type="button"
                     class="liquid-cta"
-                    :disabled="busy || aiRepairRunning"
+                    :disabled="isInstallOrUpdateBusy || aiRepairRunning"
                     @click="startInstall"
                   >
-                    {{ partialCtaText }}
+                    <span v-if="isInstallOrUpdateBusy" class="cta-busy-inner">
+                      <span class="spinner" aria-hidden="true" />
+                      <span>{{ mainCtaBusyLabel }}</span>
+                    </span>
+                    <template v-else>{{ partialCtaText }}</template>
                   </button>
                 </template>
 
@@ -3548,10 +3675,14 @@ async function copyText(text: string, label: string) {
                   <button
                     type="button"
                     class="liquid-cta"
-                    :disabled="busy || aiRepairRunning"
+                    :disabled="isInstallOrUpdateBusy || aiRepairRunning"
                     @click="startInstall"
                   >
-                    一键安装
+                    <span v-if="isInstallOrUpdateBusy" class="cta-busy-inner">
+                      <span class="spinner" aria-hidden="true" />
+                      <span>{{ mainCtaBusyLabel }}</span>
+                    </span>
+                    <template v-else>一键安装</template>
                   </button>
                 </template>
               </div>
@@ -3576,7 +3707,7 @@ async function copyText(text: string, label: string) {
               </button>
 
               <p v-if="showReadyRestartHint" class="ready-restart-hint">
-                若已打开 Codex Desktop / Orca，请重启应用以加载最新 config.toml
+                若已打开 Orca，重启即可生效
               </p>
 
               <!-- 收起后的后台修复灵动胶囊 -->
@@ -3758,7 +3889,7 @@ async function copyText(text: string, label: string) {
                     class="flat-ico-btn"
                     title="重新检查 / 重装"
                     aria-label="重新安装"
-                    :disabled="busy"
+                    :disabled="isInstallOrUpdateBusy"
                     @click="startInstall"
                   >
                     <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">

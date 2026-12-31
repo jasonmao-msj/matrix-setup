@@ -1,0 +1,21 @@
+[package]
+name = "tm-media"
+version = "0.6.0"
+description = "Token Matrix native MCP stdio server for image and video generation"
+authors = ["Token Matrix"]
+edition = "2024"
+
+[[bin]]
+name = "tm-media"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml_edit = { version = "0.22", features = ["serde"] }
+dirs = "6"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "multipart", "blocking"] }
+
+[dev-dependencies]
+tempfile = "3"
