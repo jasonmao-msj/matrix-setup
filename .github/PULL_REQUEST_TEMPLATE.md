@@ -11,7 +11,7 @@
 
 - [ ] 若本次修复了真实用户线上异常/反馈：已在 `tests/real-device/cases/` 新增或加强对应防回归 Case（可用 `npm run test:draft-case` 起草脱敏草稿）
 - [ ] 若新增/改名/删除了被 `watchPaths` 引用的源码文件：已同步更新受影响 Case 并通过 `npm test`
-- [ ] 若为发版 PR：已运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos` 核对本次真机必测清单（大版本按需追加 `--include-ai-live`）
+- [ ] 若为发版 PR：已运行 `npm run test:plan -- --since <上个版本tag> --platform windows|macos|linux` 核对本次真机必测清单（大版本按需追加 `--include-ai-live`）
 
 ## 公开仓库安全检查
 

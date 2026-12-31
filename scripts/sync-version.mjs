@@ -1,8 +1,9 @@
 #!/usr/bin/env node
 /**
  * 发版版本号原子同步工具：
- * 统一同步五处锁步版本号：`package.json`、`package-lock.json`（根与 `packages[""]`）、
- * `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml` 及 `src-tauri/Cargo.lock` 中 `matrix-setup` 条目，
+ * 统一同步六处锁步版本号：`package.json`、`package-lock.json`（根与 `packages[""]`）、
+ * `src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/crates/tm-media/Cargo.toml`
+ * 及 `src-tauri/Cargo.lock` 中 `matrix-setup` / `tm-media` 条目，
  * 确保 `env!("CARGO_PKG_VERSION")` 与发版 Tag 严格一致且 `cargo build --locked` 稳定通过。
  */
 import { execFileSync } from "node:child_process";
@@ -113,6 +114,6 @@ if (isMain) {
   }
   const { version } = await syncProjectVersion(raw);
   console.log(
-    `[version] 已同步 package.json / package-lock.json / tauri.conf.json / Cargo.toml / Cargo.lock -> v${version}`,
+    `[version] 已同步 package.json / package-lock.json / tauri.conf.json / Cargo.toml / crates/tm-media/Cargo.toml / Cargo.lock -> v${version}`,
   );
 }

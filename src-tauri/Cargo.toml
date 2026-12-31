@@ -61,8 +61,8 @@ keyring = { version = "3", features = ["sync-secret-service", "crypto-rust"] }
 tauri-plugin-single-instance = { version = "2.3.7", features = ["deep-link"] }
 
 [profile.release]
-codegen-units = 1
-lto = true
+codegen-units = 16
+lto = "thin"
 opt-level = 3
 panic = "abort"
 strip = true

@@ -15,12 +15,12 @@
 ## 版本号、标签与打包
 
 **`cargo check --locked` 或 `tauri build -- --locked` 报 `Cargo.lock needs to be updated`。**
-- 原因：升版时改了 `src-tauri/Cargo.toml` 却漏改 `src-tauri/Cargo.lock`（或改了 `package.json` 漏改 `package-lock.json`）。
-- 处理：统一运行 `node scripts/sync-version.mjs --version X.Y.Z` 原子同步全部 5 处版本号与 `Cargo.lock`（或单独运行 `cargo update -p matrix-setup --offline --manifest-path src-tauri/Cargo.toml`），再用 `cargo check --locked --manifest-path src-tauri/Cargo.toml` 验证通过后提交 PR。
+- 原因：升版时改了 `src-tauri/Cargo.toml` 或 `src-tauri/crates/tm-media/Cargo.toml` 却漏改 `src-tauri/Cargo.lock`（或改了 `package.json` 漏改 `package-lock.json`）。
+- 处理：统一运行 `node scripts/sync-version.mjs --version X.Y.Z` 原子同步全部 6 处版本号与 `Cargo.lock`（或单独运行 `cargo update -p matrix-setup -p tm-media --offline --manifest-path src-tauri/Cargo.toml`），再用 `cargo check --locked --workspace --manifest-path src-tauri/Cargo.toml` 验证通过后提交 PR。
 
 **客户端启动后不断提示“发现新版本”，即使装的已经是最新版。**
 - 原因：`src-tauri/tauri.conf.json` 里的 `version` 忘记随 `v*` 标签一起升级，导致客户端自报旧版本号，与官网返回的最新 Release 版本永远不一致。
-- 处理：升下一个补丁号（同步 5 处版本文件）发版修复；必要时请运维先在官网后台锁定回正常版本。
+- 处理：升下一个补丁号（同步 6 处版本文件）发版修复；必要时请运维先在官网后台锁定回正常版本。
 
 **刚推了 `vX.Y.Z` 标签，发现漏了改动或某个严重问题。**
 - 线索：`gh run list --repo jasonmao-msj/matrix-setup --workflow offline-bundle.yml -L 3` 与 `gh release view vX.Y.Z --repo jasonmao-msj/matrix-setup --json isDraft`。
@@ -29,8 +29,8 @@
   - 若 Release 已转正（`isDraft: false`）：**绝不删除或强推覆盖 `vX.Y.Z` 标签**！立刻通知运维在官网后台锁定回上一个稳定版本，在坏 Release 说明顶部标明问题，修复后升下一个补丁号发版。
 
 **手动跑 `offline-bundle.yml` 时勾选了 `publish_release=true`，但忘记把 `targets` 改成 `all-desktop`。**
-- 现象：只生成了 `windows-x64` 和 `macos-arm64` 两个包，缺 `macos-x64`（Intel Mac）与 `windows-arm64`，导致官网缺少这两个架构的下载入口。
-- 处理：正式发版始终通过**推送 `v*` 标签**触发（自动选 `all-desktop` + `thin`）。若已发出缺包 Release，升下一个补丁号走正常 `v*` 标签发全 4 平台（或若仅处于草稿态则补齐后再转正）。
+- 现象：只生成了 `priority` 三个包（`windows-x64`、`macos-arm64`、`linux-x64`），缺 `windows-arm64`、`macos-x64` 与 `linux-arm64`，导致官网缺少这三个架构的下载入口。
+- 处理：正式发版始终通过**推送 `v*` 标签**触发（自动选 `all-desktop` + `thin`）。若已发出缺包 Release，升下一个补丁号走正常 `v*` 标签发全 6 目标平台（或若仅处于草稿态则补齐后再转正）。
 
 ## 权限、签名与原生平台
 
@@ -48,15 +48,12 @@
 **macOS 打包未配 Apple Developer 证书。**
 - 现象：`offline-bundle.yml` 会走 `tauri.conf.json` 的 ad-hoc 签名（`signingIdentity: "-"`），DMG 挂载与 `offline-bundle-check` 可通过，但用户首次打开仍会遇到 Gatekeeper 提示。发版汇报如实注明签名状态即可；如需启用正式签名与公证，由运维配置 `APPLE_*` Secrets。
 
-**有人提议在 `ci.yml` 或 `offline-bundle.yml` 中加回 Linux 目标。**
-- 按 `AGENTS.md` 约定：Linux 暂不纳入 CI 与发版构建（仅保留 `scripts/bundle-catalog.json` 中的 Linux 条目以便未来恢复），未经运维明确要求勿重新启用。
-
 ## COS 直推与官网后台同步
 
 **`publish_release` 在「直推安装包与预压缩组件至腾讯云 COS / S3」失败（`UserNetworkTooSlow` / `BucketAccelerateNotEnabled` / 超时）。**
 - 历史踩坑（`v0.2.0`、`v0.2.1`）：`scripts/sync-release-to-cos.mjs` 现已内置 2 MiB 分片 + 4 并发 + 5 次指数抖动重试、`COS_UPLOAD_ENDPOINT` 遇 `BucketAccelerateNotEnabled` 自动回退 `COS_ENDPOINT`，并在直连 `*.myqcloud.com` 时自动剥离本地代理变量。
 - 关键事实：此步骤在「原子转正 GitHub Release」**之前**运行，所以失败时 Release 仍为 **Draft 草稿态**，用户和官网完全不受影响！
-- 处理：先看失败日志区分网络瞬断 vs Secret 权限/额度错误。网络瞬断直接 `gh run rerun <id> --repo jasonmao-msj/matrix-setup --failed`（脚本通过 `HEAD` 按大小幂等跳过已上传的包和组件，不必重编译四平台）。**绝不要在 COS 没同步完时手动把 Draft Release 点成 Publish**，否则国内用户会回落跨洋拉 GitHub！凭证或桶策略错误则找运维。
+- 处理：先看失败日志区分网络瞬断 vs Secret 权限/额度错误。网络瞬断直接 `gh run rerun <id> --repo jasonmao-msj/matrix-setup --failed`（脚本通过 `HEAD` 按大小幂等跳过已上传的包和组件，不必重编译 6 个目标平台）。**绝不要在 COS 没同步完时手动把 Draft Release 点成 Publish**，否则国内用户会回落跨洋拉 GitHub！凭证或桶策略错误则找运维。
 
 **Release 已原子转正，但最后一步「主动推送 Release 清单至管理后台 Webhook」失败（401 / 403 / 5xx / 超时）。**
 - 线索：检查 `publish_release` 最后一步的 HTTP 状态码和响应体。
@@ -79,7 +76,7 @@
 - 原因：重命名/删除了源码文件但未同步更新 `tests/real-device/cases/*.json` 的 `watchPaths`；或在 `fixtures/` / Case 中误入真实路径、邮箱、`sk-` 样式字符串；或 `alwaysRunOnRelease > 10` / `liveSelected > 3`。
 - 处理：按报错修复后再推送，绝不放松门禁规则。
 
-**`update-catalog.yml`（每周一自动巡检上游 5 大制品清单）失败。**
+**`update-catalog.yml`（每周一自动巡检上游 6 大制品清单）失败。**
 - 线索：查 `gh run list --repo jasonmao-msj/matrix-setup --workflow update-catalog.yml -L 3`。
 - 常见原因：GitHub API 瞬断（脚本已带重试）、PR 创建权限受限或上游资产命名格式变化。升级组件清单时务必遵守 `tests/manifest.test.ts` 契约（全部 6 平台齐全、HTTPS + 64 位 SHA-256、Codex 为官方完整包 `codex-package-<target>.tar.gz`、Antigravity Unix 归档成员名 `antigravity` → `agy`）。
 

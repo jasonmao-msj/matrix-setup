@@ -1,7 +1,7 @@
 # 真机与云端 E2E 测试集快速上手
 
 > 完整设计契约见 [docs/real-device-test-suite-spec.md](../../docs/real-device-test-suite-spec.md)。  
-> 目标平台：**Windows（最高优先级）+ macOS**。
+> 目标平台：**Windows（最高优先级）+ macOS + Linux（x64 / arm64）**。
 
 ## 1. 发版前 10 秒点将（只读，不修改本机）
 
@@ -9,6 +9,7 @@
 # 按上个发版 tag 以来改动的文件自动筛出必测 Case（运行前确认当前 HEAD 已对齐 origin/main）
 npm run test:plan -- --since <上个版本tag> --platform windows
 npm run test:plan -- --since <上个版本tag> --platform macos
+npm run test:plan -- --since <上个版本tag> --platform linux
 
 # 按预设套餐筛选：cloud | device-only | smoke | installer | upgrade | ai-repair | full
 npm run test:plan -- --preset cloud --platform windows
@@ -20,14 +21,19 @@ npm run test:plan -- --preset full --platform windows --include-ai-live
 
 ## 2. GitHub 云端 VM 0 元自动验收（推荐优先跑）
 
-在 GitHub Actions 运行 **「云端 VM 自动 E2E 验收（Windows + macOS）」**（`.github/workflows/cloud-e2e.yml`）：
+在 GitHub Actions 运行 **「云端 VM 自动 E2E 验收（Windows + macOS + Linux）」**（`.github/workflows/cloud-e2e.yml`）：
 
 ```bash
+# 全量云端验收（覆盖全部 cloudAuto=true 案例）
 gh workflow run cloud-e2e.yml --repo jasonmao-msj/matrix-setup --ref main \
-  -f targets=both -f preset=cloud -f bundle_mode=thin -f include_ai_live=false
+  -f targets=all -f preset=cloud -f bundle_mode=thin -f include_ai_live=false
+
+# 增量点将验收（按 since_ref..HEAD 命中 watchPaths 的用例 + 发版必跑项）
+gh workflow run cloud-e2e.yml --repo jasonmao-msj/matrix-setup --ref main \
+  -f targets=all -f preset=cloud -f since_ref=<上个版本tag> -f bundle_mode=thin -f include_ai_live=false
 ```
 
-- 一次性 `windows-latest` + `macos-latest` VM 会自动构建真实瘦安装包、核验 5 大预压缩组件摘要与 CLI 启动、拉起本地 0 元 Mock 网关与下载源，全自动跑完所有 `cloudAuto: true` 案例（当前 Windows 25 条 / macOS 24 条），并将验收报告与剩余 `device-only` 真机清单输出到 **Job Summary**。
+- 一次性 `windows-latest` + `macos-latest` + `ubuntu-24.04` VM 会自动构建真实瘦安装包、核验 6 大预压缩组件摘要与 CLI 启动、拉起本地 0 元 Mock 网关与下载源，全自动跑完所有 `cloudAuto: true` 案例（当前 Windows 34 条 / macOS 34 条 / Linux 33 条），并将验收报告与剩余 `device-only` 真机清单输出到 **Job Summary**。
 - 云端全绿后，真机仅需按 `npm run test:plan -- --preset device-only` 过完系统安全弹窗、Deep Link、真实坏代理、非管理员/中文路径、全界面点击与线上网关 UA 兼容等物理不可替代项。
 
 ## 3. 在真机上执行用例

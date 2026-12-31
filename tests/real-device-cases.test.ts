@@ -227,6 +227,41 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
     smokeLinux.selected.some((s) => s.caseData.id === "A01-clean-install"),
     "Linux smoke 套餐必须覆盖 A01-clean-install"
   );
+
+  // 6. preset="cloud" 与 --since/changedFiles 联用时，仅保留 cloudAuto 范围内的发版必跑项与命中改动项
+  const incCloudWin = selectCases(loaded, {
+    platform: "windows",
+    preset: "cloud",
+    changedFiles: ["src-tauri/src/installer/orca_plugin.rs"],
+    diffMode: true,
+  });
+  const incCloudIds = new Set(incCloudWin.selected.map((s) => s.caseData.id));
+  assert.ok(incCloudIds.has("A01-clean-install"), "增量 cloud 点将必须保留发版必跑项");
+  assert.ok(
+    incCloudIds.has("B16-orca-wallet-plugin-handoff-and-dedup"),
+    "增量 cloud 点将必须命中改动文件对应的 cloudAuto 用例"
+  );
+  assert.ok(
+    incCloudIds.size < cloudIds.size,
+    `增量 cloud 点将应显著少于全量 cloud（增量 ${incCloudIds.size} vs 全量 ${cloudIds.size}）`
+  );
+  assert.ok(
+    incCloudWin.selected.every((s) => s.caseData.cloudAuto === true),
+    "增量 cloud 点将不得混入非 cloudAuto 真机用例"
+  );
+
+  // 无文件改动但显式传 diffMode=true（例如 --since <当前tag>）时仅跑发版必跑 cloudAuto 项
+  const emptyDiffCloud = selectCases(loaded, {
+    platform: "windows",
+    preset: "cloud",
+    changedFiles: [],
+    diffMode: true,
+  });
+  assert.ok(emptyDiffCloud.selected.length > 0, "空改动 diffMode 仍应保留发版必跑项");
+  assert.ok(
+    emptyDiffCloud.selected.every((s) => s.caseData.alwaysRunOnRelease && s.caseData.cloudAuto === true),
+    "空改动 diffMode + cloud 应仅包含 alwaysRunOnRelease 且 cloudAuto=true 用例"
+  );
   assert.ok(deviceIds.has("A02-os-security-gatekeeper-smartscreen"));
   assert.ok(deviceIds.has("A03-deeplink-cold-and-warm"));
   // 云端 VM 无法真测的账本/非回环坏代理/中文空格非管理员/线上 UA 必须保留在真机清单

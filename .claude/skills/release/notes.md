@@ -6,7 +6,7 @@
 
 - 上个版本 tag 到本次 tag 之间的所有合并 PR：`git log --first-parent --merges --oneline <上个tag>..vX.Y.Z`。
 - 每个 PR 正文里的「用户可见的变化」与改动摘要。**别只信标题或摘要**：对着真实 diff 核一遍，确认功能确实存在且行为一致。
-- 内置 5 大组件版本变化：`git diff <上个tag>..vX.Y.Z -- scripts/bundle-catalog.json` 以及本次 Release 里的 `release-manifest.json`（`bundledComponents`）。
+- 内置 6 大组件版本变化：`git diff <上个tag>..vX.Y.Z -- scripts/bundle-catalog.json` 以及本次 Release 里的 `release-manifest.json`（`bundledComponents`）。
 
 ## 写法
 
