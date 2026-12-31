@@ -33,10 +33,13 @@ pub struct MediaRuntime {
 
 impl MediaRuntime {
     pub fn new() -> Result<Self, String> {
+        let user_agent = format!("tm-media/{}", env!("CARGO_PKG_VERSION"));
         let default_client = Client::builder()
+            .user_agent(&user_agent)
             .build()
             .map_err(|e| format!("failed to initialize HTTP client: {e}"))?;
         let loopback_client = Client::builder()
+            .user_agent(&user_agent)
             .no_proxy()
             .build()
             .map_err(|e| format!("failed to initialize loopback HTTP client: {e}"))?;
@@ -162,13 +165,16 @@ impl MediaRuntime {
         let resp_json = parse_json_response(resp, "Image generation", api_key)?;
 
         let bytes = self.extract_image_bytes(&resp_json, &creds.gateway_base_url, api_key)?;
-        let dest = resolve_output_path(output_path, "tm-image", "png")?;
+        let (ext, mime_type) = detect_image_format(&bytes);
+        let dest = resolve_output_path(output_path, "tm-image", ext)?;
         write_atomic(&dest, &bytes)?;
 
         Ok(json!({
             "model": model.model,
             "output_path": dest.to_string_lossy(),
             "bytes": bytes.len(),
+            "mime_type": mime_type,
+            "detected_extension": ext,
             "estimated_cny": estimate_image_cny(model),
             "wallet_only": model.wallet_only,
             "pricing_note": catalog.pricing_note,
@@ -253,13 +259,16 @@ impl MediaRuntime {
         let resp_json = parse_json_response(resp, "Image edit", api_key)?;
 
         let bytes = self.extract_image_bytes(&resp_json, &creds.gateway_base_url, api_key)?;
-        let dest = resolve_output_path(output_path, "tm-edit", "png")?;
+        let (ext, mime_type) = detect_image_format(&bytes);
+        let dest = resolve_output_path(output_path, "tm-edit", ext)?;
         write_atomic(&dest, &bytes)?;
 
         Ok(json!({
             "model": model.model,
             "output_path": dest.to_string_lossy(),
             "bytes": bytes.len(),
+            "mime_type": mime_type,
+            "detected_extension": ext,
             "estimated_cny": estimate_image_cny(model),
             "wallet_only": model.wallet_only,
             "pricing_note": catalog.pricing_note,
@@ -831,6 +840,22 @@ fn read_input_image(path: &Path) -> Result<(Vec<u8>, String, &'static str), Stri
     Ok((bytes, filename, mime))
 }
 
+pub fn detect_image_format(bytes: &[u8]) -> (&'static str, &'static str) {
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return ("jpg", "image/jpeg");
+    }
+    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) {
+        return ("png", "image/png");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return ("webp", "image/webp");
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return ("gif", "image/gif");
+    }
+    ("png", "image/png")
+}
+
 fn infer_image_mime(path: &Path, bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
@@ -1082,5 +1107,153 @@ fn opt_u64(args: &Value, key: &str) -> Result<Option<u64>, String> {
             .ok_or_else(|| format!("Argument '{key}' must be a positive integer."))
             .map(Some),
         Some(_) => Err(format!("Argument '{key}' must be an integer.")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+    use std::thread;
+    use tempfile::TempDir;
+
+    const SAMPLE_JPEG: &[u8] = &[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F'];
+    const SAMPLE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D,
+    ];
+    const SAMPLE_WEBP: &[u8] = b"RIFF\x24\x00\x00\x00WEBPVP8 ";
+    const SAMPLE_GIF87A: &[u8] = b"GIF87a\x01\x00\x01\x00";
+    const SAMPLE_GIF89A: &[u8] = b"GIF89a\x01\x00\x01\x00";
+
+    #[test]
+    fn detect_image_format_handles_magic_bytes_and_fallback() {
+        assert_eq!(detect_image_format(SAMPLE_JPEG), ("jpg", "image/jpeg"));
+        assert_eq!(detect_image_format(SAMPLE_PNG), ("png", "image/png"));
+        assert_eq!(detect_image_format(SAMPLE_WEBP), ("webp", "image/webp"));
+        assert_eq!(detect_image_format(SAMPLE_GIF87A), ("gif", "image/gif"));
+        assert_eq!(detect_image_format(SAMPLE_GIF89A), ("gif", "image/gif"));
+        // RIFF container that is not WEBP (e.g. WAV) falls back to png
+        assert_eq!(detect_image_format(b"RIFF\x24\x00\x00\x00WAVEfmt "), ("png", "image/png"));
+        assert_eq!(detect_image_format(b"unknown-bytes"), ("png", "image/png"));
+        assert_eq!(detect_image_format(b""), ("png", "image/png"));
+    }
+
+    #[test]
+    fn resolve_output_path_matches_detected_ext_and_respects_explicit_path() {
+        let tmp = TempDir::new().unwrap();
+        let (ext, mime) = detect_image_format(SAMPLE_JPEG);
+        assert_eq!((ext, mime), ("jpg", "image/jpeg"));
+
+        let auto_path = resolve_output_path(None, "tm-image", ext).unwrap();
+        assert_eq!(auto_path.extension().and_then(|s| s.to_str()), Some("jpg"));
+        assert!(
+            auto_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.starts_with("tm-image-") && n.ends_with(".jpg"))
+        );
+
+        let explicit = tmp.path().join("nested").join("caller-choice.png");
+        let resolved_explicit =
+            resolve_output_path(Some(explicit.to_str().unwrap()), "tm-image", ext).unwrap();
+        assert_eq!(resolved_explicit, explicit);
+        assert_eq!(
+            resolved_explicit.extension().and_then(|s| s.to_str()),
+            Some("png")
+        );
+    }
+
+    #[test]
+    fn generate_image_inner_preserves_explicit_path_and_reports_detected_jpeg() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let b64_jpeg = BASE64_STANDARD.encode(SAMPLE_JPEG);
+
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut req_line = String::new();
+                reader.read_line(&mut req_line).unwrap();
+                let mut content_len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    reader.read_line(&mut line).unwrap();
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() {
+                        break;
+                    }
+                    if let Some((k, v)) = trimmed.split_once(':')
+                        && k.trim().eq_ignore_ascii_case("content-length")
+                    {
+                        content_len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                if content_len > 0 {
+                    let mut discard = vec![0u8; content_len];
+                    let _ = reader.read_exact(&mut discard);
+                }
+
+                let body = if req_line.contains("/api/media-pricing") {
+                    json!({
+                        "allowImages": true,
+                        "allowVideos": true,
+                        "items": [{
+                            "model": "grok-imagine-image-2.0",
+                            "name": "Grok Imagine 2.0",
+                            "family": "grok",
+                            "kind": "image",
+                            "unit": "per_image",
+                            "priceCny": 0.03,
+                            "walletOnly": false,
+                            "enabled": true,
+                            "endpoints": {
+                                "generate": "/v1/images/generations",
+                                "edit": "/v1/images/edits"
+                            }
+                        }]
+                    })
+                    .to_string()
+                } else {
+                    json!({ "data": [{ "b64_json": b64_jpeg }] }).to_string()
+                };
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                stream.write_all(resp.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let tmp = TempDir::new().unwrap();
+        let explicit_path = tmp.path().join("explicit-name.png");
+        let base_url = format!("http://{addr}");
+        let creds = ResolvedCredentials {
+            gateway_base_url: base_url.clone(),
+            site_url: base_url,
+            api_key: Some("sk-unit-test-key".to_string()),
+            source: "test".to_string(),
+        };
+        let rt = MediaRuntime::new().unwrap();
+        let out = rt
+            .generate_image_inner(
+                &creds,
+                "sk-unit-test-key",
+                "a sunset",
+                None,
+                None,
+                None,
+                Some(explicit_path.to_str().unwrap()),
+            )
+            .unwrap();
+        server.join().unwrap();
+
+        assert_eq!(out["output_path"], explicit_path.to_string_lossy().as_ref());
+        assert_eq!(out["mime_type"], "image/jpeg");
+        assert_eq!(out["detected_extension"], "jpg");
+        assert_eq!(fs::read(&explicit_path).unwrap(), SAMPLE_JPEG);
     }
 }

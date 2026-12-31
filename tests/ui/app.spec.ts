@@ -703,11 +703,11 @@ test("版本更新检测：顶部液态横幅推荐升级、支持一键下载�
 
   const banner = page.locator(".update-banner");
   await expect(banner).toBeVisible();
-  await expect(banner).toContainText("发现新版本 v0.4.2");
+  await expect(banner).toContainText("安装器有新版本 v0.4.2");
   await expect(banner).toContainText("建议安装新版，升级过程不影响已有配置");
 
-  // 1. 点击确认：进入后台静默下载，主按钮禁用并明确展示「正在更新中…」
-  await banner.getByRole("button", { name: "确认" }).click();
+  // 1. 点击立即升级：进入后台静默下载，主按钮禁用并明确展示「正在更新中…」
+  await banner.getByRole("button", { name: "立即升级" }).click();
   await expect(banner).toContainText("正在后台下载 v0.4.2");
   await expect(banner).toContainText("50%");
   await expect(banner).toContainText("不影响当前操作");
@@ -834,8 +834,8 @@ test("安装进行中禁止立即重启升级 + 升级重启后展示挂起环�
           mockState.postUpgradeNotice = {
             fromVersion: "0.5.6",
             toVersion: "0.5.7",
-            title: "已更新至 v0.5.7",
-            summary: "已更新至 v0.5.7",
+            title: "已完成本机同步",
+            summary: "已完成本机同步",
             items: ["已同步最新模型与客户端配置"],
             reconcileStatus: "completed",
             deferredReason: null,
@@ -2328,7 +2328,7 @@ test("6 大组件主舞台：展示 Grok Build 图标与模型探针，老用户
   await expect(page.locator(".glass-sheet")).toContainText("grok-4.7");
 });
 
-test("启动只读更新说明卡片：结构化列表、零 config.toml 文案、确认/稍后与更新中禁用主按钮", async ({
+test("启动只读更新说明卡片：结构化列表、零 config.toml 文案、立即同步/稍后、同步中状态芯片与完成后恢复全部已就绪", async ({
   page,
 }) => {
   await page.addInitScript(() => {
@@ -2358,8 +2358,8 @@ test("启动只读更新说明卡片：结构化列表、零 config.toml 文案�
       postUpgradeNotice: {
         fromVersion: "0.6.0",
         toVersion: "0.6.1",
-        title: "发现新版本，建议安装",
-        summary: "发现新版本，建议安装",
+        title: "新功能待同步",
+        summary: "新功能待同步",
         items: [
           "优化 Grok 模型显示名称（如 Grok 4.7）",
           "内置统一媒体工具（支持对话直接生图与生视频）",
@@ -2402,8 +2402,8 @@ test("启动只读更新说明卡片：结构化列表、零 config.toml 文案�
         if (cmd === "setup_apply_deferred_reconcile") {
           mockState.postUpgradeNotice = {
             ...mockState.postUpgradeNotice,
-            title: "正在更新环境与配置…",
-            summary: "正在更新环境与配置…",
+            title: "正在同步环境与配置…",
+            summary: "正在同步环境与配置…",
             items: ["正在同步配置与组件，请稍候…"],
             reconcileStatus: "running",
           };
@@ -2413,8 +2413,8 @@ test("启动只读更新说明卡片：结构化列表、零 config.toml 文案�
           mockState.postUpgradeNotice = {
             fromVersion: "0.6.0",
             toVersion: "0.6.1",
-            title: "已更新至 v0.6.1",
-            summary: "已更新至 v0.6.1",
+            title: "已完成本机同步",
+            summary: "已完成本机同步",
             items: [
               "已同步最新模型与客户端配置",
               "已配置统一媒体工具（支持对话直接生图与生视频）",
@@ -2437,26 +2437,187 @@ test("启动只读更新说明卡片：结构化列表、零 config.toml 文案�
   await page.setViewportSize({ width: 600, height: 640 });
   await page.goto("/");
 
-  // 1. 待确认更新卡片采用清晰列表布局，无 config.toml 字样
+  // 1. 待确认同步卡片采用清晰列表布局，无「发现新版本」和 config.toml 字样，下方不与「全部已就绪」冲突
   const card = page.locator(".post-upgrade-banner");
   await expect(card).toBeVisible();
-  await expect(card).toContainText("发现新版本，建议安装");
+  await expect(card).toContainText("新功能待同步");
+  await expect(card).not.toContainText("发现新版本");
   await expect(card.locator("ul.update-banner-list li")).toHaveCount(3);
-  await expect(card.getByRole("button", { name: "确认" })).toBeVisible();
+  await expect(card.getByRole("button", { name: "立即同步" })).toBeVisible();
   await expect(card.getByRole("button", { name: "稍后" })).toBeVisible();
+  await expect(page.locator(".status-line-btn")).toContainText("3 / 3");
+  await expect(page.locator(".status-line-btn")).toContainText("已安装 · 有新功能待同步");
+  await expect(page.locator(".status-line-btn")).not.toContainText("全部已就绪");
   await expect(page.locator("body")).not.toContainText("config.toml");
 
-  // 2. 点击「确认」后更新中禁用主按钮并显示「正在更新中…」
-  await card.getByRole("button", { name: "确认" }).click();
+  // 2. 点击「立即同步」后同步中状态芯片显示「正在同步中…」，主按钮禁用并显示「正在更新中…」
+  await card.getByRole("button", { name: "立即同步" }).click();
   await expect(page.getByRole("button", { name: "正在更新中…" })).toBeDisabled();
+  await expect(card.locator(".update-running-chip")).toContainText("正在同步中…");
 
-  // 3. 更新完成后展示完成列表与精简重启提示
+  // 3. 同步完成后变为「已完成本机同步」，下方状态恢复「全部已就绪」
   await page.evaluate(() => {
     const fn = Reflect.get(window, "__RESOLVE_RECONCILE__");
     if (typeof fn === "function") fn();
   });
-  await expect(card).toContainText("已更新至 v0.6.1");
+  await expect(card).toContainText("已完成本机同步");
+  await expect(card).toContainText("v0.6.1");
   await expect(card.locator("ul.update-banner-list li")).toHaveCount(3);
+  await expect(page.locator(".status-line-btn")).toContainText("3 / 3");
+  await expect(page.locator(".status-line-btn")).toContainText("全部已就绪");
   await expect(page.locator(".ready-restart-hint")).toHaveText("若已打开 Orca，重启即可生效");
   await expect(page.locator("body")).not.toContainText("config.toml");
+});
+
+test("文案去歧义专项：软件升级横幅与 6/6 本机新功能待同步（含 pendingConfirm/deferred/needsAttention/completed 状态切换）", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const mockState = {
+      appVersion: "0.6.2",
+      updateInfo: {
+        currentVersion: "0.6.2",
+        latestVersion: "0.6.3",
+        hasUpdate: true,
+        publishedAt: "2026-12-31T08:00:00Z",
+        fileSize: 10485760,
+        installNote: null,
+        source: "website",
+      },
+      updateState: {
+        phase: "idle",
+        targetVersion: null,
+        downloadedBytes: 0,
+        totalBytes: null,
+        percent: null,
+        speedBytesPerSec: null,
+        sourceLabel: null,
+        canApplyInPlace: true,
+        inPlaceBlockReason: null,
+        error: null,
+      },
+      postUpgradeNotice: {
+        fromVersion: "0.6.2",
+        toVersion: "0.6.2",
+        title: "新功能待同步",
+        summary: "新功能待同步",
+        items: ["升级内置统一媒体工具（优化生图与生视频体验）"],
+        reconcileStatus: "pendingConfirm" as
+          | "pendingConfirm"
+          | "running"
+          | "completed"
+          | "deferred"
+          | "needsAttention",
+        deferredReason: null as string | null,
+        pendingComponents: ["统一媒体工具"],
+      },
+      connected: true,
+      accountEmail: "demo@example.com",
+      maskedKey: "sk-t••••4567",
+      planReady: true,
+      authorizedAgentCount: 4,
+      target: "macos-arm64",
+      bundleMode: "thin",
+      installOrca: true,
+      hasInstalled: true,
+      installDir: "~/.local/bin",
+      stubBundle: false,
+      running: false,
+      hasFailure: false,
+      logFilePath: null,
+      startedAt: 0,
+      elapsedMs: 0,
+      rows: [
+        { id: "codex", title: "Codex CLI", kind: "cli", status: "ready", installed: true, version: "0.178.0", selectedModel: "gpt-6.3-astra", detail: "已就绪", modelProbes: [] },
+        { id: "claude", title: "Claude Code", kind: "cli", status: "ready", installed: true, version: "2.1.334", selectedModel: "claude-sonnet-5-5", detail: "已就绪", modelProbes: [] },
+        { id: "agy", title: "Antigravity CLI", kind: "cli", status: "ready", installed: true, version: "1.5.30", selectedModel: "gemini-4-carbon", detail: "已就绪", modelProbes: [] },
+        { id: "grok", title: "Grok Build", kind: "cli", status: "ready", installed: true, version: "1.0.122", selectedModel: "grok-4.7", detail: "已就绪", modelProbes: [] },
+        { id: "ccswitch", title: "CC Switch", kind: "desktop", status: "ready", installed: true, version: "4.0.65", selectedModel: null, detail: "已就绪" },
+        { id: "orca", title: "Orca", kind: "desktop", status: "ready", installed: true, version: "1.4.327", selectedModel: null, detail: "已就绪" },
+      ],
+      events: [],
+    };
+    Reflect.set(
+      window,
+      "__SET_NOTICE_STATUS__",
+      (status: "pendingConfirm" | "deferred" | "needsAttention" | "completed") => {
+        mockState.postUpgradeNotice.reconcileStatus = status;
+        if (status === "completed") {
+          mockState.postUpgradeNotice.title = "已完成本机同步";
+          mockState.postUpgradeNotice.summary = "已完成本机同步";
+          mockState.postUpgradeNotice.pendingComponents = [];
+        }
+      }
+    );
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string) => {
+        if (cmd === "setup_snapshot") return structuredClone(mockState);
+        if (cmd === "setup_check_update") return structuredClone(mockState.updateInfo);
+        if (cmd === "setup_apply_deferred_reconcile") {
+          mockState.postUpgradeNotice = {
+            fromVersion: "0.6.2",
+            toVersion: "0.6.2",
+            title: "已完成本机同步",
+            summary: "已完成本机同步",
+            items: ["已配置统一媒体工具（支持对话直接生图与生视频）"],
+            reconcileStatus: "completed",
+            deferredReason: null,
+            pendingComponents: [],
+          };
+          return structuredClone(mockState);
+        }
+        return null;
+      },
+    });
+  });
+
+  await page.goto("/");
+
+  // 1. 软件升级横幅：明确区分「安装器有新版本 v0.6.3」与「立即升级」按钮
+  const upgradeBanner = page.locator(".update-banner:not(.post-upgrade-banner)");
+  await expect(upgradeBanner).toBeVisible();
+  await expect(upgradeBanner).toContainText("安装器有新版本 v0.6.3");
+  await expect(upgradeBanner).not.toContainText("发现新版本");
+  await expect(upgradeBanner.getByRole("button", { name: "立即升级" })).toBeVisible();
+  await expect(upgradeBanner.getByRole("button", { name: "稍后" })).toBeVisible();
+
+  // 2. 本机同步卡片 PendingConfirm：标题「新功能待同步」、按钮「立即同步」，下方显示「6 / 6 已安装 · 有新功能待同步」
+  const syncCard = page.locator(".post-upgrade-banner");
+  const statusLine = page.locator(".status-line-btn");
+  await expect(syncCard).toBeVisible();
+  await expect(syncCard).toContainText("新功能待同步");
+  await expect(syncCard).toContainText("升级内置统一媒体工具（优化生图与生视频体验）");
+  await expect(syncCard).not.toContainText("发现新版本");
+  await expect(syncCard.getByRole("button", { name: "立即同步" })).toBeVisible();
+  await expect(statusLine).toContainText("6 / 6");
+  await expect(statusLine).toContainText("已安装 · 有新功能待同步");
+  await expect(statusLine).not.toContainText("全部已就绪");
+
+  // 3. deferred 与 needsAttention 状态同样维持「已安装 · 有新功能待同步」
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__SET_NOTICE_STATUS__");
+    if (typeof fn === "function") fn("deferred");
+  });
+  await expect(statusLine).toContainText("已安装 · 有新功能待同步", { timeout: 3500 });
+  await expect(statusLine).not.toContainText("全部已就绪");
+
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__SET_NOTICE_STATUS__");
+    if (typeof fn === "function") fn("needsAttention");
+  });
+  await expect(statusLine).toContainText("已安装 · 有新功能待同步", { timeout: 3500 });
+  await expect(statusLine).not.toContainText("全部已就绪");
+
+  // 4. 恢复待同步并点击「立即同步」完成后，标题变为「已完成本机同步」，下方恢复「6 / 6 全部已就绪」
+  await page.evaluate(() => {
+    const fn = Reflect.get(window, "__SET_NOTICE_STATUS__");
+    if (typeof fn === "function") fn("pendingConfirm");
+  });
+  await expect(syncCard.getByRole("button", { name: "立即同步" })).toBeVisible({ timeout: 3500 });
+  await syncCard.getByRole("button", { name: "立即同步" }).click();
+  await expect(syncCard).toContainText("已完成本机同步");
+  await expect(syncCard).toContainText("v0.6.2");
+  await expect(statusLine).toContainText("6 / 6");
+  await expect(statusLine).toContainText("全部已就绪");
 });
