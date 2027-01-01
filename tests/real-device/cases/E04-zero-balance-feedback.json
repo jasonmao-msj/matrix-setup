@@ -17,6 +17,12 @@
     "src-tauri/src/lib.rs",
     "src-tauri/src/installer/mod.rs",
     "src-tauri/src/auth.rs",
+    "src-tauri/build.rs",
+    "src-tauri/capabilities/default.json",
+    "src/setup.ts",
+    "tests/ui/app.spec.ts",
+    "tests/real-device/blocks/mock-server.mjs",
+    "tests/real-device/run-plan.mjs",
     "src/App.vue"
   ],
   "tags": [
@@ -28,7 +34,7 @@
   "fromFeedback": {
     "date": "2027-01-01",
     "symptom": "钱包余额为零时提交反馈收到 400 余额不足。",
-    "rootCause": "反馈属于非计费入口。安装余额门槛应继续生效，已验证身份的诊断反馈应独立受理。此用例只验证客户端和本地模拟协议。"
+    "rootCause": "登录前因额度不足未保存凭据，旧界面隐藏反馈入口。登录页提交反馈需要独立验证当前账号，保留安装门槛。"
   },
   "setup": [
     {
@@ -57,7 +63,7 @@
     "testFeedback": true,
     "steps": [
       "用本地模拟网关返回零余额，确认安装被拦截。",
-      "在同一轮提交合成反馈，校验网关已收到且客户端保留有效回执。"
+      "调用登录页反馈命令，使用合成账号向同一本机模拟站认证、取凭据、注销并提交一次，核验回执。"
     ]
   },
   "verifyAuto": [
@@ -84,7 +90,8 @@
     }
   ],
   "verifyManual": [
-    "在本地模拟服务余额为零的场景提交问题反馈，应显示反馈回执，安装入口继续显示余额限制。"
+    "使用已开通但余额为零且无有效订阅的测试账号，登录受阻时从底部反馈提交，按提示重新输入两步码。应显示编号且仍停留在登录页。",
+    "密码错误、账号未开通或更换登录账号时，不应显示此前账号的入口或草稿。"
   ],
   "cleanup": [
     {

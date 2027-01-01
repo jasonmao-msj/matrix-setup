@@ -17,6 +17,7 @@
     "allow-setup-start-install",
     "allow-setup-open-app",
     "allow-setup-submit-feedback",
+    "allow-setup-submit-login-feedback",
     "allow-setup-restore-configs",
     "allow-setup-get-repair-config",
     "allow-setup-run-ai-repair",

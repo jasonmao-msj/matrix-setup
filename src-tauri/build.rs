@@ -14,6 +14,7 @@ fn main() {
             "setup_start_install",
             "setup_open_app",
             "setup_submit_feedback",
+            "setup_submit_login_feedback",
             "setup_restore_configs",
             "setup_get_repair_config",
             "setup_run_ai_repair",

@@ -99,6 +99,20 @@ async fn setup_submit_feedback(
 }
 
 #[tauri::command]
+async fn setup_submit_login_feedback(
+    login: EmailLoginRequest,
+    request: FeedbackRequest,
+) -> Result<FeedbackReceipt, LoginErrorPayload> {
+    feedback::submit_login_feedback(
+        &login,
+        request,
+        &auth::effective_website_root(),
+        &feedback::effective_feedback_endpoint(),
+    )
+    .await
+}
+
+#[tauri::command]
 fn setup_restore_configs(coord: State<'_, Arc<SetupCoordinator>>) -> Result<SetupSnapshot, String> {
     coord.restore_original_configs()
 }
@@ -464,8 +478,7 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
     }
 
     let read_from_stdin = std::env::var("MATRIX_SETUP_E2E_KEY_STDIN").as_deref() == Ok("1");
-    let test_feedback =
-        std::env::var("MATRIX_SETUP_AUTORUN_TEST_FEEDBACK").as_deref() == Ok("1");
+    let test_feedback = std::env::var("MATRIX_SETUP_AUTORUN_TEST_FEEDBACK").unwrap_or_default();
     let check_update =
         std::env::var("MATRIX_SETUP_AUTORUN_CHECK_UPDATE").as_deref() == Ok("1");
     let raw_action = std::env::var("MATRIX_SETUP_AUTORUN_ACTION").unwrap_or_default();
@@ -651,17 +664,32 @@ fn spawn_autorun_if_requested(app_handle: tauri::AppHandle, coord: Arc<SetupCoor
             }
         }
 
-        if test_feedback && !raw_key.is_empty() {
-            match coord
-                .submit_feedback(FeedbackRequest {
-                    platform: Some("orca".into()),
-                    categories: vec!["其他".into()],
-                    description: "Automated E2E feedback smoke check".into(),
-                    images: Vec::new(),
-                    api_key_override: Some(raw_key.clone()),
-                })
-                .await
-            {
+        if matches!(test_feedback.as_str(), "1" | "login") && !raw_key.is_empty() {
+            let mut request = FeedbackRequest {
+                platform: Some("orca".into()),
+                categories: vec!["其他".into()],
+                description: "Automated E2E feedback smoke check".into(),
+                images: Vec::new(),
+                api_key_override: None,
+            };
+            let result = if test_feedback == "login" {
+                // E04 必须使用登录页同一命令，仅向同一个本机模拟站发送合成身份。
+                let site = auth::effective_website_root();
+                if site.starts_with("http://127.0.0.1:") && site == models::effective_gateway_root() {
+                    let login = EmailLoginRequest {
+                        email: ["fixture", "example.invalid"].join("@"),
+                        password: "mock-only".into(),
+                        totp_code: None,
+                    };
+                    setup_submit_login_feedback(login, request).await.map_err(|e| e.code)
+                } else {
+                    Err("登录反馈自动验收仅支持本机模拟站".to_owned())
+                }
+            } else {
+                request.api_key_override = Some(raw_key.clone());
+                coord.submit_feedback(request).await
+            };
+            match result {
                 Ok(receipt) => feedback_id = Some(receipt.id),
                 Err(e) if error_msg.is_none() => {
                     error_msg = Some(format!("submit_feedback failed: {e}"));
@@ -880,6 +908,7 @@ pub fn run() {
             setup_start_install,
             setup_open_app,
             setup_submit_feedback,
+            setup_submit_login_feedback,
             setup_restore_configs,
             setup_get_repair_config,
             setup_run_ai_repair,

@@ -66,6 +66,7 @@ let toastTimer: ReturnType<typeof setTimeout> | undefined;
 
 interface LoginRechargePrompt {
   code: "NO_API_KEY" | "INSUFFICIENT_QUOTA" | "SUBSCRIPTION_QUOTA_LIMIT";
+  feedbackAllowed: boolean;
   message: string;
   actionPath: WebsitePath;
   openedBrowser: boolean;
@@ -101,6 +102,7 @@ interface LocalFeedbackImage {
 }
 
 const showFeedback = ref(false);
+const feedbackTotp = ref("");
 const feedbackPlatform = ref("");
 const feedbackCategories = ref<string[]>([]);
 const feedbackDesc = ref("");
@@ -210,6 +212,10 @@ const categoryOptions = [
 ];
 
 const isLoggedIn = computed(() => Boolean(state.value?.connected));
+const loginFeedbackAllowed = computed(
+  () => !isLoggedIn.value && loginRechargePrompt.value?.feedbackAllowed === true
+);
+const feedbackNeedsCode = computed(() => loginFeedbackAllowed.value && needTotp.value);
 
 const needsRecharge = computed(() => Boolean(state.value?.needsRecharge));
 
@@ -380,7 +386,7 @@ const accountInitial = computed(() => {
 });
 
 const canSubmitLogin = computed(() => {
-  if (busy.value) return false;
+  if (busy.value || showFeedback.value) return false;
   if (!emailInput.value.trim() || !passwordInput.value) return false;
   if (needTotp.value && totpInput.value.trim().length < 6) return false;
   return true;
@@ -1437,10 +1443,15 @@ watch(
 
 watch([emailInput, passwordInput], () => {
   if (loginRechargePrompt.value) {
+    resetFeedback();
     loginRechargePrompt.value = null;
     awaitingRechargeFocus.value = false;
     leftWindowForRecharge = false;
   }
+});
+
+watch(showFeedback, (open) => {
+  if (!open) feedbackTotp.value = "";
 });
 
 watch(
@@ -1481,6 +1492,7 @@ watch(
 watch(
   isLoggedIn,
   async (loggedIn) => {
+    resetFeedback();
     errorText.value = "";
     errorActionPath.value = null;
     loginRechargePrompt.value = null;
@@ -1492,7 +1504,6 @@ watch(
     if (!loggedIn) {
       showDetails.value = false;
       showLogs.value = false;
-      showFeedback.value = false;
       repairView.value = "none";
       repairMinimized.value = false;
       repairAuditOpen.value = false;
@@ -1730,6 +1741,7 @@ async function submitLogin(opts: { fromRechargeResume?: boolean; silentOnRecharg
         : WALLET_RECHARGE_PATH;
       const safeActionPath = sanitizeInstallerActionPath(parsed.actionPath) ?? fallbackPath;
       loginRechargePrompt.value = {
+        feedbackAllowed: parsed.code === "INSUFFICIENT_QUOTA" || parsed.code === "SUBSCRIPTION_QUOTA_LIMIT",
         code:
           parsed.code === "NO_API_KEY"
             ? "NO_API_KEY"
@@ -2374,10 +2386,21 @@ function stepFeedbackPreview(delta: number) {
   feedbackPreviewIndex.value = (feedbackPreviewIndex.value + delta + total) % total;
 }
 
+function resetFeedback() {
+  showFeedback.value = false;
+  feedbackDesc.value = "";
+  feedbackCategories.value = [];
+  feedbackPlatform.value = "";
+  feedbackReceiptId.value = "";
+  clearFeedbackImages();
+}
+
 function openFeedbackModal() {
+  if (!isLoggedIn.value && !loginFeedbackAllowed.value) return;
   showFeedback.value = true;
   feedbackError.value = "";
   feedbackImageNotice.value = "";
+  if (loginFeedbackAllowed.value) return;
   const failedRow = state.value?.rows.find((r) => r.status === "failed");
   if (!feedbackPlatform.value && failedRow) {
     feedbackPlatform.value = failedRow.id;
@@ -2392,6 +2415,8 @@ function openFeedbackModal() {
 
 async function sendFeedback() {
   if (feedbackBusy.value) return;
+  const fromLogin = loginFeedbackAllowed.value;
+  if (!fromLogin && !isLoggedIn.value) return;
   feedbackBusy.value = true;
   feedbackError.value = "";
   feedbackReceiptId.value = "";
@@ -2406,18 +2431,33 @@ async function sendFeedback() {
         }))
       );
     }
-    const receipt = await api.submitFeedback({
+    if (!showFeedback.value || fromLogin !== loginFeedbackAllowed.value) return;
+    const request = {
       platform: feedbackPlatform.value || null,
       categories: feedbackCategories.value,
       description: feedbackDesc.value.trim(),
       ...(encodedImages ? { images: encodedImages } : {}),
-    });
+    };
+    const receipt = fromLogin
+      ? await api.submitLoginFeedback({
+          email: emailInput.value.trim(),
+          password: passwordInput.value,
+          totpCode: feedbackNeedsCode.value ? feedbackTotp.value.trim() : null,
+        }, request)
+      : await api.submitFeedback(request);
+    if (!showFeedback.value || fromLogin !== loginFeedbackAllowed.value) return;
     feedbackReceiptId.value = receipt.id;
     feedbackDesc.value = "";
     clearFeedbackImages();
   } catch (err) {
+    if (!showFeedback.value || fromLogin !== loginFeedbackAllowed.value) return;
+    const { code } = parseLoginError(err);
+    if (fromLogin && (code === "TOTP_REQUIRED" || code === "TOTP_INVALID")) {
+      needTotp.value = true;
+    }
     feedbackError.value = formatError(err);
   } finally {
+    feedbackTotp.value = "";
     feedbackBusy.value = false;
   }
 }
@@ -2458,7 +2498,7 @@ async function copyText(text: string, label: string) {
       {{ toastText }}
     </div>
 
-    <div class="canvas">
+    <div class="canvas" :inert="showFeedback">
       <!-- 极简顶栏：全屏唯一 TokenMatrix 品牌标识 -->
       <header class="topbar">
         <div class="topbar-left">
@@ -4031,9 +4071,9 @@ async function copyText(text: string, label: string) {
           </template>
         </div>
 
-        <div v-if="isLoggedIn && state" class="footer-tools">
+        <div v-if="state && (isLoggedIn || loginFeedbackAllowed)" class="footer-tools">
           <button
-            v-if="!showWorkspaceRechargeGate && (state.hasInstalled || installedCliRows.length > 0 || visualStage === 'failed' || visualStage === 'partial')"
+            v-if="isLoggedIn && !showWorkspaceRechargeGate && (state.hasInstalled || installedCliRows.length > 0 || visualStage === 'failed' || visualStage === 'partial')"
             type="button"
             class="foot-tool-btn is-repair"
 
@@ -4048,6 +4088,7 @@ async function copyText(text: string, label: string) {
             <span>AI 修复</span>
           </button>
           <button
+            v-if="isLoggedIn"
             type="button"
             class="foot-tool-btn"
             :class="{ 'is-active': showLogs }"
@@ -4064,6 +4105,7 @@ async function copyText(text: string, label: string) {
             type="button"
             class="foot-tool-btn"
             title="提交问题反馈"
+            :disabled="!isLoggedIn && busy"
             @click="openFeedbackModal"
           >
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
@@ -4091,6 +4133,20 @@ async function copyText(text: string, label: string) {
           </button>
         </div>
 
+        <div v-if="loginFeedbackAllowed" class="feedback-controls">
+          <span class="char-meta">提交时会重新验证当前账号，无需充值。请勿附上密码或密钥。</span>
+          <input
+            v-if="feedbackNeedsCode"
+            v-model="feedbackTotp"
+            class="glass-input is-mono"
+            inputmode="numeric"
+            autocomplete="one-time-code"
+            maxlength="6"
+            aria-label="反馈两步验证码"
+            placeholder="请输入当前 6 位两步验证码"
+            :disabled="feedbackBusy"
+          />
+        </div>
         <div class="feedback-controls">
           <select v-model="feedbackPlatform" class="glass-select is-wide">
             <option value="">自动识别组件</option>
@@ -4221,7 +4277,12 @@ async function copyText(text: string, label: string) {
 
         <div class="modal-actions">
           <span class="char-meta">{{ feedbackDesc.length }} / 1000</span>
-          <button type="button" class="btn-modal-primary" :disabled="feedbackBusy" @click="sendFeedback">
+          <button
+            type="button"
+            class="btn-modal-primary"
+            :disabled="feedbackBusy || (feedbackNeedsCode && !/^\d{6}$/.test(feedbackTotp))"
+            @click="sendFeedback"
+          >
             {{ feedbackBusy ? "提交中..." : "提交反馈" }}
           </button>
         </div>

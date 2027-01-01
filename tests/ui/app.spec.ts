@@ -1659,6 +1659,86 @@ test("问题反馈弹窗：文本框粘贴图片、缩略图展示、点击看�
   }
 });
 
+test("登录页零余额反馈独立重验，清除过期两步码，提交后仍保留安装门槛", async ({ page }) => {
+  await page.addInitScript(() => {
+    const attempts = { login: 0, feedback: 0, other: 0 };
+    Reflect.set(window, "__attempts", attempts);
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        if (cmd === "setup_snapshot") return {
+          connected: false, planReady: false, running: false, rows: [], events: [],
+        };
+        if (cmd === "setup_check_update") return null;
+        if (cmd === "setup_login_email") {
+          attempts.login++;
+          if (attempts.login === 1) throw { code: "TOTP_REQUIRED", message: "请输入两步验证码" };
+          if (attempts.login === 2) throw {
+            code: "INSUFFICIENT_QUOTA", message: "余额不足，充值满 ¥10 后即可安装",
+          };
+          throw { code: "INVALID_CREDENTIALS", message: "邮箱或密码不对" };
+        }
+        if (cmd === "setup_submit_login_feedback") {
+          attempts.feedback++;
+          const auth = args.login as Record<string, unknown>;
+          const request = args.request as Record<string, unknown>;
+          if (auth.email !== ["fixture", "example.invalid"].join("@") ||
+              auth.password !== "pass-for-test" ||
+              request.description !== "无法安装" ||
+              Object.keys(request).sort().join() !== "categories,description,platform") {
+            throw new Error("反馈内容与登录凭据必须分开提交");
+          }
+          if (auth.totpCode !== "234567") {
+            throw { code: "TOTP_INVALID", message: "请重新输入两步验证码" };
+          }
+          return { id: "00000000-0000-4000-8000-000000000004" };
+        }
+        attempts.other++;
+        return null;
+      },
+    });
+  });
+  await page.goto("/");
+  const entry = page.getByRole("button", { name: "反馈", exact: true });
+  const login = page.getByRole("button", { name: "登录", exact: true });
+  const password = page.getByPlaceholder("密码", { exact: true });
+  await expect(entry).toHaveCount(0);
+  await page.getByPlaceholder("邮箱").fill(["fixture", "example.invalid"].join("@"));
+  await password.fill("pass-for-test");
+  await login.click();
+  await page.getByPlaceholder("6 位两步验证码").fill("123456");
+  await login.click();
+  await expect(page.locator(".recharge-banner")).toContainText("余额不足");
+  await entry.click();
+  const dialog = page.getByRole("dialog", { name: "问题反馈" });
+  const submit = dialog.getByRole("button", { name: "提交反馈" });
+  const code = dialog.getByLabel("反馈两步验证码");
+  await expect(dialog).toContainText("重新验证当前账号");
+  await expect(code).toHaveValue("");
+  await expect(submit).toBeDisabled();
+  await dialog.locator("textarea").fill("无法安装");
+  await code.fill("000000");
+  await submit.click();
+  await expect(dialog).toContainText("请重新输入两步验证码");
+  await expect(code).toHaveValue("");
+  await expect(dialog.locator("textarea")).toHaveValue("无法安装");
+  await code.fill("234567");
+  await submit.click();
+  await expect(dialog).toContainText("00000000-0000-4000-8000-000000000004");
+  await expect(code).toHaveValue("");
+  await dialog.getByRole("button", { name: "关闭反馈" }).click();
+  await expect(page.getByRole("button", { name: "前往官网充值 ↗" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "一键安装" })).toHaveCount(0);
+  await password.fill("wrong-for-test");
+  await expect(entry).toHaveCount(0);
+  await login.click();
+  await expect(page.getByRole("alert")).toContainText("邮箱或密码不对");
+  await expect(entry).toHaveCount(0);
+  expect(await page.evaluate(() => Reflect.get(window, "__attempts"))).toEqual({
+    login: 3, feedback: 2, other: 0,
+  });
+});
+
 test("余额不足自然跳转充值与切回自动续接：登录页充值续接 + 验活余额不足跳钱包切回自动续跑安装", async ({
   page,
 }) => {
@@ -1852,6 +1932,7 @@ test("余额不足自然跳转充值与切回自动续接：登录页充值续�
 
   await expect(page.locator(".msg-banner.is-error")).toHaveCount(0);
   await expect(page.locator(".recharge-banner")).toContainText("尚未开通模型钱包");
+  await expect(page.getByRole("button", { name: "反馈", exact: true })).toHaveCount(0);
   await expect(page.getByPlaceholder("邮箱")).toHaveValue("fresh@example.com");
   await expect(page.getByPlaceholder("密码")).toHaveValue("Pass123456");
 

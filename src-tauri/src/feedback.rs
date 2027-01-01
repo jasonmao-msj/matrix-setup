@@ -1,3 +1,4 @@
+use crate::auth::{self, EmailLoginRequest, LoginErrorPayload};
 use crate::credential;
 use crate::diagnostics::Diagnostics;
 use crate::models;
@@ -76,6 +77,8 @@ pub struct FeedbackRequest {
     pub description: String,
     #[serde(default)]
     pub images: Vec<FeedbackImageAttachment>,
+    // 只允许 Rust 内部的自动报告及测试设置，不接受 WebView 提供的凭据覆盖。
+    #[serde(skip_deserializing)]
     pub api_key_override: Option<String>,
 }
 
@@ -425,11 +428,40 @@ pub async fn submit_feedback(
             .ok_or_else(|| "提交问题反馈需要先登录 Token Matrix 账号".to_string())?,
     };
 
-    let payload = build_feedback_payload(&req, stage, elapsed_seconds, &raw_key, log)?;
-    let decoded_images = validate_and_decode_feedback_images(&req.images)?;
-    let endpoint = effective_feedback_endpoint();
+    send_feedback(&req, stage, elapsed_seconds, &raw_key, log, &effective_feedback_endpoint()).await
+}
 
-    let is_loopback = reqwest::Url::parse(&endpoint)
+/// 登录页始终重新认证。不能读取其他会话的凭据或附带上一账号的诊断日志。
+pub(crate) async fn submit_login_feedback(
+    login: &EmailLoginRequest,
+    mut req: FeedbackRequest,
+    site_root: &str,
+    endpoint: &str,
+) -> Result<FeedbackReceipt, LoginErrorPayload> {
+    let key = auth::feedback_key(login, site_root).await?;
+    req.description = Diagnostics::redact(&req.description, Some(&login.password));
+    if let Some(code) = login.totp_code.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        req.description = Diagnostics::redact(&req.description, Some(code));
+    }
+    let log = Diagnostics::in_memory();
+    log.record("登录页提交反馈，安装仍受额度限制", None);
+    send_feedback(&req, FeedbackStage::Catalog, None, &key, &log, endpoint)
+        .await
+        .map_err(|e| LoginErrorPayload::new("FEEDBACK_FAILED", e))
+}
+
+async fn send_feedback(
+    req: &FeedbackRequest,
+    stage: FeedbackStage,
+    elapsed_seconds: Option<u64>,
+    raw_key: &str,
+    log: &Diagnostics,
+    endpoint: &str,
+) -> Result<FeedbackReceipt, String> {
+    let payload = build_feedback_payload(req, stage, elapsed_seconds, raw_key, log)?;
+    let decoded_images = validate_and_decode_feedback_images(&req.images)?;
+
+    let is_loopback = reqwest::Url::parse(endpoint)
         .ok()
         .and_then(|u| {
             u.host_str()
@@ -456,9 +488,9 @@ pub async fn submit_feedback(
 
     let image_count = decoded_images.len();
     let receipt = if decoded_images.is_empty() {
-        post_feedback_payload(&client, &endpoint, &raw_key, &payload).await?
+        post_feedback_payload(&client, endpoint, raw_key, &payload).await?
     } else {
-        post_feedback_multipart(&client, &endpoint, &raw_key, &payload, &decoded_images).await?
+        post_feedback_multipart(&client, endpoint, raw_key, &payload, &decoded_images).await?
     };
 
     let detail = if image_count > 0 {
@@ -469,7 +501,7 @@ pub async fn submit_feedback(
     } else {
         format!("诊断反馈已提交，回执单号: {}", receipt.id)
     };
-    log.write_stage("INFO", "feedback.sent", detail, Some(&raw_key));
+    log.write_stage("INFO", "feedback.sent", detail, Some(raw_key));
     Ok(receipt)
 }
 

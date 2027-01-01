@@ -1840,11 +1840,27 @@ test("Mock 官网路由：/api/installer/balance（含 no-balance 分流）与 /
     assert.equal(noBalJson.balanceE4, 0);
 
     // E04：非计费反馈可受理，但不能因此放开普通安装。
-    const receipt = await fetch(`${ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL}/v1/feedback`, {
+    const site = ctx.childEnv.TOKEN_MATRIX_SITE_URL;
+    const deliver = (key: string) => fetch(`${site}/v1/feedback`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", authorization: "Bearer " + key },
       body: JSON.stringify({ categories: ["其他"], description: "synthetic" }),
     });
+    assert.equal((await deliver("fixture-other")).status, 403);
+    const login = await fetch(`${site}/api/auth/login`, {
+      method: "POST",
+      body: JSON.stringify({
+        email: ["fixture", "example.invalid"].join("@"), password: "mock-only", remember: false,
+      }),
+    });
+    const headers = { cookie: login.headers.get("set-cookie")!.split(";")[0] };
+    assert.equal((await fetch(`${site}/api/console/home`, { headers })).status, 200);
+    const reveal = await fetch(`${site}/api/console/key/reveal`, { headers, method: "POST" });
+    const { key } = await reveal.json();
+    assert.equal((await deliver(key)).status, 403);
+    assert.equal((await fetch(`${site}/api/auth/logout`, { headers, method: "POST" })).status, 200);
+    assert.equal((await deliver("fixture-other")).status, 403);
+    const receipt = await deliver(key);
     assert.equal(receipt.status, 201);
     assert.match((await receipt.json()).id, /^[0-9a-f-]{36}$/i);
     const zero = await runBlock("verifyAuto", {

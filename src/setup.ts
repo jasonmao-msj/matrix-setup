@@ -465,7 +465,6 @@ export interface FeedbackInput {
   categories: string[];
   description: string;
   images?: FeedbackImageAttachment[];
-  apiKeyOverride?: string | null;
 }
 
 export interface FeedbackReceipt {
@@ -485,6 +484,8 @@ export const api = {
   openApp: (app: "orca" | "ccswitch") => invoke<void>("setup_open_app", { app }),
   submitFeedback: (request: FeedbackInput) =>
     invoke<FeedbackReceipt>("setup_submit_feedback", { request }),
+  submitLoginFeedback: (login: EmailLoginInput, request: FeedbackInput) =>
+    invoke<FeedbackReceipt>("setup_submit_login_feedback", { login, request }),
   restoreConfigs: () => invoke<SetupSnapshot>("setup_restore_configs"),
   getRepairConfig: () => invoke<InstallerRepairConfig>("setup_get_repair_config"),
   runAiRepair: (request: AiRepairRequest) =>
