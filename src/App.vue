@@ -116,6 +116,7 @@ const feedbackBusy = ref(false);
 const feedbackReceiptId = ref("");
 const feedbackError = ref("");
 let feedbackImageSeq = 0;
+let feedbackDraftVersion = 0;
 const handledPasteEvents = new WeakSet<ClipboardEvent>();
 
 const activeFeedbackPreviewImage = computed<LocalFeedbackImage | null>(() => {
@@ -1441,8 +1442,15 @@ watch(
   }
 );
 
-watch([emailInput, passwordInput], () => {
-  if (loginRechargePrompt.value) {
+watch([emailInput, passwordInput], ([email], [previousEmail]) => {
+  const switchedAccount = previousEmail !== "" && previousEmail !== email;
+  if (switchedAccount) {
+    passwordInput.value = "";
+    showPassword.value = false;
+    totpInput.value = "";
+    needTotp.value = false;
+  }
+  if (switchedAccount || loginRechargePrompt.value) {
     resetFeedback();
     loginRechargePrompt.value = null;
     awaitingRechargeFocus.value = false;
@@ -2204,6 +2212,7 @@ function revokeFeedbackImageUrl(url: string) {
 }
 
 function clearFeedbackImages() {
+  feedbackDraftVersion++;
   for (const img of feedbackImages.value) {
     revokeFeedbackImageUrl(img.previewUrl);
   }
@@ -2252,6 +2261,7 @@ function onFeedbackComposerDrop(ev: DragEvent) {
 
 async function appendFeedbackImageFiles(files: File[]) {
   if (files.length === 0) return;
+  const version = feedbackDraftVersion;
   feedbackImageNotice.value = "";
   const plan = planFeedbackImageSlots(feedbackImages.value.length, files.length, MAX_FEEDBACK_IMAGES);
   const toProcess = files.slice(0, plan.acceptedCount);
@@ -2263,6 +2273,8 @@ async function appendFeedbackImageFiles(files: File[]) {
     }
     try {
       const prepared = await prepareFeedbackImage(file, feedbackImages.value.length + 1);
+      // 图片解码期间可能已经切换账号或提交反馈，不能加入下一份草稿。
+      if (version !== feedbackDraftVersion) return;
       if (feedbackImages.value.length >= MAX_FEEDBACK_IMAGES) {
         feedbackImageNotice.value = `最多只能添加 ${MAX_FEEDBACK_IMAGES} 张图片，可先删除不需要的图片后再粘贴`;
         return;
@@ -2283,6 +2295,7 @@ async function appendFeedbackImageFiles(files: File[]) {
         previewUrl,
       });
     } catch (err) {
+      if (version !== feedbackDraftVersion) return;
       feedbackImageNotice.value = formatError(err);
     }
   }
@@ -2388,6 +2401,8 @@ function stepFeedbackPreview(delta: number) {
 
 function resetFeedback() {
   showFeedback.value = false;
+  feedbackTotp.value = "";
+  feedbackError.value = "";
   feedbackDesc.value = "";
   feedbackCategories.value = [];
   feedbackPlatform.value = "";
@@ -2417,6 +2432,7 @@ async function sendFeedback() {
   if (feedbackBusy.value) return;
   const fromLogin = loginFeedbackAllowed.value;
   if (!fromLogin && !isLoggedIn.value) return;
+  const version = feedbackDraftVersion;
   feedbackBusy.value = true;
   feedbackError.value = "";
   feedbackReceiptId.value = "";
@@ -2431,7 +2447,7 @@ async function sendFeedback() {
         }))
       );
     }
-    if (!showFeedback.value || fromLogin !== loginFeedbackAllowed.value) return;
+    if (version !== feedbackDraftVersion) return;
     const request = {
       platform: feedbackPlatform.value || null,
       categories: feedbackCategories.value,
@@ -2445,12 +2461,12 @@ async function sendFeedback() {
           totpCode: feedbackNeedsCode.value ? feedbackTotp.value.trim() : null,
         }, request)
       : await api.submitFeedback(request);
-    if (!showFeedback.value || fromLogin !== loginFeedbackAllowed.value) return;
+    if (version !== feedbackDraftVersion) return;
     feedbackReceiptId.value = receipt.id;
     feedbackDesc.value = "";
     clearFeedbackImages();
   } catch (err) {
-    if (!showFeedback.value || fromLogin !== loginFeedbackAllowed.value) return;
+    if (version !== feedbackDraftVersion) return;
     const { code } = parseLoginError(err);
     if (fromLogin && (code === "TOTP_REQUIRED" || code === "TOTP_INVALID")) {
       needTotp.value = true;
@@ -4134,7 +4150,7 @@ async function copyText(text: string, label: string) {
         </div>
 
         <div v-if="loginFeedbackAllowed" class="feedback-controls">
-          <span class="char-meta">提交时会重新验证当前账号，无需充值。请勿附上密码或密钥。</span>
+          <span class="modal-subtitle">提交时会重新验证当前账号，无需充值。请勿附上密码或密钥。</span>
           <input
             v-if="feedbackNeedsCode"
             v-model="feedbackTotp"

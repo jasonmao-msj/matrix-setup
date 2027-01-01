@@ -20,6 +20,7 @@
     "src-tauri/build.rs",
     "src-tauri/capabilities/default.json",
     "src/setup.ts",
+    "src/style.css",
     "tests/ui/app.spec.ts",
     "tests/real-device/blocks/mock-server.mjs",
     "tests/real-device/run-plan.mjs",

@@ -739,7 +739,15 @@ body {
 }
 
 /* 登录阶段 */
+.login-stage {
+  min-height: 0;
+  overflow-y: auto;
+  justify-content: flex-start;
+}
+
 .login-box {
+  margin-block: auto;
+  flex-shrink: 0;
   width: 100%;
   max-width: 368px;
   padding: 28px 26px 24px;
@@ -759,6 +767,14 @@ body {
   display: flex;
   flex-direction: column;
   gap: 11px;
+}
+
+@media (max-height: 620px) {
+  .login-stage { padding-block: 10px 6px; }
+  .login-box { padding-block: 20px 16px; }
+  .login-heading { margin-bottom: 14px; }
+  .login-form { gap: 9px; }
+  .glass-modal.feedback-dialog { gap: 9px; }
 }
 
 .field {
@@ -2738,6 +2754,11 @@ body {
 }
 
 /* 反馈表单控件 */
+.feedback-dialog .modal-subtitle {
+  color: var(--ink-700);
+  line-height: 1.45;
+}
+
 .feedback-controls {
   display: flex;
   flex-direction: column;
