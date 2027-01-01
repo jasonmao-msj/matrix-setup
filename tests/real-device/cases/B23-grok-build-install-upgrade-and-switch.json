@@ -16,7 +16,12 @@
     "src-tauri/src/installer/mod.rs",
     "src-tauri/src/models.rs",
     "src-tauri/src/state.rs",
-    "src-tauri/crates/tm-media/src/main.rs"
+    "src-tauri/crates/tm-media/src/main.rs",
+    "src-tauri/crates/tm-media/src/mcp.rs",
+    "src-tauri/crates/tm-media/src/media/compact.rs",
+    "src-tauri/crates/tm-media/src/catalog.rs",
+    "src-tauri/crates/tm-media/src/credentials.rs",
+    "src-tauri/crates/tm-media/src/media.rs"
   ],
   "tags": ["grok", "ccswitch", "upgrade", "restore", "mcp"],
   "accountProfile": "full",
@@ -54,6 +59,7 @@
   },
   "verifyAuto": [
     { "block": "cli_version_ok", "binary": "grok" },
+    { "block": "cli_version_ok", "binary": "tm-media", "expectContains": "tm-media " },
     { "block": "file_exists", "path": "~/.cc-switch/matrix-setup-backups/grok-config.toml.orig" },
     {
       "block": "toml_assert",
@@ -66,6 +72,7 @@
         "model.grok-4.7.api_key",
         "model.grok-4.7.api_backend",
         "mcp_servers.tm-media.command",
+        "mcp_servers.tm-media.args",
         "mcp_servers.tm-media.enabled",
         "ui.theme",
         "model.my-local.model"
@@ -75,6 +82,7 @@
         "model.grok-4.7.name": "Grok 4.7",
         "model.grok-4.7.api_backend": "responses",
         "mcp_servers.tm-media.enabled": true,
+        "mcp_servers.tm-media.args": ["serve", "--host", "grok"],
         "ui.theme": "dark",
         "model.my-local.model": "local-llm"
       }

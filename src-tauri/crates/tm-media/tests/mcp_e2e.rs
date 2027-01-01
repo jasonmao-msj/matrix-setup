@@ -256,7 +256,7 @@ fn cli_version_and_self_check_never_leak_secret() {
     assert!(ver_out.starts_with("tm-media "));
 
     let sc = Command::new(bin_path())
-        .arg("--self-check")
+        .args(["--self-check", "--host", "grok"])
         .env("TM_MEDIA_HOME", tmp.path())
         .env_remove("TM_MEDIA_API_KEY")
         .env_remove("TM_MEDIA_GATEWAY_URL")
@@ -517,11 +517,12 @@ fn full_mcp_stdio_flow_with_mock_gateway() {
     write_grok_config(tmp.path(), &gateway.base_url);
 
     let mut child = Command::new(bin_path())
+        .env("TM_MEDIA_LEGACY_TOOLS", "1")
         .env("TM_MEDIA_HOME", tmp.path())
         .env("TM_MEDIA_POLL_INTERVAL_MS", "20")
         .env("TM_MEDIA_MAX_WAIT_SECS", "5")
-        .env_remove("TM_MEDIA_API_KEY")
-        .env_remove("TM_MEDIA_GATEWAY_URL")
+        .env("TM_MEDIA_API_KEY", TEST_SECRET)
+        .env("TM_MEDIA_GATEWAY_URL", &gateway.base_url)
         .env_remove("TM_MEDIA_SITE_URL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1117,12 +1118,13 @@ fn universal_multimodal_v2_e2e_covers_all_modalities_routing_and_security() {
     fs::write(&sample_wav, FAKE_WAV).unwrap();
 
     let mut child = Command::new(bin_path())
+        .env("TM_MEDIA_LEGACY_TOOLS", "1")
         .current_dir(&work_dir)
         .env("TM_MEDIA_HOME", tmp.path())
         .env("TM_MEDIA_POLL_INTERVAL_MS", "20")
         .env("TM_MEDIA_MAX_WAIT_SECS", "5")
-        .env_remove("TM_MEDIA_API_KEY")
-        .env_remove("TM_MEDIA_GATEWAY_URL")
+        .env("TM_MEDIA_API_KEY", TEST_SECRET)
+        .env("TM_MEDIA_GATEWAY_URL", &gateway.base_url)
         .env_remove("TM_MEDIA_SITE_URL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1597,10 +1599,11 @@ fn image_format_detection_auto_extension_and_user_agent_e2e() {
     write_grok_config(tmp.path(), &gateway.base_url);
 
     let mut child = Command::new(bin_path())
+        .env("TM_MEDIA_LEGACY_TOOLS", "1")
         .current_dir(&work_dir)
         .env("TM_MEDIA_HOME", tmp.path())
-        .env_remove("TM_MEDIA_API_KEY")
-        .env_remove("TM_MEDIA_GATEWAY_URL")
+        .env("TM_MEDIA_API_KEY", TEST_SECRET)
+        .env("TM_MEDIA_GATEWAY_URL", &gateway.base_url)
         .env_remove("TM_MEDIA_SITE_URL")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1735,3 +1738,6 @@ fn image_format_detection_auto_extension_and_user_agent_e2e() {
     let status = child.wait().unwrap();
     assert!(status.success());
 }
+
+#[path = "mcp_e2e/compact.rs"]
+mod compact;

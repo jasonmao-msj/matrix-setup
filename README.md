@@ -15,9 +15,17 @@
   - 对齐各 CLI 官方标准落盘目录（`~/.local/bin` 与 Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin`，自动迁移清理 `v0.1 ~ v0.4.2` 旧版私有目录），拒绝复用 npm `.cmd`/`.ps1` 脚本包装器或缺失伴随文件的残缺安装。
   - 内置 Windows 注册表 `Uninstall`（`DisplayVersion` / `UninstallString`）+ `version.dll` PE + `resources/bin/orca.exe --version` 综合版本识别（兼容 Orca `1.4.314+` PE 版本截断为 `1.4.0` 并排除 Microsoft SDK 同名 `Orca.exe`）、运行中 `.exe` 重命名热替换（`.old.<ts>.exe`）、MSI `Global\_MSIExecute`（1618）互斥锁等待、`REG_EXPAND_SZ` 用户 `Path` 无损广播，以及 macOS 静默挂载 `.dmg`（`hdiutil` + `ditto`）提取 `.app`、清除 `com.apple.quarantine` 隔离属性与非管理员 `~/Applications` 自动降级。
 - **CC Switch 零弹窗落盘与配置往返切换**：单事务同步写入 `~/.cc-switch/cc-switch.db` 与四端客户端 Live 配置（兼容 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` / `grokConfigDir` 自定义目录覆写），自动识别运行中 `PROXY_MANAGED` 本地代理拦截并自愈异常残留的孤儿代理占位符；备份用户原配置，支持在界面内随时切换 `Token Matrix` / 原始供应商配置或一键恢复。
-- **统一本地媒体 MCP（`tm-media`）**：自动为已授权的 Codex CLI、Claude Code、Antigravity CLI 与 Grok Build 注册同一个本地 stdio MCP 服务，按服务端媒体目录动态提供生图、生视频等工具，生成结果落盘并返回可点击的本地链接；恢复原配置时一并移除。
+- **统一本地媒体 MCP（`tm-media`）**：自动为已授权的 Codex CLI、Claude Code、Antigravity CLI 与 Grok Build 注册同一个本地 stdio MCP 服务，在 Orca 中通过这些 CLI 使用支持工具调用的模型时，可按需查询当前账号可用的图片、视频、语音合成、3D 与增强服务。每次调用只用当前客户端选中的账号，扩展模型按账号逐次核验，未开放时仅提供经典模型。旧版用户在新版安装助手中完成同步后，重启已打开的 Orca 即可加载新注册。默认只声明一个 `media` 工具，先展示主站人民币报价或经典模型估价，取得用户同意后提交。若提交时原报价已失效，须核实原单，重新报价并再次确认。结果保存到本地并返回可点击的链接。恢复原配置时一并移除 MCP 注册。
 - **多 CLI 顺位 AI 自愈与原位交互式「AI 修复」**：确定性步骤异常或用户主动发起常驻「AI 修复」时，按 `Codex CLI → Claude Code → Antigravity CLI` 顺位在隔离沙箱内结合服务端 `REPAIR_SKILL.md` 限时排障（支持附带最多 3 张 / 单张 ≤ 2 MiB 截图、中途补充说明与交互确认），排障结束后强制交回确定性四关验证器独立复验。
 - **应用内静默升级与脱敏反馈闭环**：启动后携带 `TokenMatrixSetup/<semver>` User-Agent 查询官网 `/api/downloads`（官网不可达时回退 GitHub Release 清单）并在后台静默下载验签，支持一键重启原地替换（Windows 静默 NSIS `/S` + 降权自拉起，macOS 同目录原子交换 + 10 秒健康握手防回滚）及升级后配置/组件/钱包插件增量收敛；全程脱敏写入 `<appData>/logs/setup.log`，支持附带最多 5 张截图（二进制 `multipart/form-data`）通过 `POST /v1/feedback` 提交诊断反馈并返回 36 位回执单号。
+
+## 继续使用安装前的会话
+
+1. 展开安装详情，在对应客户端旁选择原来的供应商。Codex 使用 ChatGPT 订阅时选「ChatGPT 官方」或原来的官方卡片。使用其他中转站时选「安装前原配置」或原来的供应商卡片。
+2. 退出并重开客户端，回到原项目。Codex CLI 可在原项目中运行 `codex resume` 查看已有会话。确认账号、模型和端点正确后再继续。
+3. 登录已过期时，在原客户端重新登录。若自定义来源依赖单独的账号或端点，请先在该来源恢复配置。不要将会话文件或登录文件上传至反馈。
+
+安装助手不迁移、重写或转发历史消息。不同账号、供应商或工作区能否看到同一条会话取决于原客户端。Claude Code、Antigravity 和 Grok Build 同样应先切回原配置并打开原工作区。
 
 ## 本地开发
 

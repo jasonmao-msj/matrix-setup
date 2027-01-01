@@ -49,10 +49,11 @@
 
 本地统一媒体 MCP (src-tauri/crates/tm-media/，独立二进制，随安装包内置于 resources/bundle/tools/)
   ├─ main.rs        : 入口：serve（默认，stdio MCP）、--version、--self-check（脱敏凭据自检 JSON）
-  ├─ mcp.rs         : JSON-RPC 处理；按服务端目录动态暴露工具与 instructions，支持服务端 `mcp` 字段热覆写
-  ├─ catalog.rs     : 拉取 /api/media-pricing 媒体模型目录（失败回退 /v1/models 推断），内存 60s + 磁盘缓存 ~/.cache/token-matrix/tm-media-catalog.json
-  ├─ media.rs       : 图片 / 视频 / 音频 / 3D 生成、异步任务轮询、结果原子落盘并返回可点击本地链接
-  └─ credentials.rs : 依次从 TM_MEDIA_* 环境变量、四端 CLI 配置（兼容 CC Switch 自定义目录）与通用环境变量解析网关地址与 API Key
+  ├─ mcp.rs         : 默认仅声明 media，兼容旧版多工具清单
+  ├─ catalog.rs     : 解析 /api/media-pricing 模型目录和价格，保留旧版的缓存与降级逻辑
+  ├─ media/compact.rs : 按需发现、报价、确认金额、幂等提交、查单与成品下载
+  ├─ media.rs       : 经典模型调用、媒体类型识别与本地文件展示
+  └─ credentials.rs : 读取受管 CLI 配置，兼容 CC Switch 自定义目录
 
 AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, feedback.rs)
   ├─ doctor/mod.rs  : Codex → Claude → Agy 顺位隔离沙箱调用、工具轨迹解析、交互式提问/插话/截图透传
@@ -90,6 +91,8 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
 2. **自定义目录覆写感知**：自动读取 `~/.cc-switch/settings.json` 中的 `claudeConfigDir` / `codexConfigDir` / `agyConfigDir` / `grokConfigDir`，保证落盘、探针与恢复路径和 CC Switch 完全一致。
 3. **原子落盘与往返切换**：单事务 Upsert `cc-switch.db` 供应商记录（含 `app_type = 'grokbuild'`）并同步更新 `~/.cc-switch/settings.json` 当前供应商指针（`currentProviderClaude` / `currentProviderCodex` / `currentProviderAgy` / `currentProviderGrokbuild`）及四端 Live 配置（含 Claude `FABLE` / `OPUS` / `SONNET` / `HAIKU` 四档独立环境变量、Grok `[models].default` + `[model."<model>"]` 单表投影、清理废弃顶层键与未知 Schema 键）。安装后支持在 UI 内一键在 `Token Matrix` 与用户原配置间无损往返切换。
 
+Codex 的会话列表可以按供应商过滤。切换时只调整配置，保留原来的供应商 ID、项目权限和个人 MCP。原中转站占用 `OpenAI` 名称时，受管项使用独立的 `TokenMatrixSetup`，与 CC Switch 卡片保持一致。可识别的 ChatGPT 原生登录与已保存的中转配置分别提供选择入口。切换不回写 `auth.json`、不将刷新凭据复制到卡片或快照、不读取系统钥匙串。只有独立端点的外部卡片才能使用其自带的 API Key。未指定端点的全局 API Key 卡需要用户先在原客户端完成设置。
+
 ### 3.4 确定性四关验收与懒开启免扣探针窗
 
 每个已授权 CLI 必须依次通过 `installer::verify` 四道独立门禁才可标记 `Ready`：
@@ -113,10 +116,35 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
 ### 3.7 本地统一媒体 MCP（`tm-media`）
 
 - **自动注册**：安装与升级收敛时，`installer/tm_media.rs` 将内置 `tm-media` 安装至 `~/.local/bin`，并为已授权 CLI 写入名为 `tm-media` 的 stdio MCP 条目：Grok Build 与 Codex CLI 写各自 `config.toml`，Claude Code 写 `~/.claude.json`，Antigravity CLI 写 `mcp_config.json`（目录均遵循 CC Switch 自定义目录覆写）。保留用户已有 MCP 与其他配置，文件损坏时告警跳过；失败不阻断主流程。
-- **凭据**：运行时从 CLI 配置读取 Token Matrix 网关地址与 API Key，无需单独配置。
-- **动态工具暴露**：`initialize` 与 `tools/list` 按服务端媒体目录（`/api/media-pricing`）中已启用的模态决定暴露哪些工具：`list_media_models` 常驻，`generate_image` / `generate_video` / `generate_audio` / `generate_3d` / `get_media_task` / `invoke_media_model` 按需出现；目录不可用时回退为图片 + 视频。`edit_image`、`get_video_task` 不在列表中但仍可调用。
-- **服务端热覆写**：目录的 `mcp` 字段可覆写 server instructions（≤ 2048 字符）、单个工具描述（≤ 1024 字符）并通过 `enabled` 开关任意工具，未知工具名被忽略。
-- **目录缓存**：发现阶段依次使用内存缓存（60 秒）→ 新鲜磁盘缓存（5 分钟，`~/.cache/token-matrix/tm-media-catalog.json`，按站点与网关地址隔离）→ 1.5 秒在线拉取 → 过期磁盘缓存。
-- **上下文预算**：`mcp.rs` 单测约束默认（图片 + 视频）工具 Schema 与 instructions 合计 < 5500 字符，并校验全部 Schema 为严格 Draft-7。
-- **结果展示**：生成结果原子落盘后返回 `absolute_path`、`file_url`、`markdown` 与 `display_hint`；图片给出内联嵌入，视频 / 音频给出可点击本地链接，便于在 Orca 内置播放器中直接打开。
+- 默认握手与 `tools/list` 不读取凭据或联网，只声明 `media` 一个工具。其 JSON Schema、描述和 instructions 合计不超过 1 KiB。模型清单、规格、价格与可选参数按需获取，只有用户发起媒体任务时占用这部分上下文。
+- 注册只写受管二进制路径及 `serve --host <grok|codex|claude|agy>` 等非敏感配置。旧的空参数注册在升级同步时更新。安装助手如提示待同步，需在助手中完成同步，并重启已打开的 Orca 或相应客户端进程。
+- 每次调用只读对应端当前配置，支持 CC Switch 自定义目录与 UTF-8 BOM。Grok 按 `models.default` 选模型，Codex 按当前 profile 的 `model_provider` 选供应商，无 profile 时按顶层选择。Claude 读取当前服务端环境配置，Antigravity 仅使用已启用的 gateway。缺失、代理占位、身份冲突或第三方地址时停止使用该账号，不尝试其他配置或环境中的 Key。登录状态与报价归属按调用时的网关和密钥复核。
+- 安装助手给 Grok 和 Codex 的地址含 `/v1`，给 Claude 和 Antigravity 的是网关根地址。媒体工具剥离末尾 `/v1` 后使用主站的 `/api/v1/media`。官网只接收匿名目录请求，不能指定账号网关域名。新接口不跟随 HTTP 重定向。MCP 配置不写入密钥，也不使用钱包插件的只读令牌。
+- `list` 从官网 `GET /api/media-pricing` 匿名读取经典目录。另以当前用户的 Bearer 密钥向本机已配置的主站请求 `GET /api/v1/media/models`，仅接收当前账号有权使用的扩展模型。两个来源按显式展示序号合并，再按类别过滤、分页。相同或未指定序号时保留各来源顺序，未指定序号排在末尾。
+- 扩展型号仅在命中名单或全量开放时可用。`spec`、`quote`、`submit` 和 `task` 每次重新读取主站授权目录，查单与下载由主站再次校验身份和任务归属。未登录、无权限、目录返回异常或旧网关无此接口时，仅显示官网明确允许的经典项。旧工具、磁盘缓存和 `/v1/models` 猜测目录均不能补回扩展模型。
 
+#### 3.7.1 单工具调用
+
+| action | 输入 | 返回及约束 |
+|---|---|---|
+| `list` | 可选 `kind`、`page` | 每页最多 8 条，返回型号、类别、人民币起价与计费单位。类别为 `image`、`video`、`audio`、`3d`、`enhance` |
+| `spec` | 精确的 `model` | 仅返回该模型的参数、操作、规格与价格。以实时 `x_spec` 判断时长、档位、参考图等限制 |
+| `quote` | `model`、`params` | 获取人民币报价。用户同意使用的参考媒体可用 HTTPS 地址或 `file:` 加本地路径。此步骤会将请求素材发给网关报价 |
+| `submit` | `quote_id`、字符串 `confirmed_cny` | 宿主必须先向用户展示报价，取得明确授权，再传入批准的人民币上限。工具按万分之一元校验，拒绝超额、换号、过期、下架或更换参数 |
+| `task` | `kind` 和 `task_id`，或单独传 `quote_id` | 查询原任务，完成后从网关下载至当前目录，也可用 `output_dir` 指定已有目录。经典任务另传 `model`，只能按任务号查询 |
+
+`xj-` 模型向 `/api/v1/media/quote` 报价，再按类别选择固定提交路径。两次使用同一份请求体，`X-Media-Quote-Id` 和 `X-Client-Request-Id` 均为报价号。每份请求上限 32 MiB，进程内最多缓存 4 份、合计 48 MiB，使用期限不超过 5 分钟，按本机网关及密钥摘要隔离。重启后不保留素材和提示词。提交回包丢失或状态为 `unknown` 时只查原单，不重新报价下单。余额预占、释放与最终结算以服务端任务状态为准。
+
+扩展目录的 `price_cny` 和 `tiers_cny` 是主站返回的人民币零售单价。安装助手展示该单价和主站的最终报价，不参与定价。分档图片按所选分辨率与张数报价，视频按所选分辨率与秒数报价。语音的 `per_100_chars` 每 100 个 Unicode 字符计一份并向上取整，`per_request` 按次计费。3D 使用贴图档位或网格与贴图的组合档位。未能确定计费时长的按秒增强不开放。
+
+主站在报价和提交时重新核价。若提交返回 `409 invalid_quote`，助手立即清除这份报价并拒绝重投。需先按原报价号核实原单，确认未受理后才能重新报价并取得用户再次确认。已受理的订单按原价处理，不能因价格变化另起订单。
+
+成品按 `output_count` 逐个从网关代理拉取，限制 MIME、文件头和单件大小，使用自动文件名并原子落盘，不覆盖已有文件。返回 `absolute_path`、`file_url` 与 `markdown`，供 Orca 展示。
+
+#### 3.7.2 兼容性
+
+经典型号也使用上述单入口，但报价为目录估算，提交前复核价格。经典接口未提供锁价或幂等能力，每次估价只能提交一次，失败后勿自动重试。旧工具不会将 `xj-` 型号直接发送至经典生成接口。恢复原配置时安装助手按原有流程移除受管 MCP 注册。
+
+独立使用 `tm-media` 时，没有宿主标记就不自动尝试本机其他客户端的配置。此时可显式提供 `TM_MEDIA_API_KEY` 或 `TOKEN_MATRIX_API_KEY`，并按需设置 `TM_MEDIA_GATEWAY_URL` 和 `TM_MEDIA_SITE_URL`。仅独立模式允许用 `TM_MEDIA_LEGACY_TOOLS=1` 启用旧清单。可通过 `tm-media --self-check --host codex` 等命令查看所选宿主的脱敏自检结果。
+
+本地验证使用 `cargo test --locked --manifest-path src-tauri/Cargo.toml -p tm-media`。测试在临时 HOME 与回环网关内运行，覆盖经典和授权目录、名单撤回、切换账号、全量开放、下架拒绝、报价确认、改价失效、同编号重试及代理下载。

@@ -1,0 +1,95 @@
+{
+  "schemaVersion": 1,
+  "id": "E04-zero-balance-feedback",
+  "title": "模型钱包余额为零时仍能提交问题反馈并收到回执",
+  "scene": "E-发版与服务",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/feedback.rs",
+    "src-tauri/src/lib.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/auth.rs",
+    "src/App.vue"
+  ],
+  "tags": [
+    "feedback",
+    "balance",
+    "from-feedback"
+  ],
+  "accountProfile": "no-balance",
+  "fromFeedback": {
+    "date": "2027-01-01",
+    "symptom": "钱包余额为零时提交反馈收到 400 余额不足。",
+    "rootCause": "反馈属于非计费入口。安装余额门槛应继续生效，已验证身份的诊断反馈应独立受理。此用例只验证客户端和本地模拟协议。"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "~/.claude",
+        "~/.claude.json",
+        "~/.codex",
+        "~/.gemini",
+        "~/.grok",
+        "~/.cc-switch",
+        "~/.token-matrix",
+        "$MANAGED_BIN_DIR"
+      ]
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "accountProfile": "no-balance"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install",
+    "testFeedback": true,
+    "steps": [
+      "用本地模拟网关返回零余额，确认安装被拦截。",
+      "在同一轮提交合成反馈，校验网关已收到且客户端保留有效回执。"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "failed",
+      "expectReady": false,
+      "expectMaxProbes": 0,
+      "expectErrorContains": [
+        "余额",
+        "¥10"
+      ],
+      "expectFeedbackReceiptUuid": true
+    },
+    {
+      "block": "mock_gateway_assert",
+      "minBalanceChecks": 1,
+      "minFeedbacks": 1,
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    {
+      "block": "log_no_secret_leak"
+    }
+  ],
+  "verifyManual": [
+    "在本地模拟服务余额为零的场景提交问题反馈，应显示反馈回执，安装入口继续显示余额限制。"
+  ],
+  "cleanup": [
+    {
+      "block": "restore_home_snapshot"
+    }
+  ],
+  "timeoutSeconds": 300
+}

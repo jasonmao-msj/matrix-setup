@@ -1031,6 +1031,7 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
   await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
   const sheet = page.locator(".glass-sheet");
 
+  await expect(sheet.locator(".sheet-session-note")).toContainText("先选用原来的供应商");
   // 2A. Codex（2 供应商）：展示两段开关 [TM | 原配置]，支持一键切换
   const codexRow = sheet.locator(".sheet-row", { hasText: "Codex CLI" });
   await expect(codexRow.getByRole("button", { name: "TM" })).toHaveClass(/active/);
