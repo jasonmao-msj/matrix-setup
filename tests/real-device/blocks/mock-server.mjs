@@ -779,6 +779,9 @@ export const startMockGatewayBlock = {
       : null;
     const unfilteredGatewayCatalog = Boolean(params.unfilteredGatewayCatalog);
     const activeModels = selectModelsForAccountProfile(accountProfile);
+    const feedbackKey = crypto.randomUUID();
+    const session = "fixtureSession=" + crypto.randomUUID();
+    let feedbackStep = "login";
     let gatewayBaseUrl = "";
 
     const state = {
@@ -1004,6 +1007,40 @@ export const startMockGatewayBlock = {
               ],
             });
             return;
+          }
+          if (accountProfile === "no-balance") {
+            // 只有同一账号依次通过认证、取 Key、注销网页会话，才能凭此次领取的 Key 提交。
+            if (method === "POST" && pathname === "/api/auth/login") {
+              if (parsedBody?.email !== ["fixture", "example.invalid"].join("@") ||
+                  parsedBody?.password !== "mock-only" || parsedBody?.remember !== false) {
+                return sendJson(res, 401, {});
+              }
+              feedbackStep = "home";
+              res.setHeader("Set-Cookie", session + "; Path=/; HttpOnly");
+              return sendJson(res, 200, {});
+            }
+            if (req.headers.cookie === session) {
+              if (feedbackStep === "home" && method === "GET" && pathname === "/api/console/home") {
+                feedbackStep = "reveal";
+                return sendJson(res, 200, { key: {}, installerEligible: false, modelWallet: { balanceE4: 0 } });
+              }
+              if (feedbackStep === "reveal" && method === "POST" && pathname === "/api/console/key/reveal") {
+                feedbackStep = "logout";
+                return sendJson(res, 200, { key: feedbackKey });
+              }
+              if (feedbackStep === "logout" && method === "POST" && pathname === "/api/auth/logout") {
+                feedbackStep = "submit";
+                return sendJson(res, 200, {});
+              }
+            }
+            if (method === "POST" && pathname === "/v1/feedback") {
+              if (feedbackStep !== "submit" || req.headers.cookie ||
+                  extractBearerOrMockKey(req.headers) !== feedbackKey ||
+                  [feedbackKey, session, "mock-only"].some((secret) => rawBody.includes(secret))) {
+                return sendJson(res, 403, {});
+              }
+              feedbackStep = "login";
+            }
           }
           if (method === "GET" && pathname === "/api/installer/config") {
             const payload = clientConstraints

@@ -321,6 +321,12 @@
           "markdownDescription": "Enables the setup_submit_feedback command without any pre-configured scope."
         },
         {
+          "description": "Enables the setup_submit_login_feedback command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-setup-submit-login-feedback",
+          "markdownDescription": "Enables the setup_submit_login_feedback command without any pre-configured scope."
+        },
+        {
           "description": "Enables the setup_switch_cli_config command without any pre-configured scope.",
           "type": "string",
           "const": "allow-setup-switch-cli-config",
@@ -475,6 +481,12 @@
           "type": "string",
           "const": "deny-setup-submit-feedback",
           "markdownDescription": "Denies the setup_submit_feedback command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the setup_submit_login_feedback command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-setup-submit-login-feedback",
+          "markdownDescription": "Denies the setup_submit_login_feedback command without any pre-configured scope."
         },
         {
           "description": "Denies the setup_switch_cli_config command without any pre-configured scope.",

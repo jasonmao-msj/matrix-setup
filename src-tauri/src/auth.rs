@@ -543,6 +543,31 @@ pub async fn login_and_fetch_api_key_with_base(
     site_root: &str,
     log: &Diagnostics,
 ) -> Result<WebsiteAuthResult, LoginErrorPayload> {
+    exchange_login(req, site_root, log, LoginPurpose::Install).await
+}
+
+#[derive(PartialEq)]
+enum LoginPurpose {
+    Install,
+    Feedback,
+}
+
+/// 仅供登录页显式提交反馈。独立 Cookie 容器与内存日志，不读取或保存安装器账号。
+pub(crate) async fn feedback_key(
+    req: &EmailLoginRequest,
+    site_root: &str,
+) -> Result<Zeroizing<String>, LoginErrorPayload> {
+    let result = exchange_login(req, site_root, &Diagnostics::in_memory(), LoginPurpose::Feedback)
+        .await?;
+    Ok(result.api_key)
+}
+
+async fn exchange_login(
+    req: &EmailLoginRequest,
+    site_root: &str,
+    log: &Diagnostics,
+    purpose: LoginPurpose,
+) -> Result<WebsiteAuthResult, LoginErrorPayload> {
     let email = normalize_email(&req.email)?;
     let password = Zeroizing::new(req.password.clone());
     if password.is_empty() {
@@ -641,6 +666,29 @@ pub async fn login_and_fetch_api_key_with_base(
         return Err(err);
     }
 
+    let result = authenticated_key(&client, base, &origin, &email, &password, log, purpose).await;
+    // 查询失败、账号未开通或额度受限时，同样注销本次临时会话。
+    best_effort_logout(&client, base, &origin).await;
+    let result = result?;
+    log.record(
+        format!(
+            "[账号登录] 官网邮箱验证通过并获取专属凭据 ({masked_account}，耗时 {}ms)",
+            started.elapsed().as_millis()
+        ),
+        Some(&result.api_key),
+    );
+    Ok(result)
+}
+
+async fn authenticated_key(
+    client: &Client,
+    base: &str,
+    origin: &str,
+    email: &str,
+    password: &str,
+    log: &Diagnostics,
+    purpose: LoginPurpose,
+) -> Result<WebsiteAuthResult, LoginErrorPayload> {
     // 2. GET /api/console/home（检查用户信息与是否已激活 Key）
     let home_url = format!("{base}/api/console/home");
     let home_resp = client
@@ -653,11 +701,10 @@ pub async fn login_and_fetch_api_key_with_base(
     let home_status = home_resp.status();
     let home_body = read_bounded_body(home_resp).await?;
     if !home_status.is_success() {
-        best_effort_logout(&client, base, &origin).await;
         return Err(classify_login_error(
             home_status.as_u16(),
             &home_body,
-            &password,
+            password,
         ));
     }
 
@@ -667,7 +714,7 @@ pub async fn login_and_fetch_api_key_with_base(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&email)
+        .unwrap_or(email)
         .to_owned();
     let nickname = ["/user/nickname", "/user/username", "/user/name"]
         .into_iter()
@@ -681,12 +728,11 @@ pub async fn login_and_fetch_api_key_with_base(
         });
 
     if home_doc.get("key").is_none_or(Value::is_null) {
-        best_effort_logout(&client, base, &origin).await;
         log.record(
-            format!("[账号登录] 账号尚未生成 API Key ({masked_account})"),
-            Some(&password),
+            format!("[账号登录] 账号尚未生成 API Key ({})", mask_email(email)),
+            Some(password),
         );
-        let notice = extract_server_notice(&home_doc, &password)
+        let notice = extract_server_notice(&home_doc, password)
             .unwrap_or_else(|| "该账号尚未开通模型钱包，请先前往官网充值".into());
         let action_path = extract_server_action_path(&home_doc)
             .unwrap_or_else(|| WALLET_RECHARGE_PATH.to_owned());
@@ -697,51 +743,54 @@ pub async fn login_and_fetch_api_key_with_base(
         ));
     }
 
-    // 2.5 POST /api/console/model-wallet（实时向平台同步模型钱包余额与订阅门禁，避免 60s 缓存误判；失败时回退 home 副本）
-    let mut mw_doc_opt: Option<Value> = None;
-    let mw_url = format!("{base}/api/console/model-wallet");
-    if let Ok(mw_resp) = client
-        .post(&mw_url)
-        .header("Origin", &origin)
-        .json(&json!({}))
-        .send()
-        .await
-    {
-        if mw_resp.status().is_success() {
-            if let Ok(mw_body) = read_bounded_body(mw_resp).await {
-                if let Ok(mw_doc) = serde_json::from_slice::<Value>(&mw_body) {
-                    mw_doc_opt = Some(mw_doc);
+    // 反馈只验证本人账号与已有 Key，不触发安装规划或模型钱包刷新。
+    if purpose == LoginPurpose::Install {
+        // 2.5 POST /api/console/model-wallet（实时向平台同步模型钱包余额与订阅门禁，避免 60s 缓存误判；失败时回退 home 副本）
+        let mut mw_doc_opt: Option<Value> = None;
+        let mw_url = format!("{base}/api/console/model-wallet");
+        if let Ok(mw_resp) = client
+            .post(&mw_url)
+            .header("Origin", origin)
+            .json(&json!({}))
+            .send()
+            .await
+        {
+            if mw_resp.status().is_success() {
+                if let Ok(mw_body) = read_bounded_body(mw_resp).await {
+                    if let Ok(mw_doc) = serde_json::from_slice::<Value>(&mw_body) {
+                        mw_doc_opt = Some(mw_doc);
+                    }
                 }
             }
         }
-    }
-    if let LoginEligibilityDecision::Block {
-        message,
-        action_path,
-        balance_e4,
-        min_e4,
-    } = evaluate_login_eligibility(&home_doc, mw_doc_opt.as_ref(), &password)
-    {
-        best_effort_logout(&client, base, &origin).await;
-        log.record(
-            format!(
-                "[账号登录] 账号未满足安装门槛 ({masked_account}, balanceE4={:?}, minE4={min_e4}, actionPath={action_path})",
-                balance_e4
-            ),
-            Some(&password),
-        );
-        return Err(LoginErrorPayload::with_action(
-            "INSUFFICIENT_QUOTA",
+        if let LoginEligibilityDecision::Block {
             message,
             action_path,
-        ));
+            balance_e4,
+            min_e4,
+        } = evaluate_login_eligibility(&home_doc, mw_doc_opt.as_ref(), password)
+        {
+            let masked_account = mask_email(email);
+            log.record(
+                format!(
+                    "[账号登录] 账号未满足安装门槛 ({masked_account}, balanceE4={:?}, minE4={min_e4}, actionPath={action_path})",
+                    balance_e4
+                ),
+                Some(password),
+            );
+            return Err(LoginErrorPayload::with_action(
+                "INSUFFICIENT_QUOTA",
+                message,
+                action_path,
+            ));
+        }
     }
 
     // 3. POST /api/console/key/reveal（按需获取完整明文 Key）
     let reveal_url = format!("{base}/api/console/key/reveal");
     let reveal_resp = client
         .post(&reveal_url)
-        .header("Origin", &origin)
+        .header("Origin", origin)
         .json(&json!({}))
         .send()
         .await
@@ -753,9 +802,6 @@ pub async fn login_and_fetch_api_key_with_base(
     let reveal_code = reveal_status.as_u16();
     let reveal_body = read_bounded_body(reveal_resp).await?;
 
-    // 4. 无论揭露成功与否，立刻销毁桌面端临时网页会话
-    best_effort_logout(&client, base, &origin).await;
-
     if reveal_code == 404 {
         return Err(LoginErrorPayload::with_action(
             "NO_API_KEY",
@@ -764,7 +810,7 @@ pub async fn login_and_fetch_api_key_with_base(
         ));
     }
     if !reveal_status.is_success() {
-        return Err(classify_login_error(reveal_code, &reveal_body, &password));
+        return Err(classify_login_error(reveal_code, &reveal_body, password));
     }
 
     let reveal_doc: Value = serde_json::from_slice(&reveal_body)
@@ -776,15 +822,6 @@ pub async fn login_and_fetch_api_key_with_base(
 
     let validated_key = validate_api_key(raw_key)
         .map_err(|msg| LoginErrorPayload::new("OTHER", msg))?;
-
-    log.record(
-        format!(
-            "[账号登录] 官网邮箱验证通过并获取专属凭据 ({masked_account}，耗时 {}ms)",
-            started.elapsed().as_millis()
-        ),
-        Some(&validated_key),
-    );
-
     Ok(WebsiteAuthResult {
         email: resolved_email,
         nickname,
@@ -946,6 +983,94 @@ mod tests {
                 "malicious action_path must be rejected: {malicious}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn login_feedback_uses_only_the_fresh_account_and_logs_out_before_sending() {
+        use crate::feedback::{FeedbackRequest, submit_login_feedback};
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let root = format!("http://{}", listener.local_addr().unwrap());
+        let endpoint = format!("{root}/v1/feedback");
+        let server = tokio::spawn(async move {
+            // 普通登录、密码错误、两步码失效、无 Key、重新核验成功。不得读取旧凭据代发。
+            for (step, expected_path) in [
+                "/api/auth/login", "/api/console/home", "/api/console/model-wallet", "/api/auth/logout",
+                "/api/auth/login", "/api/auth/login",
+                "/api/auth/login", "/api/console/home", "/api/auth/logout",
+                "/api/auth/login", "/api/console/home", "/api/console/key/reveal", "/api/auth/logout",
+                "/v1/feedback",
+            ].iter().enumerate() {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let (method, path, headers, body) = read_http_request(&mut socket).await;
+                assert_eq!(&path, expected_path);
+                assert_eq!(method, if path == "/api/console/home" { "GET" } else { "POST" });
+                let headers = headers.to_ascii_lowercase();
+                if path == "/api/auth/login" {
+                    assert!(!headers.contains("cookie:"));
+                    let params: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(params["remember"], false);
+                    if step == 4 || step == 5 {
+                        let reason = if step == 4 { "INVALID_CREDENTIALS" } else { "TOTP_INVALID" };
+                        let err = json!({"reason":reason}).to_string();
+                        write_http_json(&mut socket, 401, &[], &err).await;
+                        continue;
+                    }
+                    if step == 9 {
+                        assert!(params["totpCode"] == "123456");
+                    }
+                    let session = format!("session=fixture{step}; Path=/; HttpOnly");
+                    write_http_json(&mut socket, 200, &[("Set-Cookie", &session)], "{}").await;
+                } else if path == "/v1/feedback" {
+                    assert!(!headers.contains("cookie:"));
+                    assert!(headers.lines().any(|l| {
+                        l.starts_with("authorization:") && l.ends_with("fixture-only-current")
+                    }));
+                    for secret in ["fixture-only-current", "fixture-only-other", "pass-for-test", "123456", "session=", "@"] {
+                        assert!(!body.contains(secret));
+                    }
+                    let report: Value = serde_json::from_str(&body).unwrap();
+                    assert_eq!(report["stage"], "catalog");
+                    assert_eq!(report["categories"], json!(["密钥与权限"]));
+                    assert!(report["description"].as_str().unwrap().contains("登录反馈"));
+                    write_http_json(&mut socket, 201, &[], r#"{"id":"00000000-0000-4000-8000-000000000004"}"#).await;
+                } else {
+                    let session = if step < 4 { 0 } else if step < 9 { 6 } else { 9 };
+                    assert!(headers.contains(&format!("cookie: session=fixture{session}")));
+                    assert!(!headers.contains("authorization:"));
+                    let reply = match step {
+                        7 => r#"{"key":null}"#,
+                        1 | 2 | 10 => r#"{"key":{},"installerEligible":false,"modelWallet":{"balanceE4":0}}"#,
+                        11 => r#"{"key":"fixture-only-current"}"#,
+                        _ => "{}",
+                    };
+                    write_http_json(&mut socket, 200, &[], reply).await;
+                }
+            }
+        });
+        let mut login = EmailLoginRequest {
+            email: ["fixture", "example.invalid"].join("@"),
+            password: "pass-for-test".into(),
+            totp_code: None,
+        };
+        let err = login_and_fetch_api_key_with_base(&login, &root, &Diagnostics::in_memory())
+            .await.unwrap_err();
+        assert_eq!(err.code, "INSUFFICIENT_QUOTA");
+        let request: FeedbackRequest = serde_json::from_value(json!({
+            "platform":null, "categories":["密钥与权限"],
+            "description":"登录反馈 pass-for-test 123456 fixture-only-current",
+            "apiKeyOverride":"fixture-only-other",
+        })).unwrap();
+        assert!(request.api_key_override.is_none());
+        for (code, totp) in [("INVALID_CREDENTIALS", None), ("TOTP_INVALID", Some("000000")), ("NO_API_KEY", None)] {
+            login.totp_code = totp.map(String::from);
+            let error = submit_login_feedback(&login, request.clone(), &root, &endpoint)
+                .await.unwrap_err();
+            assert_eq!(error.code, code);
+        }
+        login.totp_code = Some("123456".into());
+        let receipt = submit_login_feedback(&login, request, &root, &endpoint).await.unwrap();
+        assert_eq!(receipt.id, "00000000-0000-4000-8000-000000000004");
+        server.await.unwrap();
     }
 
     #[tokio::test]

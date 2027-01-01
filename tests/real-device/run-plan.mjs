@@ -217,7 +217,8 @@ function runAutorunExecutable(
       MATRIX_SETUP_E2E_KEY_STDIN: "1",
     };
     if (testFeedback) {
-      env.MATRIX_SETUP_AUTORUN_TEST_FEEDBACK = "1";
+      env.MATRIX_SETUP_AUTORUN_TEST_FEEDBACK =
+        ctx.mockGateway?.state?.accountProfile === "no-balance" ? "login" : "1";
     }
     if (checkUpdate) {
       env.MATRIX_SETUP_AUTORUN_CHECK_UPDATE = "1";
