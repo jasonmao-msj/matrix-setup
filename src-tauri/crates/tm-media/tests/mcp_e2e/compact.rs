@@ -45,6 +45,7 @@ impl Session {
             .clone()
     }
 
+    #[track_caller]
     fn call(&mut self, args: Value) -> Value {
         let (err, text) = call_tool(&mut self.input, &mut self.output, 2, "media", args);
         assert!(!text.contains(TEST_SECRET) && !text.contains("never-expose"));
@@ -715,6 +716,17 @@ experimental_bearer_token = "PROXY_MANAGED"
             .env("TM_MEDIA_HOME", home.path())
             .env("TM_MEDIA_GATEWAY_URL", base)
             .env("TM_MEDIA_SITE_URL", base);
+        // Windows 的本地网络服务依赖系统目录。保留环境隔离，只给子进程
+        // 提供系统路径和测试目录，不继承宿主的代理、账号或凭据。
+        #[cfg(windows)]
+        {
+            let root = std::env::var_os("SystemRoot").expect("Windows 缺少 SystemRoot");
+            cmd.env("SystemRoot", &root)
+                .env("WINDIR", &root)
+                .env("USERPROFILE", home.path())
+                .env("TEMP", home.path())
+                .env("TMP", home.path());
+        }
         if let Some(host) = host {
             cmd.args(["serve", "--host", host])
                 .env("TM_MEDIA_LEGACY_TOOLS", "1")
