@@ -13,8 +13,12 @@
 构建与制品层 (scripts/)
   ├─ bundle-catalog.json          : 6 大官方原生制品版本、URL、SHA-256 与最低版本下限
   ├─ prepare-bundle.mjs           : 生成 thin（导出预压缩包 + 精简清单）或 offline（内嵌 payload/）资源
+  ├─ update-catalog.mjs           : 巡检各组件上游最新版本并回写 bundle-catalog.json
+  ├─ sync-version.mjs             : 锁步同步 package.json / tauri.conf.json / Cargo.toml / tm-media Cargo.toml / 两份 lock 文件的版本号
   ├─ windows-sign.mjs             : Tauri Windows signCommand（覆盖主程序、NSIS 插件、uninstall.exe 与安装包）
+  ├─ e2e-verify-installer.mjs     : 安装包制品完整性核验（组件双重 SHA-256、原生 CLI 与内置 tm-media `--version` 启动）
   ├─ generate-release-manifest.mjs: 规范化产物命名并输出 release-manifest.json / components-manifest.json
+  ├─ upload-release-assets.mjs    : 并发上传 Release 产物至草稿 Release
   └─ sync-release-to-cos.mjs      : 分片并发直推 COS/S3，供草稿 Release 原子转正前就绪国内镜像
 
 桌面宿主、鉴权与在线升级层 (src-tauri/src/)
@@ -37,8 +41,18 @@
   ├─ desktop.rs     : Windows 注册表 DisplayVersion/UninstallString + PE + orca.exe --version 综合检测（排除微软 SDK 同名 Orca.exe）、MSI 1618 锁轮询与 NSIS 静默安装；macOS hdiutil 挂载 .dmg + ditto 提取 .app 去隔离与 ~/Applications 降级
   ├─ env.rs         : Windows HKCU\Environment\Path（严格保留 REG_EXPAND_SZ + WM_SETTINGCHANGE）与 Unix 登录 Shell PATH 置顶
   ├─ ccswitch.rs    : 零弹窗单事务写入 cc-switch.db + 四端 Live 配置（含 Grok Build `grokbuild`、`~/.grok/config.toml`、自定义目录覆写、PROXY_MANAGED 拦截与孤儿代理自愈）
-  ├─ orca_plugin.rs : 内嵌 8 文件离线 Orca 钱包插件释放至 ~/.token-matrix/orca-wallet-plugin/current、双实例去重升级、fail-closed 审批与绑定 keyFingerprint 的一次性只读交接
-  └─ verify.rs      : 确定性四关验收（入口一致 → 制品完整 → 配置清洁 → 隔离沙箱多模型并发探针）
+  ├─ orca_plugin.rs : 内嵌离线 Orca 钱包插件释放至 ~/.token-matrix/orca-wallet-plugin/current、双实例去重升级、fail-closed 审批与绑定 keyFingerprint 的一次性只读交接
+  ├─ tm_media.rs    : 内置 tm-media 二进制按 SHA-256 去重原子安装至 ~/.local/bin，并在 Grok / Codex / Claude / Agy 四端配置幂等注册 stdio MCP；恢复原配置时精准移除
+  ├─ verify.rs      : 确定性四关验收（入口一致 → 制品完整 → 配置清洁 → 隔离沙箱多模型并发探针）
+  ├─ proc_exec.rs   : 子进程执行原语：NSIS / MSI 静默安装（空管道 + 超时清扫进程树，Windows 基于 Job Object）与带超时的同步输出捕获
+  └─ fs_ops.rs      : 跨平台原子写入（0600 / 保留原权限 / 0755 三种权限策略、只读文件留档）与 Windows 文件锁退避重试的 rename / 目录提交
+
+本地统一媒体 MCP (src-tauri/crates/tm-media/，独立二进制，随安装包内置于 resources/bundle/tools/)
+  ├─ main.rs        : 入口：serve（默认，stdio MCP）、--version、--self-check（脱敏凭据自检 JSON）
+  ├─ mcp.rs         : JSON-RPC 处理；按服务端目录动态暴露工具与 instructions，支持服务端 `mcp` 字段热覆写
+  ├─ catalog.rs     : 拉取 /api/media-pricing 媒体模型目录（失败回退 /v1/models 推断），内存 60s + 磁盘缓存 ~/.cache/token-matrix/tm-media-catalog.json
+  ├─ media.rs       : 图片 / 视频 / 音频 / 3D 生成、异步任务轮询、结果原子落盘并返回可点击本地链接
+  └─ credentials.rs : 依次从 TM_MEDIA_* 环境变量、四端 CLI 配置（兼容 CC Switch 自定义目录）与通用环境变量解析网关地址与 API Key
 
 AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, feedback.rs)
   ├─ doctor/mod.rs  : Codex → Claude → Agy 顺位隔离沙箱调用、工具轨迹解析、交互式提问/插话/截图透传
@@ -58,7 +72,7 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
 
 ### 3.2 官方标准 CLI 落盘布局与 Windows 专项加固
 
-为保证用户离开安装助手后在任意终端、IDE 或第三方工具中升级和调用行为完全符合官方预期，自 `v0.5.0` 起统一采用各 CLI 官方原生目录布局（Stage 0 自动清理历史 `%LOCALAPPDATA%\TokenMatrix\bin` 残留与旧 `PATH` 项）：
+为保证用户离开安装助手后在任意终端、IDE 或第三方工具中升级和调用行为完全符合官方预期，统一采用各 CLI 官方原生目录布局（预检阶段自动清理 v0.1~v0.4.2 遗留的 `%LOCALAPPDATA%\TokenMatrix\bin` 与旧 `PATH` 项）：
 
 1. **目录布局**：
    - **Codex CLI**：完整解包官方 `codex-package`（含 `codex`、`codex-code-mode-host`、`rg`、按需 `codex-exec-server`、Windows `codex-command-runner` / `codex-windows-sandbox-setup` 沙箱伴随组件与 `codex-package.json`）至 `~/.codex/packages/standalone/current`，可见入口落盘于 Windows `%LOCALAPPDATA%\Programs\OpenAI\Codex\bin\codex.exe`、macOS `~/.local/bin/codex`。
@@ -91,8 +105,18 @@ AI 排障与诊断反馈层 (src-tauri/src/doctor/, repair.rs, diagnostics.rs, f
 
 ### 3.6 内嵌 Orca 钱包插件离线安装与零登录只读交接
 
-- **离线内嵌与稳定目录**：二进制直接内嵌 `token-matrix-orca-wallet` 精简 8 个运行文件（位于 `src-tauri/resources/orca-wallet-plugin/`，与 `EMBEDDED_WALLET_PLUGIN_VERSION`、`orca-plugin.json`、`src/worker.ts` 三方锁步校验），安装/升级 Orca 时幂等释放至稳定目录 `~/.token-matrix/orca-wallet-plugin/current` 并自动清理历史 `v1.0.0`/`v1.1.0` 目录，零 GitHub 外网依赖。
+- **离线内嵌与稳定目录**：二进制直接内嵌 `token-matrix-orca-wallet` 精简运行文件（位于 `src-tauri/resources/orca-wallet-plugin/`，与 `EMBEDDED_WALLET_PLUGIN_VERSION`、`orca-plugin.json`、`src/worker.ts` 三方锁步校验），安装/升级 Orca 时幂等释放至稳定目录 `~/.token-matrix/orca-wallet-plugin/current` 并自动清理历史 `v1.0.0`/`v1.1.0` 目录，零 GitHub 外网依赖。
 - **双实例去重与 fail-closed 审批**：通过 `orca plugin list --json` 识别全部钱包实例；若存在旧版或共存 `jasonmao-msj.wallet`，先行卸载去重避免双钱包并存；对已装 `local.wallet` 优先原地 `update`（源目录变更或失败时确保写入交接凭据并卸载重装），任何 `exit=3` 审批挑战均严格校验 `execution == "trusted-worker"`、4 项只读能力白名单与合法 `pluginKey`。
 - **指纹绑定与跨账号零残留交接**：通过 `POST /api/plugin/oauth/exchange-installer` 换发仅具 `wallet:read` 权限的 `tmo_...` 只读凭据，绑定当前 API Key 非敏感 `keyFingerprint` 原子写入 `~/.token-matrix/orca-wallet-handoff.json`（Unix `0600`）；`disconnect_key` / 登录 / 切换账号时立即清理磁盘交接文件，插件启动时无论是否已登录均检查并销毁该文件（切号时清空旧账号缓存并覆写钥匙串）。
 - **Orca 宿主延迟就绪监听与升级收敛补装**：若安装结束或升级收敛（`reconcile_after_upgrade_inner` 阶段 2B）时 Orca 桌面宿主尚未运行（`HostNotReady`），安装器会先落盘只读交接凭据并拉起单飞后台监听器（`arm_orca_wallet_plugin_watcher`，最多守候 5 分钟等待 Orca 进程启动，用户点击「打开 Orca」时亦主动激活；检测到进程后预热 2 秒并最多重试 12 次），在 Orca 宿主就绪后自动完成插件离线安装与审批。
+
+### 3.7 本地统一媒体 MCP（`tm-media`）
+
+- **自动注册**：安装与升级收敛时，`installer/tm_media.rs` 将内置 `tm-media` 安装至 `~/.local/bin`，并为已授权 CLI 写入名为 `tm-media` 的 stdio MCP 条目：Grok Build 与 Codex CLI 写各自 `config.toml`，Claude Code 写 `~/.claude.json`，Antigravity CLI 写 `mcp_config.json`（目录均遵循 CC Switch 自定义目录覆写）。保留用户已有 MCP 与其他配置，文件损坏时告警跳过；失败不阻断主流程。
+- **凭据**：运行时从 CLI 配置读取 Token Matrix 网关地址与 API Key，无需单独配置。
+- **动态工具暴露**：`initialize` 与 `tools/list` 按服务端媒体目录（`/api/media-pricing`）中已启用的模态决定暴露哪些工具：`list_media_models` 常驻，`generate_image` / `generate_video` / `generate_audio` / `generate_3d` / `get_media_task` / `invoke_media_model` 按需出现；目录不可用时回退为图片 + 视频。`edit_image`、`get_video_task` 不在列表中但仍可调用。
+- **服务端热覆写**：目录的 `mcp` 字段可覆写 server instructions（≤ 2048 字符）、单个工具描述（≤ 1024 字符）并通过 `enabled` 开关任意工具，未知工具名被忽略。
+- **目录缓存**：发现阶段依次使用内存缓存（60 秒）→ 新鲜磁盘缓存（5 分钟，`~/.cache/token-matrix/tm-media-catalog.json`，按站点与网关地址隔离）→ 1.5 秒在线拉取 → 过期磁盘缓存。
+- **上下文预算**：`mcp.rs` 单测约束默认（图片 + 视频）工具 Schema 与 instructions 合计 < 5500 字符，并校验全部 Schema 为严格 Draft-7。
+- **结果展示**：生成结果原子落盘后返回 `absolute_path`、`file_url`、`markdown` 与 `display_hint`；图片给出内联嵌入，视频 / 音频给出可点击本地链接，便于在 Orca 内置播放器中直接打开。
 

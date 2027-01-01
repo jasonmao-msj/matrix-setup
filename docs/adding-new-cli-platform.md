@@ -35,8 +35,9 @@
 4. **官方原生落盘与 PATH（Rust）**
    - [src-tauri/src/installer/preflight.rs](../src-tauri/src/installer/preflight.rs) & [src-tauri/src/installer/cli.rs](../src-tauri/src/installer/cli.rs)：按官方安装脚本规范定义标准二进制路径（若非 `~/.local/bin`，同步加入 `official_cli_path_dirs`）并实现原子安装与 Windows 运行中热替换。
    - [src-tauri/src/installer/env.rs](../src-tauri/src/installer/env.rs)：在 `detect_shadowed_cli_binaries` 追加阴影路径检测目标；`ensure_user_paths` 会一次性将所有官方目录写入单个 `# >>> token-matrix setup >>>` 区块。
-5. **CC Switch 静默落盘与 Live 配置同步（Rust）**
+5. **CC Switch 静默落盘、Live 配置同步与媒体 MCP 注册（Rust）**
    - [src-tauri/src/installer/ccswitch.rs](../src-tauri/src/installer/ccswitch.rs)：先以 `farion1231/cc-switch` 源码核实 `app_type`、`settings_config` Schema 与 `*ConfigDir` / `currentProvider*` 键名，再实现 `write_<cli>_live`、`is_<cli>_*_token_matrix`、代理占位检测、DB Upsert、切回/恢复原配置及单组件卸载清理。
+   - [src-tauri/src/installer/tm_media.rs](../src-tauri/src/installer/tm_media.rs)：在 `sync_tm_media_mcp_configs`、`cli_mcp_config_matches` 与 `remove_tm_media_mcp_configs` 中补齐该 CLI 的 MCP 配置文件与条目格式；如需让 `tm-media` 从该 CLI 配置读取凭据，同步修改 [src-tauri/crates/tm-media/src/credentials.rs](../src-tauri/crates/tm-media/src/credentials.rs)。
 6. **四关确定性验收与隔离探针（Rust）**
    - [src-tauri/src/installer/verify.rs](../src-tauri/src/installer/verify.rs)：补齐 `verify_cli_version`、`verify_orca_cli_readiness`（关 3 配置清洁 + 宿主环境变量冲突提醒）与 `probe_agent_connection`（关 4 隔离沙箱 + 注入 `X-TM-Install-Probe` 免扣请求头）。
 7. **老用户平滑升级与编排流水线（Rust）**
