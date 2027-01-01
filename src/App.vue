@@ -1087,6 +1087,7 @@ function effectiveProviders(row: ComponentRow): CliProviderOption[] {
 function shortProviderLabel(opt: CliProviderOption): string {
   if (opt.isTokenMatrix) return "TM";
   if (opt.name === "ChatGPT 官方") return "ChatGPT";
+  if (opt.isOriginal && opt.name.endsWith(" 官方")) return "官方";
   if (opt.isOriginal) return "原配置";
   return opt.name.length > 8 ? `${opt.name.slice(0, 7)}…` : opt.name;
 }
@@ -3801,6 +3802,12 @@ async function copyText(text: string, label: string) {
           <div class="drawer-shell" :class="{ open: showDetails }" :aria-hidden="!showDetails">
           <div class="drawer-inner" :inert="!showDetails">
             <div class="glass-surface glass-sheet" aria-label="安装详情">
+              <p v-if="!state.running && orderedRows.some(row => effectiveProviders(row).length > 1)" class="sheet-session-note">
+                续聊前请切回原服务商，重启客户端，在原项目中选中原会话。
+                <span v-if="orderedRows.some(row => row.configMode === 'external' && row.id !== 'codex' && effectiveProviders(row).some(p => p.isTokenMatrix))">
+                  从其他中转切到官方时，可先选 TM，再选官方。
+                </span>
+              </p>
               <div
                 v-for="row in orderedRows"
                 :key="row.id"
@@ -3931,10 +3938,6 @@ async function copyText(text: string, label: string) {
                   </template>
                 </div>
               </div>
-
-              <p v-if="!state.running && orderedRows.some(row => row.installed && row.id === 'codex' && effectiveProviders(row).length > 1)" class="sheet-session-note">
-                继续旧会话前，先选用原来的供应商，再重启客户端并打开原项目。
-              </p>
 
               <!-- 抽屉底栏：安装目录 + 轻量重装与恢复原配置 -->
               <div class="sheet-meta">

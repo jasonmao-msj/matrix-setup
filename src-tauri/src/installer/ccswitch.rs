@@ -10,6 +10,10 @@
 //!    `import_default_config` 原生吸纳已落盘的 Live 配置。
 
 mod codex;
+mod native;
+#[cfg(test)]
+mod native_tests;
+use native::Native;
 #[cfg(test)]
 mod compatibility_tests;
 
@@ -360,6 +364,7 @@ fn clear_cached_tm_snapshots_for_cli(backup_dir: &Path, id: ComponentId) {
     };
     for label in labels {
         let tm_path = backup_dir.join(format!("{label}.tm"));
+        let _ = fs::remove_file(backup_dir.join(format!("{label}.tm-dir")));
         if tm_path.is_file() {
             let _ = fs::remove_file(tm_path);
         }
@@ -403,10 +408,7 @@ fn snapshot_live_tm_files_for_cli(
             let settings_path = cfg_dirs.claude_dir.join("settings.json");
             let raw = fs::read_to_string(&settings_path).unwrap_or_default();
             if is_claude_json_token_matrix(&raw, gw_lower) {
-                atomic_write_bytes(
-                    &backup_dir.join("claude-settings.json.tm"),
-                    raw.as_bytes(),
-                )?;
+                Native::for_client(cfg_dirs, id).unwrap().save_snapshot(backup_dir, raw.as_bytes())?;
             }
         }
         ComponentId::Agy => {
@@ -415,7 +417,7 @@ fn snapshot_live_tm_files_for_cli(
             if !is_agy_json_token_matrix(&raw, gw_lower) {
                 return Ok(());
             }
-            atomic_write_bytes(&backup_dir.join("agy-config.json.tm"), raw.as_bytes())?;
+            Native::for_client(cfg_dirs, id).unwrap().save_snapshot(backup_dir, raw.as_bytes())?;
             let cli_settings = home_dir
                 .join(".gemini")
                 .join("antigravity-cli")
@@ -430,7 +432,7 @@ fn snapshot_live_tm_files_for_cli(
             let grok_path = cfg_dirs.grok_dir.join("config.toml");
             let raw = fs::read_to_string(&grok_path).unwrap_or_default();
             if is_grok_toml_token_matrix(&raw, gw_lower) {
-                atomic_write_bytes(&backup_dir.join("grok-config.toml.tm"), raw.as_bytes())?;
+                Native::for_client(cfg_dirs, id).unwrap().save_snapshot(backup_dir, raw.as_bytes())?;
             }
         }
         _ => {}
@@ -566,11 +568,17 @@ pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigSt
         ComponentId::Claude => {
             let orig = backup_dir.join("claude-settings.json.orig");
             let orig_raw = fs::read_to_string(&orig).unwrap_or_default();
-            let orig_valid = !orig_raw.trim().is_empty()
-                && !is_claude_json_token_matrix(&orig_raw, &gw_lower);
+            let local = backup_dir.join("claude-settings.local.json.orig");
+            let local_only = !orig.exists() && local.is_file();
+            let orig_valid = local_only || (!orig_raw.trim().is_empty()
+                && !is_claude_json_token_matrix(&orig_raw, &gw_lower));
             let live = fs::read_to_string(cfg_dirs.claude_dir.join("settings.json"))
                 .unwrap_or_default();
-            let matches_orig = orig_valid && live.trim() == orig_raw.trim();
+            let matches_orig = if local_only {
+                fs::read(&local).is_ok_and(|prior| {
+                    fs::read(cfg_dirs.claude_dir.join("settings.local.json")).is_ok_and(|now| now == prior)
+                })
+            } else { orig_valid && live.trim() == orig_raw.trim() };
             (
                 orig_valid,
                 is_claude_json_token_matrix(&live, &gw_lower),
@@ -624,12 +632,25 @@ pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigSt
     };
 
     let mut providers = read_ccswitch_providers_for_app(home_dir, app_type, &gw_lower);
+    let candidate = Native::candidate(home_dir, &cfg_dirs, id, &backup_dir)
+        .filter(|entry| providers.iter().all(|p| !p.is_original || p.name == entry.name));
+    let native = candidate.as_ref().filter(|entry| {
+        entry.extra_settings_clear(home_dir, &cfg_dirs)
+            && (live_is_tm || (entry.same_directory(&backup_dir)
+                && entry.snapshot(&backup_dir).is_file() && entry.is_default(&entry.live)))
+    });
+    // 从自定义中转切换时，不展示无法安全应用的官方卡片。
+    if let Some(entry) = candidate.as_ref().filter(|_| native.is_none()) {
+        providers.retain(|p| !p.is_original || p.name != entry.name);
+    }
+    let has_orig_backup = native.is_some() || (has_orig_backup && (candidate.is_none() || live_matches_orig));
+    let live_matches_orig = native.map_or(live_matches_orig, |entry| entry.is_default(&entry.live));
 
     // 若存在 .orig 备份但 CC Switch 数据库中尚无其他非 Token Matrix 卡片，补齐原配置入口
     if has_orig_backup
         && !providers.is_empty()
         && !providers.iter().any(|p| p.is_original)
-        && (id == ComponentId::Codex || !providers.iter().any(|p| !p.is_token_matrix))
+        && (native.is_some() || id == ComponentId::Codex || !providers.iter().any(|p| !p.is_token_matrix))
     {
         providers.push(CliProviderOption {
             id: PRE_INSTALL_PROVIDER_ID.into(),
@@ -656,6 +677,12 @@ pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigSt
             is_token_matrix: false,
             is_original: true,
         });
+    }
+
+    if let Some(entry) = native {
+        if let Some(card) = providers.iter_mut().find(|p| p.is_original) {
+            card.name = entry.name.into();
+        }
     }
 
     if id == ComponentId::Codex && codex::chatgpt_login(&cfg_dirs.codex_dir) {
@@ -865,6 +892,7 @@ pub fn ensure_ccswitch_safe_for_sync(
     home_dir: &Path,
     ccswitch_running: bool,
 ) -> Result<ProxyManagedState, String> {
+    read_json_object(&home_dir.join(".cc-switch/settings.json"))?;
     let proxy_state = inspect_proxy_managed_state(home_dir);
     if ccswitch_running && proxy_state.is_active_or_residual() {
         return Err(
@@ -904,6 +932,7 @@ pub fn seed_silent_configuration_with_state(
     let mut prior_live = capture_prior_live_configs(&cfg_dirs, &gateway_root);
 
     if selection.claude_model.is_some() {
+        Native::remember_fresh(home_dir, &cfg_dirs, ComponentId::Claude, &backup_dir)?;
         write_claude_live(
             &cfg_dirs.claude_dir,
             &backup_dir,
@@ -927,6 +956,7 @@ pub fn seed_silent_configuration_with_state(
         prior_live.codex_alternate = codex::uses_alternate(&cfg_dirs.codex_dir);
     }
     if let Some(model) = &selection.agy_model {
+        Native::remember_fresh(home_dir, &cfg_dirs, ComponentId::Agy, &backup_dir)?;
         write_agy_live(
             home_dir,
             &cfg_dirs.agy_config_dir,
@@ -937,6 +967,7 @@ pub fn seed_silent_configuration_with_state(
         )?;
     }
     if let Some(model) = &selection.grok_model {
+        Native::remember_fresh(home_dir, &cfg_dirs, ComponentId::Grok, &backup_dir)?;
         write_grok_live(
             &cfg_dirs.grok_dir,
             &backup_dir,
@@ -1023,7 +1054,22 @@ pub fn restore_original_configs_with_state(
 
     let mut restored_count = 0usize;
     let mut restored_ccswitch_settings = false;
+    // 只有会话和本地偏好时没有供应商备份可还原。仅移除属于本站的字段。
+    let mut native_labels = Vec::new();
+    for id in [ComponentId::Claude, ComponentId::Agy, ComponentId::Grok] {
+        if let Some(entry) = Native::candidate(home_dir, &cfg_dirs, id, &backup_dir)
+            .or_else(|| Native::for_client(&cfg_dirs, id).filter(|entry| {
+                !backup_dir.join(format!("{}.orig", entry.label)).exists()
+            }))
+        {
+            if entry.remove_managed(&gw_lower)? {
+                restored_count += 1;
+            }
+            native_labels.push(entry.label);
+        }
+    }
     for (label, live_path) in &pairs {
+        if native_labels.contains(label) { continue; }
         let orig_path = backup_dir.join(format!("{label}.orig"));
         if orig_path.is_file() {
             let bytes = fs::read(&orig_path)
@@ -1387,6 +1433,9 @@ pub fn cleanup_cli_config_with_state(
     clear_cached_tm_snapshots_for_cli(&backup_dir, id);
 
     let app_type = app_type_for_cli(id).expect("CLI component must declare ccswitch_app_type");
+    if let Some(entry) = Native::for_client(&cfg_dirs, id) {
+        let _ = fs::remove_file(entry.fresh_marker(&backup_dir));
+    }
 
     let db_path = home_dir.join(".cc-switch").join("cc-switch.db");
     let mut fallback_provider_id: Option<String> = None;
@@ -1528,6 +1577,17 @@ pub fn switch_cli_provider_with_state(
     fallback_seed: Option<(&str, &AgentSelection)>,
     ccswitch_running: bool,
 ) -> Result<CliSwitchOutcome, String> {
+    switch_for_account(home_dir, id, target_provider_id, fallback_seed, ccswitch_running, None)
+}
+
+pub(super) fn switch_for_account(
+    home_dir: &Path,
+    id: ComponentId,
+    target_provider_id: Option<&str>,
+    fallback_seed: Option<(&str, &AgentSelection)>,
+    ccswitch_running: bool,
+    account_key: Option<&str>,
+) -> Result<CliSwitchOutcome, String> {
     let Some(app_type) = app_type_for_cli(id) else {
         return Err("仅支持切换命令行工具的配置".into());
     };
@@ -1578,6 +1638,15 @@ pub fn switch_cli_provider_with_state(
 
     // 查出 CC Switch DB 中的目标记录（若存在）
     let db_target_row = read_ccswitch_provider_row(&db_path, app_type, &resolved_target);
+    let managed_target = resolved_target == PROVIDER_ID
+        || state.providers.iter().any(|p| p.id == resolved_target && p.is_token_matrix);
+    if managed_target && (resolved_target != PROVIDER_ID || fallback_seed.is_none()) {
+        if let Some(expected) = account_key {
+            native::verify_cached_identity(
+                id, db_target_row.as_ref().map(|(_, raw)| raw.as_str()), &backup_dir, expected, &gw_lower,
+            )?;
+        }
+    }
 
     // 仅用户显式选择时切回原生 ChatGPT。绝不搜索、改写或重放会话。
     if id == ComponentId::Codex && resolved_target == codex::CHATGPT_CARD && db_target_row.is_none() {
@@ -1608,6 +1677,11 @@ pub fn switch_cli_provider_with_state(
     }
 
     if resolved_target == PRE_INSTALL_PROVIDER_ID {
+        if Native::candidate(home_dir, &cfg_dirs, id, &backup_dir).is_some()
+            && !state.providers.iter().any(|p| p.is_original)
+        {
+            return Err("请先从当前供应商切回受管配置，再切换至官方".into());
+        }
         if !state.has_original_config && db_target_row.is_none() {
             return Err(format!("未检测到 {} 安装前的原有配置备份", id.title()));
         }
@@ -1620,8 +1694,19 @@ pub fn switch_cli_provider_with_state(
         let card_only = id == ComponentId::Codex
             && !backup_dir.join("codex-config.toml.orig").exists()
             && db_target_row.is_some();
-        let restored_from_orig = !card_only
-            && restore_orig_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id)?;
+        let native = Native::candidate(home_dir, &cfg_dirs, id, &backup_dir).filter(|entry| {
+            state.providers.iter().any(|p| p.is_original && p.name == entry.name)
+                && db_target_row.as_ref().is_none_or(|(name, raw)| name == entry.name && raw.trim() == "{}")
+        });
+        let restored_from_orig = if let Some(entry) = &native {
+            entry.ensure_card(&db_path, app_type)?;
+            if !entry.remove_managed(&gw_lower)? && !entry.is_default(&entry.live) {
+                return Err("当前供应商配置已更改，请确认原服务商后再切换".into());
+            }
+            true
+        } else {
+            !card_only && restore_orig_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id)?
+        };
         if !restored_from_orig {
             if let Some((_, ref settings_cfg)) = db_target_row {
                 apply_ccswitch_provider_settings_to_live(
@@ -1640,7 +1725,7 @@ pub fn switch_cli_provider_with_state(
             &db_path,
             app_type,
             Some(PRE_INSTALL_PROVIDER_ID),
-            id != ComponentId::Codex,
+            native.is_none() && id != ComponentId::Codex,
         )?;
         let ptr_id = active_id.as_deref().unwrap_or(PRE_INSTALL_PROVIDER_ID);
         if ccswitch_settings_path.is_file() {
@@ -1660,8 +1745,8 @@ pub fn switch_cli_provider_with_state(
             ));
         }
 
-        let name = db_target_row
-            .map(|(n, _)| n)
+        let name = native.map(|entry| entry.name.to_owned())
+            .or_else(|| db_target_row.map(|(n, _)| n))
             .unwrap_or_else(|| PRE_INSTALL_PROVIDER_NAME.into());
         return Ok(CliSwitchOutcome {
             mode: after.mode,
@@ -2080,13 +2165,19 @@ fn restore_orig_files_for_cli(
         ComponentId::Claude => {
             let settings_path = cfg_dirs.claude_dir.join("settings.json");
             let orig_path = backup_dir.join("claude-settings.json.orig");
-            if !orig_path.is_file() {
+            let local = backup_dir.join("claude-settings.local.json.orig");
+            if orig_path.is_file() {
+                let bytes = fs::read(&orig_path)
+                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", orig_path.display()))?;
+                atomic_write_bytes(&settings_path, &bytes)?;
+            } else if local.is_file() {
+                let entry = Native::for_client(cfg_dirs, id).unwrap();
+                if !entry.remove_managed(&effective_gateway_root())? && !entry.is_default(&entry.live) {
+                    return Err("当前 Claude 配置已更改，请核对供应商后再恢复本地配置".into());
+                }
+            } else {
                 return Ok(false);
             }
-            let bytes = fs::read(&orig_path)
-                .map_err(|e| format!("读取备份文件 {} 失败: {e}", orig_path.display()))?;
-            atomic_write_bytes(&settings_path, &bytes)?;
-            let local = backup_dir.join("claude-settings.local.json.orig");
             if local.is_file() {
                 let bytes = fs::read(local).map_err(|_| "无法读取 Claude 本地原配置".to_owned())?;
                 atomic_write_bytes(&cfg_dirs.claude_dir.join("settings.local.json"), &bytes)?;
@@ -2343,6 +2434,19 @@ fn restore_tm_snapshot_for_cli(
     id: ComponentId,
     gateway_v1: &str,
 ) -> Result<bool, String> {
+    if let Some(entry) = Native::for_client(cfg_dirs, id) {
+        if backup_dir.join(format!("{}.tm-dir", entry.label)).exists()
+            && !entry.same_directory(backup_dir)
+        {
+            return Err("配置目录已变更，请重新连接账号".into());
+        }
+    }
+    if let Some(entry) = Native::candidate(home_dir, cfg_dirs, id, backup_dir) {
+        if !entry.extra_settings_clear(home_dir, cfg_dirs) {
+            return Err("检测到额外的供应商配置，请先核对当前账号".into());
+        }
+        return entry.restore_snapshot(backup_dir, gateway_v1);
+    }
     match id {
         ComponentId::Codex => {
             let cfg_tm = backup_dir.join("codex-config.toml.tm");
@@ -2458,15 +2562,7 @@ fn set_single_ccswitch_settings_pointer(
     if settings_path.is_file() {
         backup_once(settings_path, backup_dir, "cc-switch-settings.json")?;
     }
-    let mut doc: Value = if settings_path.is_file() {
-        let raw = fs::read_to_string(settings_path).unwrap_or_default();
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
-    if !doc.is_object() {
-        doc = json!({});
-    }
+    let mut doc = read_json_object(settings_path)?;
     if let Some(map) = doc.as_object_mut() {
         map.insert(field.into(), json!(provider_id));
     }
@@ -3288,15 +3384,7 @@ fn sync_ccswitch_settings_json(
     if settings_path.is_file() {
         backup_once(settings_path, backup_dir, "cc-switch-settings.json")?;
     }
-    let mut doc: Value = if settings_path.is_file() {
-        let raw = fs::read_to_string(settings_path).unwrap_or_default();
-        serde_json::from_str(&raw).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
-    if !doc.is_object() {
-        doc = json!({});
-    }
+    let mut doc = read_json_object(settings_path)?;
     let map = doc.as_object_mut().unwrap();
     if selection.claude_model.is_some() {
         map.insert("currentProviderClaude".into(), json!(PROVIDER_ID));
@@ -3417,6 +3505,10 @@ fn write_agy_live(
 /// 剥离 `~/.grok/config.toml` 中指向 Token Matrix 网关或失效本地代理 (`PROXY_MANAGED` / `127.0.0.1:15721`)
 /// 的 `[model.*]` 表与指向它们的 `[models].default`，100% 保留用户其他 `[cli]` / `[ui]` / `[mcp_servers]` 与自定义模型表。
 fn strip_tm_grok_sections(raw: &str, gw_lower: &str) -> String {
+    strip_grok_sections(raw, gw_lower, true)
+}
+
+fn strip_grok_sections(raw: &str, gw_lower: &str, remove_proxy: bool) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
@@ -3434,7 +3526,7 @@ fn strip_tm_grok_sections(raw: &str, gw_lower: &str) -> String {
                 let api_key = tbl.get("api_key").and_then(|b| b.as_str()).unwrap_or("");
                 let is_tm = matches_gateway(base_url, gw_lower);
                 let is_proxy = contains_proxy_placeholder(base_url) || contains_proxy_placeholder(api_key);
-                (is_tm || is_proxy).then(|| k.to_owned())
+                (is_tm || (remove_proxy && is_proxy)).then(|| k.to_owned())
             })
             .collect();
         for key in to_remove {
