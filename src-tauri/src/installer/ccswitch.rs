@@ -9,6 +9,10 @@
 //!    若数据库尚不存在，保持目录干净，使 CC Switch 首次启动时初始化完整 Schema 并通过
 //!    `import_default_config` 原生吸纳已落盘的 Live 配置。
 
+mod codex;
+#[cfg(test)]
+mod compatibility_tests;
+
 use crate::bundle::ComponentId;
 use crate::models::{effective_gateway_openai_v1, effective_gateway_root};
 use rusqlite::{Connection, OpenFlags, params};
@@ -252,42 +256,31 @@ pub struct CliSwitchOutcome {
 }
 
 fn is_codex_toml_token_matrix(raw: &str, gw_lower: &str) -> bool {
+    codex::managed(raw, gw_lower)
+}
+
+fn read_optional_config(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(raw),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(_) => Err("无法读取现有配置，请检查文件权限后重试".into()),
+    }
+}
+
+fn read_json_object(path: &Path) -> Result<Value, String> {
+    let raw = read_optional_config(path)?;
     if raw.trim().is_empty() {
-        return false;
+        return Ok(json!({}));
     }
-    if let Ok(doc) = raw.parse::<DocumentMut>() {
-        let active_provider = doc.get("model_provider").and_then(|i| i.as_str());
-        if active_provider == Some("token_matrix") {
-            return true;
-        }
-        if let Some(mp) = doc.get("model_providers") {
-            if let Some(active_id) = active_provider {
-                if mp
-                    .get(active_id)
-                    .and_then(|tbl| tbl.get("base_url"))
-                    .and_then(|b| b.as_str())
-                    .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
-                {
-                    return true;
-                }
-            }
-            for candidate_key in [CODEX_PROVIDER_ID, "token_matrix"] {
-                if active_provider.is_none() || active_provider == Some(candidate_key) {
-                    if mp
-                        .get(candidate_key)
-                        .and_then(|tbl| tbl.get("base_url"))
-                        .and_then(|b| b.as_str())
-                        .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        return false;
-    }
-    raw.contains("model_provider = \"token_matrix\"")
-        || raw.to_ascii_lowercase().contains(gw_lower)
+    serde_json::from_str::<Value>(raw.trim_start_matches('\u{feff}'))
+        .ok().filter(Value::is_object)
+        .ok_or_else(|| "已有 JSON 配置格式有误，未覆盖原文件".into())
+}
+
+fn matches_gateway(url: &str, gateway: &str) -> bool {
+    let root = gateway.trim_end_matches('/').trim_end_matches("/v1");
+    let url = url.trim().trim_end_matches('/');
+    !root.is_empty() && (url.eq_ignore_ascii_case(root) || url.eq_ignore_ascii_case(&format!("{root}/v1")))
 }
 
 fn is_claude_json_token_matrix(raw: &str, gw_lower: &str) -> bool {
@@ -297,7 +290,7 @@ fn is_claude_json_token_matrix(raw: &str, gw_lower: &str) -> bool {
     doc.get("env")
         .and_then(|e| e.get("ANTHROPIC_BASE_URL"))
         .and_then(Value::as_str)
-        .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
+        .is_some_and(|u| matches_gateway(u, gw_lower))
 }
 
 fn is_agy_json_token_matrix(raw: &str, gw_lower: &str) -> bool {
@@ -312,7 +305,7 @@ fn is_agy_json_token_matrix(raw: &str, gw_lower: &str) -> bool {
     }
     gw.get("url")
         .and_then(Value::as_str)
-        .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower))
+        .is_some_and(|u| matches_gateway(u, gw_lower))
 }
 
 /// 判断 Grok Build `~/.grok/config.toml` 当前默认模型表是否指向 Token Matrix 网关。
@@ -321,7 +314,7 @@ pub(crate) fn is_grok_toml_token_matrix(raw: &str, gw_lower: &str) -> bool {
         return false;
     }
     let Ok(doc) = raw.parse::<DocumentMut>() else {
-        return raw.to_ascii_lowercase().contains(gw_lower);
+        return false;
     };
     let default_name = doc
         .get("models")
@@ -338,7 +331,7 @@ pub(crate) fn is_grok_toml_token_matrix(raw: &str, gw_lower: &str) -> bool {
             return entry
                 .get("base_url")
                 .and_then(|b| b.as_str())
-                .is_some_and(|u| u.to_ascii_lowercase().contains(gw_lower));
+                .is_some_and(|u| matches_gateway(u, gw_lower));
         }
         return false;
     }
@@ -390,7 +383,6 @@ fn snapshot_live_tm_files_for_cli(
             }
             for (label, path) in [
                 ("codex-config.toml", cfg_path),
-                ("codex-auth.json", cfg_dirs.codex_dir.join("auth.json")),
                 (
                     "codex-model-catalog.json",
                     cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE),
@@ -551,16 +543,16 @@ pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigSt
             let cfg_orig = backup_dir.join("codex-config.toml.orig");
             let auth_orig = backup_dir.join("codex-auth.json.orig");
             let orig_cfg_raw = fs::read_to_string(&cfg_orig).unwrap_or_default();
-            let orig_auth_raw = fs::read_to_string(&auth_orig).unwrap_or_default();
+            let has_login = auth_orig.is_file() || cfg_dirs.codex_dir.join("auth.json").is_file();
             let orig_valid = (!orig_cfg_raw.trim().is_empty()
                 && !is_codex_toml_token_matrix(&orig_cfg_raw, &gw_lower))
-                || (!cfg_orig.is_file() && !orig_auth_raw.trim().is_empty());
+                || (orig_cfg_raw.trim().is_empty() && has_login);
             let live_cfg = fs::read_to_string(cfg_dirs.codex_dir.join("config.toml"))
                 .unwrap_or_default();
             let matches_orig = if cfg_orig.is_file() {
-                live_cfg.trim() == orig_cfg_raw.trim()
+                codex::same_route(&live_cfg, &orig_cfg_raw)
             } else if orig_valid {
-                live_cfg.trim().is_empty()
+                codex::native_config(&live_cfg)
             } else {
                 false
             };
@@ -636,12 +628,13 @@ pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigSt
     // 若存在 .orig 备份但 CC Switch 数据库中尚无其他非 Token Matrix 卡片，补齐原配置入口
     if has_orig_backup
         && !providers.is_empty()
-        && !providers.iter().any(|p| !p.is_token_matrix)
+        && !providers.iter().any(|p| p.is_original)
+        && (id == ComponentId::Codex || !providers.iter().any(|p| !p.is_token_matrix))
     {
         providers.push(CliProviderOption {
             id: PRE_INSTALL_PROVIDER_ID.into(),
             name: PRE_INSTALL_PROVIDER_NAME.into(),
-            is_current: !live_is_tm,
+            is_current: live_matches_orig,
             is_token_matrix: false,
             is_original: true,
         });
@@ -659,10 +652,32 @@ pub fn inspect_cli_config_state(home_dir: &Path, id: ComponentId) -> CliConfigSt
         providers.push(CliProviderOption {
             id: PRE_INSTALL_PROVIDER_ID.into(),
             name: PRE_INSTALL_PROVIDER_NAME.into(),
-            is_current: !live_is_tm,
+            is_current: live_matches_orig,
             is_token_matrix: false,
             is_original: true,
         });
+    }
+
+    if id == ComponentId::Codex && codex::chatgpt_login(&cfg_dirs.codex_dir) {
+        let original = fs::read_to_string(backup_dir.join("codex-config.toml.orig")).unwrap_or_default();
+        if codex::native_config(&original) {
+            if let Some(card) = providers.iter_mut().find(|p| p.is_original) {
+                card.name = "ChatGPT 官方".into();
+            }
+        } else if !providers.iter().any(|p| p.id == codex::CHATGPT_CARD) {
+            let live = fs::read_to_string(cfg_dirs.codex_dir.join("config.toml")).unwrap_or_default();
+            let native = !live_is_tm && codex::native_config(&live);
+            if native {
+                for card in &mut providers { card.is_current = false; }
+            }
+            providers.push(CliProviderOption {
+                id: codex::CHATGPT_CARD.into(),
+                name: "ChatGPT 官方".into(),
+                is_current: native,
+                is_token_matrix: false,
+                is_original: false,
+            });
+        }
     }
 
     // 结合真实磁盘 Live 状态与 DB is_current 对账，避免手改 Live 或进程缓存导致展示失真
@@ -886,7 +901,7 @@ pub fn seed_silent_configuration_with_state(
     let cfg_dirs = resolve_ccswitch_config_dir_overrides(home_dir);
 
     // 改写 Live 配置前捕获用户原本使用的第三方配置，若 CC Switch 数据库中尚无旧配置卡片则一并入库以便随时切回
-    let prior_live = capture_prior_live_configs(&cfg_dirs, &gateway_root);
+    let mut prior_live = capture_prior_live_configs(&cfg_dirs, &gateway_root);
 
     if selection.claude_model.is_some() {
         write_claude_live(
@@ -909,6 +924,7 @@ pub fn seed_silent_configuration_with_state(
             &gateway_v1,
             selection.codex_remote_catalog_url.as_deref(),
         )?;
+        prior_live.codex_alternate = codex::uses_alternate(&cfg_dirs.codex_dir);
     }
     if let Some(model) = &selection.agy_model {
         write_agy_live(
@@ -981,7 +997,6 @@ pub fn restore_original_configs_with_state(
             cfg_dirs.claude_dir.join("settings.local.json"),
         ),
         ("codex-config.toml", cfg_dirs.codex_dir.join("config.toml")),
-        ("codex-auth.json", cfg_dirs.codex_dir.join("auth.json")),
         (
             "codex-model-catalog.json",
             cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE),
@@ -1013,7 +1028,12 @@ pub fn restore_original_configs_with_state(
         if orig_path.is_file() {
             let bytes = fs::read(&orig_path)
                 .map_err(|e| format!("读取备份文件 {} 失败: {e}", orig_path.display()))?;
-            atomic_write_bytes(live_path, &bytes)?;
+            if *label == "codex-config.toml" {
+                let raw = std::str::from_utf8(&bytes).map_err(|_| "无法读取原 Codex 配置".to_owned())?;
+                codex::write_card(&cfg_dirs.codex_dir, raw)?;
+            } else {
+                atomic_write_bytes(live_path, &bytes)?;
+            }
             restored_count += 1;
             if *label == "cc-switch-settings.json" {
                 restored_ccswitch_settings = true;
@@ -1028,7 +1048,7 @@ pub fn restore_original_configs_with_state(
     if !codex_cfg_orig.is_file() && codex_live_cfg.is_file() {
         let raw = fs::read_to_string(&codex_live_cfg).unwrap_or_default();
         if is_codex_toml_token_matrix(&raw, &gw_lower) {
-            let _ = fs::remove_file(&codex_live_cfg);
+            codex::write_card(&cfg_dirs.codex_dir, "")?;
         }
     }
 
@@ -1201,11 +1221,9 @@ pub fn cleanup_cli_config_with_state(
         ComponentId::Codex => {
             let codex_dir = &cfg_dirs.codex_dir;
             let cfg_path = codex_dir.join("config.toml");
-            let auth_path = codex_dir.join("auth.json");
             let catalog_path = codex_dir.join(CODEX_MODEL_CATALOG_FILE);
 
             let cfg_orig = backup_dir.join("codex-config.toml.orig");
-            let auth_orig = backup_dir.join("codex-auth.json.orig");
             let catalog_orig = backup_dir.join("codex-model-catalog.json.orig");
 
             let was_tm_config = fs::read_to_string(&cfg_path)
@@ -1215,19 +1233,12 @@ pub fn cleanup_cli_config_with_state(
             if cfg_orig.is_file() {
                 let bytes = fs::read(&cfg_orig)
                     .map_err(|e| format!("读取备份文件 {} 失败: {e}", cfg_orig.display()))?;
-                atomic_write_bytes(&cfg_path, &bytes)?;
+                let raw = std::str::from_utf8(&bytes).map_err(|_| "无法读取原 Codex 配置".to_owned())?;
+                codex::write_card(codex_dir, raw)?;
                 summary.restored_backup = true;
             } else if was_tm_config && cfg_path.is_file() {
-                let _ = fs::remove_file(&cfg_path);
+                codex::write_card(codex_dir, "")?;
                 summary.cleaned_live = true;
-            }
-
-            // 仅当存在历史 .orig 备份（旧版本安装器备份过）时才恢复 auth.json；新版安装器不修改 auth.json，卸载时绝不误删用户原有 OAuth/API 凭据
-            if auth_orig.is_file() {
-                let bytes = fs::read(&auth_orig)
-                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", auth_orig.display()))?;
-                atomic_write_bytes(&auth_path, &bytes)?;
-                summary.restored_backup = true;
             }
 
             if catalog_orig.is_file() {
@@ -1562,11 +1573,39 @@ pub fn switch_cli_provider_with_state(
 
     // 若当前 Live 处于 Token Matrix 态，先缓存 .tm 快照以便无 CC Switch DB 场景可离线切回
     if state.mode == CliConfigMode::TokenMatrix {
-        let _ = snapshot_live_tm_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id, &gw_lower);
+        snapshot_live_tm_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id, &gw_lower)?;
     }
 
     // 查出 CC Switch DB 中的目标记录（若存在）
     let db_target_row = read_ccswitch_provider_row(&db_path, app_type, &resolved_target);
+
+    // 仅用户显式选择时切回原生 ChatGPT。绝不搜索、改写或重放会话。
+    if id == ComponentId::Codex && resolved_target == codex::CHATGPT_CARD && db_target_row.is_none() {
+        if !state.providers.iter().any(|p| p.id == codex::CHATGPT_CARD) {
+            return Err("未找到可用的 ChatGPT 官方登录，请在 Codex 中重新登录".into());
+        }
+        if state.mode == CliConfigMode::External {
+            snapshot_before_restore_live(&cfg_dirs, &backup_dir, id)?;
+        }
+        if db_path.is_file() {
+            let conn = Connection::open(&db_path).map_err(|_| "无法打开 CC Switch 数据库".to_owned())?;
+            conn.execute(
+                "INSERT INTO providers (id, app_type, name, settings_config, website_url, created_at, meta, is_current, in_failover_queue)
+                 VALUES (?1, 'codex', 'ChatGPT 官方', ?2, '', 0, '{}', 0, 0)",
+                params![codex::CHATGPT_CARD, json!({"auth": {}, "config": ""}).to_string()],
+            ).map_err(|_| "无法保存 ChatGPT 官方入口".to_owned())?;
+        }
+        codex::write_card(&cfg_dirs.codex_dir, "")?;
+        if db_path.is_file() {
+            activate_ccswitch_provider_in_db(&db_path, app_type, Some(&resolved_target), false)?;
+            set_single_ccswitch_settings_pointer(&ccswitch_settings_path, &backup_dir, pointer_field, &resolved_target)?;
+        }
+        return Ok(CliSwitchOutcome {
+            mode: CliConfigMode::External,
+            provider_id: resolved_target,
+            provider_name: "ChatGPT 官方".into(),
+        });
+    }
 
     if resolved_target == PRE_INSTALL_PROVIDER_ID {
         if !state.has_original_config && db_target_row.is_none() {
@@ -1574,10 +1613,15 @@ pub fn switch_cli_provider_with_state(
         }
         // 保护性保留覆盖前的外来自定义 Live 配置，避免手滑覆盖用户近期改动
         if state.mode == CliConfigMode::External {
-            let _ = snapshot_before_restore_live(&cfg_dirs, &backup_dir, id);
+            snapshot_before_restore_live(&cfg_dirs, &backup_dir, id)?;
         }
 
-        let restored_from_orig = restore_orig_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id)?;
+        // 旧版有些机器仅将中转配置保存在数据库，当前存在官方登录文件不能覆盖这一来源。
+        let card_only = id == ComponentId::Codex
+            && !backup_dir.join("codex-config.toml.orig").exists()
+            && db_target_row.is_some();
+        let restored_from_orig = !card_only
+            && restore_orig_files_for_cli(home_dir, &cfg_dirs, &backup_dir, id)?;
         if !restored_from_orig {
             if let Some((_, ref settings_cfg)) = db_target_row {
                 apply_ccswitch_provider_settings_to_live(
@@ -1596,7 +1640,7 @@ pub fn switch_cli_provider_with_state(
             &db_path,
             app_type,
             Some(PRE_INSTALL_PROVIDER_ID),
-            true,
+            id != ComponentId::Codex,
         )?;
         let ptr_id = active_id.as_deref().unwrap_or(PRE_INSTALL_PROVIDER_ID);
         if ccswitch_settings_path.is_file() {
@@ -1718,7 +1762,10 @@ pub fn switch_cli_provider_with_state(
                     &gateway_root,
                     &gateway_v1,
                     false,
-                    &PriorLiveConfigs::default(),
+                    &PriorLiveConfigs {
+                        codex_alternate: id == ComponentId::Codex && codex::uses_alternate(&cfg_dirs.codex_dir),
+                        ..Default::default()
+                    },
                 )?;
                 updated_db = true;
             } else if db_target_row.is_some() {
@@ -1756,6 +1803,9 @@ pub fn switch_cli_provider_with_state(
             "在 CC Switch 中未找到目标供应商 `{resolved_target}`"
         ));
     };
+    if state.mode == CliConfigMode::External {
+        snapshot_before_restore_live(&cfg_dirs, &backup_dir, id)?;
+    }
     apply_ccswitch_provider_settings_to_live(
         home_dir,
         &cfg_dirs,
@@ -1989,9 +2039,8 @@ fn snapshot_before_restore_live(
     };
     for (label, src) in pairs {
         if src.is_file() {
-            if let Ok(bytes) = fs::read(&src) {
-                let _ = atomic_write_bytes(&backup_dir.join(format!("{label}.before-restore.bak")), &bytes);
-            }
+            let bytes = fs::read(&src).map_err(|_| "无法备份切换前的配置".to_owned())?;
+            atomic_write_bytes(&backup_dir.join(format!("{label}.before-restore.bak")), &bytes)?;
         }
     }
     Ok(())
@@ -2006,31 +2055,18 @@ fn restore_orig_files_for_cli(
     match id {
         ComponentId::Codex => {
             let codex_dir = &cfg_dirs.codex_dir;
-            let cfg_path = codex_dir.join("config.toml");
             let auth_path = codex_dir.join("auth.json");
             let catalog_path = codex_dir.join(CODEX_MODEL_CATALOG_FILE);
 
             let cfg_orig = backup_dir.join("codex-config.toml.orig");
             let auth_orig = backup_dir.join("codex-auth.json.orig");
             let catalog_orig = backup_dir.join("codex-model-catalog.json.orig");
-            if !cfg_orig.is_file() && !auth_orig.is_file() {
+            if !cfg_orig.is_file() && !auth_orig.is_file() && !auth_path.is_file() {
                 return Ok(false);
             }
 
-            if cfg_orig.is_file() {
-                let bytes = fs::read(&cfg_orig)
-                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", cfg_orig.display()))?;
-                atomic_write_bytes(&cfg_path, &bytes)?;
-            } else if cfg_path.is_file() {
-                let _ = fs::remove_file(&cfg_path);
-            }
-
-            // 仅当存在历史 auth.json.orig 时才写回；新版安装器不修改 auth.json，因此无需改动用户原有 auth.json
-            if auth_orig.is_file() {
-                let bytes = fs::read(&auth_orig)
-                    .map_err(|e| format!("读取备份文件 {} 失败: {e}", auth_orig.display()))?;
-                atomic_write_bytes(&auth_path, &bytes)?;
-            }
+            let original = read_optional_config(&cfg_orig)?;
+            codex::write_card(codex_dir, &original)?;
 
             if catalog_orig.is_file() {
                 let bytes = fs::read(&catalog_orig)
@@ -2050,6 +2086,11 @@ fn restore_orig_files_for_cli(
             let bytes = fs::read(&orig_path)
                 .map_err(|e| format!("读取备份文件 {} 失败: {e}", orig_path.display()))?;
             atomic_write_bytes(&settings_path, &bytes)?;
+            let local = backup_dir.join("claude-settings.local.json.orig");
+            if local.is_file() {
+                let bytes = fs::read(local).map_err(|_| "无法读取 Claude 本地原配置".to_owned())?;
+                atomic_write_bytes(&cfg_dirs.claude_dir.join("settings.local.json"), &bytes)?;
+            }
             Ok(true)
         }
         ComponentId::Agy => {
@@ -2193,54 +2234,23 @@ fn apply_ccswitch_provider_settings_to_live(
         .map_err(|e| format!("解析 CC Switch 供应商配置 JSON 失败: {e}"))?;
     match id {
         ComponentId::Codex => {
-            let cfg_path = cfg_dirs.codex_dir.join("config.toml");
-            let auth_path = cfg_dirs.codex_dir.join("auth.json");
-            let catalog_path = cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE);
-
-            let toml_opt = val
-                .get("config")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty());
-
-            // 切向空配置/官方 `{}` 卡片（无 config 字段或为空串）时清理受管 config.toml 与静态目录，保留用户原 auth.json
-            if let Some(toml_str) = toml_opt {
-                atomic_write_bytes(&cfg_path, toml_str.as_bytes())?;
-                reconcile_codex_catalog_invariant(
-                    &cfg_dirs.codex_dir,
-                    toml_str,
-                    val.get("modelCatalog"),
-                )?;
+            let dir = &cfg_dirs.codex_dir;
+            let raw = val.get("config").and_then(Value::as_str).unwrap_or_default();
+            // 老卡若只提供独立 API Key，绑定在卡片自己的端点，避免替换或复用全局 OAuth。
+            let config = codex::card_credentials(raw, val.get("auth"), dir)?;
+            codex::write_card(dir, &config)?;
+            if config.trim().is_empty() {
+                let path = dir.join(CODEX_MODEL_CATALOG_FILE);
+                if path.is_file() { let _ = fs::remove_file(path); }
             } else {
-                if cfg_path.is_file() {
-                    let _ = fs::remove_file(&cfg_path);
-                }
-                if catalog_path.is_file() {
-                    let _ = fs::remove_file(&catalog_path);
-                }
-            }
-            // 仅当供应商卡片显式携带非空 auth 对象时才写 auth.json，空对象 `{}` 不破坏用户现有 ChatGPT OAuth / 官方凭据
-            if let Some(auth_obj) = val.get("auth").and_then(Value::as_object) {
-                if !auth_obj.is_empty() {
-                    let bytes = serde_json::to_vec_pretty(&Value::Object(auth_obj.clone()))
-                        .map_err(|e| format!("序列化 Codex auth.json 失败: {e}"))?;
-                    atomic_write_bytes(&auth_path, &bytes)?;
-                }
+                reconcile_codex_catalog_invariant(dir, &config, val.get("modelCatalog"))?;
             }
             Ok(())
         }
         ComponentId::Claude => {
             let settings_path = cfg_dirs.claude_dir.join("settings.json");
-            let mut live_doc: Value = if settings_path.is_file() {
-                fs::read_to_string(&settings_path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-                    .unwrap_or_else(|| json!({}))
-            } else {
-                json!({})
-            };
-            if !live_doc.is_object() {
-                live_doc = json!({});
-            }
+            sanitize_claude_settings_local(&cfg_dirs.claude_dir, backup_dir)?;
+            let mut live_doc = read_json_object(&settings_path)?;
             if let (Some(live_map), Some(card_map)) =
                 (live_doc.as_object_mut(), val.as_object())
             {
@@ -2272,17 +2282,7 @@ fn apply_ccswitch_provider_settings_to_live(
         }
         ComponentId::Agy => {
             let agy_path = cfg_dirs.agy_config_dir.join("config.json");
-            let mut live_doc: Value = if agy_path.is_file() {
-                fs::read_to_string(&agy_path)
-                    .ok()
-                    .and_then(|raw| serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok())
-                    .unwrap_or_else(|| json!({}))
-            } else {
-                json!({})
-            };
-            if !live_doc.is_object() {
-                live_doc = json!({});
-            }
+            let mut live_doc = read_json_object(&agy_path)?;
             if let (Some(live_map), Some(card_map)) =
                 (live_doc.as_object_mut(), val.as_object())
             {
@@ -2364,24 +2364,12 @@ fn restore_tm_snapshot_for_cli(
                         .map(str::to_owned)
                 })
                 .unwrap_or_else(|| model.clone());
-            let cached_key = parsed
-                .as_ref()
-                .and_then(|d| d.get("model_providers"))
-                .and_then(|mp| mp.get(CODEX_PROVIDER_ID))
-                .and_then(|p| p.get("experimental_bearer_token"))
-                .and_then(|v| v.as_str())
-                .map(str::to_owned)
-                .or_else(|| {
-                    let auth_tm = backup_dir.join("codex-auth.json.tm");
-                    fs::read_to_string(auth_tm)
-                        .ok()
-                        .and_then(|r| serde_json::from_str::<Value>(&r).ok())
-                        .and_then(|v| {
-                            v.get("OPENAI_API_KEY")
-                                .and_then(Value::as_str)
-                                .map(str::to_owned)
-                        })
-                });
+            let cached_key = parsed.as_ref()
+                .and_then(codex::provider)
+                .filter(|item| codex::points_to_gateway(item, gateway_v1))
+                .and_then(|item| item.get("experimental_bearer_token"))
+                .and_then(Item::as_str)
+                .map(str::to_owned);
             let Some(api_key) = cached_key.filter(|k| !k.trim().is_empty()) else {
                 return Ok(false);
             };
@@ -2389,8 +2377,7 @@ fn restore_tm_snapshot_for_cli(
                 if d.get("model_catalog_json").is_some() {
                     return None;
                 }
-                d.get("model_providers")
-                    .and_then(|mp| mp.get(CODEX_PROVIDER_ID))
+                codex::provider(d)
                     .and_then(|p| p.get("model_catalog_url"))
                     .and_then(|v| v.as_str())
                     .map(str::trim)
@@ -2405,10 +2392,7 @@ fn restore_tm_snapshot_for_cli(
                 gateway_v1,
                 preserved_remote_url.as_deref(),
             )?;
-            atomic_write_bytes(
-                &cfg_dirs.codex_dir.join("config.toml"),
-                sanitized_toml.as_bytes(),
-            )?;
+            codex::write_card(&cfg_dirs.codex_dir, &sanitized_toml)?;
 
             let catalog_tm = backup_dir.join("codex-model-catalog.json.tm");
             let catalog_dst = cfg_dirs.codex_dir.join(CODEX_MODEL_CATALOG_FILE);
@@ -2425,6 +2409,7 @@ fn restore_tm_snapshot_for_cli(
             if !claude_tm.is_file() {
                 return Ok(false);
             }
+            sanitize_claude_settings_local(&cfg_dirs.claude_dir, backup_dir)?;
             let bytes = fs::read(&claude_tm)
                 .map_err(|e| format!("读取缓存配置 {} 失败: {e}", claude_tm.display()))?;
             atomic_write_bytes(&cfg_dirs.claude_dir.join("settings.json"), &bytes)?;
@@ -2505,8 +2490,8 @@ fn backup_once(target: &Path, backup_dir: &Path, label: &str) -> Result<(), Stri
     };
     let dest = backup_dir.join(format!("{label}.{suffix}"));
     if !dest.exists() {
-        fs::copy(target, &dest)
-            .map_err(|e| format!("备份原配置文件 {} 失败: {e}", target.display()))?;
+        let bytes = fs::read(target).map_err(|_| "无法读取待备份的配置".to_owned())?;
+        atomic_write_bytes(&dest, &bytes)?;
     }
     Ok(())
 }
@@ -2730,31 +2715,20 @@ fn write_claude_live(
     gateway_root: &str,
 ) -> Result<(), String> {
     let settings_path = claude_dir.join("settings.json");
-    let existing_raw = if settings_path.is_file() {
-        fs::read_to_string(&settings_path).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let existing_raw = read_optional_config(&settings_path)?;
     let gw_lower = gateway_root.to_ascii_lowercase();
     if !existing_raw.is_empty() && !is_claude_json_token_matrix(&existing_raw, &gw_lower) {
         backup_once(&settings_path, backup_dir, "claude-settings.json")?;
     }
 
-    let mut doc: Value = if !existing_raw.is_empty() {
-        serde_json::from_str(&existing_raw).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
-    if !doc.is_object() {
-        doc = json!({});
+    let mut doc = read_json_object(&settings_path)?;
+    if doc.get("env").is_some_and(|env| !env.is_object()) {
+        return Err("Claude env 配置格式有误，未覆盖原文件".into());
     }
     let root_map = doc.as_object_mut().unwrap();
     // 移除所有可能覆盖 Token Matrix 凭据/模型选择器的遗留顶层供应商键，完整保留 permissions/hooks/theme 等用户配置
     strip_legacy_claude_provider_keys(root_map);
     let env_obj = root_map.entry("env").or_insert_with(|| json!({}));
-    if !env_obj.is_object() {
-        *env_obj = json!({});
-    }
     let map = env_obj.as_object_mut().unwrap();
     apply_claude_env_entries(map, api_key, tiers, gateway_root, discovery_enabled);
 
@@ -3150,15 +3124,12 @@ fn build_codex_config_toml(
     gateway_v1: &str,
     remote_catalog_url: Option<&str>,
 ) -> Result<String, String> {
-    let mut doc: DocumentMut = if existing_raw.trim().is_empty() {
-        DocumentMut::new()
-    } else {
-        existing_raw.parse::<DocumentMut>().unwrap_or_else(|_| {
-            strip_malformed_codex_computer_use_blocks(existing_raw)
-                .parse::<DocumentMut>()
-                .unwrap_or_else(|_| DocumentMut::new())
-        })
-    };
+    let raw = existing_raw.trim_start_matches('\u{feff}');
+    let mut doc = raw.parse::<DocumentMut>()
+        .or_else(|_| strip_malformed_codex_computer_use_blocks(raw).parse::<DocumentMut>())
+        .map_err(|_| "Codex 配置格式有误，未覆盖原文件".to_owned())?;
+    codex::project_legacy_profile(&mut doc)?;
+    let provider_id = codex::install_id(&doc, gateway_v1)?;
 
     // 清理旧配置中的路由冲突项及 Codex 0.177+ 已废弃顶层键；
     // 注意：DocumentMut::remove 仅移除根表顶层键，不会改动 [sandbox_workspace_write].network_access 等合法子表配置。
@@ -3179,12 +3150,12 @@ fn build_codex_config_toml(
     }
     sanitize_codex_computer_use_table(&mut doc);
 
-    doc["model_provider"] = value(CODEX_PROVIDER_ID);
+    doc["model_provider"] = value(provider_id);
     doc["model"] = value(model);
     if !review_model.trim().is_empty() {
         doc["review_model"] = value(review_model.trim());
     }
-    doc["web_search"] = value("live");
+    if !doc.contains_key("web_search") { doc["web_search"] = value("live"); }
     let clean_remote_catalog = remote_catalog_url
         .map(str::trim)
         .filter(|s| !s.is_empty());
@@ -3196,19 +3167,16 @@ fn build_codex_config_toml(
         doc["model_catalog_json"] = value(CODEX_MODEL_CATALOG_FILE);
     }
 
-    if !doc.contains_table("sandbox_workspace_write") {
-        doc["sandbox_workspace_write"] = Item::Table(Table::new());
-    }
-    if let Some(sandbox_tbl) = doc["sandbox_workspace_write"].as_table_mut() {
-        sandbox_tbl["network_access"] = value(true);
-    }
-
-    if !doc.contains_table("model_providers") {
+    // 不改变用户的审批、网络和沙箱策略，也不自动授予联网权限。
+    if !doc.contains_key("model_providers") {
         doc["model_providers"] = Item::Table(Table::new());
     }
-    if let Some(providers) = doc["model_providers"].as_table_mut() {
+    let inline_providers = doc["model_providers"].is_inline_table();
+    if let Some(providers) = doc["model_providers"].as_table_like_mut() {
         // 清理旧版安装器遗留的 token_matrix 供应商表，以及指向失效 CC Switch 本地代理（127.0.0.1:15721）的孤儿表
-        providers.remove("token_matrix");
+        if providers.get("token_matrix").is_some_and(|entry| codex::points_to_gateway(entry, gateway_v1)) {
+            providers.remove("token_matrix");
+        }
         let orphan_proxy_keys: Vec<String> = providers
             .iter()
             .filter_map(|(k, v)| {
@@ -3241,17 +3209,21 @@ fn build_codex_config_toml(
         openai_tbl["requires_openai_auth"] = value(false);
         openai_tbl["experimental_bearer_token"] = value(api_key);
         openai_tbl["http_headers"] = value(headers);
-        providers.insert(CODEX_PROVIDER_ID, Item::Table(openai_tbl));
+        if inline_providers {
+            providers.insert(provider_id, value(openai_tbl.into_inline_table()));
+        } else {
+            providers.insert(provider_id, Item::Table(openai_tbl));
+        }
     }
 
-    if !doc.contains_table("features") {
+    if !doc.contains_key("features") {
         doc["features"] = Item::Table(Table::new());
     }
-    if let Some(features_tbl) = doc["features"].as_table_mut() {
-        features_tbl["api_key_model_discovery"] = value(true);
-        features_tbl["image_generation"] = value(true);
-        features_tbl["goals"] = value(true);
-    }
+    let features = doc["features"].as_table_like_mut()
+        .ok_or_else(|| "Codex features 配置格式有误，未覆盖原文件".to_owned())?;
+    features.insert("api_key_model_discovery", value(true));
+    features.insert("image_generation", value(true));
+    if !features.contains_key("goals") { features.insert("goals", value(true)); }
 
     Ok(doc.to_string())
 }
@@ -3267,7 +3239,9 @@ fn write_codex_live(
 ) -> Result<(), String> {
     let config_path = codex_dir.join("config.toml");
     let catalog_path = codex_dir.join(CODEX_MODEL_CATALOG_FILE);
-    let existing_toml = fs::read_to_string(&config_path).unwrap_or_default();
+    let existing_toml = read_optional_config(&config_path)?;
+    let original_path = backup_dir.join("codex-config.toml.orig");
+    let source = codex::respect_original_slot(&existing_toml, &original_path, gateway_v1)?;
     let gw_root_lower = gateway_v1
         .trim_end_matches("/v1")
         .to_ascii_lowercase();
@@ -3279,6 +3253,15 @@ fn write_codex_live(
     let clean_remote = remote_catalog_url
         .map(str::trim)
         .filter(|s| !s.is_empty());
+    let review_model = pick_codex_review_model(model, candidate_models);
+    let updated_toml = build_codex_config_toml(
+        &source,
+        api_key,
+        model,
+        &review_model,
+        gateway_v1,
+        clean_remote,
+    )?;
     if clean_remote.is_some() {
         // 切换至在线动态发现时移除旧版遗留静态目录文件，保持目录整洁
         if catalog_path.is_file() {
@@ -3291,15 +3274,6 @@ fn write_codex_live(
         atomic_write_bytes(&catalog_path, &catalog_bytes)?;
     }
 
-    let review_model = pick_codex_review_model(model, candidate_models);
-    let updated_toml = build_codex_config_toml(
-        &existing_toml,
-        api_key,
-        model,
-        &review_model,
-        gateway_v1,
-        clean_remote,
-    )?;
     // 采用 requires_openai_auth = false + experimental_bearer_token，全程不触碰、不清空用户原有 auth.json（保留 ChatGPT OAuth / 官方凭据）
     atomic_write_bytes(&config_path, updated_toml.as_bytes())
 }
@@ -3419,24 +3393,13 @@ fn write_agy_live(
     gateway_root: &str,
 ) -> Result<(), String> {
     let agy_path = agy_config_dir.join("config.json");
-    let existing_raw = if agy_path.is_file() {
-        fs::read_to_string(&agy_path).unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let existing_raw = read_optional_config(&agy_path)?;
     let gw_lower = gateway_root.to_ascii_lowercase();
     if !existing_raw.is_empty() && !is_agy_json_token_matrix(&existing_raw, &gw_lower) {
         backup_once(&agy_path, backup_dir, "agy-config.json")?;
     }
 
-    let mut doc: Value = if !existing_raw.is_empty() {
-        serde_json::from_str(existing_raw.trim_start_matches('\u{feff}')).unwrap_or_else(|_| json!({}))
-    } else {
-        json!({})
-    };
-    if !doc.is_object() {
-        doc = json!({});
-    }
+    let mut doc = read_json_object(&agy_path)?;
     doc["gateway"] = json!({
         "enabled": true,
         "url": gateway_root,
@@ -3469,7 +3432,7 @@ fn strip_tm_grok_sections(raw: &str, gw_lower: &str) -> String {
                 let tbl = v.as_table_like()?;
                 let base_url = tbl.get("base_url").and_then(|b| b.as_str()).unwrap_or("");
                 let api_key = tbl.get("api_key").and_then(|b| b.as_str()).unwrap_or("");
-                let is_tm = !gw_lower.is_empty() && base_url.to_ascii_lowercase().contains(gw_lower);
+                let is_tm = matches_gateway(base_url, gw_lower);
                 let is_proxy = contains_proxy_placeholder(base_url) || contains_proxy_placeholder(api_key);
                 (is_tm || is_proxy).then(|| k.to_owned())
             })
@@ -3512,7 +3475,7 @@ fn merge_grok_card_into_live(live_raw: &str, card_toml: &str) -> Result<String, 
     let mut live_doc: DocumentMut = if live_raw.trim().is_empty() {
         DocumentMut::new()
     } else {
-        live_raw.parse::<DocumentMut>().unwrap_or_else(|_| DocumentMut::new())
+        live_raw.trim_start_matches('\u{feff}').parse::<DocumentMut>().map_err(|_| "Grok 配置格式有误，未覆盖原文件".to_owned())?
     };
 
     if let Some(card_models_roles) = card_doc.get("models").and_then(|m| m.as_table_like()) {
@@ -3627,7 +3590,9 @@ pub fn build_grok_config_toml(
     let gw_root_lower = gateway_v1
         .trim_end_matches("/v1")
         .to_ascii_lowercase();
-    let cleaned = strip_tm_grok_sections(existing_raw, &gw_root_lower);
+    let raw = existing_raw.trim_start_matches('\u{feff}');
+    raw.parse::<DocumentMut>().map_err(|_| "Grok 配置格式有误，未覆盖原文件".to_owned())?;
+    let cleaned = strip_tm_grok_sections(raw, &gw_root_lower);
     let card_toml = build_grok_provider_config_toml(api_key, model, gateway_v1);
     merge_grok_card_into_live(&cleaned, &card_toml)
 }
@@ -3728,7 +3693,7 @@ fn write_grok_live(
     gateway_v1: &str,
 ) -> Result<(), String> {
     let config_path = grok_dir.join("config.toml");
-    let existing_raw = fs::read_to_string(&config_path).unwrap_or_default();
+    let existing_raw = read_optional_config(&config_path)?;
     let gw_root_lower = gateway_v1
         .trim_end_matches("/v1")
         .to_ascii_lowercase();
@@ -3743,6 +3708,7 @@ fn write_grok_live(
 struct PriorLiveConfigs {
     claude_settings_json: Option<String>,
     codex_settings_json: Option<String>,
+    codex_alternate: bool,
     grok_settings_json: Option<String>,
 }
 
@@ -3778,10 +3744,9 @@ fn capture_prior_live_configs(cfg_dirs: &CcSwitchConfigDirs, gateway_root: &str)
         && !contains_proxy_placeholder(&auth_raw)
         && !is_codex_toml_token_matrix(&cfg_raw, &gw_lower)
     {
-        let auth_val = serde_json::from_str::<Value>(&auth_raw).unwrap_or_else(|_| json!({}));
         let cfg_obj = json!({
-            "auth": auth_val,
-            "config": cfg_raw,
+            "auth": {},
+            "config": codex::with_local_settings(&cfg_raw, "").unwrap_or(cfg_raw),
         });
         out.codex_settings_json = Some(cfg_obj.to_string());
     }
@@ -3809,7 +3774,7 @@ fn preserve_prior_provider_if_untracked(
     settings_json: &str,
     now_ms: i64,
 ) {
-    // 仅当 DB 中尚无任何已激活的非 Token Matrix 供应商且无其他历史卡片时，才补录「安装前原配置」卡片，避免重复或丢卡
+    // Codex 的独立原配置可能对应另一批历史会话，不能因已有其他卡片而隐藏它。
     let existing_other: i64 = conn
         .query_row(
             "SELECT COUNT(1) FROM providers WHERE app_type = ?1 AND id != ?2",
@@ -3817,7 +3782,7 @@ fn preserve_prior_provider_if_untracked(
             |r| r.get(0),
         )
         .unwrap_or(0);
-    if existing_other > 0 {
+    if existing_other > 0 && app_type != "codex" {
         return;
     }
     let _ = conn.execute(
@@ -3909,9 +3874,7 @@ fn extract_codex_provider_signals(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
 
-    let active_provider_id = doc
-        .get("model_provider")
-        .and_then(|v| v.as_str())
+    let active_provider_id = codex::active(&doc)
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
@@ -4169,7 +4132,13 @@ fn sync_existing_ccswitch_db(
                 gateway_v1,
                 remote_url,
             )
-            .unwrap_or_default();
+            .map_err(|_| rusqlite::Error::InvalidQuery)?;
+            // CC Switch 卡片也必须使用同一个受管 ID，不能把旧中转的 OpenAI 会话归给新网关。
+            let toml_str = if prior_live.codex_alternate {
+                codex::alternate_card(&toml_str)?
+            } else {
+                toml_str
+            };
             // auth 保留空对象：切入 Token Matrix 时不破坏用户原有 ~/.codex/auth.json（含 ChatGPT OAuth）；
             // 在线目录模式下不写入 modelCatalog，确保在 CC Switch 切走再切回后仍走 model_catalog_url 在线发现。
             let cfg = if remote_url.is_some() {
@@ -4299,7 +4268,7 @@ fn upsert_provider_row(
 mod tests {
     use super::*;
 
-    fn init_mock_ccswitch_db(db_path: &Path) {
+    pub(super) fn init_mock_ccswitch_db(db_path: &Path) {
         let conn = Connection::open(db_path).unwrap();
         conn.execute_batch(
             "CREATE TABLE providers (

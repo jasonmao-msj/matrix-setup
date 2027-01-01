@@ -41,7 +41,7 @@ impl CatalogCapabilities {
         let mut has_3d = false;
         let mut has_custom = false;
         for item in &cat.items {
-            if !item.enabled {
+            if !item.enabled || item.requires_quote() {
                 continue;
             }
             match item.kind.trim().to_ascii_lowercase().as_str() {
@@ -69,7 +69,7 @@ impl CatalogCapabilities {
 
 fn sanitize_override_text(raw: Option<&str>, max_chars: usize) -> Option<String> {
     let trimmed = raw?.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.to_ascii_lowercase().contains("xj-") {
         return None;
     }
     if trimmed.chars().count() <= max_chars {
@@ -395,6 +395,35 @@ fn build_builtin_tool(name: &str) -> Option<Value> {
     }
 }
 
+// 旧客户端可显式使用原来的动态清单。默认握手不读凭据、不联网。
+fn legacy_tools(runtime: &MediaRuntime) -> bool {
+    runtime.host.is_none() && std::env::var("TM_MEDIA_LEGACY_TOOLS").as_deref() == Ok("1")
+}
+
+const INSTRUCTIONS: &str = "先报价并取得用户明确同意。未知状态只查任务，勿重新下单。用返回的 markdown 展示结果。";
+
+fn media_tool() -> Value {
+    json!({
+        "name": "media",
+        "description": "多媒体创作，先查本账号可用模型。list(kind,page) → spec(model) → quote(model,params) → 用户确认后 submit(quote_id,confirmed_cny) → task(kind,task_id 或 quote_id)。",
+        "inputSchema": {
+            "type":"object",
+            "properties":{
+                "action":{"type":"string","enum":["list","spec","quote","submit","task"]},
+                "kind":{"type":"string"},
+                "page":{"type":"integer","minimum":1},
+                "model":{"type":"string"},
+                "params":{"type":"object","properties":{},"additionalProperties":true},
+                "quote_id":{"type":"string"},
+                "confirmed_cny":{"type":"string","description":"用户明确授权的人民币上限"},
+                "task_id":{"type":"string"},
+                "output_dir":{"type":"string"}
+            },
+            "required":["action"],"additionalProperties":false
+        }
+    })
+}
+
 pub fn run_stdio_server<R: BufRead, W: Write>(
     reader: R,
     mut writer: W,
@@ -463,7 +492,11 @@ pub fn handle_message(msg: &Value, runtime: &MediaRuntime) -> Option<Value> {
             } else {
                 DEFAULT_PROTOCOL_VERSION
             };
-            let catalog = runtime.catalog_for_discovery();
+            let instructions = if legacy_tools(runtime) {
+                server_instructions_for_catalog(runtime.catalog_for_discovery().as_ref())
+            } else {
+                INSTRUCTIONS.into()
+            };
             Some(json_rpc_ok(
                 id,
                 json!({
@@ -477,17 +510,18 @@ pub fn handle_message(msg: &Value, runtime: &MediaRuntime) -> Option<Value> {
                         "name": "tm-media",
                         "version": env!("CARGO_PKG_VERSION")
                     },
-                    "instructions": server_instructions_for_catalog(catalog.as_ref())
+                    "instructions": instructions
                 }),
             ))
         }
         "ping" => Some(json_rpc_ok(id, json!({}))),
         "tools/list" => {
-            let catalog = runtime.catalog_for_discovery();
-            Some(json_rpc_ok(
-                id,
-                json!({ "tools": tool_definitions_for_catalog(catalog.as_ref()) }),
-            ))
+            let tools = if legacy_tools(runtime) {
+                tool_definitions_for_catalog(runtime.catalog_for_discovery().as_ref())
+            } else {
+                vec![media_tool()]
+            };
+            Some(json_rpc_ok(id, json!({ "tools": tools })))
         }
         "resources/list" => Some(json_rpc_ok(id, json!({ "resources": [] }))),
         "prompts/list" => Some(json_rpc_ok(id, json!({ "prompts": [] }))),
@@ -510,10 +544,21 @@ fn handle_tools_call(id: Value, params: &Value, runtime: &MediaRuntime) -> Value
         return json_rpc_error(id, -32602, "Invalid params: arguments must be an object");
     }
 
-    // Backward-compatible dispatch: legacy tool names (`edit_image`, `get_video_task`)
-    // remain callable even though they are omitted from `tools/list` to save context tokens.
+    // 非默认兼容模式仍接收旧工具名。默认模式不允许绕过报价直接请求付费接口。
+    let reserved = [args, &args["payload"], &args["extra_params"]].iter()
+        .filter_map(|v| v["model"].as_str())
+        .any(crate::catalog::reserved_model)
+        || ["request_id", "task_id"].iter().any(|k| {
+            args[*k].as_str().is_some_and(|v| v.starts_with("mt_"))
+        });
     let outcome = match name {
-        "list_media_models" => runtime.list_media_models(args),
+        _ if reserved && name != "media" => Err("模型未上架或目录不可用。".into()),
+        "media" => runtime.media(args),
+        "generate_image" | "edit_image" | "generate_video" | "generate_audio"
+        | "generate_3d" | "invoke_media_model" if !legacy_tools(runtime) => {
+            Err("请用 media 的 quote 查询价格，用户确认后再 submit。".into())
+        }
+        "list_media_models" => runtime.list_media_models(args, legacy_tools(runtime)),
         "generate_image" => runtime.generate_image(args),
         "edit_image" => runtime.edit_image(args),
         "generate_video" => runtime.generate_video(args),
@@ -535,7 +580,7 @@ fn handle_tools_call(id: Value, params: &Value, runtime: &MediaRuntime) -> Value
 
     match outcome {
         Ok(payload) => {
-            let text = serde_json::to_string_pretty(&payload).unwrap_or_else(|_| payload.to_string());
+            let text = payload.to_string();
             json_rpc_ok(
                 id,
                 json!({
@@ -592,11 +637,14 @@ mod tests {
             max_duration_seconds: None,
             default_duration_seconds: None,
             spec: None,
+            x_spec: None,
+            estimated: None,
             tools: None,
             wallet_only: false,
             enabled,
             operations: Vec::new(),
             is_default: false,
+            display_order: None,
             extra_hint: None,
             endpoints: MediaEndpoints::default(),
         }
@@ -608,6 +656,7 @@ mod tests {
             allow_videos: true,
             allow_audio: true,
             allow_3d: true,
+            allow_enhance: false,
             schema_version: Some(2),
             api_base_url: None,
             items,
@@ -684,6 +733,13 @@ mod tests {
         {
             assert_strict_schema_node(items, &format!("{path}.items"), false);
         }
+    }
+
+    #[test]
+    fn compact_schema_is_bounded_and_strict() {
+        let tool = media_tool();
+        assert_strict_schema_node(&tool["inputSchema"], "media", true);
+        assert!(tool.to_string().len() + INSTRUCTIONS.len() <= 1024);
     }
 
     #[test]

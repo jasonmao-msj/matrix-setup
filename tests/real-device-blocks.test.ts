@@ -1839,6 +1839,23 @@ test("Mock 官网路由：/api/installer/balance（含 no-balance 分流）与 /
     assert.equal(noBalJson.eligible, false);
     assert.equal(noBalJson.balanceE4, 0);
 
+    // E04：非计费反馈可受理，但不能因此放开普通安装。
+    const receipt = await fetch(`${ctx.childEnv.TOKEN_MATRIX_GATEWAY_URL}/v1/feedback`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ categories: ["其他"], description: "synthetic" }),
+    });
+    assert.equal(receipt.status, 201);
+    assert.match((await receipt.json()).id, /^[0-9a-f-]{36}$/i);
+    const zero = await runBlock("verifyAuto", {
+      block: "mock_gateway_assert",
+      minBalanceChecks: 1,
+      minFeedbacks: 1,
+      maxDoctorCalls: 0,
+      zeroUpstreamLeak: true,
+    }, ctx);
+    assert.equal(zero.ok, true, zero.detail);
+
     // 3. 纯订阅 ¥0 余额账号（subscription-only）：balanceE4=0 但 eligible=true 且带订阅元数据
     const startSubOnly = await runBlock("setup", {
       block: "start_mock_gateway",

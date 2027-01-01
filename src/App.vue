@@ -1079,6 +1079,7 @@ function effectiveProviders(row: ComponentRow): CliProviderOption[] {
 
 function shortProviderLabel(opt: CliProviderOption): string {
   if (opt.isTokenMatrix) return "TM";
+  if (opt.name === "ChatGPT 官方") return "ChatGPT";
   if (opt.isOriginal) return "原配置";
   return opt.name.length > 8 ? `${opt.name.slice(0, 7)}…` : opt.name;
 }
@@ -1124,7 +1125,7 @@ async function selectCliProvider(row: ComponentRow, providerId: string) {
       updated?.activeProviderName ||
       effectiveProviders(row).find((p) => p.id === providerId)?.name ||
       "目标配置";
-    showToast(`${row.title} 已切换为「${activeName}」`);
+    showToast(`${row.title} 已切换为「${activeName}」，请重启客户端`);
   } catch (err) {
     errorText.value = formatError(err);
   } finally {
@@ -3874,6 +3875,10 @@ async function copyText(text: string, label: string) {
                   </template>
                 </div>
               </div>
+
+              <p v-if="!state.running && orderedRows.some(row => row.installed && row.id === 'codex' && effectiveProviders(row).length > 1)" class="sheet-session-note">
+                继续旧会话前，先选用原来的供应商，再重启客户端并打开原项目。
+              </p>
 
               <!-- 抽屉底栏：安装目录 + 轻量重装与恢复原配置 -->
               <div class="sheet-meta">

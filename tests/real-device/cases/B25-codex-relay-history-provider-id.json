@@ -1,0 +1,168 @@
+{
+  "schemaVersion": 1,
+  "id": "B25-codex-relay-history-provider-id",
+  "title": "Codex 旧中转与同名供应商、个人 MCP 和沙箱权限往返保留",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/ccswitch/codex.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/lib.rs",
+    "src/App.vue"
+  ],
+  "tags": [
+    "codex",
+    "ccswitch",
+    "restore",
+    "from-feedback"
+  ],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2027-01-01",
+    "symptom": "安装前的中转商会话在供应商切换后无法继续。",
+    "rootCause": "原卡通过 profile 使用与受管配置相同的供应商 ID，固定写入会改变原端点和会话归属。已有其他卡片时原配置也可能不可见。"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "~/.claude",
+        "~/.claude.json",
+        "~/.codex",
+        "~/.gemini",
+        "~/.grok",
+        "~/.cc-switch",
+        "~/.token-matrix",
+        "$MANAGED_BIN_DIR"
+      ]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/config.toml",
+      "content": "profile = \"previous\"\napproval_policy = \"on-request\"\n[profiles.previous]\nmodel_provider = \"OpenAI\"\n[model_providers.OpenAI]\nname = \"Previous\"\nbase_url = \"https://relay.example.invalid/v1\"\nwire_api = \"responses\"\n[sandbox_workspace_write]\nnetwork_access = false\n[mcp_servers.local_fixture]\ncommand = \"fixture-only\"\nenabled = false\n"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/auth.json",
+      "content": "{\"auth_mode\":\"chatgpt\",\"tokens\":{},\"fixture\":\"unchanged\"}\n"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/sessions/synthetic.jsonl",
+      "content": "{\"fixture\":\"local-only\"}\n"
+    },
+    {
+      "block": "seed_ccswitch_db",
+      "legacyProvider": {
+        "id": "other",
+        "appType": "codex",
+        "name": "Other",
+        "isCurrent": 1,
+        "settingsConfig": {
+          "config": ""
+        }
+      }
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "accountProfile": "full"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install_then_switch_roundtrip:codex:pre-install-backup",
+    "steps": [
+      "在隔离目录设置同名中转、旧 profile、另一个供应商和停用的个人 MCP。",
+      "运行安装，明确切回安装前中转，再切至受管网关。确认旧端点保留且原卡和持久化凭据未被覆盖。"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectReady": true,
+      "expectComponents": {
+        "codex": "ready"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.codex/auth.json",
+      "keys": [
+        "auth_mode",
+        "tokens",
+        "fixture"
+      ],
+      "equals": {
+        "auth_mode": "chatgpt",
+        "fixture": "unchanged"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.codex/sessions/synthetic.jsonl",
+      "keys": [
+        "fixture"
+      ],
+      "equals": {
+        "fixture": "local-only"
+      }
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": [
+        "model_providers.TokenMatrixSetup.base_url",
+        "mcp_servers.local_fixture.command"
+      ],
+      "equals": {
+        "model_provider": "TokenMatrixSetup",
+        "model_providers.OpenAI.base_url": "https://relay.example.invalid/v1",
+        "profiles.previous.model_provider": "OpenAI",
+        "sandbox_workspace_write.network_access": false,
+        "approval_policy": "on-request"
+      }
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.cc-switch/matrix-setup-backups/codex-config.toml.orig",
+      "equals": {
+        "profile": "previous",
+        "profiles.previous.model_provider": "OpenAI"
+      }
+    },
+    {
+      "block": "ccswitch_db_assert",
+      "appType": "codex",
+      "expectCurrentId": "token-matrix",
+      "expectPreservedIds": [
+        "other",
+        "pre-install-backup"
+      ]
+    },
+    {
+      "block": "log_no_secret_leak"
+    }
+  ],
+  "verifyManual": [
+    "明确选择安装前原配置，核对原中转端点并重启客户端。返回原项目确认历史列表，不发送会话或日志。"
+  ],
+  "cleanup": [
+    {
+      "block": "restore_home_snapshot"
+    }
+  ],
+  "timeoutSeconds": 300
+}

@@ -1,0 +1,137 @@
+{
+  "schemaVersion": 1,
+  "id": "B24-codex-native-login-return",
+  "title": "Codex 只有官方登录文件时保留回到 ChatGPT 的入口",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/ccswitch/codex.rs",
+    "src-tauri/src/installer/verify.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/lib.rs",
+    "src/App.vue"
+  ],
+  "tags": [
+    "codex",
+    "ccswitch",
+    "restore",
+    "from-feedback"
+  ],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2027-01-01",
+    "symptom": "安装后原先通过 ChatGPT 订阅使用的 Codex 对话无法继续。",
+    "rootCause": "缺少配置文件或 CC Switch 数据库时，旧版仅从配置备份发现原入口。供应商筛选可能使先前会话不可见。"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "~/.claude",
+        "~/.claude.json",
+        "~/.codex",
+        "~/.gemini",
+        "~/.grok",
+        "~/.cc-switch",
+        "~/.token-matrix",
+        "$MANAGED_BIN_DIR"
+      ]
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.codex/config.toml"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/auth.json",
+      "content": "{\"auth_mode\":\"chatgpt\",\"tokens\":{},\"fixture\":\"unchanged\"}\n"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.codex/sessions/synthetic.jsonl",
+      "content": "{\"fixture\":\"local-only\"}\n"
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "accountProfile": "full"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install_then_switch_roundtrip:codex:pre-install-backup",
+    "steps": [
+      "只在隔离目录模拟官方登录，不写入任何凭据。",
+      "安装后切回原始官方配置，再切回受管入口。校验登录标识和本地会话占位文件未被覆盖。"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectReady": true,
+      "expectComponents": {
+        "codex": "ready"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.codex/auth.json",
+      "keys": [
+        "auth_mode",
+        "tokens",
+        "fixture"
+      ],
+      "equals": {
+        "auth_mode": "chatgpt",
+        "fixture": "unchanged"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.codex/sessions/synthetic.jsonl",
+      "keys": [
+        "fixture"
+      ],
+      "equals": {
+        "fixture": "local-only"
+      }
+    },
+    {
+      "block": "file_absent",
+      "path": "~/.cc-switch/matrix-setup-backups/codex-auth.json.tm"
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": [
+        "model_providers.OpenAI.base_url"
+      ],
+      "equals": {
+        "model_provider": "OpenAI"
+      }
+    },
+    {
+      "block": "log_no_secret_leak"
+    }
+  ],
+  "verifyManual": [
+    "在隔离测试账号中切到 ChatGPT 官方，重启 Codex，在原项目的历史列表确认旧会话。无需发送消息。"
+  ],
+  "cleanup": [
+    {
+      "block": "restore_home_snapshot"
+    }
+  ],
+  "timeoutSeconds": 300
+}

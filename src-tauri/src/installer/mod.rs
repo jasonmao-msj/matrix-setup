@@ -1242,16 +1242,14 @@ impl SetupCoordinator {
                             && st.active_provider_id.is_some()
                     })
                     .collect();
-                let effective_targets = if target_clis.is_empty() {
-                    authorized_clis.as_slice()
-                } else {
-                    target_clis.as_slice()
-                };
+                if target_clis.is_empty() {
+                    return tm_media::TmMediaPendingKind::None;
+                }
                 tm_media::inspect_tm_media_pending_kind(
                     &self.bundle.root,
                     &bin_dir,
                     &home,
-                    effective_targets,
+                    &target_clis,
                 )
             })
             .unwrap_or(tm_media::TmMediaPendingKind::None);
@@ -1779,12 +1777,9 @@ impl SetupCoordinator {
                         && st.active_provider_id.is_some()
                 })
                 .collect();
-            let mcp_targets = if active_tm_clis.is_empty() {
-                authorized_clis.as_slice()
-            } else {
-                active_tm_clis.as_slice()
-            };
-            if self.sync_tm_media_non_fatal(&bin_dir, home, mcp_targets, &api_key) {
+            if !active_tm_clis.is_empty()
+                && self.sync_tm_media_non_fatal(&bin_dir, home, &active_tm_clis, &api_key)
+            {
                 actions_done.push("已配置统一媒体工具（支持对话直接生图与生视频）".into());
                 config_or_mcp_updated = true;
             }

@@ -880,22 +880,23 @@ pub fn verify_orca_cli_readiness(
                         cfg_path.display()
                     )),
                     Some(doc) => {
-                        if doc.get("model_provider").and_then(|i| i.as_str()) != Some("OpenAI") {
-                            errors.push("Codex config.toml model_provider 未设置为 OpenAI".into());
+                        let provider_id = doc.get("model_provider").and_then(|i| i.as_str()).unwrap_or_default();
+                        if !matches!(provider_id, "OpenAI" | "TokenMatrixSetup") {
+                            errors.push("Codex config.toml 未选择受管供应商".into());
                         }
                         if doc.get("requires_openai_auth").and_then(|v| v.as_bool()) == Some(true) {
                             errors.push("Codex config.toml 顶层残留冲突的 requires_openai_auth = true".into());
                         }
                         let provider_tbl = doc
                             .get("model_providers")
-                            .and_then(|mp| mp.get("OpenAI"));
+                            .and_then(|mp| mp.get(provider_id));
                         let base_url = provider_tbl
                             .and_then(|tm| tm.get("base_url"))
                             .and_then(|b| b.as_str())
                             .unwrap_or("");
                         if ccswitch::contains_ccswitch_local_proxy_url(base_url) {
                             errors.push("Codex config.toml [model_providers.OpenAI].base_url 仍指向失效本地代理 127.0.0.1:15721".into());
-                        } else if !base_url.to_ascii_lowercase().starts_with(&gw_v1_lower) {
+                        } else if !base_url.trim_end_matches('/').eq_ignore_ascii_case(gw_v1_lower.trim_end_matches('/')) {
                             errors.push("Codex config.toml [model_providers.OpenAI].base_url 未指向 Token Matrix 网关".into());
                         }
                         if provider_tbl

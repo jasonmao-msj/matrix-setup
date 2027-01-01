@@ -179,7 +179,16 @@ pub fn validate_relative_endpoint(raw: &str) -> Result<String, String> {
             "Invalid endpoint '{trimmed}': must be a gateway-relative path starting with '/'."
         ));
     }
-    if trimmed.contains("://") {
+    // 经典执行器和自定义端点均不能绕过账号目录与报价检查。
+    let path = trimmed.split(['?', '#']).next().unwrap_or_default();
+    if path.contains('%')
+        || path.contains("//")
+        || path.split('/').any(|part| part == ".")
+        || path.to_ascii_lowercase().starts_with("/api/v1/media")
+    {
+        return Err("Invalid endpoint for classic media.".into());
+    }
+    if trimmed.contains("://") || trimmed.contains('\\') {
         return Err(format!(
             "Invalid endpoint '{trimmed}': absolute URLs with '://' are not allowed."
         ));
@@ -221,6 +230,10 @@ pub struct MediaModelItem {
     pub default_duration_seconds: Option<u64>,
     #[serde(default)]
     pub spec: Option<String>,
+    #[serde(default, rename = "x_spec", skip_serializing_if = "Option::is_none")]
+    pub x_spec: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated: Option<bool>,
     #[serde(default)]
     pub tools: Option<String>,
     #[serde(default)]
@@ -231,13 +244,33 @@ pub struct MediaModelItem {
     pub operations: Vec<String>,
     #[serde(default, rename = "default")]
     pub is_default: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_order: Option<u32>,
     #[serde(default, alias = "extra_hint")]
     pub extra_hint: Option<String>,
     #[serde(default)]
     pub endpoints: MediaEndpoints,
 }
 
+pub fn reserved_model(id: &str) -> bool {
+    id.split(['/', ':', '\\'])
+        .any(|part| part.trim().to_ascii_lowercase().starts_with("xj-"))
+}
+
 impl MediaModelItem {
+    pub fn requires_quote(&self) -> bool {
+        reserved_model(&self.model)
+            || self.family.eq_ignore_ascii_case("xj")
+            || self.kind == "enhance"
+            || self.x_spec.is_some()
+            || self.endpoints.get("quote").is_some()
+            || ["generate", "edit", "extend", "status", "content"]
+                .iter()
+                .filter_map(|key| self.endpoints.get(key))
+                .chain(self.endpoints.extra.values().filter_map(Value::as_str))
+                .any(|path| path.trim().to_ascii_lowercase().starts_with("/api/v1/media"))
+    }
+
     pub fn supports_operation(&self, operation: &str) -> bool {
         let target = operation.trim();
         !target.is_empty()
@@ -294,6 +327,8 @@ pub struct MediaCatalog {
         alias = "allow_3d"
     )]
     pub allow_3d: bool,
+    #[serde(default)]
+    pub allow_enhance: bool,
     #[serde(default, alias = "schema_version")]
     pub schema_version: Option<u32>,
     #[serde(default)]
@@ -333,6 +368,17 @@ fn disk_cache_path() -> Option<PathBuf> {
     )
 }
 
+// Never retain account-specific items in the shared legacy discovery cache.
+fn classics(mut catalog: MediaCatalog) -> MediaCatalog {
+    let n = catalog.items.len();
+    catalog.items.retain(|m| !m.requires_quote());
+    if catalog.items.len() != n {
+        catalog.mcp = None;
+    }
+    catalog.allow_enhance = false;
+    catalog
+}
+
 fn load_disk_catalog(creds: &ResolvedCredentials) -> Option<(MediaCatalog, bool)> {
     let path = disk_cache_path()?;
     let bytes = fs::read(path).ok()?;
@@ -341,7 +387,7 @@ fn load_disk_catalog(creds: &ResolvedCredentials) -> Option<(MediaCatalog, bool)
         return None;
     }
     let age = now_unix_secs().saturating_sub(env.saved_at_unix);
-    Some((env.catalog, age <= DISK_CATALOG_FRESH_SECS))
+    Some((classics(env.catalog), age <= DISK_CATALOG_FRESH_SECS))
 }
 
 fn save_disk_catalog(creds: &ResolvedCredentials, catalog: &MediaCatalog) {
@@ -389,6 +435,17 @@ impl Default for CatalogCache {
 }
 
 impl CatalogCache {
+    /// 兼容旧执行器时沿用本次复核价格的同一份目录，不再请求或降级推断。
+    pub(crate) fn set_live(&self, creds: &ResolvedCredentials, catalog: MediaCatalog) {
+        if let Ok(mut guard) = self.inner.lock() {
+            *guard = Some(CachedEntry {
+                cache_key: (creds.site_url.clone(), creds.gateway_base_url.clone()),
+                fetched_at: Instant::now(),
+                catalog,
+            });
+        }
+    }
+
     pub fn get_or_fetch<'a>(
         &self,
         client_for_url: &dyn Fn(&str) -> &'a Client,
@@ -409,13 +466,7 @@ impl CatalogCache {
         if catalog.source == "media-pricing" {
             save_disk_catalog(creds, &catalog);
         }
-        if let Ok(mut guard) = self.inner.lock() {
-            *guard = Some(CachedEntry {
-                cache_key: key,
-                fetched_at: Instant::now(),
-                catalog: catalog.clone(),
-            });
-        }
+        self.set_live(creds, catalog.clone());
         Ok(catalog)
     }
 
@@ -498,7 +549,7 @@ fn fetch_catalog<'a>(
     Ok(fallback)
 }
 
-fn fetch_pricing_endpoint(client: &Client, url: &str) -> Result<MediaCatalog, String> {
+pub(crate) fn fetch_pricing_endpoint(client: &Client, url: &str) -> Result<MediaCatalog, String> {
     fetch_pricing_endpoint_with_timeout(client, url, Duration::from_secs(15))
 }
 
@@ -521,7 +572,7 @@ fn fetch_pricing_endpoint_with_timeout(
         .map_err(|e| format!("invalid media-pricing JSON: {e}"))?;
     catalog.source = "media-pricing".to_string();
     catalog.pricing_note = None;
-    Ok(catalog)
+    Ok(classics(catalog))
 }
 
 fn fetch_models_fallback(
@@ -572,6 +623,7 @@ fn fetch_models_fallback(
         allow_videos: true,
         allow_audio: true,
         allow_3d: true,
+        allow_enhance: false,
         schema_version: None,
         api_base_url: None,
         items,
@@ -584,6 +636,9 @@ fn fetch_models_fallback(
 }
 
 pub fn synthesize_item_from_model_id(id: &str) -> Option<MediaModelItem> {
+    if reserved_model(id) {
+        return None;
+    }
     let lower = id.to_ascii_lowercase();
     let family = infer_family(&lower);
 
@@ -601,11 +656,14 @@ pub fn synthesize_item_from_model_id(id: &str) -> Option<MediaModelItem> {
             max_duration_seconds: None,
             default_duration_seconds: None,
             spec: None,
+            x_spec: None,
+            estimated: None,
             tools: None,
             wallet_only: false,
             enabled: true,
             operations: vec!["text_to_3d".to_string(), "image_to_3d".to_string()],
             is_default: false,
+            display_order: None,
             extra_hint: None,
             endpoints: MediaEndpoints {
                 generate: Some("/v1/3d/generations".to_string()),
@@ -659,11 +717,14 @@ pub fn synthesize_item_from_model_id(id: &str) -> Option<MediaModelItem> {
             max_duration_seconds: None,
             default_duration_seconds: None,
             spec: None,
+            x_spec: None,
+            estimated: None,
             tools: None,
             wallet_only: false,
             enabled: true,
             operations,
             is_default: false,
+            display_order: None,
             extra_hint: None,
             endpoints: MediaEndpoints {
                 generate: Some(gen_ep.to_string()),
@@ -721,11 +782,14 @@ pub fn synthesize_item_from_model_id(id: &str) -> Option<MediaModelItem> {
                 max_duration_seconds: None,
                 default_duration_seconds: None,
                 spec: None,
+                x_spec: None,
+                estimated: None,
                 tools: None,
                 wallet_only: false,
                 enabled: true,
                 operations,
                 is_default: false,
+                display_order: None,
                 extra_hint: None,
                 endpoints,
             });
@@ -756,11 +820,14 @@ pub fn synthesize_item_from_model_id(id: &str) -> Option<MediaModelItem> {
                 max_duration_seconds: None,
                 default_duration_seconds: None,
                 spec: None,
+                x_spec: None,
+                estimated: None,
                 tools: None,
                 wallet_only: false,
                 enabled: true,
                 operations,
                 is_default: false,
+                display_order: None,
                 extra_hint: None,
                 endpoints,
             });
@@ -812,11 +879,14 @@ pub fn synthesize_item_from_model_id(id: &str) -> Option<MediaModelItem> {
             max_duration_seconds: Some(15),
             default_duration_seconds: Some(8),
             spec: None,
+            x_spec: None,
+            estimated: None,
             tools: None,
             wallet_only: false,
             enabled: true,
             operations,
             is_default: false,
+            display_order: None,
             extra_hint: None,
             endpoints,
         })
@@ -847,11 +917,14 @@ pub fn synthesize_item_from_model_id(id: &str) -> Option<MediaModelItem> {
             max_duration_seconds: None,
             default_duration_seconds: None,
             spec: None,
+            x_spec: None,
+            estimated: None,
             tools: None,
             wallet_only: false,
             enabled: true,
             operations,
             is_default: false,
+            display_order: None,
             extra_hint: None,
             endpoints,
         })
@@ -954,6 +1027,7 @@ pub fn select_model<'a>(
         .iter()
         .filter(|item| {
             item.enabled
+                && !item.requires_quote()
                 && kind_clean.is_none_or(|k| item.kind.eq_ignore_ascii_case(k))
         })
         .collect();
@@ -1310,6 +1384,30 @@ fn round_cny(v: f64) -> f64 {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn classic_sources_cannot_restore_private_items_or_routes() {
+        let old: MediaCatalog = serde_json::from_value(json!({
+            "allowEnhance":true, "mcp":{"instructions":"xj-private"},
+            "items":[
+                {"model":"classic","kind":"image"},
+                {"model":"models/XJ-image","kind":"image"},
+                {"model":"foo:xj-speech","kind":"audio"},
+                {"model":"other","kind":"image","family":"xj"},
+                {"model":"alternate","kind":"video","endpoints":{"status":"/api/v1/media/videos/{id}"}}
+            ]
+        })).unwrap();
+        let clean = classics(old);
+        assert_eq!(clean.items.len(), 1);
+        assert_eq!(clean.items[0].model, "classic");
+        assert!(!clean.allow_enhance && clean.mcp.is_none());
+        for id in ["xj-seedance", "models/XJ-gpt-image", "vendor:xj-tripo"] {
+            assert!(synthesize_item_from_model_id(id).is_none());
+        }
+        for path in ["/api/v1/media/models", "/./api/v1/media/images", "/api/%76%31/media/tasks"] {
+            assert!(validate_relative_endpoint(path).is_err());
+        }
+    }
 
     fn sample_v2_catalog() -> MediaCatalog {
         serde_json::from_value(json!({

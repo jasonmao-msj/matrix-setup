@@ -1,3 +1,5 @@
+mod compact;
+
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -17,7 +19,7 @@ use crate::catalog::{
 };
 use crate::credentials::{
     ResolvedCredentials, is_loopback_url, redact_optional_secret, redact_secret,
-    resolve_credentials, same_origin,
+    Host, media_credentials, same_origin,
 };
 
 const MAX_INPUT_IMAGE_BYTES: u64 = 25 * 1024 * 1024;
@@ -55,13 +57,15 @@ struct TaskPollContext<'a> {
 }
 
 pub struct MediaRuntime {
+    pub(crate) host: Option<Host>,
     default_client: Client,
     loopback_client: Client,
     catalog_cache: CatalogCache,
+    compact: compact::Session,
 }
 
 impl MediaRuntime {
-    pub fn new() -> Result<Self, String> {
+    pub fn new(host: Option<Host>) -> Result<Self, String> {
         let user_agent = format!("tm-media/{}", env!("CARGO_PKG_VERSION"));
         let default_client = Client::builder()
             .user_agent(&user_agent)
@@ -73,9 +77,11 @@ impl MediaRuntime {
             .build()
             .map_err(|e| format!("failed to initialize loopback HTTP client: {e}"))?;
         Ok(Self {
+            host,
             default_client,
             loopback_client,
             catalog_cache: CatalogCache::default(),
+            compact: compact::Session::default(),
         })
     }
 
@@ -88,27 +94,30 @@ impl MediaRuntime {
     }
 
     pub fn catalog_for_discovery(&self) -> Option<MediaCatalog> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         self.catalog_cache
             .get_for_discovery(&|u| self.client_for(u), &creds)
     }
 
-    pub fn list_media_models(&self, args: &Value) -> Result<Value, String> {
+    pub fn list_media_models(&self, args: &Value, legacy: bool) -> Result<Value, String> {
         let kind_filter = opt_string(args, "kind").unwrap_or_else(|| "all".to_string());
         let kind_lower = kind_filter.to_ascii_lowercase();
         let family_filter = opt_string(args, "family").map(|s| s.to_ascii_lowercase());
         let operation_filter = opt_string(args, "operation");
         let refresh = opt_bool(args, "refresh").unwrap_or(false);
 
-        let creds = resolve_credentials();
-        let catalog = self
-            .catalog_cache
-            .get_or_fetch(&|u| self.client_for(u), &creds, refresh)?;
+        let creds = media_credentials(self.host);
+        let catalog = if legacy {
+            self.catalog_cache.get_or_fetch(&|u| self.client_for(u), &creds, refresh)?
+        } else {
+            // Hidden legacy calls in compact mode get the live classic feed only.
+            compact::classic_catalog(&creds)?
+        };
 
         let models: Vec<&MediaModelItem> = catalog
             .items
             .iter()
-            .filter(|m| m.enabled)
+            .filter(|m| m.enabled && !m.requires_quote() && check_policy_for_kind(&catalog, &m.kind).is_ok())
             .filter(|m| kind_lower == "all" || m.kind.eq_ignore_ascii_case(&kind_lower))
             .filter(|m| {
                 family_filter
@@ -136,7 +145,7 @@ impl MediaRuntime {
     }
 
     pub fn generate_image(&self, args: &Value) -> Result<Value, String> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result =
             self.run_image_request(&creds, &api_key, args, "generate_image", None, "tm-image");
@@ -147,7 +156,7 @@ impl MediaRuntime {
         // Keep backward-compatible required fields validation on edit_image.
         let _ = req_non_empty_string(args, "image_path")?;
         let _ = req_non_empty_string(args, "prompt")?;
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.run_image_request(
             &creds,
@@ -416,7 +425,7 @@ impl MediaRuntime {
     }
 
     pub fn generate_video(&self, args: &Value) -> Result<Value, String> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.generate_video_inner(&creds, &api_key, args);
         result.map_err(|e| redact_secret(&e, &api_key))
@@ -651,7 +660,7 @@ impl MediaRuntime {
     }
 
     pub fn generate_audio(&self, args: &Value) -> Result<Value, String> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.generate_audio_inner(&creds, &api_key, args);
         result.map_err(|e| redact_secret(&e, &api_key))
@@ -779,7 +788,7 @@ impl MediaRuntime {
     }
 
     pub fn generate_3d(&self, args: &Value) -> Result<Value, String> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.generate_3d_inner(&creds, &api_key, args);
         result.map_err(|e| redact_secret(&e, &api_key))
@@ -927,14 +936,14 @@ impl MediaRuntime {
     }
 
     pub fn get_media_task(&self, args: &Value) -> Result<Value, String> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.get_media_task_inner(&creds, &api_key, args, "get_media_task", None);
         result.map_err(|e| redact_secret(&e, &api_key))
     }
 
     pub fn get_video_task(&self, args: &Value) -> Result<Value, String> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result =
             self.get_media_task_inner(&creds, &api_key, args, "get_video_task", Some("video"));
@@ -1014,7 +1023,7 @@ impl MediaRuntime {
     }
 
     pub fn invoke_media_model(&self, args: &Value) -> Result<Value, String> {
-        let creds = resolve_credentials();
+        let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.invoke_media_model_inner(&creds, &api_key, args);
         result.map_err(|e| redact_secret(&e, &api_key))
@@ -1027,6 +1036,9 @@ impl MediaRuntime {
         args: &Value,
     ) -> Result<Value, String> {
         let requested_model = req_non_empty_string(args, "model")?;
+        if crate::catalog::reserved_model(&requested_model) {
+            return Err("模型未上架或目录不可用。".into());
+        }
         let operation = opt_string(args, "operation");
         // Validate explicit relative endpoints upfront before any network call.
         let explicit_endpoint = opt_string(args, "endpoint")
@@ -1883,6 +1895,7 @@ fn check_policy_for_kind(catalog: &MediaCatalog, kind: &str) -> Result<(), Strin
         "audio" if !catalog.allow_audio => Err(
             "Audio generation is currently disabled by site policy (allowAudio=false).".to_string(),
         ),
+        "enhance" if !catalog.allow_enhance => Err("Enhancement is disabled.".into()),
         "3d" if !catalog.allow_3d => Err(
             "3D generation is currently disabled by site policy (allow3d=false).".to_string(),
         ),
@@ -3142,7 +3155,7 @@ mod tests {
             api_key: Some("sk-unit-test-key".to_string()),
             source: "test".to_string(),
         };
-        let rt = MediaRuntime::new().unwrap();
+        let rt = MediaRuntime::new(None).unwrap();
         let out = rt
             .run_image_request(
                 &creds,

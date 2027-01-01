@@ -21,7 +21,10 @@ impl fmt::Debug for ResolvedCredentials {
         f.debug_struct("ResolvedCredentials")
             .field("gateway_base_url", &self.gateway_base_url)
             .field("site_url", &self.site_url)
-            .field("has_api_key", &self.api_key.as_ref().is_some_and(|k| !k.is_empty()))
+            .field(
+                "has_api_key",
+                &self.api_key.as_ref().is_some_and(|k| !k.is_empty()),
+            )
             .field("source", &self.source)
             .finish()
     }
@@ -29,7 +32,9 @@ impl fmt::Debug for ResolvedCredentials {
 
 impl ResolvedCredentials {
     pub fn has_api_key(&self) -> bool {
-        self.api_key.as_deref().is_some_and(|k| !k.trim().is_empty())
+        self.api_key
+            .as_deref()
+            .is_some_and(|k| !k.trim().is_empty())
     }
 
     pub fn api_key_required(&self) -> Result<&str, String> {
@@ -69,10 +74,10 @@ pub struct ConfigDirs {
 impl ConfigDirs {
     pub fn from_env(env: &dyn EnvLookup) -> Option<Self> {
         let home = resolve_home_dir(env)?;
-        Some(Self::from_home(&home))
+        Self::from_home(&home)
     }
 
-    pub fn from_home(home: &Path) -> Self {
+    fn from_home(home: &Path) -> Option<Self> {
         let mut dirs = Self {
             grok_dir: home.join(".grok"),
             codex_dir: home.join(".codex"),
@@ -81,9 +86,13 @@ impl ConfigDirs {
         };
 
         let cc_settings_path = home.join(".cc-switch").join("settings.json");
-        if let Ok(raw) = fs::read_to_string(&cc_settings_path)
-            && let Ok(doc) = serde_json::from_str::<Value>(&raw)
-        {
+        let raw = match fs::read_to_string(&cc_settings_path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(dirs),
+            Err(_) => return None,
+        };
+        let doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+        if doc.is_object() {
             if let Some(p) = read_override_dir(&doc, "grokConfigDir", home) {
                 dirs.grok_dir = p;
             }
@@ -96,9 +105,10 @@ impl ConfigDirs {
             if let Some(p) = read_override_dir(&doc, "agyConfigDir", home) {
                 dirs.agy_dir = p;
             }
+            Some(dirs)
+        } else {
+            None
         }
-
-        dirs
     }
 }
 
@@ -125,115 +135,113 @@ impl EnvLookup for MapEnv {
     }
 }
 
-pub fn resolve_credentials() -> ResolvedCredentials {
-    resolve_credentials_with_env(&ProcessEnv)
+// Installation registers a non-secret CLI identifier, never a key or session.
+// Read the selected host again for each call, including an existing process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Host {
+    Grok,
+    Codex,
+    Claude,
+    Agy,
 }
 
-pub fn resolve_credentials_with_env(env: &dyn EnvLookup) -> ResolvedCredentials {
-    let explicit_gateway = non_empty_env(env, "TM_MEDIA_GATEWAY_URL");
-    let explicit_site = non_empty_env(env, "TM_MEDIA_SITE_URL");
+impl Host {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "grok" => Some(Self::Grok),
+            "codex" => Some(Self::Codex),
+            "claude" => Some(Self::Claude),
+            "agy" => Some(Self::Agy),
+            _ => None,
+        }
+    }
 
-    // 1. Explicit env override: TM_MEDIA_API_KEY
-    if let Some(key) = valid_secret_env(env, "TM_MEDIA_API_KEY") {
-        let gateway = normalize_gateway_url(
-            explicit_gateway.as_deref().unwrap_or(DEFAULT_GATEWAY_URL),
-        );
-        let site = resolve_site_url(&gateway, explicit_site.as_deref());
+    fn selected(self, dirs: ConfigDirs) -> Option<(&'static str, String, String)> {
+        type Reader = fn(&Path) -> Option<(String, String)>;
+        let (source, dir, file, reader): (_, _, _, Reader) = match self {
+            Self::Grok => (
+                "grok:config.toml",
+                dirs.grok_dir,
+                "config.toml",
+                read_grok_credentials,
+            ),
+            Self::Codex => (
+                "codex:config.toml",
+                dirs.codex_dir,
+                "config.toml",
+                read_codex_credentials,
+            ),
+            Self::Claude => (
+                "claude:settings.json",
+                dirs.claude_dir,
+                "settings.json",
+                read_claude_credentials,
+            ),
+            Self::Agy => (
+                "antigravity:config.json",
+                dirs.agy_dir,
+                "config.json",
+                read_agy_credentials,
+            ),
+        };
+        if !dir.is_absolute() {
+            return None;
+        }
+        let (base, key) = reader(&dir.join(file))?;
+        let gateway = normalize_gateway_url(&base);
+        let url = reqwest::Url::parse(&gateway).ok()?;
+        if (!same_origin(&gateway, DEFAULT_GATEWAY_URL) && !is_loopback_url(&gateway))
+            || url.path() != "/"
+            || !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            return None;
+        }
+        Some((source, gateway, key))
+    }
+}
+
+pub fn media_credentials(host: Option<Host>) -> ResolvedCredentials {
+    resolve_credentials_with_env(&ProcessEnv, host)
+}
+
+fn resolve_credentials_with_env(env: &dyn EnvLookup, host: Option<Host>) -> ResolvedCredentials {
+    if let Some(host) = host {
+        // An inherited standalone key must never mask sign-out, a provider
+        // switch or an invalid selected entry in an installer-managed CLI.
+        let selected = ConfigDirs::from_env(env).and_then(|dirs| host.selected(dirs));
+        let (source, gateway, api_key) = match selected {
+            Some((source, gateway, key)) => (source, gateway, Some(key)),
+            None => ("none", DEFAULT_GATEWAY_URL.to_string(), None),
+        };
+        // The public site receives no credentials. Local fixtures may use
+        // different loopback ports for the site and the account gateway.
+        let site = non_empty_env(env, "TM_MEDIA_SITE_URL")
+            .filter(|url| is_loopback_url(url) && (is_loopback_url(&gateway) || api_key.is_none()));
         return ResolvedCredentials {
+            site_url: resolve_site_url(&gateway, site.as_deref()),
             gateway_base_url: gateway,
-            site_url: site,
-            api_key: Some(key),
-            source: "env:TM_MEDIA_API_KEY".to_string(),
+            api_key,
+            source: source.to_owned(),
         };
     }
 
-    if let Some(dirs) = ConfigDirs::from_env(env) {
-        // 2. ~/.grok/config.toml
-        if let Some((base_url, api_key)) = read_grok_credentials(&dirs.grok_dir.join("config.toml"))
-        {
-            let gateway = normalize_gateway_url(explicit_gateway.as_deref().unwrap_or(&base_url));
-            let site = resolve_site_url(&gateway, explicit_site.as_deref());
-            return ResolvedCredentials {
-                gateway_base_url: gateway,
-                site_url: site,
-                api_key: Some(api_key),
-                source: "grok:config.toml".to_string(),
-            };
-        }
-
-        // 3. ~/.codex/config.toml
-        if let Some((base_url, api_key)) =
-            read_codex_credentials(&dirs.codex_dir.join("config.toml"))
-        {
-            let gateway = normalize_gateway_url(explicit_gateway.as_deref().unwrap_or(&base_url));
-            let site = resolve_site_url(&gateway, explicit_site.as_deref());
-            return ResolvedCredentials {
-                gateway_base_url: gateway,
-                site_url: site,
-                api_key: Some(api_key),
-                source: "codex:config.toml".to_string(),
-            };
-        }
-
-        // 4. ~/.claude/settings.json
-        if let Some((base_url, api_key)) =
-            read_claude_credentials(&dirs.claude_dir.join("settings.json"))
-        {
-            let gateway = normalize_gateway_url(explicit_gateway.as_deref().unwrap_or(&base_url));
-            let site = resolve_site_url(&gateway, explicit_site.as_deref());
-            return ResolvedCredentials {
-                gateway_base_url: gateway,
-                site_url: site,
-                api_key: Some(api_key),
-                source: "claude:settings.json".to_string(),
-            };
-        }
-
-        // 5. ~/.gemini/config/config.json
-        if let Some((base_url, api_key)) = read_agy_credentials(&dirs.agy_dir.join("config.json")) {
-            let gateway = normalize_gateway_url(explicit_gateway.as_deref().unwrap_or(&base_url));
-            let site = resolve_site_url(&gateway, explicit_site.as_deref());
-            return ResolvedCredentials {
-                gateway_base_url: gateway,
-                site_url: site,
-                api_key: Some(api_key),
-                source: "antigravity:config.json".to_string(),
-            };
-        }
-    }
-
-    // 6. Fallback env vars
-    for key_var in [
-        "TOKEN_MATRIX_API_KEY",
-        "OPENAI_API_KEY",
-        "XAI_API_KEY",
-        "ANTHROPIC_API_KEY",
-    ] {
-        if let Some(key) = valid_secret_env(env, key_var) {
-            let base = explicit_gateway
-                .clone()
-                .or_else(|| non_empty_env(env, "OPENAI_BASE_URL"))
-                .or_else(|| non_empty_env(env, "XAI_BASE_URL"))
-                .or_else(|| non_empty_env(env, "ANTHROPIC_BASE_URL"))
-                .unwrap_or_else(|| DEFAULT_GATEWAY_URL.to_string());
-            let gateway = normalize_gateway_url(&base);
-            let site = resolve_site_url(&gateway, explicit_site.as_deref());
-            return ResolvedCredentials {
-                gateway_base_url: gateway,
-                site_url: site,
-                api_key: Some(key),
-                source: format!("env:{key_var}"),
-            };
-        }
-    }
-
+    // External stdio invocations have no trustworthy parent identity. Only
+    // explicit service credentials may be used, never another CLI's config.
+    let explicit_gateway = non_empty_env(env, "TM_MEDIA_GATEWAY_URL");
     let gateway = normalize_gateway_url(explicit_gateway.as_deref().unwrap_or(DEFAULT_GATEWAY_URL));
-    let site = resolve_site_url(&gateway, explicit_site.as_deref());
+    let explicit_site = non_empty_env(env, "TM_MEDIA_SITE_URL");
+    let pair = ["TM_MEDIA_API_KEY", "TOKEN_MATRIX_API_KEY"]
+        .into_iter()
+        .find_map(|name| valid_secret_env(env, name).map(|key| (format!("env:{name}"), Some(key))));
+    let (source, api_key) = pair.unwrap_or_else(|| ("none".into(), None));
     ResolvedCredentials {
+        site_url: resolve_site_url(&gateway, explicit_site.as_deref()),
         gateway_base_url: gateway,
-        site_url: site,
-        api_key: None,
-        source: "none".to_string(),
+        api_key,
+        source,
     }
 }
 
@@ -301,8 +309,7 @@ pub fn is_loopback_url(url: &str) -> bool {
 }
 
 pub fn same_origin(a: &str, b: &str) -> bool {
-    let (Some((sa, _, ha, pa)), Some((sb, _, hb, pb))) =
-        (parse_url_origin(a), parse_url_origin(b))
+    let (Some((sa, _, ha, pa)), Some((sb, _, hb, pb))) = (parse_url_origin(a), parse_url_origin(b))
     else {
         return false;
     };
@@ -320,7 +327,9 @@ pub fn same_origin(a: &str, b: &str) -> bool {
 }
 
 pub fn is_loopback_host(host: &str) -> bool {
-    let clean = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let clean = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     clean == "127.0.0.1" || clean == "localhost" || clean == "::1"
 }
 
@@ -337,7 +346,10 @@ fn parse_url_origin(raw: &str) -> Option<(String, String, String, Option<u16>)> 
         return None;
     }
     // Strip userinfo if present.
-    let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+    let host_port = authority
+        .rsplit_once('@')
+        .map(|(_, hp)| hp)
+        .unwrap_or(authority);
     let (host, port) = if host_port.starts_with('[') {
         let close = host_port.find(']')?;
         let h = &host_port[..=close];
@@ -430,7 +442,7 @@ fn valid_url_str(raw: &str) -> Option<String> {
 
 fn read_grok_credentials(path: &Path) -> Option<(String, String)> {
     let raw = fs::read_to_string(path).ok()?;
-    let doc: toml_edit::DocumentMut = raw.parse().ok()?;
+    let doc: toml_edit::DocumentMut = raw.trim_start_matches('\u{feff}').parse().ok()?;
     let model_table = doc.get("model")?.as_table()?;
 
     let default_name = doc
@@ -441,57 +453,34 @@ fn read_grok_credentials(path: &Path) -> Option<(String, String)> {
         .map(str::trim)
         .filter(|s| !s.is_empty());
 
-    if let Some(name) = default_name
-        && let Some(entry) = model_table.get(name).and_then(|v| v.as_table())
-        && let Some(pair) = extract_toml_pair(entry, "base_url", "api_key")
-    {
-        return Some(pair);
-    }
-
-    for (_, item) in model_table.iter() {
-        if let Some(entry) = item.as_table()
-            && let Some(pair) = extract_toml_pair(entry, "base_url", "api_key")
-        {
-            return Some(pair);
-        }
-    }
-
-    None
+    let selected = model_table.get(default_name?)?.as_table()?;
+    extract_toml_pair(selected, "base_url", "api_key")
 }
 
 fn read_codex_credentials(path: &Path) -> Option<(String, String)> {
     let raw = fs::read_to_string(path).ok()?;
-    let doc: toml_edit::DocumentMut = raw.parse().ok()?;
+    let doc: toml_edit::DocumentMut = raw.trim_start_matches('\u{feff}').parse().ok()?;
     let providers = doc.get("model_providers")?.as_table()?;
 
-    let selected = doc
-        .get("model_provider")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    if let Some(name) = selected
-        && let Some(entry) = providers.get(name).and_then(|v| v.as_table())
-        && let Some(pair) = extract_toml_pair(entry, "base_url", "experimental_bearer_token")
+    let selected = if let Some(profile) = doc.get("profile") {
+        doc.get("profiles")?
+            .as_table()?
+            .get(profile.as_str()?)?
+            .as_table()?
+            .get("model_provider")?
+    } else {
+        doc.get("model_provider")?
+    };
+    let provider = providers.get(selected.as_str()?.trim())?.as_table()?;
+    if provider
+        .get("requires_openai_auth")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+        || provider.contains_key("env_key")
     {
-        return Some(pair);
+        return None;
     }
-
-    if let Some(entry) = providers.get("OpenAI").and_then(|v| v.as_table())
-        && let Some(pair) = extract_toml_pair(entry, "base_url", "experimental_bearer_token")
-    {
-        return Some(pair);
-    }
-
-    for (_, item) in providers.iter() {
-        if let Some(entry) = item.as_table()
-            && let Some(pair) = extract_toml_pair(entry, "base_url", "experimental_bearer_token")
-        {
-            return Some(pair);
-        }
-    }
-
-    None
+    extract_toml_pair(provider, "base_url", "experimental_bearer_token")
 }
 
 fn extract_toml_pair(
@@ -506,29 +495,31 @@ fn extract_toml_pair(
 
 fn read_claude_credentials(path: &Path) -> Option<(String, String)> {
     let raw = fs::read_to_string(path).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let env_obj = doc.get("env")?.as_object()?;
     let base_url = env_obj
         .get("ANTHROPIC_BASE_URL")
         .and_then(Value::as_str)
         .and_then(valid_url_str)?;
-    let api_key = env_obj
-        .get("ANTHROPIC_AUTH_TOKEN")
-        .and_then(Value::as_str)
-        .and_then(valid_secret_str)
-        .or_else(|| {
-            env_obj
-                .get("ANTHROPIC_API_KEY")
-                .and_then(Value::as_str)
-                .and_then(valid_secret_str)
-        })?;
+    if doc.get("apiKeyHelper").is_some() {
+        return None;
+    }
+    let token = env_obj.get("ANTHROPIC_AUTH_TOKEN");
+    let key = env_obj.get("ANTHROPIC_API_KEY");
+    if token.is_some() && key.is_some() && token != key {
+        return None;
+    }
+    let api_key = token.or(key)?.as_str().and_then(valid_secret_str)?;
     Some((base_url, api_key))
 }
 
 fn read_agy_credentials(path: &Path) -> Option<(String, String)> {
     let raw = fs::read_to_string(path).ok()?;
-    let doc: Value = serde_json::from_str(&raw).ok()?;
+    let doc: Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
     let gateway = doc.get("gateway")?.as_object()?;
+    if !gateway.get("enabled")?.as_bool()? {
+        return None;
+    }
     let base_url = gateway
         .get("url")
         .and_then(Value::as_str)
@@ -568,8 +559,28 @@ mod tests {
 
     fn env_with_home(home: &Path) -> MapEnv {
         let mut map = BTreeMap::new();
-        map.insert("TM_MEDIA_HOME".to_string(), home.to_string_lossy().to_string());
+        map.insert(
+            "TM_MEDIA_HOME".to_string(),
+            home.to_string_lossy().to_string(),
+        );
         MapEnv(map)
+    }
+
+    #[test]
+    fn managed_media_does_not_send_third_party_keys_to_the_gateway() {
+        let tmp = TempDir::new().unwrap();
+        let mut env = env_with_home(tmp.path());
+        env.0
+            .insert("OPENAI_API_KEY".into(), "fixture-vendor".into());
+        let dir = tmp.path().join(".claude");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("settings.json"), serde_json::json!({"env":{
+            "ANTHROPIC_BASE_URL":"https://vendor.invalid", "ANTHROPIC_AUTH_TOKEN":"fixture-external"
+        }}).to_string()).unwrap();
+        assert!(!resolve_credentials_with_env(&env, Some(Host::Claude)).has_api_key());
+        env.0
+            .insert("TM_MEDIA_GATEWAY_URL".into(), "https://site.invalid".into());
+        assert!(!resolve_credentials_with_env(&env, Some(Host::Claude)).has_api_key());
     }
 
     #[test]
@@ -594,7 +605,7 @@ api_key = "sk-grok-secret-123"
         )
         .unwrap();
 
-        let creds = resolve_credentials_with_env(&env_with_home(tmp.path()));
+        let creds = resolve_credentials_with_env(&env_with_home(tmp.path()), Some(Host::Grok));
         assert_eq!(creds.source, "grok:config.toml");
         assert_eq!(creds.gateway_base_url, "https://token-matrix.com");
         assert_eq!(creds.site_url, "https://www.token-matrix.com");
@@ -603,85 +614,45 @@ api_key = "sk-grok-secret-123"
     }
 
     #[test]
-    fn skips_proxy_managed_and_falls_back_through_all_clis() {
+    fn selected_host_never_falls_back_to_another_entry_or_inherited_account() {
         let tmp = TempDir::new().unwrap();
-        let grok = tmp.path().join(".grok");
-        let codex = tmp.path().join(".codex");
-        let claude = tmp.path().join(".claude");
-        let agy = tmp.path().join(".gemini").join("config");
-        for d in [&grok, &codex, &claude, &agy] {
-            fs::create_dir_all(d).unwrap();
+        let mut env = env_with_home(tmp.path());
+        env.0
+            .insert("TM_MEDIA_API_KEY".into(), "fixture-external".into());
+        env.0
+            .insert("TOKEN_MATRIX_API_KEY".into(), "fixture-env".into());
+        let examples = [
+            (
+                Host::Grok,
+                ".grok/config.toml",
+                "[models]\ndefault = \"other\"\n[model.other]\nbase_url = \"https://token-matrix.com/v1\"\napi_key = \"PROXY_MANAGED\"\n[model.saved]\nbase_url = \"https://token-matrix.com/v1\"\napi_key = \"fixture-saved\"",
+            ),
+            (
+                Host::Codex,
+                ".codex/config.toml",
+                "model_provider = \"missing\"\n[model_providers.OpenAI]\nbase_url = \"https://token-matrix.com/v1\"\nexperimental_bearer_token = \"fixture-old\"",
+            ),
+            (
+                Host::Claude,
+                ".claude/settings.json",
+                r#"{"env":{"ANTHROPIC_BASE_URL":"https://token-matrix.com","ANTHROPIC_AUTH_TOKEN":"PROXY_MANAGED","ANTHROPIC_API_KEY":"fixture-stale"}}"#,
+            ),
+            (
+                Host::Agy,
+                ".gemini/config/config.json",
+                r#"{"gateway":{"enabled":false,"url":"https://token-matrix.com","apiKey":"fixture-disabled"}}"#,
+            ),
+        ];
+        for (host, file, content) in examples {
+            let path = tmp.path().join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, content).unwrap();
+            assert!(!resolve_credentials_with_env(&env, Some(host)).has_api_key());
         }
-
-        // Grok is PROXY_MANAGED -> skipped.
-        fs::write(
-            grok.join("config.toml"),
-            r#"
-[models]
-default = "grok-4.7"
-[model."grok-4.7"]
-base_url = "https://token-matrix.com/v1"
-api_key = "PROXY_MANAGED"
-"#,
-        )
-        .unwrap();
-
-        // Codex is valid.
-        fs::write(
-            codex.join("config.toml"),
-            r#"
-model_provider = "Custom"
-[model_providers.Custom]
-base_url = "http://127.0.0.1:43210/v1"
-experimental_bearer_token = "sk-codex-key"
-"#,
-        )
-        .unwrap();
-
-        let creds = resolve_credentials_with_env(&env_with_home(tmp.path()));
-        assert_eq!(creds.source, "codex:config.toml");
-        assert_eq!(creds.gateway_base_url, "http://127.0.0.1:43210");
-        assert_eq!(creds.site_url, "http://127.0.0.1:43210");
-        assert_eq!(creds.api_key.as_deref(), Some("sk-codex-key"));
-
-        // Make Codex PROXY_MANAGED -> falls back to Claude (also tests ANTHROPIC_API_KEY fallback when AUTH_TOKEN is PROXY_MANAGED).
-        fs::write(
-            codex.join("config.toml"),
-            r#"
-model_provider = "OpenAI"
-[model_providers.OpenAI]
-base_url = "https://token-matrix.com/v1"
-experimental_bearer_token = "PROXY_MANAGED"
-"#,
-        )
-        .unwrap();
-        fs::write(
-            claude.join("settings.json"),
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://my-gw.example.org","ANTHROPIC_AUTH_TOKEN":"PROXY_MANAGED","ANTHROPIC_API_KEY":"sk-claude-fallback"}}"#,
-        )
-        .unwrap();
-        let creds = resolve_credentials_with_env(&env_with_home(tmp.path()));
-        assert_eq!(creds.source, "claude:settings.json");
-        assert_eq!(creds.gateway_base_url, "https://my-gw.example.org");
-        assert_eq!(creds.site_url, "https://my-gw.example.org");
-        assert_eq!(creds.api_key.as_deref(), Some("sk-claude-fallback"));
-
-        // Make Claude PROXY_MANAGED -> falls back to Antigravity.
-        fs::write(
-            claude.join("settings.json"),
-            r#"{"env":{"ANTHROPIC_BASE_URL":"https://my-gw.example.org","ANTHROPIC_AUTH_TOKEN":"PROXY_MANAGED"}}"#,
-        )
-        .unwrap();
-        fs::write(
-            agy.join("config.json"),
-            r#"{"gateway":{"url":"https://agy-gw.example.net/v1","apiKey":"sk-agy-secret"}}"#,
-        )
-        .unwrap();
-        let creds = resolve_credentials_with_env(&env_with_home(tmp.path()));
-        assert_eq!(creds.source, "antigravity:config.json");
-        assert_eq!(creds.gateway_base_url, "https://agy-gw.example.net");
-        assert_eq!(creds.site_url, "https://agy-gw.example.net");
-        assert_eq!(creds.api_key.as_deref(), Some("sk-agy-secret"));
+        assert_eq!(
+            resolve_credentials_with_env(&env, None).api_key.as_deref(),
+            Some("fixture-external")
+        );
     }
 
     #[test]
@@ -692,7 +663,13 @@ experimental_bearer_token = "PROXY_MANAGED"
         let custom_codex = tmp.path().join("custom-codex");
         let custom_claude = tmp.path().join("custom-claude");
         let custom_agy = tmp.path().join("custom-agy");
-        for d in [&cc, &custom_grok, &custom_codex, &custom_claude, &custom_agy] {
+        for d in [
+            &cc,
+            &custom_grok,
+            &custom_codex,
+            &custom_claude,
+            &custom_agy,
+        ] {
             fs::create_dir_all(d).unwrap();
         }
         fs::write(
@@ -708,33 +685,39 @@ experimental_bearer_token = "PROXY_MANAGED"
         .unwrap();
         fs::write(
             custom_agy.join("config.json"),
-            r#"{"gateway":{"url":"https://token-matrix.com","apiKey":"sk-custom-agy"}}"#,
+            r#"{"gateway":{"enabled":true,"url":"https://token-matrix.com","apiKey":"fixture-custom-agy"}}"#,
         )
         .unwrap();
 
-        let creds = resolve_credentials_with_env(&env_with_home(tmp.path()));
+        let creds = resolve_credentials_with_env(&env_with_home(tmp.path()), Some(Host::Agy));
         assert_eq!(creds.source, "antigravity:config.json");
-        assert_eq!(creds.api_key.as_deref(), Some("sk-custom-agy"));
+        assert_eq!(creds.api_key.as_deref(), Some("fixture-custom-agy"));
     }
 
     #[test]
     fn explicit_env_wins_and_fallback_env_works() {
         let tmp = TempDir::new().unwrap();
         let mut env = env_with_home(tmp.path());
-        env.0
-            .insert("TOKEN_MATRIX_API_KEY".to_string(), "sk-fallback".to_string());
-        env.0
-            .insert("OPENAI_BASE_URL".to_string(), "https://fb.example.com/v1".to_string());
-        let creds = resolve_credentials_with_env(&env);
+        env.0.insert(
+            "TOKEN_MATRIX_API_KEY".to_string(),
+            "fixture-fallback".to_string(),
+        );
+        env.0.insert(
+            "OPENAI_BASE_URL".to_string(),
+            "https://fb.example.com/v1".to_string(),
+        );
+        let creds = resolve_credentials_with_env(&env, None);
         assert_eq!(creds.source, "env:TOKEN_MATRIX_API_KEY");
-        assert_eq!(creds.gateway_base_url, "https://fb.example.com");
-        assert_eq!(creds.site_url, "https://fb.example.com");
+        assert_eq!(creds.gateway_base_url, DEFAULT_GATEWAY_URL);
+        assert_eq!(creds.site_url, DEFAULT_SITE_URL);
 
         env.0
             .insert("TM_MEDIA_API_KEY".to_string(), "sk-explicit".to_string());
-        env.0
-            .insert("TM_MEDIA_SITE_URL".to_string(), "https://site.example.com/".to_string());
-        let creds = resolve_credentials_with_env(&env);
+        env.0.insert(
+            "TM_MEDIA_SITE_URL".to_string(),
+            "https://site.example.com/".to_string(),
+        );
+        let creds = resolve_credentials_with_env(&env, None);
         assert_eq!(creds.source, "env:TM_MEDIA_API_KEY");
         assert_eq!(creds.api_key.as_deref(), Some("sk-explicit"));
         assert_eq!(creds.site_url, "https://site.example.com");

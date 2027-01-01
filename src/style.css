@@ -2226,6 +2226,13 @@ body {
   cursor: not-allowed;
 }
 
+.sheet-session-note {
+  margin: 6px 4px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: var(--ink-600);
+}
+
 .sheet-meta {
   margin-top: 4px;
   padding: 8px 4px 2px;

@@ -8,9 +8,23 @@ use std::process::ExitCode;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let host = match args.as_slice() {
+        [] | [_] => None,
+        [cmd, flag, id] if (cmd == "serve" || cmd == "--self-check") && flag == "--host" => {
+            let Some(host) = credentials::Host::parse(id) else {
+                eprintln!("tm-media: unsupported host");
+                return ExitCode::from(2);
+            };
+            Some(host)
+        }
+        _ => {
+            eprintln!("Usage: tm-media [serve | --self-check] [--host grok|codex|claude|agy]");
+            return ExitCode::from(2);
+        }
+    };
     match args.first().map(String::as_str) {
         None | Some("serve") => {
-            let runtime = match media::MediaRuntime::new() {
+            let runtime = match media::MediaRuntime::new(host) {
                 Ok(rt) => rt,
                 Err(e) => {
                     eprintln!("tm-media: failed to initialize runtime: {e}");
@@ -31,7 +45,7 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("--self-check") => {
-            let creds = credentials::resolve_credentials();
+            let creds = credentials::media_credentials(host);
             let summary = creds.self_check_json();
             match serde_json::to_string(&summary) {
                 Ok(s) => {

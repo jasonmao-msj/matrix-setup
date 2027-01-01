@@ -172,10 +172,15 @@ fn replace_binary_atomically(tmp: &Path, dest: &Path, dir: &Path) -> Result<(), 
     Err(format!("安装 tm-media 至 {} 失败: {err}", dest.display()))
 }
 
+// 只在命令参数中标注宿主。实际账号在每次调用时从对应 Live 配置读取。
+fn host_args(cli: ComponentId) -> [&'static str; 3] {
+    ["serve", "--host", cli.as_str()]
+}
+
 fn toml_entry_matches(
     doc: &DocumentMut,
     expected_command: &str,
-    expect_enabled: bool,
+    cli: ComponentId,
 ) -> bool {
     let Some(entry) = doc
         .get("mcp_servers")
@@ -189,12 +194,12 @@ fn toml_entry_matches(
     let args_ok = entry
         .get("args")
         .and_then(|v| v.as_array())
-        .is_some_and(|a| a.is_empty());
+        .is_some_and(|a| a.iter().map(|v| v.as_str()).eq(host_args(cli).map(Some)));
     let startup_ok =
         entry.get("startup_timeout_sec").and_then(|v| v.as_integer()) == Some(STARTUP_TIMEOUT_SEC);
     let tool_ok =
         entry.get("tool_timeout_sec").and_then(|v| v.as_integer()) == Some(TOOL_TIMEOUT_SEC);
-    let enabled_ok = if expect_enabled {
+    let enabled_ok = if cli == ComponentId::Grok {
         entry.get("enabled").and_then(|v| v.as_bool()) == Some(true)
     } else {
         true
@@ -205,7 +210,7 @@ fn toml_entry_matches(
 fn upsert_toml_mcp_entry(
     path: &Path,
     cmd_str: &str,
-    include_enabled: bool,
+    cli: ComponentId,
 ) -> Result<bool, String> {
     let raw = if path.is_file() {
         fs::read_to_string(path).map_err(|e| format!("读取 {} 失败: {e}", path.display()))?
@@ -219,7 +224,7 @@ fn upsert_toml_mcp_entry(
             .map_err(|e| format!("解析 {} 失败（已跳过以免破坏原配置）: {e}", path.display()))?
     };
 
-    if toml_entry_matches(&doc, cmd_str, include_enabled) {
+    if toml_entry_matches(&doc, cmd_str, cli) {
         return Ok(false);
     }
 
@@ -238,8 +243,12 @@ fn upsert_toml_mcp_entry(
 
     let mut entry = Table::new();
     entry["command"] = value(cmd_str);
-    entry["args"] = Item::Value(toml_edit::Value::Array(Array::new()));
-    if include_enabled {
+    let mut args = Array::new();
+    for arg in host_args(cli) {
+        args.push(arg);
+    }
+    entry["args"] = value(args);
+    if cli == ComponentId::Grok {
         entry["enabled"] = value(true);
     }
     entry["startup_timeout_sec"] = value(STARTUP_TIMEOUT_SEC);
@@ -325,7 +334,7 @@ fn claude_entry(cmd_str: &str) -> Value {
     json!({
         "type": "stdio",
         "command": cmd_str,
-        "args": [],
+        "args": host_args(ComponentId::Claude),
     })
 }
 
@@ -333,6 +342,7 @@ fn agy_entry(cmd_str: &str) -> Value {
     json!({
         "command": cmd_str,
         "disabled": false,
+        "args": host_args(ComponentId::Agy),
     })
 }
 
@@ -352,10 +362,10 @@ pub fn sync_tm_media_mcp_configs(
         }
         let res = match cli {
             ComponentId::Grok => {
-                upsert_toml_mcp_entry(&cfg_dirs.grok_dir.join("config.toml"), &cmd_str, true)
+                upsert_toml_mcp_entry(&cfg_dirs.grok_dir.join("config.toml"), &cmd_str, cli)
             }
             ComponentId::Codex => {
-                upsert_toml_mcp_entry(&cfg_dirs.codex_dir.join("config.toml"), &cmd_str, false)
+                upsert_toml_mcp_entry(&cfg_dirs.codex_dir.join("config.toml"), &cmd_str, cli)
             }
             ComponentId::Claude => {
                 upsert_json_mcp_entry(&home_dir.join(".claude.json"), claude_entry(&cmd_str), 0o600)
@@ -388,7 +398,7 @@ fn cli_mcp_config_matches(home_dir: &Path, cli: ComponentId, cmd_str: &str) -> b
                 // 文件损坏时同步逻辑会安全跳过，避免启动检测陷入反复提醒死循环
                 return true;
             };
-            toml_entry_matches(&doc, cmd_str, true)
+            toml_entry_matches(&doc, cmd_str, cli)
         }
         ComponentId::Codex => {
             let Ok(raw) = fs::read_to_string(cfg_dirs.codex_dir.join("config.toml")) else {
@@ -397,7 +407,7 @@ fn cli_mcp_config_matches(home_dir: &Path, cli: ComponentId, cmd_str: &str) -> b
             let Ok(doc) = raw.parse::<DocumentMut>() else {
                 return true;
             };
-            toml_entry_matches(&doc, cmd_str, false)
+            toml_entry_matches(&doc, cmd_str, cli)
         }
         ComponentId::Claude => {
             let path = home_dir.join(".claude.json");
@@ -620,6 +630,42 @@ mod tests {
     }
 
     #[test]
+    fn upgrades_previous_unbound_mcp_registrations_once() {
+        let home = TempDir::new().unwrap();
+        let path = home.path().join(tm_media_binary_name());
+        let cmd = path.to_str().unwrap();
+        for name in [".codex", ".grok"] {
+            let dir = home.path().join(name);
+            fs::create_dir_all(&dir).unwrap();
+            let mut doc = DocumentMut::new();
+            let mut server = Table::new();
+            server["command"] = value(cmd);
+            server["args"] = value(Array::new());
+            server["enabled"] = value(true);
+            server["startup_timeout_sec"] = value(STARTUP_TIMEOUT_SEC);
+            server["tool_timeout_sec"] = value(TOOL_TIMEOUT_SEC);
+            doc["mcp_servers"]["tm-media"] = Item::Table(server);
+            fs::write(dir.join("config.toml"), doc.to_string()).unwrap();
+        }
+        fs::create_dir_all(home.path().join(".gemini/config")).unwrap();
+        for name in [".claude.json", ".gemini/config/mcp_config.json"] {
+            let mut entry = if name == ".claude.json" { claude_entry(cmd) } else { agy_entry(cmd) };
+            entry["args"] = json!([]);
+            let doc = json!({"mcpServers":{"tm-media":entry}});
+            fs::write(home.path().join(name), doc.to_string()).unwrap();
+        }
+        for cli in ComponentId::CLIS {
+            assert!(!cli_mcp_config_matches(home.path(), cli, cmd));
+        }
+        let sync = || sync_tm_media_mcp_configs(home.path(), &path, &ComponentId::CLIS).unwrap();
+        assert_eq!(sync().updated.len(), 4);
+        for cli in ComponentId::CLIS {
+            assert!(cli_mcp_config_matches(home.path(), cli, cmd));
+        }
+        assert_eq!(sync().unchanged.len(), 4);
+    }
+
+    #[test]
     fn syncs_preserves_and_removes_mcp_configs_across_all_four_clis() {
         let bundle = TempDir::new().unwrap();
         let bin_dir = TempDir::new().unwrap();
@@ -706,7 +752,7 @@ mod tests {
         assert_eq!(claude_json["mcpServers"]["user_claude_mcp"]["command"], "my-claude-mcp");
         assert_eq!(claude_json["mcpServers"]["tm-media"]["type"], "stdio");
         assert_eq!(claude_json["mcpServers"]["tm-media"]["command"], cmd_str);
-        assert_eq!(claude_json["mcpServers"]["tm-media"]["args"], json!([]));
+        assert_eq!(claude_json["mcpServers"]["tm-media"]["args"], json!(["serve", "--host", "claude"]));
 
         // 校验 Agy JSON（空文件正常视作 {}）
         let agy_json: Value =
@@ -714,6 +760,13 @@ mod tests {
                 .unwrap();
         assert_eq!(agy_json["mcpServers"]["tm-media"]["command"], cmd_str);
         assert_eq!(agy_json["mcpServers"]["tm-media"]["disabled"], false);
+        assert_eq!(agy_json["mcpServers"]["tm-media"]["args"], json!(["serve", "--host", "agy"]));
+        for (doc, host) in [(&grok_doc, "grok"), (&codex_doc, "codex")] {
+            let entry = &doc["mcp_servers"]["tm-media"];
+            let args = entry["args"].as_array().unwrap();
+            assert!(args.iter().map(|v| v.as_str().unwrap()).eq(["serve", "--host", host]));
+            assert!(entry.get("env").is_none());
+        }
 
         // 幂等检测：此时应无需更新且二次同步全部 unchanged
         assert!(!needs_tm_media_update(
