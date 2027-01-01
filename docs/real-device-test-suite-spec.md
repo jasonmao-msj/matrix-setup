@@ -10,7 +10,7 @@
 通过 **「标准化案例库（`cases/*.json`）+ 跨平台积木库（`blocks/*.mjs`）+ 点将与执行引擎（`run-plan.mjs`）」** 解决三个核心问题：
 1. **防假阳性**：框架与 `npm test` 静态契约强制要求所有自动验收 Case 具备真实可执行程序、显式终态断言（`autorun_result_assert`）与干净快照隔离，禁止静默跳过或仅凭进程退出码 `0` 判绿。
 2. **防复发**：每一条真实用户线上异常反馈都沉淀为独立 JSON Case，绑定源码 `watchPaths`，后续改动相关文件自动触发点将。
-3. **控成本**：公开仓 GitHub Actions 云端 VM 配合本地 0 元回环 Mock 网关自动覆盖全部无 GUI/提权依赖的核心、脏电脑与 AI 排障控制流（当前 Windows 34 条 / macOS 34 条 / Linux 33 条，实时数量以 `npm run test:plan -- --preset cloud` 为准）；真机只跑物理不可替代的 `device-only` 项；真实大模型付费项默认关闭。
+3. **控成本**：公开仓 GitHub Actions 云端 VM 配合本地 0 元回环 Mock 网关自动覆盖全部无 GUI/提权依赖的核心、脏电脑与 AI 排障控制流（各平台条数以 `npm run test:plan -- --preset cloud` 为准）；真机只跑物理不可替代的 `device-only` 项；真实大模型付费项默认关闭。
 
 ```text
 tests/
@@ -88,7 +88,7 @@ tests/
 - `"manual"`：打印操作步骤并在需要时注入 Mock 环境变量，由测试者实机点击后执行 `verifyAuto` + `verifyManual`。
 - `"autorun"`：通过 `MATRIX_SETUP_AUTORUN_RESULT` 与 stdin 密钥管道无头驱动真实安装包主程序，支持以下 `autorunAction`：
   - `install`（默认完整安装）、`connect_only`（仅鉴权规划）、`install_then_restore`（安装后一键恢复原配置）；
-  - `install_then_switch:<codex|claude|agy>` 与 `install_then_switch_roundtrip:<codex|claude|agy>`（安装后单向或 `TM -> 原配置 -> TM` 往返切换 CLI 配置）；
+  - `install_then_switch:<cli>` 与 `install_then_switch_roundtrip:<cli>[:<providerId>]`（`<cli>` 为 `codex` / `claude` / `agy` / `grok`；安装后单向或 `TM -> 原配置 -> TM` 往返切换 CLI 配置，可指定目标供应商）；
   - `install_then_repair:<component>` 与 `repair:<component>`（走生产前端一致的 `start_ai_repair_session` 交互式修复会话，支持 `preInstall` + `postPreInstallSetup` 先干净安装再注入脏现场，并支持 `repairIssueIds`、`repairDescription`、`repairImages`）；
   - 可选附加开关：`checkUpdate: true`（核验启动 `check_for_updates` 结果）、`testFeedback: true`（核验 `submit_feedback` 36 位 UUID 回执）、`repeatRuns` / `repeatResetPaths`（多轮幂等/缓存复用核验，如 `C05`）。
 

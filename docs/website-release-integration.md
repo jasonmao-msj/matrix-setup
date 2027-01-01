@@ -8,7 +8,7 @@
 
 在 `jasonmao-msj/matrix-setup` 推送 `v*` 附注标签（如 `v0.6.3`）时，`.github/workflows/offline-bundle.yml` 自动以默认 **`thin` 瘦包模式** 构建 6 目标平台（`windows-x64`、`windows-arm64`、`macos-arm64`、`macos-x64`、`linux-x64`、`linux-arm64`）：
 
-1. **构建期验证**：对 Windows（Authenticode）与 macOS（Developer ID / ad-hoc）产物签名并在 Windows / macOS / Linux 原生运行机释放安装后，依次通过 `scripts/e2e-verify-installer.mjs`（6 大预压缩组件 wire/raw 双重 SHA-256 与原生 CLI `--version` 启动校验）和 `tests/real-device/run-plan.mjs`（0 元 Mock 网关 `smoke` 端到端回归）。
+1. **构建期验证**：先构建 `tm-media` 并内置至 `src-tauri/resources/bundle/tools/`（Windows 同步签名），再对 Windows（Authenticode）与 macOS（Developer ID / ad-hoc）产物签名并在 Windows / macOS / Linux 原生运行机释放安装后，依次通过 `scripts/e2e-verify-installer.mjs`（6 大预压缩组件 wire/raw 双重 SHA-256、原生 CLI 与内置 `tm-media` 的 `--version` 启动校验）和 `tests/real-device/run-plan.mjs`（0 元 Mock 网关 `smoke` 端到端回归）。
 2. **45 个标准化 Release 产物**：
    - 6 个无空格安装包：`token-matrix-setup-<ver>-<target>.<ext>`（`.exe` / `.dmg` / `.deb`）；
    - 36 个预压缩组件包：`component-<comp>-<compVer>-<target>-<filename>[.gz]`（原始单二进制如 `claude`/`agy` 加 `.gz`，上游 `.gz` 二进制如 `grok` 原样复用，已压缩包 `.tar.gz`/`.dmg`/`.msi`/`.exe`/`.AppImage` 原样直传）；
@@ -43,7 +43,7 @@
 
 ---
 
-## 三、应用内在线静默升级与版本锁步规范（`v0.5.7+`）
+## 三、应用内在线静默升级与版本锁步规范
 
 1. **只升不降与后台控版锁定**：
    - 客户端启动后携带 `User-Agent: TokenMatrixSetup/<CARGO_PKG_VERSION>` 异步请求官网 `GET /api/downloads`（国内异常代理自动切直连重试，仅官网不可达时回退 GitHub Release 清单），仅当远端正式版 SemVer 严格大于本地 `CARGO_PKG_VERSION`（`remote > current`，自动跳过预发布版）时才触发静默下载（同样携带 `TokenMatrixSetup/<semver>` UA 请求 `/api/downloads/file/matrix-setup/:os/:arch`）。
