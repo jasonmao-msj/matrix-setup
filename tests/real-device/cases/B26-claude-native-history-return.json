@@ -1,0 +1,124 @@
+{
+  "schemaVersion": 1,
+  "id": "B26-claude-native-history-return",
+  "title": "Claude Code 有历史但无配置时可切回官方并保留旧会话",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": [
+    "windows",
+    "macos",
+    "linux"
+  ],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "watchPaths": [
+    "src-tauri/src/installer/ccswitch.rs",
+    "src-tauri/src/installer/ccswitch/native.rs",
+    "src-tauri/src/installer/mod.rs",
+    "src-tauri/src/lib.rs",
+    "src/App.vue"
+  ],
+  "tags": [
+    "claude",
+    "ccswitch",
+    "restore",
+    "from-feedback"
+  ],
+  "accountProfile": "full",
+  "fromFeedback": {
+    "date": "2027-01-02",
+    "symptom": "Claude Code 已有历史但缺少供应商设置，安装后找不到回到原生入口的选项。",
+    "rootCause": "仅依赖配置备份或供应商卡片，无法识别没有配置文件的原生客户端。"
+  },
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "~/.claude",
+        "~/.claude.json",
+        "~/.codex",
+        "~/.gemini",
+        "~/.grok",
+        "~/.cc-switch",
+        "~/.token-matrix",
+        "$MANAGED_BIN_DIR"
+      ]
+    },
+    {
+      "block": "delete_file",
+      "path": "~/.claude/settings.json"
+    },
+    {
+      "block": "write_file",
+      "path": "~/.claude/projects/synthetic/turn.jsonl",
+      "content": "{\"fixture\":\"unchanged\"}\n"
+    },
+    {
+      "block": "start_mock_gateway",
+      "behavior": "probe_ok",
+      "mockSite": true,
+      "accountProfile": "full"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "autorunAction": "install_then_switch_roundtrip:claude:pre-install-backup",
+    "steps": [
+      "在临时环境保留合成历史标记，不创建登录凭据。",
+      "安装、切回官方、再切回受管配置，确认保留原历史标记。"
+    ]
+  },
+  "verifyAuto": [
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectReady": true,
+      "expectComponents": {
+        "claude": "ready"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/projects/synthetic/turn.jsonl",
+      "keys": [
+        "fixture"
+      ],
+      "equals": {
+        "fixture": "unchanged"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": [
+        "env.ANTHROPIC_BASE_URL",
+        "env.ANTHROPIC_AUTH_TOKEN"
+      ]
+    },
+    {
+      "block": "log_contains",
+      "patterns": [
+        "已将 Claude Code 切换为「Claude 官方」",
+        "已将 Claude Code 切换为「Token Matrix」"
+      ]
+    },
+    {
+      "block": "mock_gateway_assert",
+      "maxDoctorCalls": 0,
+      "zeroUpstreamLeak": true
+    },
+    {
+      "block": "log_no_secret_leak"
+    }
+  ],
+  "verifyManual": [
+    "在单独的测试项目中切回官方，重启客户端并选中原会话，确认没有激活其他供应商。"
+  ],
+  "cleanup": [
+    {
+      "block": "restore_home_snapshot"
+    }
+  ],
+  "timeoutSeconds": 300
+}

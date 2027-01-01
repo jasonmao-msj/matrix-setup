@@ -3682,12 +3682,13 @@ impl SetupCoordinator {
             }
         }
 
-        let outcome = ccswitch::switch_cli_provider_with_state(
+        let outcome = ccswitch::switch_for_account(
             &home,
             id,
             provider_id.as_deref(),
             seed_ref,
             ccswitch_running,
+            Some(key_str.unwrap_or_default()),
         )?;
         let msg = format!("已将 {} 切换为「{}」", id.title(), outcome.provider_name);
         self.log.record(msg, key_str);

@@ -1031,7 +1031,7 @@ test("再次打开即识别已就绪 + 自适应 CC Switch 切换器（2 供应�
   await expect(page.locator(".drawer-shell")).toHaveClass(/open/);
   const sheet = page.locator(".glass-sheet");
 
-  await expect(sheet.locator(".sheet-session-note")).toContainText("先选用原来的供应商");
+  await expect(sheet.locator(".sheet-session-note")).toContainText("续聊前请切回原服务商");
   // 2A. Codex（2 供应商）：展示两段开关 [TM | 原配置]，支持一键切换
   const codexRow = sheet.locator(".sheet-row", { hasText: "Codex CLI" });
   await expect(codexRow.getByRole("button", { name: "TM" })).toHaveClass(/active/);
@@ -2725,4 +2725,51 @@ test("文案去歧义专项：软件升级横幅与 6/6 本机新功能待同步
   await expect(syncCard).toContainText("v0.6.2");
   await expect(statusLine).toContainText("6 / 6");
   await expect(statusLine).toContainText("全部已就绪");
+});
+
+test("窄屏三种原生客户端可按行选回官方，保留选中原会话提示", async ({ page }) => {
+  await page.setViewportSize({ width: 480, height: 560 });
+  await page.addInitScript(() => {
+    const rows = [["claude", "Claude Code"], ["agy", "Antigravity CLI"], ["grok", "Grok Build"]]
+      .map(([id, title]) => ({
+        id, title, kind: "cli", status: "ready", installed: true, hasOriginalConfig: true,
+        configMode: "tokenMatrix", detail: "已安装", activeProviderName: "Token Matrix",
+        providers: [
+          { id: "token-matrix", name: "Token Matrix", isCurrent: true, isTokenMatrix: true, isOriginal: false },
+          { id: "pre-install-backup", name: title + " 官方", isCurrent: false, isTokenMatrix: false, isOriginal: true },
+        ],
+      }));
+    const state = { connected: true, planReady: true, hasInstalled: true, rows, events: [], authorizedAgentCount: 3 };
+    Reflect.set(window, "__TAURI_INTERNALS__", {
+      transformCallback: () => 1,
+      invoke: async (cmd: string, args: Record<string, unknown> = {}) => {
+        if (cmd === "setup_snapshot") return structuredClone(state);
+        if (cmd === "setup_check_update") return null;
+        if (cmd !== "setup_switch_cli_config") throw Error("意外操作");
+        const row = rows.find((r) => r.id === args.component)!;
+        for (const option of row.providers) {
+          option.isCurrent = option.id === args.providerId;
+          if (option.isCurrent) {
+            row.configMode = option.isOriginal ? "original" : "tokenMatrix";
+            row.activeProviderName = option.name;
+          }
+        }
+        return structuredClone(state);
+      },
+    });
+  });
+  await page.goto("/");
+  await page.locator(".status-line-btn").click();
+  const sheet = page.locator(".glass-sheet");
+  await expect(sheet.locator(".sheet-session-note")).toContainText("选中原会话");
+  for (const title of ["Claude Code", "Antigravity CLI", "Grok Build"]) {
+    const row = sheet.locator(".sheet-row", { hasText: title });
+    const official = row.getByRole("button", { name: "官方", exact: true });
+    await official.click();
+    await expect(official).toHaveClass(/active/);
+    await row.getByRole("button", { name: "TM", exact: true }).click();
+    await expect(official).not.toHaveClass(/active/);
+  }
+  await expect(sheet.locator(".sheet-session-note")).toBeInViewport();
+  expect(await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
 });
