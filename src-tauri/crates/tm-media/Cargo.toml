@@ -1,6 +1,6 @@
 [package]
 name = "tm-media"
-version = "0.6.6"
+version = "0.7.0"
 description = "Token Matrix native universal multimodal MCP stdio server"
 authors = ["Token Matrix"]
 edition = "2024"
@@ -19,3 +19,4 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 sha2 = "0.10"
 tempfile = "3"
 time = { version = "0.3", features = ["parsing"] }
+image = { version = "0.25", default-features = false, features = ["png"] }

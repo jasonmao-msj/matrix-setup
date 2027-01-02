@@ -5,6 +5,7 @@ import { setupEnvBlocks } from "./setup-env.mjs";
 import { setupRuntimeBlocks } from "./setup-runtime.mjs";
 import { mockServerBlocks } from "./mock-server.mjs";
 import { mediaPaginationBlock } from "./media-pagination.mjs";
+import { mediaV2Block } from "./media-v2.mjs";
 import { verifyAutoBlocks } from "./verify-auto.mjs";
 
 const VALID_PHASES = new Set(["setup", "verifyAuto", "cleanup"]);
@@ -18,6 +19,7 @@ const ALL_BLOCK_DEFS = [
   ...mockServerBlocks,
   ...verifyAutoBlocks,
   mediaPaginationBlock,
+  mediaV2Block,
 ];
 
 export const BLOCKS = new Map();

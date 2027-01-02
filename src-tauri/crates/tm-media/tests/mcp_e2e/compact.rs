@@ -23,6 +23,7 @@ impl Session {
             .env("HOME", home)
             .env("TM_MEDIA_POLL_INTERVAL_MS", "20")
             .env("TM_MEDIA_MAX_WAIT_SECS", "5")
+            .env("TM_MEDIA_FORCE_V1", "1")
             .env_remove("TM_MEDIA_LEGACY_TOOLS")
             .env_remove("TM_MEDIA_GATEWAY_URL")
             .env_remove("TM_MEDIA_API_KEY")
@@ -734,7 +735,8 @@ experimental_bearer_token = "PROXY_MANAGED"
             .env("HOME", home.path())
             .env("TM_MEDIA_HOME", home.path())
             .env("TM_MEDIA_GATEWAY_URL", base)
-            .env("TM_MEDIA_SITE_URL", base);
+            .env("TM_MEDIA_SITE_URL", base)
+            .env("TM_MEDIA_FORCE_V1", "1");
         // Windows 的本地网络服务依赖系统目录。保留环境隔离，只给子进程
         // 提供系统路径和测试目录，不继承宿主的代理、账号或凭据。
         #[cfg(windows)]
@@ -1840,6 +1842,7 @@ fn error_classification_distinguishes_actionable_rejections_from_uncertain_state
         .current_dir(tmp_drop.path())
         .env("TM_MEDIA_HOME", tmp_drop.path())
         .env("HOME", tmp_drop.path())
+        .env("TM_MEDIA_FORCE_V1", "1")
         .env_remove("TM_MEDIA_LEGACY_TOOLS")
         .env_remove("TM_MEDIA_GATEWAY_URL")
         .env_remove("TM_MEDIA_API_KEY")

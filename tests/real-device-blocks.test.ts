@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { createBlockContext, resolvePathTemplate } from "./real-device/blocks/paths.mjs";
 import { paginationMatches } from "./real-device/blocks/media-pagination.mjs";
+import { v2McpFlowMatches } from "./real-device/blocks/media-v2.mjs";
 import { runBlock } from "./real-device/blocks/registry.mjs";
 import {
   copyDirWithRetry,
@@ -2249,6 +2250,42 @@ test("媒体分页验收必须提示重查并保证重查后无重漏", async ()
   const { ctx, cleanup } = await makeIsolatedCtx();
   try {
     const missing = await runBlock("verifyAuto", { block: "media_pagination_assert" }, ctx);
+    assert.equal(missing.ok, false);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("tm-media v0.7.0 积木校验 4 工具 Schema 预算、隐藏别名与默认落盘路径", async () => {
+  const mkLines = (tools: string[], outputPath: string) => [
+    { id: 1, result: { instructions: "Token Matrix 多模态工具", serverInfo: { version: "0.7.0" } } },
+    { id: 2, result: { tools: tools.map((name) => ({ name, inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false } })) } },
+    { id: 3, result: { isError: false, content: [{ text: JSON.stringify({ models: [{ model: "demo-image-pro" }] }) }] } },
+    { id: 4, result: { isError: false, content: [{ text: JSON.stringify({ status: "succeeded", short_ref: "#M8A2F9", output_path: outputPath, markdown: "![demo](file:///tmp/TokenMatrix/media/2027-01-02/1000-demo-M8A2F9.png)" }) }] } },
+  ].map((o) => JSON.stringify(o)).join("\n");
+
+  assert.equal(
+    v2McpFlowMatches(mkLines(
+      ["media_catalog", "media_generate", "media_status", "media_cancel"],
+      "/tmp/TokenMatrix/media/2027-01-02/1000-demo-image-pro-M8A2F9.png",
+    )),
+    true,
+  );
+  assert.equal(
+    v2McpFlowMatches(mkLines(["media"], "/tmp/TokenMatrix/media/2027-01-02/a.png")),
+    false,
+  );
+  assert.equal(
+    v2McpFlowMatches(mkLines(
+      ["media_catalog", "media_generate", "media_status", "media_cancel"],
+      "/tmp/wrong-dir/a.png",
+    )),
+    false,
+  );
+
+  const { ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    const missing = await runBlock("verifyAuto", { block: "media_v2_mcp_assert" }, ctx);
     assert.equal(missing.ok, false);
   } finally {
     await cleanup();

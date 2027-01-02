@@ -1741,3 +1741,5 @@ fn image_format_detection_auto_extension_and_user_agent_e2e() {
 
 #[path = "mcp_e2e/compact.rs"]
 mod compact;
+#[path = "mcp_e2e/v2.rs"]
+mod v2;

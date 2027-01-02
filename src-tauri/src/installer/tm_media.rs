@@ -20,6 +20,9 @@ use toml_edit::{Array, DocumentMut, Item, Table, value};
 pub const TM_MEDIA_MCP_SERVER_NAME: &str = "tm-media";
 const STARTUP_TIMEOUT_SEC: i64 = 30;
 const TOOL_TIMEOUT_SEC: i64 = 300;
+const CLAUDE_MCP_TOOL_TIMEOUT_KEY: &str = "MCP_TOOL_TIMEOUT";
+const CLAUDE_MCP_TOOL_TIMEOUT_MS: &str = "300000";
+const CLAUDE_MCP_TOOL_TIMEOUT_MIN_MS: u64 = 300_000;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TmMediaMcpSyncSummary {
@@ -338,6 +341,72 @@ fn claude_entry(cmd_str: &str) -> Value {
     })
 }
 
+fn claude_mcp_timeout_value_sufficient(val: &Value) -> bool {
+    match val {
+        Value::String(s) => s
+            .trim()
+            .parse::<u64>()
+            .is_ok_and(|ms| ms >= CLAUDE_MCP_TOOL_TIMEOUT_MIN_MS),
+        _ => false,
+    }
+}
+
+fn upsert_claude_mcp_timeout(settings_path: &Path) -> Result<bool, String> {
+    let mut root = read_json_object_or_empty(settings_path)?;
+    if let Some(existing_env) = root.get("env") {
+        let Some(env_obj) = existing_env.as_object() else {
+            return Err(format!(
+                "{} 中 env 不是 JSON 对象（已跳过以免破坏原配置）",
+                settings_path.display()
+            ));
+        };
+        if env_obj
+            .get(CLAUDE_MCP_TOOL_TIMEOUT_KEY)
+            .is_some_and(claude_mcp_timeout_value_sufficient)
+        {
+            return Ok(false);
+        }
+    }
+
+    let env_val = root
+        .entry("env".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let env_obj = env_val
+        .as_object_mut()
+        .ok_or_else(|| format!("{} 中 env 不可写入", settings_path.display()))?;
+    env_obj.insert(
+        CLAUDE_MCP_TOOL_TIMEOUT_KEY.to_owned(),
+        Value::String(CLAUDE_MCP_TOOL_TIMEOUT_MS.to_owned()),
+    );
+
+    if let Some(parent) = settings_path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+    }
+    let mut bytes = serde_json::to_vec_pretty(&Value::Object(root))
+        .map_err(|e| format!("序列化 {} 失败: {e}", settings_path.display()))?;
+    bytes.push(b'\n');
+    atomic_write_bytes(settings_path, &bytes, WriteOptions::preserve_or_default(0o600))
+        .map_err(|e| format!("写入 {} 失败: {e}", settings_path.display()))?;
+    Ok(true)
+}
+
+fn claude_mcp_timeout_matches(settings_path: &Path) -> bool {
+    let Ok(root) = read_json_object_or_empty(settings_path) else {
+        // 文件损坏时同步逻辑会安全跳过，避免启动检测陷入反复提醒死循环
+        return true;
+    };
+    let Some(env_val) = root.get("env") else {
+        return false;
+    };
+    let Some(env_obj) = env_val.as_object() else {
+        return true;
+    };
+    env_obj
+        .get(CLAUDE_MCP_TOOL_TIMEOUT_KEY)
+        .is_some_and(claude_mcp_timeout_value_sufficient)
+}
+
 fn agy_entry(cmd_str: &str) -> Value {
     json!({
         "command": cmd_str,
@@ -368,7 +437,25 @@ pub fn sync_tm_media_mcp_configs(
                 upsert_toml_mcp_entry(&cfg_dirs.codex_dir.join("config.toml"), &cmd_str, cli)
             }
             ComponentId::Claude => {
-                upsert_json_mcp_entry(&home_dir.join(".claude.json"), claude_entry(&cmd_str), 0o600)
+                let mcp_res = upsert_json_mcp_entry(
+                    &home_dir.join(".claude.json"),
+                    claude_entry(&cmd_str),
+                    0o600,
+                );
+                let timeout_res =
+                    upsert_claude_mcp_timeout(&cfg_dirs.claude_dir.join("settings.json"));
+                match (mcp_res, timeout_res) {
+                    (Ok(a), Ok(b)) => Ok(a || b),
+                    (Err(e1), Err(e2)) => {
+                        summary.warnings.push(e1);
+                        Err(e2)
+                    }
+                    (Ok(true), Err(e)) | (Err(e), Ok(true)) => {
+                        summary.warnings.push(e);
+                        Ok(true)
+                    }
+                    (Ok(false), Err(e)) | (Err(e), Ok(false)) => Err(e),
+                }
             }
             ComponentId::Agy => upsert_json_mcp_entry(
                 &cfg_dirs.agy_config_dir.join("mcp_config.json"),
@@ -411,13 +498,16 @@ fn cli_mcp_config_matches(home_dir: &Path, cli: ComponentId, cmd_str: &str) -> b
         }
         ComponentId::Claude => {
             let path = home_dir.join(".claude.json");
-            let Ok(root) = read_json_object_or_empty(&path) else {
-                return true;
+            let mcp_ok = match read_json_object_or_empty(&path) {
+                Ok(root) => {
+                    root.get("mcpServers")
+                        .and_then(Value::as_object)
+                        .and_then(|s| s.get(TM_MEDIA_MCP_SERVER_NAME))
+                        == Some(&claude_entry(cmd_str))
+                }
+                Err(_) => true,
             };
-            root.get("mcpServers")
-                .and_then(Value::as_object)
-                .and_then(|s| s.get(TM_MEDIA_MCP_SERVER_NAME))
-                == Some(&claude_entry(cmd_str))
+            mcp_ok && claude_mcp_timeout_matches(&cfg_dirs.claude_dir.join("settings.json"))
         }
         ComponentId::Agy => {
             let path = cfg_dirs.agy_config_dir.join("mcp_config.json");
@@ -863,5 +953,87 @@ mod tests {
             inspect_tm_media_pending_kind(bundle.path(), bin_dir.path(), home.path(), &[ComponentId::Codex]),
             TmMediaPendingKind::Upgrade
         );
+    }
+
+    #[test]
+    fn merges_claude_mcp_tool_timeout_preserving_existing_env_and_custom_dir() {
+        let home = TempDir::new().unwrap();
+        let tm_path = home.path().join(tm_media_binary_name());
+        let claude_dir = home.path().join(".claude");
+        fs::create_dir_all(&claude_dir).unwrap();
+        let settings_path = claude_dir.join("settings.json");
+        fs::write(
+            &settings_path,
+            r#"{
+  "theme": "dark",
+  "permissions": { "allow": ["Read"] },
+  "env": {
+    "ANTHROPIC_BASE_URL": "https://token-matrix.com",
+    "DISABLE_TELEMETRY": "1",
+    "USER_CUSTOM_VAR": "keep-me"
+  }
+}"#,
+        )
+        .unwrap();
+
+        let s1 = sync_tm_media_mcp_configs(home.path(), &tm_path, &[ComponentId::Claude]).unwrap();
+        assert_eq!(s1.updated, vec![ComponentId::Claude]);
+        assert!(s1.warnings.is_empty());
+
+        let after: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(after["theme"], "dark");
+        assert_eq!(after["permissions"]["allow"], json!(["Read"]));
+        assert_eq!(after["env"]["ANTHROPIC_BASE_URL"], "https://token-matrix.com");
+        assert_eq!(after["env"]["DISABLE_TELEMETRY"], "1");
+        assert_eq!(after["env"]["USER_CUSTOM_VAR"], "keep-me");
+        assert_eq!(after["env"]["MCP_TOOL_TIMEOUT"], "300000");
+
+        // 幂等二次同步不再重复写入
+        let s2 = sync_tm_media_mcp_configs(home.path(), &tm_path, &[ComponentId::Claude]).unwrap();
+        assert!(s2.updated.is_empty());
+        assert_eq!(s2.unchanged, vec![ComponentId::Claude]);
+
+        // 用户已配更高超时（如 600000）不被降级
+        fs::write(
+            &settings_path,
+            r#"{"env":{"MCP_TOOL_TIMEOUT":"600000","KEEP":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(cli_mcp_config_matches(
+            home.path(),
+            ComponentId::Claude,
+            &tm_path.to_string_lossy()
+        ));
+        let s3 = sync_tm_media_mcp_configs(home.path(), &tm_path, &[ComponentId::Claude]).unwrap();
+        assert!(s3.updated.is_empty());
+        let preserved: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(preserved["env"]["MCP_TOOL_TIMEOUT"], "600000");
+        assert_eq!(preserved["env"]["KEEP"], "yes");
+
+        // 过低超时（如 60000）会被自动升级为 300000
+        fs::write(
+            &settings_path,
+            r#"{"env":{"MCP_TOOL_TIMEOUT":"60000","KEEP":"yes"}}"#,
+        )
+        .unwrap();
+        assert!(!cli_mcp_config_matches(
+            home.path(),
+            ComponentId::Claude,
+            &tm_path.to_string_lossy()
+        ));
+        let s4 = sync_tm_media_mcp_configs(home.path(), &tm_path, &[ComponentId::Claude]).unwrap();
+        assert_eq!(s4.updated, vec![ComponentId::Claude]);
+        let upgraded: Value =
+            serde_json::from_str(&fs::read_to_string(&settings_path).unwrap()).unwrap();
+        assert_eq!(upgraded["env"]["MCP_TOOL_TIMEOUT"], "300000");
+        assert_eq!(upgraded["env"]["KEEP"], "yes");
+
+        // 损坏的 settings.json 安全跳过不覆写
+        fs::write(&settings_path, "{invalid json").unwrap();
+        let s5 = sync_tm_media_mcp_configs(home.path(), &tm_path, &[ComponentId::Claude]).unwrap();
+        assert_eq!(s5.warnings.len(), 1);
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), "{invalid json");
     }
 }
