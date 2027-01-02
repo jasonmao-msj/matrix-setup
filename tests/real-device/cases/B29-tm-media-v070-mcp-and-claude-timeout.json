@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "id": "B29-tm-media-v070-mcp-and-claude-timeout",
-  "title": "tm-media v0.7.0 严格 4 工具与 Claude Code 300s MCP 超时无损合并",
+  "title": "tm-media v0.7.0 精简 3 工具与 Claude Code 300s MCP 超时无损合并",
   "scene": "B-老用户脏电脑",
   "tier": "device-core",
   "status": "active",
@@ -50,7 +50,7 @@
     "steps": [
       "在 ~/.claude/settings.json 预置用户自定义 theme 与 env.USER_KEEP_FLAG 字段",
       "自动执行一键安装，部署 tm-media v0.7.0 并同步四端 MCP 注册与 Claude Code 300s 超时配置",
-      "用 0 元本地模拟 v2 网关与边缘下载端验证 4 工具 Schema、隐藏 media 别名、Idempotency-Key 与跨 Host 剥离鉴权的 302 边缘落盘"
+      "用 0 元本地模拟 v2 网关与边缘下载端验证 3 工具 Schema、隐藏 media 别名、Idempotency-Key 与跨 Host 剥离鉴权的 302 边缘落盘"
     ]
   },
   "verifyAuto": [
