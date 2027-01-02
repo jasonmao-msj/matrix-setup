@@ -2256,7 +2256,7 @@ test("媒体分页验收必须提示重查并保证重查后无重漏", async ()
   }
 });
 
-test("tm-media v0.7.0 积木校验 4 工具 Schema 预算、隐藏别名与默认落盘路径", async () => {
+test("tm-media v0.7.0 积木校验 3 工具 Schema 预算、隐藏别名与默认落盘路径", async () => {
   const mkLines = (tools: string[], outputPath: string) => [
     { id: 1, result: { instructions: "Token Matrix 多模态工具", serverInfo: { version: "0.7.0" } } },
     { id: 2, result: { tools: tools.map((name) => ({ name, inputSchema: { type: "object", properties: {}, required: [], additionalProperties: false } })) } },
@@ -2266,10 +2266,17 @@ test("tm-media v0.7.0 积木校验 4 工具 Schema 预算、隐藏别名与默�
 
   assert.equal(
     v2McpFlowMatches(mkLines(
-      ["media_catalog", "media_generate", "media_status", "media_cancel"],
+      ["media_catalog", "media_generate", "media_status"],
       "/tmp/TokenMatrix/media/2027-01-02/1000-demo-image-pro-M8A2F9.png",
     )),
     true,
+  );
+  assert.equal(
+    v2McpFlowMatches(mkLines(
+      ["media_catalog", "media_generate", "media_status", "media_cancel"],
+      "/tmp/TokenMatrix/media/2027-01-02/1000-demo-image-pro-M8A2F9.png",
+    )),
+    false,
   );
   assert.equal(
     v2McpFlowMatches(mkLines(["media"], "/tmp/TokenMatrix/media/2027-01-02/a.png")),
@@ -2277,7 +2284,7 @@ test("tm-media v0.7.0 积木校验 4 工具 Schema 预算、隐藏别名与默�
   );
   assert.equal(
     v2McpFlowMatches(mkLines(
-      ["media_catalog", "media_generate", "media_status", "media_cancel"],
+      ["media_catalog", "media_generate", "media_status"],
       "/tmp/wrong-dir/a.png",
     )),
     false,

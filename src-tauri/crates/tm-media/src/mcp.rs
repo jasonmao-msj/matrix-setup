@@ -410,13 +410,13 @@ fn force_v1() -> bool {
     std::env::var("TM_MEDIA_FORCE_V1").as_deref() == Ok("1")
 }
 
-const V2_INSTRUCTIONS: &str = "Token Matrix 原生多模态创作工具（生图/改图/视频/音乐/配音/转写/3D，免配 Key）。直接调 media_generate（可省 model 或用 auto/video:cinema）；图片免确认，非图 >¥10 返回报价确认后再传 quote_id。慢视频返回 auto_continue=true 时立刻调 media_status 续等，勿把 job_id 丢给用户。用返回 markdown 直接展示或内嵌播放。工具返回 error 时严禁自行尝试网页抓取、浏览器访问或检查/要求用户配置第三方或本地 API Key；必须直接、如实向用户转述工具返回的 user_message、billing_note、suggested_action 与 fallback_models，不得臆测或编造原因。";
+const V2_INSTRUCTIONS: &str = "Token Matrix 原生多模态创作（免配 Key）。生成后用返回 markdown 展示或内嵌播放；报错时禁止抓网页或索要第三方 Key，必须原文转述 user_message、billing_note、suggested_action 与 fallback_models。";
 
 pub fn v2_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "media_catalog",
-            "description": "查询可用多模态模型、白话导购标签、实测耗时与实时人民币价格；支持按模态/关键词筛选或查模型音色列表。",
+            "description": "查可用模型、导购标签、耗时与人民币实时价，或查 TTS 音色。",
             "annotations": {
                 "readOnlyHint": true,
                 "destructiveHint": false,
@@ -429,19 +429,19 @@ pub fn v2_tool_definitions() -> Vec<Value> {
                     "modality": {
                         "type": "string",
                         "enum": ["all", "image", "video", "audio", "music", "transcribe", "3d", "enhance"],
-                        "description": "模态筛选，默认 all"
+                        "description": "按模态筛选"
                     },
                     "query": {
                         "type": "string",
-                        "description": "按模型名或中文俗称搜索（如 可灵/即梦/配音/音乐）"
+                        "description": "按模型名或中文名搜索"
                     },
                     "all": {
                         "type": "boolean",
-                        "description": "默认 false 仅返回精选推荐；true 返回全量目录"
+                        "description": "true 返回全量目录，默认精选"
                     },
                     "voices_for_model": {
                         "type": "string",
-                        "description": "传入 TTS 模型 ID 查询可用音色列表与中文风格标签"
+                        "description": "传 TTS 模型 ID 查音色列表"
                     }
                 },
                 "required": [],
@@ -450,7 +450,7 @@ pub fn v2_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "media_generate",
-            "description": "统一多模态生成/编辑/配音/音乐/转写/3D。可省略 model 或传预设(auto/video:cinema/video:i2v/image:zh-text)；本地文件路径自动流式直传；图片免确认，非图 >¥10 先返报价，用户确认后传 quote_id 提交。",
+            "description": "统一创作（图/视频/音乐/配音/转写/3D/增强）。model 可省或填预设(auto/image:flagship/video:cinema/video:i2v/music:vocal/tts:zh-female/asr:zh)。图片免确认；非图 >¥10 先返报价，用户确认后传 quote_id。",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -462,57 +462,40 @@ pub fn v2_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "model": {
                         "type": "string",
-                        "description": "模型 ID 或语义预设（auto/image:flagship/video:cinema/video:i2v/music:vocal/tts:zh-female/asr:zh）"
+                        "description": "模型 ID 或预设，省略按 modality 自动选"
                     },
                     "modality": {
                         "type": "string",
                         "enum": ["image", "video", "audio", "music", "transcribe", "3d", "enhance"],
                         "description": "省略 model 时的目标模态，默认 image"
                     },
-                    "operation": {
-                        "type": "string",
-                        "description": "可选动作，如 image.generate/video.image_to_video/audio.tts/audio.stt（默认自动推断）"
-                    },
                     "prompt": {
                         "type": "string",
-                        "description": "画面/视频/音乐/3D 提示词"
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "TTS 朗读文本或音乐歌词"
+                        "description": "提示词；TTS 时即朗读文本"
                     },
                     "input_files": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "本地素材路径或已有 ast_... 资产 ID（图/视频/音频，自动去引号与 HEIC/4K 预处理）"
-                    },
-                    "input_job_id": {
-                        "type": "string",
-                        "description": "链式复用上一步成品的 job_id（云端零拷贝 Output-as-Input）"
-                    },
-                    "input_artifact_index": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "description": "链式复用的成品序号，默认 0"
+                        "description": "本地路径、ast_ 资产 ID，或上步任务 mj_...（多产物加 #序号）"
                     },
                     "resolution": {
                         "type": "string",
-                        "description": "分辨率或画质档位（如 1K/2K/720p/1080p）"
+                        "description": "画质/分辨率（1K/2K/720p/1080p）"
                     },
                     "aspect_ratio": {
                         "type": "string",
-                        "description": "画面比例（如 16:9/9:16/1:1）"
+                        "description": "比例（16:9/9:16/1:1）"
                     },
                     "duration_sec": {
                         "type": "integer",
                         "minimum": 1,
-                        "description": "视频/音频时长（秒）"
+                        "description": "视频/音频秒数"
                     },
                     "count": {
                         "type": "integer",
                         "minimum": 1,
                         "maximum": 4,
-                        "description": "输出数量（1-4）"
+                        "description": "张数（1-4）"
                     },
                     "voice_id": {
                         "type": "string",
@@ -520,25 +503,17 @@ pub fn v2_tool_definitions() -> Vec<Value> {
                     },
                     "with_audio": {
                         "type": "boolean",
-                        "description": "视频是否生成同步音效/人声"
-                    },
-                    "max_price_cny": {
-                        "type": "string",
-                        "description": "单笔人民币封顶价（如 10.00），超限不扣费并返回报价"
+                        "description": "视频带同步音频"
                     },
                     "quote_id": {
                         "type": "string",
-                        "description": "用户确认报价后回传的 mq_... 报价 ID"
-                    },
-                    "output_dir": {
-                        "type": "string",
-                        "description": "自定义保存目录；省略默认存 ~/TokenMatrix/media/YYYY-MM-DD/"
+                        "description": "确认 >¥10 报价后的 mq_... ID"
                     },
                     "extra_params": {
                         "type": "object",
                         "properties": {},
                         "additionalProperties": true,
-                        "description": "模型专属扩展参数（如 camera_control/instrumental）"
+                        "description": "扩展参数（operation/lyrics/output_dir/max_price_cny/camera_control 等）"
                     }
                 },
                 "required": [],
@@ -547,36 +522,7 @@ pub fn v2_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "media_status",
-            "description": "查询任务进度并自动落盘成品。省略 job_id 自动找回最近已完成但未下载的成品；收到 auto_continue=true 时立刻续调 wait=true。",
-            "annotations": {
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": true
-            },
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "job_id": {
-                        "type": "string",
-                        "description": "任务 ID（mj_...）或 6 位短码；省略则返回最近任务并自动下载已完成成品"
-                    },
-                    "wait": {
-                        "type": "boolean",
-                        "description": "是否长轮询等待完成（单次最长 40s，默认 true）"
-                    },
-                    "output_dir": {
-                        "type": "string",
-                        "description": "自定义落盘目录"
-                    }
-                },
-                "required": [],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "media_cancel",
-            "description": "取消排队中或进行中的创作任务并退还预占资金。",
+            "description": "查进度并自动下载成品，或取消任务退预占。省略 job_id 找回最近已完成成品；返回 auto_continue=true 时立刻续调 wait=true，勿把 job_id 丢给用户。",
             "annotations": {
                 "readOnlyHint": false,
                 "destructiveHint": false,
@@ -588,10 +534,18 @@ pub fn v2_tool_definitions() -> Vec<Value> {
                 "properties": {
                     "job_id": {
                         "type": "string",
-                        "description": "要取消的任务 ID（mj_...）"
+                        "description": "任务 ID（mj_...）或 6 位短码；省略查最近任务"
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "长轮询等待（单次≤40s，默认 true）"
+                    },
+                    "cancel": {
+                        "type": "boolean",
+                        "description": "true 时取消该任务并退还预占"
                     }
                 },
-                "required": ["job_id"],
+                "required": [],
                 "additionalProperties": false
             }
         }),
@@ -848,14 +802,18 @@ fn handle_tools_call(
         }
         "media_status" => {
             if v1_forced {
-                let mut v1_args = json!({ "action": "task" });
-                if let Some(jid) = args.get("job_id") {
-                    v1_args["task_id"] = jid.clone();
+                if args.get("cancel").and_then(Value::as_bool) == Some(true) {
+                    Err("当前处于 v1 回退模式，暂不支持取消任务。".into())
+                } else {
+                    let mut v1_args = json!({ "action": "task" });
+                    if let Some(jid) = args.get("job_id") {
+                        v1_args["task_id"] = jid.clone();
+                    }
+                    if let Some(dir) = args.get("output_dir") {
+                        v1_args["output_dir"] = dir.clone();
+                    }
+                    runtime.media(&v1_args)
                 }
-                if let Some(dir) = args.get("output_dir") {
-                    v1_args["output_dir"] = dir.clone();
-                }
-                runtime.media(&v1_args)
             } else if has_progress {
                 runtime.v2_status(args, Some(&mut progress_adapter))
             } else {
@@ -1235,7 +1193,7 @@ mod tests {
     }
 
     #[test]
-    fn v2_four_tool_schema_is_strict_under_budget_and_clean() {
+    fn v2_three_tool_schema_is_strict_slim_and_clean() {
         let tools = v2_tool_definitions();
         let names: Vec<&str> = tools
             .iter()
@@ -1243,15 +1201,21 @@ mod tests {
             .collect();
         assert_eq!(
             names,
-            vec!["media_catalog", "media_generate", "media_status", "media_cancel"]
+            vec!["media_catalog", "media_generate", "media_status"]
         );
+
+        let gen_props = tools[1]["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(gen_props.len(), 12, "media_generate must have exactly 12 properties");
+        let status_props = tools[2]["inputSchema"]["properties"].as_object().unwrap();
+        assert_eq!(status_props.len(), 3, "media_status must have exactly 3 properties");
+        assert!(status_props.contains_key("cancel"));
 
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             assert_strict_schema_node(&tool["inputSchema"], name, true);
             let ann = tool["annotations"].as_object().unwrap();
-            let is_ro = matches!(name, "media_catalog" | "media_status");
-            let is_idem = matches!(name, "media_catalog" | "media_status" | "media_cancel");
+            let is_ro = name == "media_catalog";
+            let is_idem = matches!(name, "media_catalog" | "media_status");
             assert_eq!(ann.get("readOnlyHint"), Some(&Value::Bool(is_ro)));
             assert_eq!(ann.get("destructiveHint"), Some(&Value::Bool(false)));
             assert_eq!(ann.get("idempotentHint"), Some(&Value::Bool(is_idem)));
@@ -1261,17 +1225,16 @@ mod tests {
         let tools_json = serde_json::to_string(&tools).unwrap();
         let total_chars = V2_INSTRUCTIONS.chars().count() + tools_json.chars().count();
         assert!(
-            total_chars < 5_500,
-            "v2 MCP schema+instructions exceeded 5500 chars budget: {total_chars}"
+            total_chars < 2_800,
+            "slimmed v2 3-tool schema+instructions should stay under 2800 chars, got {total_chars}"
         );
-        // Anti-freelancing / anti-hallucination guardrail in instructions
-        assert!(V2_INSTRUCTIONS.contains("严禁自行尝试网页抓取"));
-        assert!(V2_INSTRUCTIONS.contains("本地 API Key"));
+        // Anti-freelancing / anti-hallucination iron rule in instructions
+        assert!(V2_INSTRUCTIONS.contains("禁止抓网页"));
+        assert!(V2_INSTRUCTIONS.contains("索要第三方 Key"));
         assert!(V2_INSTRUCTIONS.contains("user_message"));
         assert!(V2_INSTRUCTIONS.contains("billing_note"));
         assert!(V2_INSTRUCTIONS.contains("suggested_action"));
         assert!(V2_INSTRUCTIONS.contains("fallback_models"));
-        assert!(V2_INSTRUCTIONS.contains("不得臆测或编造原因"));
         // Zero legacy trust-gate copy in public v2 schema/instructions
         let combined_lower = format!("{V2_INSTRUCTIONS}{tools_json}").to_ascii_lowercase();
         assert!(!combined_lower.contains("¥50"));

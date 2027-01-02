@@ -12,7 +12,7 @@ const TINY_PNG = Buffer.from([
   0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde,
 ]);
 
-const EXPECTED_TOOLS = ["media_catalog", "media_generate", "media_status", "media_cancel"];
+const EXPECTED_TOOLS = ["media_catalog", "media_generate", "media_status"];
 
 export function v2McpFlowMatches(output) {
   const lines = output.trim().split("\n").filter(Boolean);
@@ -159,7 +159,7 @@ export const mediaV2Block = {
       return {
         ok,
         detail: ok
-          ? "tm-media v0.7.0 4 工具 Schema、隐藏 media 别名、Idempotency-Key 与零泄漏 302 边缘落盘全部通过"
+          ? "tm-media v0.7.0 3 工具 Schema、隐藏 media 别名、Idempotency-Key 与零泄漏 302 边缘落盘全部通过"
           : `tm-media v2 验收失败 (unexpected=${unexpected}, idemp=${sawIdempotencyKey}, edgeHits=${edgeHits}, leaked=${edgeLeakedHeader}, parsedOk=${parsedOk}, fileOk=${fileOk})`,
       };
     } catch {

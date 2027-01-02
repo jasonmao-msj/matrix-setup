@@ -767,7 +767,7 @@ pub fn ensure_structured_error_envelope(raw_err: &str) -> String {
             None,
             "client_4xx",
             "本次未扣费。",
-            "请仅调用 tools/list 返回的工具（media_catalog / media_generate / media_status / media_cancel）。",
+            "请仅调用 tools/list 返回的工具（media_catalog / media_generate / media_status）。",
             false,
         )
     } else {
@@ -1209,11 +1209,69 @@ fn infer_asset_role(modality: &str, operation: &str, ext: &str, index: usize) ->
     }
 }
 
-fn infer_modality_and_operation(args: &Value, has_input_assets: bool) -> (String, String) {
+fn opt_top_or_extra_string(
+    args: &Value,
+    extra: Option<&Map<String, Value>>,
+    key: &str,
+) -> Option<String> {
+    opt_string(args, key).or_else(|| {
+        extra
+            .and_then(|m| m.get(key))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    })
+}
+
+/// 解析 `input_files` 中的上步任务产物引用：`mj_...`（默认序号 0）或 `mj_...#<n>`。
+/// 若包含路径分隔符或文件后缀点号（如 `mj_photo.png`），视为普通本地文件而非任务 ID。
+pub(super) fn parse_job_artifact_ref(raw: &str) -> Result<Option<(String, u64)>, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with("mj_") {
+        return Ok(None);
+    }
+    let (job_part, idx_part) = match trimmed.split_once('#') {
+        Some((j, i)) => (j, Some(i)),
+        None => (trimmed, None),
+    };
+    let is_valid_job_id = job_part.len() > 3
+        && job_part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    if !is_valid_job_id {
+        if idx_part.is_some() {
+            return Err(format!(
+                "input_files 中的任务产物引用 '{trimmed}' 格式无效（期望 mj_... 或 mj_...#序号）。"
+            ));
+        }
+        return Ok(None);
+    }
+    let artifact_index = match idx_part {
+        None => 0u64,
+        Some(idx_str) => idx_str.parse::<u64>().map_err(|_| {
+            format!(
+                "input_files 中的任务产物序号 '{trimmed}' 无效（期望非负整数，如 mj_01ABC#1）。"
+            )
+        })?,
+    };
+    Ok(Some((job_part.to_string(), artifact_index)))
+}
+
+fn infer_modality_and_operation(
+    args: &Value,
+    extra: Option<&Map<String, Value>>,
+    has_input_assets: bool,
+) -> (String, String) {
     let model = opt_string(args, "model").unwrap_or_default();
     let model_lower = model.to_ascii_lowercase();
     let explicit_modality = opt_string(args, "modality").map(|s| s.to_ascii_lowercase());
-    let explicit_op = opt_string(args, "operation");
+    let explicit_op = opt_top_or_extra_string(args, extra, "operation");
+    let has_text = opt_top_or_extra_string(args, extra, "text").is_some();
+    let has_lyrics = extra
+        .and_then(|m| m.get("lyrics"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
 
     let modality = explicit_modality.unwrap_or_else(|| {
         if let Some(op) = explicit_op.as_deref() {
@@ -1249,12 +1307,13 @@ fn infer_modality_and_operation(args: &Value, has_input_assets: bool) -> (String
                 _ => {}
             }
         }
+        if has_lyrics {
+            return "music".into();
+        }
         if args.get("duration_sec").is_some() || args.get("with_audio").is_some() {
             return "video".into();
         }
-        if args.get("voice_id").is_some()
-            || (args.get("text").is_some() && args.get("prompt").is_none())
-        {
+        if args.get("voice_id").is_some() || (has_text && args.get("prompt").is_none()) {
             return "audio".into();
         }
         "image".into()
@@ -1408,9 +1467,11 @@ impl super::MediaRuntime {
         progress: Option<ProgressCallback<'_>>,
     ) -> Result<Value, String> {
         let owner = gw.owner()?;
-        let output_dir_opt = opt_string(args, "output_dir");
+        let extra_opt = opt_object(args, "extra_params")?;
+        let output_dir_opt = opt_top_or_extra_string(args, extra_opt, "output_dir");
+        let max_price_opt = opt_top_or_extra_string(args, extra_opt, "max_price_cny");
         let quote_id_opt = opt_string(args, "quote_id");
-        let explicit_idemp = opt_object(args, "extra_params")?
+        let explicit_idemp = extra_opt
             .and_then(|m| m.get("idempotency_key").and_then(Value::as_str))
             .map(ToString::to_string);
 
@@ -1418,7 +1479,8 @@ impl super::MediaRuntime {
         let only_quote_submit = quote_id_opt.is_some()
             && opt_string(args, "model").is_none()
             && opt_string(args, "prompt").is_none()
-            && opt_string(args, "text").is_none()
+            && opt_top_or_extra_string(args, extra_opt, "text").is_none()
+            && opt_top_or_extra_string(args, extra_opt, "lyrics").is_none()
             && opt_string_array(args, "input_files")?.is_empty()
             && opt_string(args, "input_job_id").is_none();
 
@@ -1431,7 +1493,7 @@ impl super::MediaRuntime {
                     "当前会话未找到该 quote_id 对应的原始请求，请附带完整参数与 quote_id 重新调用 media_generate。".to_string()
                 })?;
             cached_payload["execution"]["quote_id"] = json!(qid);
-            if let Some(max_p) = opt_string(args, "max_price_cny") {
+            if let Some(max_p) = max_price_opt {
                 cached_payload["execution"]["max_price_cny"] = json!(max_p);
             }
             (cached_payload, output_dir_opt.or(cached_dir))
@@ -1579,24 +1641,38 @@ impl super::MediaRuntime {
     }
 
     fn build_v2_job_payload(&self, gw: &V2Gateway, args: &Value) -> Result<Value, String> {
+        let extra = opt_object(args, "extra_params")?;
         let input_files = opt_string_array(args, "input_files")?;
         let input_job_id = opt_string(args, "input_job_id");
         let input_artifact_index = opt_u64(args, "input_artifact_index")?.unwrap_or(0);
         let has_inputs = !input_files.is_empty() || input_job_id.is_some();
 
-        let (modality, operation) = infer_modality_and_operation(args, has_inputs);
+        let (modality, operation) = infer_modality_and_operation(args, extra, has_inputs);
         let model = opt_string(args, "model").unwrap_or_else(|| match modality.as_str() {
             "image" => "auto".to_string(),
             other => format!("{other}:auto"),
         });
 
         let mut assets = Vec::new();
+        let mut inferred_parent_job_id: Option<String> = None;
         for (idx, raw_ref) in input_files.iter().enumerate() {
             let trimmed = raw_ref.trim();
             if trimmed.is_empty() {
                 continue;
             }
-            if trimmed.starts_with("ast_") {
+            if let Some((ref_job_id, ref_art_idx)) = parse_job_artifact_ref(trimmed)? {
+                if inferred_parent_job_id.is_none() {
+                    inferred_parent_job_id = Some(ref_job_id.clone());
+                }
+                assets.push(json!({
+                    "role": infer_asset_role(&modality, &operation, "", idx),
+                    "input_ref": {
+                        "type": "job_artifact",
+                        "job_id": ref_job_id,
+                        "artifact_index": ref_art_idx,
+                    }
+                }));
+            } else if trimmed.starts_with("ast_") {
                 assets.push(json!({
                     "role": infer_asset_role(&modality, &operation, "", idx),
                     "asset_id": trimmed,
@@ -1627,12 +1703,32 @@ impl super::MediaRuntime {
             }));
         }
 
+        let prompt_val = opt_string(args, "prompt");
+        let explicit_text = opt_top_or_extra_string(args, extra, "text");
+        let lyrics_val = opt_top_or_extra_string(args, extra, "lyrics");
+        let model_lower = model.to_ascii_lowercase();
+        let is_tts = modality == "audio"
+            || model_lower.starts_with("tts:")
+            || operation.to_ascii_lowercase().contains("tts")
+            || args.get("voice_id").is_some();
+
         let mut input_obj = Map::new();
-        if let Some(p) = opt_string(args, "prompt") {
-            input_obj.insert("prompt".into(), json!(p));
-        }
-        if let Some(t) = opt_string(args, "text") {
+        if let Some(t) = explicit_text {
             input_obj.insert("text".into(), json!(t));
+            if let Some(p) = prompt_val {
+                input_obj.insert("prompt".into(), json!(p));
+            }
+        } else if let Some(lyrics) = lyrics_val {
+            input_obj.insert("text".into(), json!(lyrics));
+            if let Some(p) = prompt_val {
+                input_obj.insert("prompt".into(), json!(p));
+            }
+        } else if is_tts {
+            if let Some(p) = prompt_val {
+                input_obj.insert("text".into(), json!(p));
+            }
+        } else if let Some(p) = prompt_val {
+            input_obj.insert("prompt".into(), json!(p));
         }
         if !assets.is_empty() {
             input_obj.insert("assets".into(), Value::Array(assets));
@@ -1667,9 +1763,17 @@ impl super::MediaRuntime {
         }
 
         let mut params_obj = Map::new();
-        if let Some(extra) = opt_object(args, "extra_params")? {
-            for (k, v) in extra {
-                if k == "idempotency_key" {
+        if let Some(extra_map) = extra {
+            for (k, v) in extra_map {
+                if matches!(
+                    k.as_str(),
+                    "idempotency_key"
+                        | "operation"
+                        | "output_dir"
+                        | "max_price_cny"
+                        | "text"
+                        | "lyrics"
+                ) {
                     continue;
                 }
                 if k == "negative_prompt" {
@@ -1686,10 +1790,10 @@ impl super::MediaRuntime {
         if let Some(qid) = opt_string(args, "quote_id") {
             execution_obj.insert("quote_id".into(), json!(qid));
         }
-        if let Some(max_p) = opt_string(args, "max_price_cny") {
+        if let Some(max_p) = opt_top_or_extra_string(args, extra, "max_price_cny") {
             execution_obj.insert("max_price_cny".into(), json!(max_p));
         }
-        if let Some(prev_job_id) = input_job_id {
+        if let Some(prev_job_id) = input_job_id.or(inferred_parent_job_id) {
             execution_obj.insert("parent_job_id".into(), json!(prev_job_id));
         }
 
@@ -1798,6 +1902,10 @@ impl super::MediaRuntime {
         args: &Value,
         progress: Option<ProgressCallback<'_>>,
     ) -> Result<Value, String> {
+        if opt_bool(args, "cancel").unwrap_or(false) {
+            return self.v2_cancel_inner(gw, args);
+        }
+
         let raw_job_id = opt_string(args, "job_id");
         let wait = opt_bool(args, "wait").unwrap_or(true);
         let output_dir_opt = opt_string(args, "output_dir");
@@ -2698,7 +2806,7 @@ impl super::MediaRuntime {
                 self.v2_cancel(&json!({ "job_id": job_id }))
             }
             other => Err(format!(
-                "不支持的 action '{other}'。请改用新工具 media_catalog / media_generate / media_status / media_cancel。"
+                "不支持的 action '{other}'。请改用新工具 media_catalog / media_generate / media_status。"
             )),
         }
     }
@@ -3070,5 +3178,22 @@ mod tests {
         let p2 = build_unique_artifact_path(tmp.path(), "Kling 4.0/Flash!", "#M8A2F9", None, "mp4");
         let name2 = p2.file_name().unwrap().to_str().unwrap();
         assert!(name2.ends_with("-kling-4.0-flash-M8A2F9-2.mp4"), "got {name2}");
+    }
+
+    #[test]
+    fn parse_job_artifact_ref_handles_default_and_indexed_refs_without_capturing_local_files() {
+        assert_eq!(
+            parse_job_artifact_ref("mj_01ABC").unwrap(),
+            Some(("mj_01ABC".to_string(), 0))
+        );
+        assert_eq!(
+            parse_job_artifact_ref("mj_abc#2").unwrap(),
+            Some(("mj_abc".to_string(), 2))
+        );
+        assert_eq!(parse_job_artifact_ref("ast_01XYZ").unwrap(), None);
+        assert_eq!(parse_job_artifact_ref("mj_photo.png").unwrap(), None);
+        assert_eq!(parse_job_artifact_ref("/tmp/mj_01ABC.png").unwrap(), None);
+        assert!(parse_job_artifact_ref("mj_01ABC#bad").is_err());
+        assert!(parse_job_artifact_ref("mj_01ABC#").is_err());
     }
 }

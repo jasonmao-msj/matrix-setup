@@ -233,20 +233,19 @@ fn v2_default_tools_list_strict_schema_budget_and_version() {
     let init = client.rpc(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
     assert_eq!(init["result"]["serverInfo"]["version"], "0.7.0");
     let instructions = init["result"]["instructions"].as_str().unwrap();
-    assert!(instructions.contains("严禁自行尝试网页抓取"));
-    assert!(instructions.contains("本地 API Key"));
+    assert!(instructions.contains("禁止抓网页"));
+    assert!(instructions.contains("索要第三方 Key"));
     assert!(instructions.contains("user_message"));
     assert!(instructions.contains("billing_note"));
     assert!(instructions.contains("suggested_action"));
     assert!(instructions.contains("fallback_models"));
-    assert!(instructions.contains("不得臆测或编造原因"));
 
     let list = client.rpc(2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     assert_eq!(
         names,
-        vec!["media_catalog", "media_generate", "media_status", "media_cancel"]
+        vec!["media_catalog", "media_generate", "media_status"]
     );
     for t in tools {
         assert_strict_schema_tree(&t["inputSchema"], t["name"].as_str().unwrap(), true);
@@ -255,8 +254,8 @@ fn v2_default_tools_list_strict_schema_budget_and_version() {
     let tools_json = serde_json::to_string(tools).unwrap();
     let total_chars = instructions.chars().count() + tools_json.chars().count();
     assert!(
-        total_chars < 5_500,
-        "v0.7.0 schema+instructions exceeded budget: {total_chars}"
+        total_chars < 2_800,
+        "slimmed v0.7.0 schema+instructions exceeded 2800 chars: {total_chars}"
     );
 }
 
@@ -1437,4 +1436,183 @@ fn v2_zero_jitter_retry_survives_backend_deploy_502_503_on_status_and_post() {
     assert_eq!(keys.len(), 2);
     assert_eq!(keys[0], keys[1], "POST retry MUST reuse exact same Idempotency-Key");
     assert!(keys[0].starts_with("tm-g-"));
+}
+
+#[test]
+fn v2_slim_three_tool_mappings_chain_ref_tts_prompt_lyrics_extra_params_and_status_cancel() {
+    let captured_posts = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let cancel_hits = Arc::new(AtomicUsize::new(0));
+
+    let st_posts = captured_posts.clone();
+    let st_cancels = cancel_hits.clone();
+
+    let gw = spawn_header_mock_server(move |method, path, _headers, body| {
+        if method == "POST" && path == "/v2/media/jobs" {
+            let req: Value = serde_json::from_slice(body).unwrap();
+            st_posts.lock().unwrap().push(req.clone());
+            let modality = if req["operation"].as_str().unwrap_or("").starts_with("audio") {
+                "audio"
+            } else if req["operation"].as_str().unwrap_or("").starts_with("music") {
+                "music"
+            } else {
+                "video"
+            };
+            return HttpReply::json(
+                200,
+                json!({
+                    "job_id": "mj_01MAPPED",
+                    "short_ref": "M1A2P3",
+                    "model": req["model"],
+                    "modality": modality,
+                    "status": "succeeded",
+                    "artifacts": [{
+                        "index": 0,
+                        "role": "primary",
+                        "modality": modality,
+                        "mime_type": if modality == "video" { "video/mp4" } else { "audio/mpeg" },
+                        "download_url": format!("/v2/media/jobs/mj_01MAPPED/artifacts/{modality}")
+                    }],
+                    "billing": { "currency": "CNY", "charged_cny": "0.5000" }
+                }),
+            );
+        }
+        if method == "GET" && path == "/v2/media/jobs/mj_01MAPPED/artifacts/video" {
+            return HttpReply::bytes(200, "video/mp4", FAKE_MP4);
+        }
+        if method == "GET" && path.starts_with("/v2/media/jobs/mj_01MAPPED/artifacts/") {
+            return HttpReply::bytes(200, "audio/mpeg", FAKE_MP3);
+        }
+        if method == "POST" && path == "/v2/media/jobs/mj_01CANCELME/cancel" {
+            st_cancels.fetch_add(1, Ordering::SeqCst);
+            return HttpReply::json(
+                200,
+                json!({
+                    "job_id": "mj_01CANCELME",
+                    "status": "canceled",
+                    "cancel_accepted": true,
+                    "billing_note": "预占资金已退还。"
+                }),
+            );
+        }
+        HttpReply::json(404, json!({}))
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let custom_out_dir = tmp.path().join("custom-out");
+    let mut client = V2SessionClient::start(tmp.path(), &gw.base_url, &[]);
+
+    // 1. input_files: ["mj_abc#2"] splits into input_ref { job_id: "mj_abc", artifact_index: 2 } + parent_job_id;
+    //    extra_params extracts operation / output_dir / max_price_cny and strips them from forwarded params
+    let (_, err1, text1) = client.call_tool_raw(
+        1,
+        "media_generate",
+        json!({
+            "model": "video:i2v",
+            "prompt": "orbit smoothly",
+            "input_files": ["mj_abc#2", "ast_01EXTRA"],
+            "extra_params": {
+                "operation": "video.image_to_video",
+                "output_dir": custom_out_dir.to_string_lossy(),
+                "max_price_cny": "8.00",
+                "camera_control": "orbit_left"
+            }
+        }),
+        None,
+    );
+    assert!(!err1, "{text1}");
+    let out1: Value = serde_json::from_str(&text1).unwrap();
+    let saved1 = Path::new(out1["output_path"].as_str().unwrap());
+    assert_eq!(saved1.parent().unwrap(), fs::canonicalize(&custom_out_dir).unwrap());
+
+    // 2. TTS with prompt-only automatically maps prompt -> input.text
+    let (_, err2, text2) = client.call_tool_raw(
+        2,
+        "media_generate",
+        json!({
+            "model": "tts:zh-female",
+            "modality": "audio",
+            "prompt": "你好，欢迎使用 Token Matrix。",
+            "voice_id": "zh-warm-01"
+        }),
+        None,
+    );
+    assert!(!err2, "{text2}");
+
+    // 3. Music with extra_params.lyrics maps lyrics -> input.text and keeps style in input.prompt
+    let (_, err3, text3) = client.call_tool_raw(
+        3,
+        "media_generate",
+        json!({
+            "model": "music:vocal",
+            "modality": "music",
+            "prompt": "city pop upbeat",
+            "extra_params": {
+                "lyrics": "[Verse]\n夜风拂过霓虹街道",
+                "instrumental": false
+            }
+        }),
+        None,
+    );
+    assert!(!err3, "{text3}");
+
+    // Inspect captured POST payloads
+    let posts = captured_posts.lock().unwrap();
+    assert_eq!(posts.len(), 3);
+
+    // Post 1 assertions
+    assert_eq!(posts[0]["operation"], "video.image_to_video");
+    assert_eq!(posts[0]["input"]["assets"][0]["input_ref"]["type"], "job_artifact");
+    assert_eq!(posts[0]["input"]["assets"][0]["input_ref"]["job_id"], "mj_abc");
+    assert_eq!(posts[0]["input"]["assets"][0]["input_ref"]["artifact_index"], 2);
+    assert_eq!(posts[0]["input"]["assets"][1]["asset_id"], "ast_01EXTRA");
+    assert_eq!(posts[0]["execution"]["parent_job_id"], "mj_abc");
+    assert_eq!(posts[0]["execution"]["max_price_cny"], "8.00");
+    assert_eq!(posts[0]["params"]["camera_control"], "orbit_left");
+    assert!(posts[0]["params"].get("operation").is_none());
+    assert!(posts[0]["params"].get("output_dir").is_none());
+    assert!(posts[0]["params"].get("max_price_cny").is_none());
+
+    // Post 2 assertions (TTS prompt -> text)
+    assert_eq!(posts[1]["input"]["text"], "你好，欢迎使用 Token Matrix。");
+    assert_eq!(posts[1]["output"]["audio"]["voice_id"], "zh-warm-01");
+
+    // Post 3 assertions (Music lyrics -> text, stripped from params)
+    assert_eq!(posts[2]["input"]["prompt"], "city pop upbeat");
+    assert_eq!(posts[2]["input"]["text"], "[Verse]\n夜风拂过霓虹街道");
+    assert_eq!(posts[2]["params"]["instrumental"], false);
+    assert!(posts[2]["params"].get("lyrics").is_none());
+    drop(posts);
+
+    // 4. media_status(job_id, cancel=true) calls POST /v2/media/jobs/{id}/cancel
+    let (_, err4, text4) = client.call_tool_raw(
+        4,
+        "media_status",
+        json!({ "job_id": "mj_01CANCELME", "cancel": true }),
+        None,
+    );
+    assert!(!err4, "{text4}");
+    assert!(text4.contains("canceled"));
+    assert_eq!(cancel_hits.load(Ordering::SeqCst), 1);
+
+    // 5. media_status(cancel=true) without job_id returns structured error with agent_directive
+    let (_, err5, text5) = client.call_tool_raw(
+        5,
+        "media_status",
+        json!({ "cancel": true }),
+        None,
+    );
+    assert!(err5);
+    let e5: Value = serde_json::from_str(&text5).unwrap();
+    assert_eq!(e5["ok"], false);
+    assert!(e5["agent_directive"].as_str().unwrap().contains("【强制要求】"));
+
+    // 6. Hidden backward-compatible `media_cancel` still routes cleanly
+    let (_, err6, text6) = client.call_tool_raw(
+        6,
+        "media_cancel",
+        json!({ "job_id": "mj_01CANCELME" }),
+        None,
+    );
+    assert!(!err6, "{text6}");
+    assert_eq!(cancel_hits.load(Ordering::SeqCst), 2);
 }
