@@ -21,6 +21,8 @@ impl Session {
             .current_dir(home)
             .env("TM_MEDIA_HOME", home)
             .env("HOME", home)
+            .env("TM_MEDIA_POLL_INTERVAL_MS", "20")
+            .env("TM_MEDIA_MAX_WAIT_SECS", "5")
             .env_remove("TM_MEDIA_LEGACY_TOOLS")
             .env_remove("TM_MEDIA_GATEWAY_URL")
             .env_remove("TM_MEDIA_API_KEY")
@@ -323,10 +325,8 @@ fn compact_classic_only_catalog_still_generates_and_downloads() {
                     .any(|e| e.path().extension().is_some_and(|v| v == "png"))
             );
         } else {
-            assert_eq!(result["task_id"], "classic:vid-42");
-            client.call(
-                json!({"action":"task","kind":"video","model":model,"task_id":result["task_id"]}),
-            );
+            // 默认 wait: true，submit 一步同步等待并直接下载成品。
+            assert_eq!(result["status"], "done");
             assert!(
                 tmp.path()
                     .read_dir()
@@ -336,7 +336,26 @@ fn compact_classic_only_catalog_still_generates_and_downloads() {
             );
         }
     }
-    assert_eq!(posted.load(Ordering::SeqCst), 2);
+    // 显式传 wait: false 仍支持异步查单 classic:<id>。
+    let async_q = client.call(json!({
+        "action":"quote",
+        "model":"example-vid",
+        "params":{"prompt":"clouds","duration":5,"wait":false}
+    }));
+    let async_res = client.call(json!({
+        "action":"submit",
+        "quote_id":async_q["quote_id"],
+        "confirmed_cny":"1.0000"
+    }));
+    assert_eq!(async_res["task_id"], "classic:vid-42");
+    let fetched = client.call(json!({
+        "action":"task",
+        "kind":"video",
+        "model":"example-vid",
+        "task_id":async_res["task_id"]
+    }));
+    assert_eq!(fetched["status"], "done");
+    assert_eq!(posted.load(Ordering::SeqCst), 3);
 }
 
 #[test]
@@ -944,4 +963,908 @@ fn compact_pagination_rechecks_both_sources_and_restarts_on_drift() {
     restart(&mut client, next.clone());
     phase.store(1, Ordering::SeqCst);
     restart(&mut client, next);
+}
+
+#[derive(Debug, Clone)]
+struct CapturedEdit {
+    is_multipart: bool,
+    model: String,
+    file_part_names: Vec<String>,
+    json_body: Option<Value>,
+}
+
+fn validate_strict_images_edits(
+    headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Result<CapturedEdit, (u16, String, Vec<u8>)> {
+    let ct = headers
+        .get("content-type")
+        .map(String::as_str)
+        .unwrap_or("");
+    let ct_lower = ct.to_ascii_lowercase();
+
+    if ct_lower.starts_with("multipart/form-data") {
+        let boundary = ct
+            .split(';')
+            .find_map(|p| {
+                let t = p.trim();
+                t.strip_prefix("boundary=")
+                    .or_else(|| t.strip_prefix("BOUNDARY="))
+                    .map(|b| b.trim_matches('"'))
+            })
+            .ok_or_else(|| {
+                (
+                    400,
+                    "application/json".into(),
+                    json!({"error":{"message":"Missing multipart boundary."}})
+                        .to_string()
+                        .into_bytes(),
+                )
+            })?;
+        let delim = format!("--{boundary}").into_bytes();
+        let mut model = String::new();
+        let mut file_part_names = Vec::new();
+        let mut pos = 0usize;
+        while let Some(found) = body[pos..]
+            .windows(delim.len())
+            .position(|w| w == delim.as_slice())
+        {
+            let part_start = pos + found + delim.len();
+            if body.get(part_start..part_start + 2) == Some(b"--") {
+                break;
+            }
+            let next_start = body[part_start..]
+                .windows(delim.len())
+                .position(|w| w == delim.as_slice())
+                .map(|rel| part_start + rel)
+                .unwrap_or(body.len());
+            let segment = &body[part_start..next_start];
+            let segment = segment.strip_prefix(b"\r\n").unwrap_or(segment);
+            let segment = segment.strip_suffix(b"\r\n").unwrap_or(segment);
+            if let Some(sep) = segment.windows(4).position(|w| w == b"\r\n\r\n") {
+                let header_str = String::from_utf8_lossy(&segment[..sep]);
+                let payload = &segment[sep + 4..];
+                if let Some(name_pos) = header_str.find("name=\"") {
+                    let after = &header_str[name_pos + 6..];
+                    if let Some(end_quote) = after.find('"') {
+                        let name = &after[..end_quote];
+                        if name == "model" {
+                            model = String::from_utf8_lossy(payload).trim().to_string();
+                        } else if matches!(name, "image" | "image[]") {
+                            if payload.is_empty() {
+                                return Err((
+                                    400,
+                                    "application/json".into(),
+                                    json!({"error":{"message":"Empty image file part."}})
+                                        .to_string()
+                                        .into_bytes(),
+                                ));
+                            }
+                            file_part_names.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            pos = next_start;
+        }
+        if file_part_names.is_empty() {
+            return Err((
+                400,
+                "application/json".into(),
+                json!({"error":{"message":"Missing required parameter: 'image'."}})
+                    .to_string()
+                    .into_bytes(),
+            ));
+        }
+        return Ok(CapturedEdit {
+            is_multipart: true,
+            model,
+            file_part_names,
+            json_body: None,
+        });
+    }
+
+    let parsed: Value = serde_json::from_slice(body).map_err(|_| {
+        (
+            400,
+            "application/json".into(),
+            json!({"error":{"message":"Invalid JSON body."}})
+                .to_string()
+                .into_bytes(),
+        )
+    })?;
+    let model = parsed["model"].as_str().unwrap_or("").to_string();
+    let is_grok = model.to_ascii_lowercase().contains("grok");
+
+    if !is_grok {
+        // 严格模拟真实 OpenAI /v1/images/edits JSON 协议：
+        // 顶层必须存在非空 images 数组，且每项必须含 image_url；收到 {"image":{"url":...}} 直接返回 400！
+        let valid_images = parsed
+            .get("images")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| {
+                !arr.is_empty()
+                    && arr.iter().all(|item| {
+                        item.get("image_url")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.trim().is_empty())
+                    })
+            });
+        if !valid_images || parsed.get("image").is_some() {
+            return Err((
+                400,
+                "application/json".into(),
+                json!({
+                    "error": {
+                        "message": "Missing required parameter: 'images'.",
+                        "type": "invalid_request_error",
+                        "param": "images",
+                        "code": "missing_required_parameter"
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            ));
+        }
+        if let Some(mask) = parsed.get("mask")
+            && mask
+                .get("image_url")
+                .and_then(Value::as_str)
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            return Err((
+                400,
+                "application/json".into(),
+                json!({"error":{"message":"Invalid mask: expected {\"image_url\": \"...\"}."}})
+                    .to_string()
+                    .into_bytes(),
+            ));
+        }
+    } else {
+        // Grok JSON 改图：单图 image.url 或多图 images[*].url。
+        let single_ok = parsed["image"]["url"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty());
+        let multi_ok = parsed["images"].as_array().is_some_and(|arr| {
+            !arr.is_empty()
+                && arr
+                    .iter()
+                    .all(|it| it["url"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        });
+        if !single_ok && !multi_ok {
+            return Err((
+                400,
+                "application/json".into(),
+                json!({"error":{"message":"Invalid Grok edit payload."}})
+                    .to_string()
+                    .into_bytes(),
+            ));
+        }
+    }
+
+    Ok(CapturedEdit {
+        is_multipart: false,
+        model,
+        file_part_names: Vec::new(),
+        json_body: Some(parsed),
+    })
+}
+
+#[test]
+fn strict_openai_and_grok_edits_protocol_and_one_step_run() {
+    // 校验 Mock 协议守卫本身会按真实 OpenAI 契约拒收 {"image":{"url":...}}
+    let json_hdrs = HashMap::from([("content-type".into(), "application/json".into())]);
+    let broken_openai = json!({
+        "model": "gpt-image-2.6-sunburst",
+        "prompt": "edit",
+        "image": {"url": "https://example.com/a.png"}
+    })
+    .to_string();
+    let (bad_status, _, bad_body) =
+        validate_strict_images_edits(&json_hdrs, broken_openai.as_bytes()).unwrap_err();
+    assert_eq!(bad_status, 400);
+    assert!(
+        String::from_utf8_lossy(&bad_body).contains("Missing required parameter: 'images'."),
+        "{}",
+        String::from_utf8_lossy(&bad_body)
+    );
+
+    let captured_edits: Arc<Mutex<Vec<CapturedEdit>>> = Arc::new(Mutex::new(Vec::new()));
+    let edits_bg = captured_edits.clone();
+    let gen_models: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let gen_bg = gen_models.clone();
+
+    let server = spawn_mock_server(move |method, path, headers, body| {
+        if method == "GET" && path == "/api/media-pricing" {
+            return ok(json!({
+                "allowImages": true,
+                "allowVideos": true,
+                "items": [
+                    {
+                        "model": "gpt-image-2.6-sunburst",
+                        "name": "GPT Image 2.6",
+                        "family": "openai",
+                        "kind": "image",
+                        "unit": "per_image",
+                        "priceCny": 0.08,
+                        "operations": ["text_to_image", "image_to_image"],
+                        "default": true,
+                        "enabled": true,
+                        "endpoints": {
+                            "generate": "/v1/images/generations",
+                            "edit": "/v1/images/edits"
+                        }
+                    },
+                    {
+                        "model": "grok-imagine-image-2.0",
+                        "name": "Grok Imagine 2.0",
+                        "family": "grok",
+                        "kind": "image",
+                        "unit": "per_image",
+                        "priceCny": 0.03,
+                        "operations": ["text_to_image", "image_to_image"],
+                        "default": false,
+                        "enabled": true,
+                        "endpoints": {
+                            "generate": "/v1/images/generations",
+                            "edit": "/v1/images/edits"
+                        }
+                    }
+                ]
+            }));
+        }
+        if method == "GET" && path == "/api/v1/media/models" {
+            return ok(json!({"data": []}));
+        }
+        if method == "POST" && path == "/v1/images/generations" {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            gen_bg
+                .lock()
+                .unwrap()
+                .push(v["model"].as_str().unwrap_or("").to_string());
+            return ok(json!({"data":[{"b64_json":BASE64_STANDARD.encode(TINY_PNG)}]}));
+        }
+        if method == "POST" && path == "/v1/images/edits" {
+            match validate_strict_images_edits(headers, body) {
+                Ok(cap) => {
+                    edits_bg.lock().unwrap().push(cap);
+                    return ok(json!({"data":[{"b64_json":BASE64_STANDARD.encode(TINY_PNG)}]}));
+                }
+                Err(err_resp) => return err_resp,
+            }
+        }
+        (404, "text/plain".into(), vec![])
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let img_a = tmp.path().join("photo-a.png");
+    let img_b = tmp.path().join("photo-b.jpg");
+    let out_dir = tmp.path().join("exports");
+    fs::write(&img_a, TINY_PNG).unwrap();
+    fs::write(&img_b, TINY_JPEG).unwrap();
+    fs::create_dir_all(&out_dir).unwrap();
+
+    let mut client = Session::start(tmp.path(), &server);
+
+    // 1. 省略 model/kind，run 默认自动选 default 图片模型并一步直出（零确认）
+    let default_gen = client.call(json!({
+        "action": "run",
+        "params": {"prompt": "minimalist poster"},
+        "output_dir": out_dir
+    }));
+    assert_eq!(default_gen["status"], "done");
+    assert_eq!(default_gen["model"], "gpt-image-2.6-sunburst");
+    assert!(default_gen["markdown"].as_str().unwrap().starts_with("!["));
+    assert_eq!(
+        Path::new(default_gen["output_path"].as_str().unwrap())
+            .parent()
+            .unwrap(),
+        fs::canonicalize(&out_dir).unwrap()
+    );
+    assert_eq!(gen_models.lock().unwrap().as_slice(), ["gpt-image-2.6-sunburst"]);
+
+    // 2. 经典 GPT 单图本地普通绝对路径改图 + 单数 image + operation: "edit" -> 必须走 multipart/form-data 且一步直出
+    let gpt_single_local = client.call(json!({
+        "action": "run",
+        "model": "gpt-image-2.6-sunburst",
+        "params": {
+            "prompt": "add snow",
+            "image": img_a,
+            "operation": "edit"
+        }
+    }));
+    assert_eq!(gpt_single_local["status"], "done");
+    assert_eq!(gpt_single_local["operation"], "image_to_image");
+
+    // 3. 经典 GPT 多图本地路径改图（普通路径 + ~/ 路径 + file:// URI，省略 operation）-> 必须走 multipart/form-data 且 name="image[]"
+    let img_a_url = {
+        let norm = fs::canonicalize(&img_a)
+            .unwrap()
+            .to_string_lossy()
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&fs::canonicalize(&img_a).unwrap().to_string_lossy())
+            .replace('\\', "/");
+        if norm.starts_with('/') {
+            format!("file://{norm}")
+        } else {
+            format!("file:///{norm}")
+        }
+    };
+    let gpt_multi_local = client.call(json!({
+        "action": "run",
+        "model": "gpt-image-2.6-sunburst",
+        "params": {
+            "prompt": "merge scenes",
+            "images": [img_a_url, "~/photo-b.jpg"]
+        }
+    }));
+    assert_eq!(gpt_multi_local["status"], "done");
+
+    // 4. 经典 GPT 远程 HTTPS 单图 + 远程 mask 改图 -> 走 JSON 且严格符合 {"images":[{"image_url":...}], "mask":{"image_url":...}}
+    let gpt_remote = client.call(json!({
+        "action": "run",
+        "model": "gpt-image-2.6-sunburst",
+        "params": {
+            "prompt": "change sky",
+            "image": "https://example.com/ref.png",
+            "mask": "https://example.com/mask.png"
+        }
+    }));
+    assert_eq!(gpt_remote["status"], "done");
+
+    // 5. 经典 GPT data: URI 单图改图 -> 走 JSON 且严格符合 {"images":[{"image_url":"data:image/png;base64,..."}]}
+    let data_uri = format!("data:image/png;base64,{}", BASE64_STANDARD.encode(TINY_PNG));
+    let gpt_data = client.call(json!({
+        "action": "run",
+        "model": "gpt-image-2.6-sunburst",
+        "params": {
+            "prompt": "stylize",
+            "image": data_uri
+        }
+    }));
+    assert_eq!(gpt_data["status"], "done");
+
+    // 6. 经典 Grok 单图与多图远程改图 -> 保持 Grok 格式 (image.url / images[*].url)
+    let grok_single = client.call(json!({
+        "action": "run",
+        "model": "grok-imagine-image-2.0",
+        "params": {
+            "prompt": "warm sunset",
+            "image": "https://example.com/g1.png"
+        }
+    }));
+    assert_eq!(grok_single["status"], "done");
+
+    let grok_multi = client.call(json!({
+        "action": "run",
+        "model": "grok-imagine-image-2.0",
+        "params": {
+            "prompt": "blend",
+            "images": ["https://example.com/g1.png", "https://example.com/g2.png"]
+        }
+    }));
+    assert_eq!(grok_multi["status"], "done");
+
+    let edits = captured_edits.lock().unwrap();
+    assert_eq!(edits.len(), 6);
+
+    // #0: GPT single local -> multipart with "image"
+    assert!(edits[0].is_multipart);
+    assert_eq!(edits[0].model, "gpt-image-2.6-sunburst");
+    assert_eq!(edits[0].file_part_names, vec!["image"]);
+
+    // #1: GPT multi local -> multipart with two "image[]"
+    assert!(edits[1].is_multipart);
+    assert_eq!(edits[1].model, "gpt-image-2.6-sunburst");
+    assert_eq!(edits[1].file_part_names, vec!["image[]", "image[]"]);
+
+    // #2: GPT remote single + mask -> JSON with images[0].image_url & mask.image_url
+    assert!(!edits[2].is_multipart);
+    let b2 = edits[2].json_body.as_ref().unwrap();
+    assert!(b2.get("image").is_none());
+    assert_eq!(b2["images"][0]["image_url"], "https://example.com/ref.png");
+    assert_eq!(b2["mask"]["image_url"], "https://example.com/mask.png");
+
+    // #3: GPT data: URI single -> JSON with images[0].image_url
+    assert!(!edits[3].is_multipart);
+    let b3 = edits[3].json_body.as_ref().unwrap();
+    assert!(b3.get("image").is_none());
+    assert!(
+        b3["images"][0]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,")
+    );
+
+    // #4: Grok remote single -> JSON with image.url
+    assert!(!edits[4].is_multipart);
+    let b4 = edits[4].json_body.as_ref().unwrap();
+    assert_eq!(b4["image"]["url"], "https://example.com/g1.png");
+
+    // #5: Grok remote multi -> JSON with images[*].url
+    assert!(!edits[5].is_multipart);
+    let b5 = edits[5].json_body.as_ref().unwrap();
+    assert_eq!(b5["images"][0]["url"], "https://example.com/g1.png");
+    assert_eq!(b5["images"][1]["url"], "https://example.com/g2.png");
+}
+
+#[test]
+fn run_confirmation_policy_image_never_confirms_video_threshold_and_aliases() {
+    let video_submits = Arc::new(AtomicUsize::new(0));
+    let v_sub = video_submits.clone();
+    let img_polls = Arc::new(AtomicUsize::new(0));
+    let ip = img_polls.clone();
+    let quote_bodies: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let qb = quote_bodies.clone();
+    let threshold_override = Arc::new(AtomicUsize::new(0)); // 0 = default (10), 5 = ¥5 override
+    let th = threshold_override.clone();
+
+    let server = spawn_mock_server(move |method, path, _, body| {
+        if method == "GET" && path == "/api/media-pricing" {
+            return ok(json!({
+                "allowImages": true,
+                "allowVideos": true,
+                "items": [{
+                    "model": "classic-vid",
+                    "kind": "video",
+                    "unit": "per_second",
+                    "tiersCny": { "720p": 3.0 },
+                    "minDurationSeconds": 1,
+                    "maxDurationSeconds": 10,
+                    "defaultDurationSeconds": 3,
+                    "enabled": true,
+                    "endpoints": {
+                        "generate": "/v1/videos/generations",
+                        "status": "/v1/videos/{request_id}",
+                        "content": "/v1/videos/{request_id}/content"
+                    }
+                }]
+            }));
+        }
+        if method == "GET" && path == "/api/v1/media/models" {
+            let mut img_m = item("image", "images");
+            img_m["price_cny"] = json!(25.0);
+            let mut vid_m = item("video", "videos");
+            vid_m["price_cny"] = json!(1.5);
+            let mut audio_m = item("audio", "audio/speech");
+            audio_m["price_cny"] = json!(0.1);
+            let mut payload = json!({"data": [img_m, vid_m, audio_m]});
+            let ov = th.load(Ordering::SeqCst);
+            if ov > 0 {
+                payload["confirm_threshold_cny"] = json!(ov as f64);
+            }
+            return ok(payload);
+        }
+        if method == "POST" && path == "/api/v1/media/quote" {
+            let v: Value = serde_json::from_slice(body).unwrap();
+            qb.lock().unwrap().push(v.clone());
+            let model = v["model"].as_str().unwrap();
+            if model == "xj-demo-image" {
+                return ok(json!({
+                    "quote_id": format!("mq_{}", "a".repeat(32)),
+                    "model": model,
+                    "amount_cny": "25.0000",
+                    "expires_at": "2099-01-01T00:00:00Z"
+                }));
+            }
+            if model == "xj-demo-audio" {
+                assert!(v["input"].as_str().is_some_and(|s| !s.is_empty()));
+                assert!(v.get("text").is_none());
+                return ok(json!({
+                    "quote_id": format!("mq_{}", "d".repeat(32)),
+                    "model": model,
+                    "amount_cny": "0.1000",
+                    "expires_at": "2099-01-01T00:00:00Z"
+                }));
+            }
+            let secs = v["seconds"].as_u64().unwrap_or(5);
+            let amount = format!("{:.4}", secs as f64 * 1.5);
+            let qid = if secs <= 5 {
+                format!("mq_{}", "b".repeat(32))
+            } else {
+                format!("mq_{}", "c".repeat(32))
+            };
+            return ok(json!({
+                "quote_id": qid,
+                "model": model,
+                "amount_cny": amount,
+                "expires_at": "2099-01-01T00:00:00Z"
+            }));
+        }
+        if method == "POST" && path == "/api/v1/media/images" {
+            ip.store(0, Ordering::SeqCst);
+            return ok(json!({
+                "kind": "image",
+                "id": format!("mt_{}", "a".repeat(64)),
+                "status": "in_progress"
+            }));
+        }
+        if method == "GET" && path == format!("/api/v1/media/images/mt_{}", "a".repeat(64)) {
+            let n = ip.fetch_add(1, Ordering::SeqCst);
+            if n == 0 {
+                return ok(json!({"kind":"image","id":format!("mt_{}","a".repeat(64)),"status":"in_progress"}));
+            }
+            return ok(json!({
+                "kind": "image",
+                "id": format!("mt_{}", "a".repeat(64)),
+                "status": "completed",
+                "output_count": 1,
+                "reservation_status": "settled",
+                "amount_cny": "25.0000"
+            }));
+        }
+        if method == "GET"
+            && path.starts_with(&format!("/api/v1/media/images/mt_{}/content", "a".repeat(64)))
+        {
+            return (200, "image/png".into(), TINY_PNG.to_vec());
+        }
+        if method == "POST" && path == "/api/v1/media/videos" {
+            v_sub.fetch_add(1, Ordering::SeqCst);
+            return ok(json!({
+                "kind": "video",
+                "id": format!("mt_{}", "b".repeat(64)),
+                "status": "completed",
+                "output_count": 1,
+                "reservation_status": "settled"
+            }));
+        }
+        if method == "GET"
+            && path.starts_with(&format!("/api/v1/media/videos/mt_{}/content", "b".repeat(64)))
+        {
+            return (200, "video/mp4".into(), FAKE_MP4.to_vec());
+        }
+        if method == "POST" && path == "/api/v1/media/audio/speech" {
+            return ok(json!({
+                "kind": "audio",
+                "id": format!("mt_{}", "d".repeat(64)),
+                "status": "completed",
+                "output_count": 1,
+                "reservation_status": "settled"
+            }));
+        }
+        if method == "GET"
+            && path.starts_with(&format!(
+                "/api/v1/media/audio/speech/mt_{}/content",
+                "d".repeat(64)
+            ))
+        {
+            return (200, "audio/mpeg".into(), FAKE_MP3.to_vec());
+        }
+        if method == "POST" && path == "/v1/videos/generations" {
+            return ok(json!({"task_id": "cls-vid-1"}));
+        }
+        if method == "GET" && path == "/v1/videos/cls-vid-1" {
+            return ok(json!({"status": "done"}));
+        }
+        if method == "GET" && path == "/v1/videos/cls-vid-1/content" {
+            return (200, "video/mp4".into(), FAKE_MP4.to_vec());
+        }
+        (404, "text/plain".into(), vec![])
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let ref_img = tmp.path().join("src.png");
+    fs::write(&ref_img, TINY_PNG).unwrap();
+    let mut client = Session::start(tmp.path(), &server);
+
+    // 1. 扩展图片模型即使 ¥25.00 > ¥10，run 仍永免确认，内部自动 quote -> submit -> poll -> download 一步直出！
+    // 同时验证宽容参数：传复数 images + 普通本地路径 + operation: "edit" 自动归一为 image: "data:..."
+    let ext_img = client.call(json!({
+        "action": "run",
+        "model": "xj-demo-image",
+        "params": {
+            "prompt": "editorial portrait",
+            "images": [ref_img],
+            "operation": "edit"
+        }
+    }));
+    assert_eq!(ext_img["status"], "completed");
+    assert!(ext_img["markdown"].as_str().unwrap().starts_with("!["));
+    assert_eq!(ext_img["files"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        fs::read(ext_img["output_path"].as_str().unwrap()).unwrap(),
+        TINY_PNG
+    );
+
+    // 2. 扩展视频模型 ≤ ¥10（5s * ¥1.5 = ¥7.50）免确认一步直出！同时验证宽容别名 duration -> seconds 与 images -> image
+    let cheap_vid = client.call(json!({
+        "action": "run",
+        "model": "xj-demo-video",
+        "params": {
+            "prompt": "ocean drone shot",
+            "duration": 5,
+            "images": [ref_img]
+        }
+    }));
+    assert_eq!(cheap_vid["status"], "completed");
+    assert!(cheap_vid["markdown"].as_str().unwrap().contains("file://"));
+    assert_eq!(video_submits.load(Ordering::SeqCst), 1);
+
+    // 确认发送给扩展端点的参数已被正确归一且内联 data: URI
+    {
+        let qs = quote_bodies.lock().unwrap();
+        assert!(qs[0]["image"].as_str().unwrap().starts_with("data:image/png;base64,"));
+        assert!(qs[0].get("images").is_none());
+        assert!(qs[0].get("operation").is_none());
+        assert_eq!(qs[1]["seconds"], 5);
+        assert!(qs[1].get("duration").is_none());
+        assert!(qs[1]["image"].as_str().unwrap().starts_with("data:image/png;base64,"));
+    }
+
+    // 3. 扩展视频模型 > ¥10（8s * ¥1.5 = ¥12.00）触发确认，返回 needs_confirmation: true + quote_id，未提交！
+    let expensive_vid = client.call(json!({
+        "action": "run",
+        "model": "xj-demo-video",
+        "params": {
+            "prompt": "cinematic sequence",
+            "duration": 8
+        }
+    }));
+    assert_eq!(expensive_vid["needs_confirmation"], true);
+    assert_eq!(expensive_vid["amount_cny"], "12.0000");
+    assert_eq!(expensive_vid["confirm_threshold_cny"], "10.0000");
+    let qid = expensive_vid["quote_id"].as_str().unwrap().to_string();
+    assert_eq!(video_submits.load(Ordering::SeqCst), 1);
+
+    // 用户同意后调 submit -> 同步完成并直接下载视频！
+    let confirmed_vid = client.call(json!({
+        "action": "submit",
+        "quote_id": qid,
+        "confirmed_cny": "12.00"
+    }));
+    assert_eq!(confirmed_vid["status"], "completed");
+    assert_eq!(video_submits.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        fs::read(confirmed_vid["output_path"].as_str().unwrap()).unwrap(),
+        FAKE_MP4
+    );
+
+    // 4. 经典视频模型：≤ ¥10（3s * ¥3 = ¥9）免确认直出；> ¥10（4s * ¥3 = ¥12）需确认后再 submit 成功
+    let classic_cheap = client.call(json!({
+        "action": "run",
+        "model": "classic-vid",
+        "params": { "prompt": "sunrise", "seconds": 3 }
+    }));
+    assert_eq!(classic_cheap["status"], "done");
+
+    let classic_exp = client.call(json!({
+        "action": "run",
+        "model": "classic-vid",
+        "params": { "prompt": "long film", "duration": 4 }
+    }));
+    assert_eq!(classic_exp["needs_confirmation"], true);
+    assert_eq!(classic_exp["amount_cny"], "12.0000");
+    let classic_done = client.call(json!({
+        "action": "submit",
+        "quote_id": classic_exp["quote_id"],
+        "confirmed_cny": "12.00"
+    }));
+    assert_eq!(classic_done["status"], "done");
+
+    // 5. 服务端下发 confirm_threshold_cny = 5.0 覆盖默认 ¥10：视频 ¥7.50 需确认，图片 ¥25 仍永免确认！
+    threshold_override.store(5, Ordering::SeqCst);
+    let vid_over_5 = client.call(json!({
+        "action": "run",
+        "model": "xj-demo-video",
+        "params": { "prompt": "test threshold", "seconds": 5 }
+    }));
+    assert_eq!(vid_over_5["needs_confirmation"], true);
+    assert_eq!(vid_over_5["confirm_threshold_cny"], "5.0000");
+
+    let img_still_free = client.call(json!({
+        "action": "run",
+        "model": "xj-demo-image",
+        "params": { "prompt": "still no confirm" }
+    }));
+    assert_eq!(img_still_free["status"], "completed");
+
+    // 6. 音频别名 text -> input 与 ≤ 阈值一步直出
+    let audio_alias = client.call(json!({
+        "action": "run",
+        "model": "xj-demo-audio",
+        "params": { "text": "你好，这是自动归一的音频文本。" }
+    }));
+    assert_eq!(audio_alias["status"], "completed");
+    assert_eq!(
+        fs::read(audio_alias["output_path"].as_str().unwrap()).unwrap(),
+        FAKE_MP3
+    );
+}
+
+#[test]
+fn error_classification_distinguishes_actionable_rejections_from_uncertain_states() {
+    let mode = Arc::new(AtomicUsize::new(0));
+    let m = mode.clone();
+
+    let server = spawn_mock_server(move |method, path, _, _| {
+        if method == "GET" && path == "/api/media-pricing" {
+            return ok(json!({
+                "allowImages": true,
+                "items": [{
+                    "model": "gpt-image-2.6-sunburst",
+                    "family": "openai",
+                    "kind": "image",
+                    "unit": "per_image",
+                    "priceCny": 0.08,
+                    "default": true,
+                    "enabled": true,
+                    "endpoints": {
+                        "generate": "/v1/images/generations",
+                        "edit": "/v1/images/edits"
+                    }
+                }]
+            }));
+        }
+        if method == "GET" && path == "/api/v1/media/models" {
+            return ok(json!({"data": []}));
+        }
+        match m.load(Ordering::SeqCst) {
+            0 => (
+                400,
+                "application/json".into(),
+                json!({
+                    "error": {
+                        "message": format!(
+                            "Your request was rejected by safety system at https://internal.example.invalid/mod for {TEST_SECRET}"
+                        ),
+                        "code": "content_policy_violation"
+                    }
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            1 => (
+                402,
+                "application/json".into(),
+                json!({"error": {"message": "Insufficient balance"}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            2 => (
+                413,
+                "application/json".into(),
+                json!({"error": {"message": "Payload too large"}})
+                    .to_string()
+                    .into_bytes(),
+            ),
+            _ => (
+                504,
+                "text/plain".into(),
+                b"upstream gateway timeout never-expose".to_vec(),
+            ),
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut client = Session::start(tmp.path(), &server);
+
+    // 1. 400 内容安全拒单 -> 透出脱敏原因 + 未扣费可调整重试，绝不误导为“结果未确认”，绝不泄露密钥/内部 URL
+    mode.store(0, Ordering::SeqCst);
+    let (err, text) = call_tool(
+        &mut client.input,
+        &mut client.output,
+        10,
+        "media",
+        json!({"action": "run", "model": "gpt-image-2.6-sunburst", "params": {"prompt": "blocked"}}),
+    );
+    assert!(err);
+    assert!(text.contains("未扣费") && text.contains("HTTP 400"), "{text}");
+    assert!(text.contains("safety system"), "{text}");
+    assert!(text.contains("重试"), "{text}");
+    assert!(!text.contains("结果未确认"), "{text}");
+    assert!(!text.contains(TEST_SECRET), "{text}");
+    assert!(!text.contains("internal.example.invalid"), "{text}");
+
+    // 2. 402 余额不足 -> 明确未扣费提示充值
+    mode.store(1, Ordering::SeqCst);
+    let (err, text) = call_tool(
+        &mut client.input,
+        &mut client.output,
+        11,
+        "media",
+        json!({"action": "run", "model": "gpt-image-2.6-sunburst", "params": {"prompt": "cat"}}),
+    );
+    assert!(err);
+    assert!(text.contains("余额不足") && text.contains("未扣费"), "{text}");
+    assert!(!text.contains("结果未确认"), "{text}");
+
+    // 3. 413 素材过大 -> 明确未扣费提示压缩图片
+    mode.store(2, Ordering::SeqCst);
+    let (err, text) = call_tool(
+        &mut client.input,
+        &mut client.output,
+        12,
+        "media",
+        json!({"action": "run", "model": "gpt-image-2.6-sunburst", "params": {"prompt": "cat"}}),
+    );
+    assert!(err);
+    assert!(text.contains("HTTP 413") && text.contains("未扣费"), "{text}");
+    assert!(!text.contains("结果未确认"), "{text}");
+
+    // 4. 504 上游超时 -> 真正不确定状态，提示“结果未确认”与“勿盲目重投”，且不泄露原始响应体
+    mode.store(3, Ordering::SeqCst);
+    let (err, text) = call_tool(
+        &mut client.input,
+        &mut client.output,
+        13,
+        "media",
+        json!({"action": "run", "model": "gpt-image-2.6-sunburst", "params": {"prompt": "cat"}}),
+    );
+    assert!(err);
+    assert!(
+        text.contains("结果未确认") && text.contains("task") && text.contains("勿盲目重投"),
+        "{text}"
+    );
+    assert!(!text.contains("never-expose"), "{text}");
+
+    // 5. 连接中断 / EOF（网关提交接口直接断开 TCP）-> 归类为不确定状态
+    let drop_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap();
+    let drop_handle = thread::spawn(move || {
+        for _ in 0..2 {
+            if let Ok((mut stream, _)) = drop_listener.accept() {
+                if let Some((method, path, _, _)) = read_http_request(&mut stream) {
+                    if method == "GET" && path == "/api/media-pricing" {
+                        let body = json!({
+                            "allowImages": true,
+                            "items": [{
+                                "model": "gpt-image-2.6-sunburst",
+                                "family": "openai",
+                                "kind": "image",
+                                "unit": "per_image",
+                                "priceCny": 0.08,
+                                "enabled": true,
+                                "endpoints": {"generate": "/v1/images/generations"}
+                            }]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    } else {
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        drop(stream);
+                    }
+                }
+            }
+        }
+    });
+    let tmp_drop = TempDir::new().unwrap();
+    write_grok_config(tmp_drop.path(), &format!("http://{drop_addr}"));
+    let mut drop_child = Command::new(bin_path())
+        .args(["serve", "--host", "grok"])
+        .current_dir(tmp_drop.path())
+        .env("TM_MEDIA_HOME", tmp_drop.path())
+        .env("HOME", tmp_drop.path())
+        .env_remove("TM_MEDIA_LEGACY_TOOLS")
+        .env_remove("TM_MEDIA_GATEWAY_URL")
+        .env_remove("TM_MEDIA_API_KEY")
+        .env_remove("TM_MEDIA_SITE_URL")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut drop_session = Session {
+        input: drop_child.stdin.take().unwrap(),
+        output: BufReader::new(drop_child.stdout.take().unwrap()),
+        child: drop_child,
+    };
+    let (err, text) = call_tool(
+        &mut drop_session.input,
+        &mut drop_session.output,
+        14,
+        "media",
+        json!({"action": "run", "model": "gpt-image-2.6-sunburst", "params": {"prompt": "net drop"}}),
+    );
+    drop(drop_session);
+    drop_handle.join().unwrap();
+    assert!(err);
+    assert!(
+        text.contains("结果未确认") && text.contains("task") && text.contains("勿盲目重投"),
+        "{text}"
+    );
 }
