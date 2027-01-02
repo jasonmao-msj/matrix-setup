@@ -329,6 +329,12 @@ pub struct MediaCatalog {
     pub allow_3d: bool,
     #[serde(default)]
     pub allow_enhance: bool,
+    #[serde(
+        default,
+        alias = "confirm_threshold_cny",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub confirm_threshold_cny: Option<f64>,
     #[serde(default, alias = "schema_version")]
     pub schema_version: Option<u32>,
     #[serde(default)]
@@ -624,6 +630,7 @@ fn fetch_models_fallback(
         allow_audio: true,
         allow_3d: true,
         allow_enhance: false,
+        confirm_threshold_cny: None,
         schema_version: None,
         api_base_url: None,
         items,

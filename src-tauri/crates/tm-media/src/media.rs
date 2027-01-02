@@ -31,6 +31,53 @@ const DEFAULT_MAX_WAIT_SECS: u64 = 240;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
+#[derive(Debug)]
+pub(super) enum MediaCallError {
+    LocalRejected(String),
+    HttpRejected {
+        status: u16,
+        detail: Option<String>,
+        legacy: String,
+    },
+    TaskFailed {
+        request_id: String,
+        detail: String,
+        legacy: String,
+    },
+    Uncertain {
+        status: Option<u16>,
+        request_id: Option<String>,
+        legacy: String,
+    },
+}
+
+impl MediaCallError {
+    pub(super) fn legacy_message(self) -> String {
+        match self {
+            Self::LocalRejected(msg) => msg,
+            Self::HttpRejected { legacy, .. }
+            | Self::TaskFailed { legacy, .. }
+            | Self::Uncertain { legacy, .. } => legacy,
+        }
+    }
+}
+
+impl From<String> for MediaCallError {
+    fn from(msg: String) -> Self {
+        Self::LocalRejected(msg)
+    }
+}
+
+pub(super) fn is_definite_rejection_status(status: u16) -> bool {
+    matches!(status, 400 | 401 | 402 | 403 | 404 | 413 | 422 | 429)
+}
+
+pub(super) fn extract_json_error_detail(body: &[u8]) -> Option<String> {
+    serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| extract_error_message(&v))
+}
+
 struct DownloadedBytes {
     bytes: Vec<u8>,
     content_type: Option<String>,
@@ -51,6 +98,7 @@ struct TaskPollContext<'a> {
     wallet_only: bool,
     pricing_note: Option<&'a str>,
     output_path: Option<&'a str>,
+    output_dir: Option<&'a str>,
     default_prefix: &'a str,
     format_hint: Option<&'a str>,
     wait: bool,
@@ -149,7 +197,7 @@ impl MediaRuntime {
         let api_key = creds.api_key_required()?.to_string();
         let result =
             self.run_image_request(&creds, &api_key, args, "generate_image", None, "tm-image");
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     pub fn edit_image(&self, args: &Value) -> Result<Value, String> {
@@ -166,7 +214,7 @@ impl MediaRuntime {
             Some("image_to_image"),
             "tm-edit",
         );
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     fn run_image_request(
@@ -177,19 +225,20 @@ impl MediaRuntime {
         tool_name: &str,
         forced_operation: Option<&str>,
         default_prefix: &str,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, MediaCallError> {
         let prompt = opt_string(args, "prompt");
         let requested_model = opt_string(args, "model");
         let size = opt_string(args, "size");
         let resolution = opt_string(args, "resolution");
         let aspect_ratio = opt_string(args, "aspect_ratio");
         let output_path = opt_string(args, "output_path");
+        let output_dir = opt_string(args, "output_dir");
         let wait = opt_bool(args, "wait").unwrap_or(true);
         let requested_n = opt_u64(args, "n")?;
         if let Some(n) = requested_n
             && !(1..=4).contains(&n)
         {
-            return Err(format!("Argument 'n' must be between 1 and 4 (got {n})."));
+            return Err(format!("Argument 'n' must be between 1 and 4 (got {n}).").into());
         }
         let extra_params = opt_object(args, "extra_params")?;
 
@@ -205,27 +254,37 @@ impl MediaRuntime {
         }
         remote_image_urls.extend(opt_string_array(args, "image_urls")?);
 
-        if let Some(single) = opt_string(args, "image") {
-            push_media_ref(single, &mut local_image_paths, &mut remote_image_urls);
+        for entry in opt_string_or_array(args, "image")? {
+            push_media_ref(entry, &mut local_image_paths, &mut remote_image_urls);
         }
-        for entry in opt_string_array(args, "images")? {
+        for entry in opt_string_or_array(args, "images")? {
             push_media_ref(entry, &mut local_image_paths, &mut remote_image_urls);
         }
 
-        let mask_path = opt_string(args, "mask_path");
+        let mut mask_local_path = None;
+        let mut mask_remote_url = None;
+        if let Some(mask_ref) = opt_string(args, "mask_path").or_else(|| opt_string(args, "mask")) {
+            if is_remote_media_ref(&mask_ref) {
+                mask_remote_url = Some(mask_ref);
+            } else {
+                mask_local_path = Some(mask_ref);
+            }
+        }
 
         let total_images = local_image_paths.len() + remote_image_urls.len();
         if total_images > MAX_REFERENCE_IMAGES {
             return Err(format!(
                 "Too many input images ({total_images}): at most {MAX_REFERENCE_IMAGES} images are supported."
-            ));
+            )
+            .into());
         }
 
+        let has_mask = mask_local_path.is_some() || mask_remote_url.is_some();
         let operation = forced_operation
-            .map(str::to_string)
-            .or_else(|| opt_string(args, "operation"))
+            .map(normalize_image_operation)
+            .or_else(|| opt_string(args, "operation").map(|op| normalize_image_operation(&op)))
             .unwrap_or_else(|| {
-                if total_images > 0 || mask_path.is_some() {
+                if total_images > 0 || has_mask {
                     "image_to_image".to_string()
                 } else {
                     "text_to_image".to_string()
@@ -236,7 +295,7 @@ impl MediaRuntime {
         if matches!(op_lower.as_str(), "text_to_image" | "image_to_image")
             && prompt.as_deref().is_none()
         {
-            return Err("Missing or empty required string argument 'prompt'.".to_string());
+            return Err("Missing or empty required string argument 'prompt'.".to_string().into());
         }
         if matches!(
             op_lower.as_str(),
@@ -244,8 +303,9 @@ impl MediaRuntime {
         ) && total_images == 0
         {
             return Err(format!(
-                "Operation '{operation}' requires at least one input image via 'image_path', 'image_paths', 'image_url', or 'image_urls'."
-            ));
+                "Operation '{operation}' requires at least one input image via 'image', 'images', 'image_path', or 'image_url'."
+            )
+            .into());
         }
 
         let catalog = self
@@ -277,6 +337,7 @@ impl MediaRuntime {
         // (100% compatible with OpenAI /v1/images/edits and existing edit_image callers).
         let use_multipart = total_images > 0
             && remote_image_urls.is_empty()
+            && mask_remote_url.is_none()
             && op_lower == "image_to_image"
             && extra_params.is_none_or(all_scalar_values);
 
@@ -312,15 +373,17 @@ impl MediaRuntime {
                 "image"
             };
             for path_str in &local_image_paths {
-                let (file_bytes, filename, mime) = read_input_image(Path::new(path_str))?;
+                let resolved = resolve_local_path_ref(path_str)?;
+                let (file_bytes, filename, mime) = read_input_image(&resolved)?;
                 let part = Part::bytes(file_bytes)
                     .file_name(filename)
                     .mime_str(mime)
                     .map_err(|e| format!("Invalid MIME type '{mime}': {e}"))?;
                 form = form.part(part_name, part);
             }
-            if let Some(mask_str) = mask_path.as_deref() {
-                let (mask_bytes, filename, mime) = read_input_image(Path::new(mask_str))?;
+            if let Some(mask_str) = mask_local_path.as_deref() {
+                let resolved = resolve_local_path_ref(mask_str)?;
+                let (mask_bytes, filename, mime) = read_input_image(&resolved)?;
                 let part = Part::bytes(mask_bytes)
                     .file_name(filename)
                     .mime_str(mime)
@@ -338,8 +401,11 @@ impl MediaRuntime {
                 tool_name,
                 &operation,
             );
-            req.send()
-                .map_err(|e| format!("Image request failed: {e}"))?
+            req.send().map_err(|e| MediaCallError::Uncertain {
+                status: None,
+                request_id: None,
+                legacy: format!("Image request failed: {e}"),
+            })?
         } else {
             let mut body = json!({
                 "model": model.model,
@@ -361,14 +427,26 @@ impl MediaRuntime {
                 body["n"] = json!(n);
             }
 
+            let is_grok_model = model.model.to_ascii_lowercase().contains("grok")
+                || model.family.eq_ignore_ascii_case("grok");
+            let use_openai_edit_schema = op_lower == "image_to_image" && !is_grok_model;
+
             if total_images > 0 {
                 let mut encoded_urls = Vec::with_capacity(total_images);
                 for path_str in &local_image_paths {
-                    let (bytes, _name, mime) = read_input_image(Path::new(path_str))?;
+                    let resolved = resolve_local_path_ref(path_str)?;
+                    let (bytes, _name, mime) = read_input_image(&resolved)?;
                     encoded_urls.push(file_to_data_url(&bytes, mime));
                 }
                 encoded_urls.extend(remote_image_urls);
-                if encoded_urls.len() == 1 {
+                if use_openai_edit_schema {
+                    body["images"] = Value::Array(
+                        encoded_urls
+                            .into_iter()
+                            .map(|u| json!({ "image_url": u }))
+                            .collect(),
+                    );
+                } else if encoded_urls.len() == 1 {
                     body["image"] = json!({ "url": encoded_urls[0] });
                 } else {
                     body["images"] = Value::Array(
@@ -379,9 +457,19 @@ impl MediaRuntime {
                     );
                 }
             }
-            if let Some(mask_str) = mask_path.as_deref() {
-                let (bytes, _name, mime) = read_input_image(Path::new(mask_str))?;
-                body["mask"] = json!({ "url": file_to_data_url(&bytes, mime) });
+            let effective_mask_url = if let Some(mask_str) = mask_local_path.as_deref() {
+                let resolved = resolve_local_path_ref(mask_str)?;
+                let (bytes, _name, mime) = read_input_image(&resolved)?;
+                Some(file_to_data_url(&bytes, mime))
+            } else {
+                mask_remote_url
+            };
+            if let Some(mask_url) = effective_mask_url {
+                if use_openai_edit_schema {
+                    body["mask"] = json!({ "image_url": mask_url });
+                } else {
+                    body["mask"] = json!({ "url": mask_url });
+                }
             }
             merge_extra_params(&mut body, extra_params);
 
@@ -396,8 +484,11 @@ impl MediaRuntime {
                 tool_name,
                 &operation,
             );
-            req.send()
-                .map_err(|e| format!("Image request failed: {e}"))?
+            req.send().map_err(|e| MediaCallError::Uncertain {
+                status: None,
+                request_id: None,
+                legacy: format!("Image request failed: {e}"),
+            })?
         };
 
         self.handle_media_response(
@@ -416,6 +507,7 @@ impl MediaRuntime {
             model.wallet_only,
             catalog.pricing_note.as_deref(),
             output_path.as_deref(),
+            output_dir.as_deref(),
             default_prefix,
             None,
             wait,
@@ -428,7 +520,7 @@ impl MediaRuntime {
         let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.generate_video_inner(&creds, &api_key, args);
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     fn generate_video_inner(
@@ -436,11 +528,14 @@ impl MediaRuntime {
         creds: &ResolvedCredentials,
         api_key: &str,
         args: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, MediaCallError> {
         let prompt = opt_string(args, "prompt");
         let requested_model = opt_string(args, "model");
         let requested_resolution = opt_string(args, "resolution");
-        let requested_duration = opt_u64(args, "duration")?;
+        let requested_duration = match opt_u64(args, "duration")? {
+            Some(d) => Some(d),
+            None => opt_u64(args, "seconds")?,
+        };
         let aspect_ratio = opt_string(args, "aspect_ratio");
         let mut image_path = opt_string(args, "image_path");
         let mut image_url = opt_string(args, "image_url");
@@ -464,23 +559,29 @@ impl MediaRuntime {
         }
         let generate_audio = opt_bool(args, "generate_audio");
         let output_path = opt_string(args, "output_path");
+        let output_dir = opt_string(args, "output_dir");
         let wait = opt_bool(args, "wait").unwrap_or(true);
         let extra_params = opt_object(args, "extra_params")?;
 
         if image_path.is_some() && image_url.is_some() {
-            return Err("Provide either 'image_path' or 'image_url', not both.".to_string());
+            return Err("Provide either 'image_path' or 'image_url', not both.".to_string().into());
         }
         if end_image_path.is_some() && end_image_url.is_some() {
-            return Err("Provide either 'end_image_path' or 'end_image_url', not both.".to_string());
+            return Err(
+                "Provide either 'end_image_path' or 'end_image_url', not both."
+                    .to_string()
+                    .into(),
+            );
         }
         if video_path.is_some() && video_url.is_some() {
-            return Err("Provide either 'video_path' or 'video_url', not both.".to_string());
+            return Err("Provide either 'video_path' or 'video_url', not both.".to_string().into());
         }
         let total_ref_images = reference_image_paths.len() + reference_image_urls.len();
         if total_ref_images > MAX_REFERENCE_IMAGES {
             return Err(format!(
                 "Too many reference images ({total_ref_images}): at most {MAX_REFERENCE_IMAGES} are supported."
-            ));
+            )
+            .into());
         }
 
         let has_video_input = video_path.is_some() || video_url.is_some();
@@ -488,17 +589,19 @@ impl MediaRuntime {
         let has_any_image =
             image_path.is_some() || image_url.is_some() || total_ref_images > 0;
 
-        let operation = opt_string(args, "operation").unwrap_or_else(|| {
-            if has_video_input {
-                "video_to_video".to_string()
-            } else if has_end_image {
-                "first_last_frame_to_video".to_string()
-            } else if has_any_image {
-                "image_to_video".to_string()
-            } else {
-                "text_to_video".to_string()
-            }
-        });
+        let operation = opt_string(args, "operation")
+            .map(|op| normalize_video_operation(&op))
+            .unwrap_or_else(|| {
+                if has_video_input {
+                    "video_to_video".to_string()
+                } else if has_end_image {
+                    "first_last_frame_to_video".to_string()
+                } else if has_any_image {
+                    "image_to_video".to_string()
+                } else {
+                    "text_to_video".to_string()
+                }
+            });
         let op_lower = operation.to_ascii_lowercase();
 
         let prompt_optional_op = matches!(
@@ -506,7 +609,7 @@ impl MediaRuntime {
             "video_extend" | "video_upscale" | "video_interpolate" | "video_translate"
         );
         if !prompt_optional_op && prompt.as_deref().is_none() {
-            return Err("Missing or empty required string argument 'prompt'.".to_string());
+            return Err("Missing or empty required string argument 'prompt'.".to_string().into());
         }
         if matches!(
             op_lower.as_str(),
@@ -518,8 +621,9 @@ impl MediaRuntime {
         ) && !has_video_input
         {
             return Err(format!(
-                "Operation '{operation}' requires an input video via 'video_path' or 'video_url'."
-            ));
+                "Operation '{operation}' requires an input video via 'video', 'video_path', or 'video_url'."
+            )
+            .into());
         }
 
         let catalog = self
@@ -547,14 +651,16 @@ impl MediaRuntime {
         let estimated_cny = estimate_video_cny(model, &resolution, duration.unwrap_or(1));
 
         let effective_image_url = if let Some(path_str) = image_path.as_deref() {
-            let (bytes, _name, mime) = read_input_image(Path::new(path_str))?;
+            let resolved = resolve_local_path_ref(path_str)?;
+            let (bytes, _name, mime) = read_input_image(&resolved)?;
             Some(file_to_data_url(&bytes, mime))
         } else {
             image_url
         };
 
         let effective_end_image_url = if let Some(path_str) = end_image_path.as_deref() {
-            let (bytes, _name, mime) = read_input_image(Path::new(path_str))?;
+            let resolved = resolve_local_path_ref(path_str)?;
+            let (bytes, _name, mime) = read_input_image(&resolved)?;
             Some(file_to_data_url(&bytes, mime))
         } else {
             end_image_url
@@ -562,13 +668,15 @@ impl MediaRuntime {
 
         let mut encoded_ref_urls = Vec::with_capacity(total_ref_images);
         for path_str in &reference_image_paths {
-            let (bytes, _name, mime) = read_input_image(Path::new(path_str))?;
+            let resolved = resolve_local_path_ref(path_str)?;
+            let (bytes, _name, mime) = read_input_image(&resolved)?;
             encoded_ref_urls.push(file_to_data_url(&bytes, mime));
         }
         encoded_ref_urls.extend(reference_image_urls);
 
         let effective_video_url = if let Some(path_str) = video_path.as_deref() {
-            let (bytes, _name, mime) = read_input_video(Path::new(path_str))?;
+            let resolved = resolve_local_path_ref(path_str)?;
+            let (bytes, _name, mime) = read_input_video(&resolved)?;
             Some(file_to_data_url(&bytes, mime))
         } else {
             video_url
@@ -633,7 +741,11 @@ impl MediaRuntime {
             &operation,
         )
         .send()
-        .map_err(|e| format!("Video generation submit failed: {e}"))?;
+        .map_err(|e| MediaCallError::Uncertain {
+            status: None,
+            request_id: None,
+            legacy: format!("Video generation submit failed: {e}"),
+        })?;
 
         self.handle_media_response(
             creds,
@@ -651,6 +763,7 @@ impl MediaRuntime {
             model.wallet_only,
             catalog.pricing_note.as_deref(),
             output_path.as_deref(),
+            output_dir.as_deref(),
             "tm-video",
             Some("mp4"),
             wait,
@@ -663,7 +776,7 @@ impl MediaRuntime {
         let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.generate_audio_inner(&creds, &api_key, args);
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     fn generate_audio_inner(
@@ -671,21 +784,26 @@ impl MediaRuntime {
         creds: &ResolvedCredentials,
         api_key: &str,
         args: &Value,
-    ) -> Result<Value, String> {
-        let text = opt_string(args, "text");
+    ) -> Result<Value, MediaCallError> {
+        let text = opt_string(args, "text").or_else(|| opt_string(args, "input"));
         let prompt = opt_string(args, "prompt");
         let text_input = text
             .as_deref()
             .or(prompt.as_deref())
-            .ok_or_else(|| "Provide at least one of 'text' or 'prompt'.".to_string())?
+            .ok_or_else(|| "Provide at least one of 'text', 'input', or 'prompt'.".to_string())?
             .to_string();
         let requested_model = opt_string(args, "model");
-        let operation = opt_string(args, "operation").unwrap_or_else(|| "text_to_speech".to_string());
+        let operation = opt_string(args, "operation")
+            .map(|op| normalize_audio_operation(&op))
+            .unwrap_or_else(|| "text_to_speech".to_string());
         let op_lower = operation.to_ascii_lowercase();
         let voice = opt_string(args, "voice");
         let speed = opt_f64(args, "speed")?;
-        let response_format = opt_string(args, "response_format");
+        let response_format = opt_string(args, "response_format")
+            .or_else(|| opt_string(args, "output_format"))
+            .or_else(|| opt_string(args, "format"));
         let output_path = opt_string(args, "output_path");
+        let output_dir = opt_string(args, "output_dir");
         let wait = opt_bool(args, "wait").unwrap_or(true);
         let extra_params = opt_object(args, "extra_params")?;
 
@@ -761,7 +879,11 @@ impl MediaRuntime {
             &operation,
         )
         .send()
-        .map_err(|e| format!("Audio generation request failed: {e}"))?;
+        .map_err(|e| MediaCallError::Uncertain {
+            status: None,
+            request_id: None,
+            legacy: format!("Audio generation request failed: {e}"),
+        })?;
 
         self.handle_media_response(
             creds,
@@ -779,6 +901,7 @@ impl MediaRuntime {
             model.wallet_only,
             catalog.pricing_note.as_deref(),
             output_path.as_deref(),
+            output_dir.as_deref(),
             "tm-audio",
             response_format.as_deref(),
             wait,
@@ -791,7 +914,7 @@ impl MediaRuntime {
         let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.generate_3d_inner(&creds, &api_key, args);
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     fn generate_3d_inner(
@@ -799,12 +922,13 @@ impl MediaRuntime {
         creds: &ResolvedCredentials,
         api_key: &str,
         args: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, MediaCallError> {
         let prompt = opt_string(args, "prompt");
         let requested_model = opt_string(args, "model");
         let tier = opt_string(args, "tier");
-        let format = opt_string(args, "format");
+        let format = opt_string(args, "format").or_else(|| opt_string(args, "output_format"));
         let output_path = opt_string(args, "output_path");
+        let output_dir = opt_string(args, "output_dir");
         let wait = opt_bool(args, "wait").unwrap_or(true);
         let extra_params = opt_object(args, "extra_params")?;
 
@@ -819,10 +943,10 @@ impl MediaRuntime {
             remote_image_urls.push(u);
         }
         remote_image_urls.extend(opt_string_array(args, "image_urls")?);
-        if let Some(single) = opt_string(args, "image") {
-            push_media_ref(single, &mut local_image_paths, &mut remote_image_urls);
+        for entry in opt_string_or_array(args, "image")? {
+            push_media_ref(entry, &mut local_image_paths, &mut remote_image_urls);
         }
-        for entry in opt_string_array(args, "images")? {
+        for entry in opt_string_or_array(args, "images")? {
             push_media_ref(entry, &mut local_image_paths, &mut remote_image_urls);
         }
 
@@ -830,7 +954,8 @@ impl MediaRuntime {
         if total_images > MAX_REFERENCE_IMAGES {
             return Err(format!(
                 "Too many input images ({total_images}): at most {MAX_REFERENCE_IMAGES} images are supported."
-            ));
+            )
+            .into());
         }
 
         let operation = opt_string(args, "operation").unwrap_or_else(|| {
@@ -843,10 +968,14 @@ impl MediaRuntime {
         let op_lower = operation.to_ascii_lowercase();
 
         if op_lower == "text_to_3d" && prompt.as_deref().is_none() {
-            return Err("Missing or empty required string argument 'prompt' for text_to_3d.".to_string());
+            return Err(
+                "Missing or empty required string argument 'prompt' for text_to_3d."
+                    .to_string()
+                    .into(),
+            );
         }
         if op_lower == "image_to_3d" && total_images == 0 {
-            return Err("Operation 'image_to_3d' requires at least one input image via 'image_path', 'image_paths', 'image_url', or 'image_urls'.".to_string());
+            return Err("Operation 'image_to_3d' requires at least one input image via 'image', 'images', 'image_path', or 'image_url'.".to_string().into());
         }
 
         let catalog = self
@@ -880,7 +1009,8 @@ impl MediaRuntime {
         if total_images > 0 {
             let mut encoded_urls = Vec::with_capacity(total_images);
             for path_str in &local_image_paths {
-                let (bytes, _name, mime) = read_input_image(Path::new(path_str))?;
+                let resolved = resolve_local_path_ref(path_str)?;
+                let (bytes, _name, mime) = read_input_image(&resolved)?;
                 encoded_urls.push(file_to_data_url(&bytes, mime));
             }
             encoded_urls.extend(remote_image_urls);
@@ -909,7 +1039,11 @@ impl MediaRuntime {
             &operation,
         )
         .send()
-        .map_err(|e| format!("3D generation request failed: {e}"))?;
+        .map_err(|e| MediaCallError::Uncertain {
+            status: None,
+            request_id: None,
+            legacy: format!("3D generation request failed: {e}"),
+        })?;
 
         self.handle_media_response(
             creds,
@@ -927,6 +1061,7 @@ impl MediaRuntime {
             model.wallet_only,
             catalog.pricing_note.as_deref(),
             output_path.as_deref(),
+            output_dir.as_deref(),
             "tm-3d",
             format.as_deref(),
             wait,
@@ -939,7 +1074,7 @@ impl MediaRuntime {
         let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.get_media_task_inner(&creds, &api_key, args, "get_media_task", None);
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     pub fn get_video_task(&self, args: &Value) -> Result<Value, String> {
@@ -947,7 +1082,7 @@ impl MediaRuntime {
         let api_key = creds.api_key_required()?.to_string();
         let result =
             self.get_media_task_inner(&creds, &api_key, args, "get_video_task", Some("video"));
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     fn get_media_task_inner(
@@ -957,7 +1092,7 @@ impl MediaRuntime {
         args: &Value,
         tool_name: &str,
         forced_kind: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, MediaCallError> {
         let request_id = req_non_empty_string(args, "request_id")?;
         let requested_model = opt_string(args, "model");
         let explicit_kind = forced_kind
@@ -970,6 +1105,7 @@ impl MediaRuntime {
             .map(|s| validate_relative_endpoint(&s))
             .transpose()?;
         let output_path = opt_string(args, "output_path");
+        let output_dir = opt_string(args, "output_dir");
         let wait = opt_bool(args, "wait").unwrap_or(false);
 
         let catalog_opt = self
@@ -1015,6 +1151,7 @@ impl MediaRuntime {
             wallet_only: model_opt.is_some_and(|m| m.wallet_only),
             pricing_note: catalog_opt.as_ref().and_then(|c| c.pricing_note.as_deref()),
             output_path: output_path.as_deref(),
+            output_dir: output_dir.as_deref(),
             default_prefix: prefix,
             format_hint: None,
             wait,
@@ -1026,7 +1163,7 @@ impl MediaRuntime {
         let creds = media_credentials(self.host);
         let api_key = creds.api_key_required()?.to_string();
         let result = self.invoke_media_model_inner(&creds, &api_key, args);
-        result.map_err(|e| redact_secret(&e, &api_key))
+        result.map_err(|e| redact_secret(&e.legacy_message(), &api_key))
     }
 
     fn invoke_media_model_inner(
@@ -1034,10 +1171,10 @@ impl MediaRuntime {
         creds: &ResolvedCredentials,
         api_key: &str,
         args: &Value,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, MediaCallError> {
         let requested_model = req_non_empty_string(args, "model")?;
         if crate::catalog::reserved_model(&requested_model) {
-            return Err("模型未上架或目录不可用。".into());
+            return Err("模型未上架或目录不可用。".to_string().into());
         }
         let operation = opt_string(args, "operation");
         // Validate explicit relative endpoints upfront before any network call.
@@ -1053,6 +1190,7 @@ impl MediaRuntime {
         let payload_obj = opt_object(args, "payload")?;
         let local_files_obj = opt_object(args, "local_files")?;
         let output_path = opt_string(args, "output_path");
+        let output_dir = opt_string(args, "output_dir");
         let wait = opt_bool(args, "wait").unwrap_or(true);
 
         let catalog_res = self
@@ -1075,11 +1213,13 @@ impl MediaRuntime {
         } else if let Err(cat_err) = &catalog_res {
             return Err(format!(
                 "Cannot resolve endpoint for model '{requested_model}' without explicit 'endpoint': {cat_err}"
-            ));
+            )
+            .into());
         } else {
             return Err(format!(
                 "Model '{requested_model}' was not found in the enabled catalog. Pass an explicit gateway-relative 'endpoint' starting with '/' or choose a model from list_media_models."
-            ));
+            )
+            .into());
         };
 
         let model_name = model_opt
@@ -1108,7 +1248,8 @@ impl MediaRuntime {
                     .ok_or_else(|| {
                         format!("local_files['{field}'] must be a non-empty local file path string.")
                     })?;
-                let (bytes, _name, mime) = read_local_media_file(Path::new(path_str))?;
+                let resolved = resolve_local_path_ref(path_str)?;
+                let (bytes, _name, mime) = read_local_media_file(&resolved)?;
                 let data_url = file_to_data_url(&bytes, mime);
                 set_dot_path(&mut body, field, Value::String(data_url))?;
             }
@@ -1128,7 +1269,11 @@ impl MediaRuntime {
             invoke_op,
         )
         .send()
-        .map_err(|e| format!("Media model invocation failed: {e}"))?;
+        .map_err(|e| MediaCallError::Uncertain {
+            status: None,
+            request_id: None,
+            legacy: format!("Media model invocation failed: {e}"),
+        })?;
 
         let format_hint = body
             .get("response_format")
@@ -1151,6 +1296,7 @@ impl MediaRuntime {
             model_opt.is_some_and(|m| m.wallet_only),
             catalog_opt.and_then(|c| c.pricing_note.as_deref()),
             output_path.as_deref(),
+            output_dir.as_deref(),
             default_prefix_for_kind(kind),
             format_hint,
             wait,
@@ -1177,12 +1323,13 @@ impl MediaRuntime {
         wallet_only: bool,
         pricing_note: Option<&str>,
         output_path: Option<&str>,
+        output_dir: Option<&str>,
         default_prefix: &str,
         format_hint: Option<&str>,
         wait: bool,
         status_override: Option<&str>,
         content_override: Option<&str>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, MediaCallError> {
         let status = resp.status();
         let content_type = resp
             .headers()
@@ -1191,18 +1338,39 @@ impl MediaRuntime {
             .map(str::to_string);
         let bytes = resp
             .bytes()
-            .map_err(|e| format!("{action} failed reading response body: {e}"))?
+            .map_err(|e| MediaCallError::Uncertain {
+                status: Some(status.as_u16()),
+                request_id: None,
+                legacy: format!("{action} failed reading response body: {e}"),
+            })?
             .to_vec();
 
         if !status.is_success() {
-            let detail = summarize_http_error(status.as_u16(), &bytes, api_key);
-            return Err(format!("{action} failed: {detail}"));
+            let code = status.as_u16();
+            let detail = summarize_http_error(code, &bytes, api_key);
+            let legacy = format!("{action} failed: {detail}");
+            if is_definite_rejection_status(code) {
+                return Err(MediaCallError::HttpRejected {
+                    status: code,
+                    detail: extract_json_error_detail(&bytes),
+                    legacy,
+                });
+            }
+            return Err(MediaCallError::Uncertain {
+                status: Some(code),
+                request_id: None,
+                legacy,
+            });
         }
 
         // 1. Direct binary response (e.g. TTS audio stream, raw image/3D/video bytes)
         if !is_json_envelope(content_type.as_deref(), &bytes) {
             if bytes.is_empty() {
-                return Err(format!("{action} returned an empty binary body."));
+                return Err(MediaCallError::Uncertain {
+                    status: Some(status.as_u16()),
+                    request_id: None,
+                    legacy: format!("{action} returned an empty binary body."),
+                });
             }
             let (ext, mime_type) = detect_media_format(
                 &bytes,
@@ -1211,7 +1379,7 @@ impl MediaRuntime {
                 Some(kind),
                 format_hint,
             );
-            let dest = resolve_output_path(output_path, default_prefix, ext)?;
+            let dest = resolve_output_path_in(output_path, output_dir, default_prefix, ext)?;
             write_atomic(&dest, &bytes)?;
             let dest_str = dest.to_string_lossy().to_string();
             let mut out = json!({
@@ -1234,17 +1402,26 @@ impl MediaRuntime {
             return Ok(out);
         }
 
-        let resp_json: Value = serde_json::from_slice(&bytes)
-            .map_err(|e| format!("{action} returned invalid JSON: {e}"))?;
+        let resp_json: Value = serde_json::from_slice(&bytes).map_err(|e| MediaCallError::Uncertain {
+            status: Some(status.as_u16()),
+            request_id: None,
+            legacy: format!("{action} returned invalid JSON: {e}"),
+        })?;
 
         // 2. Immediate media payload(s) in JSON (`data[*].b64_json`, `data[*].url`, inline base64, or direct media URL)
-        let items = self.extract_immediate_media_items(
-            &resp_json,
-            &creds.gateway_base_url,
-            api_key,
-            tool_name,
-            kind,
-        )?;
+        let items = self
+            .extract_immediate_media_items(
+                &resp_json,
+                &creds.gateway_base_url,
+                api_key,
+                tool_name,
+                kind,
+            )
+            .map_err(|e| MediaCallError::Uncertain {
+                status: Some(status.as_u16()),
+                request_id: extract_request_id(&resp_json),
+                legacy: e,
+            })?;
         if !items.is_empty() {
             let batch_ms = now_epoch_millis();
             let total = items.len();
@@ -1260,8 +1437,9 @@ impl MediaRuntime {
                     Some(kind),
                     format_hint,
                 );
-                let dest = resolve_multi_output_path(
+                let dest = resolve_multi_output_path_in(
                     output_path,
+                    output_dir,
                     default_prefix,
                     ext,
                     idx,
@@ -1332,6 +1510,7 @@ impl MediaRuntime {
                 wallet_only,
                 pricing_note,
                 output_path,
+                output_dir,
                 default_prefix,
                 format_hint,
                 wait: true,
@@ -1350,9 +1529,13 @@ impl MediaRuntime {
             }));
         }
 
-        Err(format!(
-            "{action} response contained neither downloadable media data nor an async request_id / task_id."
-        ))
+        Err(MediaCallError::Uncertain {
+            status: Some(status.as_u16()),
+            request_id: None,
+            legacy: format!(
+                "{action} response contained neither downloadable media data nor an async request_id / task_id."
+            ),
+        })
     }
 
     fn poll_and_download_media_task(
@@ -1360,7 +1543,7 @@ impl MediaRuntime {
         creds: &ResolvedCredentials,
         api_key: &str,
         ctx: &TaskPollContext<'_>,
-    ) -> Result<Value, String> {
+    ) -> Result<Value, MediaCallError> {
         let encoded_id = encode_path_segment(ctx.request_id);
         let status_path = ctx.status_template.replace("{request_id}", &encoded_id);
         let status_url = join_url(&creds.gateway_base_url, &status_path);
@@ -1387,29 +1570,44 @@ impl MediaRuntime {
                 "poll",
             )
             .send()
-            .map_err(|e| {
-                format!(
+            .map_err(|e| MediaCallError::Uncertain {
+                status: None,
+                request_id: Some(ctx.request_id.to_string()),
+                legacy: format!(
                     "Media task status check failed for request_id '{}': {e}",
                     ctx.request_id
-                )
+                ),
             })?;
-            let status_json = parse_json_response(resp, "Media task status check", api_key)?;
+            let status_json =
+                parse_json_response(resp, "Media task status check", api_key).map_err(|e| {
+                    MediaCallError::Uncertain {
+                        status: None,
+                        request_id: Some(ctx.request_id.to_string()),
+                        legacy: e,
+                    }
+                })?;
             let status_raw = extract_status(&status_json).unwrap_or_else(|| "pending".to_string());
             let status_lower = status_raw.to_ascii_lowercase();
 
             if is_task_success(&status_lower) {
                 let fallback_media_url = extract_media_url(&status_json);
                 let inline_b64 = extract_inline_base64(&status_json);
-                let downloaded = self.download_task_result(
-                    explicit_content_url.as_deref(),
-                    &derived_content_url,
-                    fallback_media_url.as_deref(),
-                    inline_b64.as_deref(),
-                    &creds.gateway_base_url,
-                    api_key,
-                    ctx.tool_name,
-                    ctx.kind,
-                )?;
+                let downloaded = self
+                    .download_task_result(
+                        explicit_content_url.as_deref(),
+                        &derived_content_url,
+                        fallback_media_url.as_deref(),
+                        inline_b64.as_deref(),
+                        &creds.gateway_base_url,
+                        api_key,
+                        ctx.tool_name,
+                        ctx.kind,
+                    )
+                    .map_err(|e| MediaCallError::Uncertain {
+                        status: None,
+                        request_id: Some(ctx.request_id.to_string()),
+                        legacy: e,
+                    })?;
                 let (ext, mime_type) = detect_media_format(
                     &downloaded.bytes,
                     downloaded.content_type.as_deref(),
@@ -1417,7 +1615,12 @@ impl MediaRuntime {
                     Some(ctx.kind),
                     ctx.format_hint,
                 );
-                let dest = resolve_output_path(ctx.output_path, ctx.default_prefix, ext)?;
+                let dest = resolve_output_path_in(
+                    ctx.output_path,
+                    ctx.output_dir,
+                    ctx.default_prefix,
+                    ext,
+                )?;
                 write_atomic(&dest, &downloaded.bytes)?;
                 let dest_str = dest.to_string_lossy().to_string();
 
@@ -1445,10 +1648,14 @@ impl MediaRuntime {
             if is_task_failure(&status_lower) {
                 let detail = extract_error_message(&status_json)
                     .unwrap_or_else(|| format!("Task ended with status '{status_raw}'"));
-                return Err(format!(
-                    "Media task '{}' failed ({status_raw}): {detail}",
-                    ctx.request_id
-                ));
+                return Err(MediaCallError::TaskFailed {
+                    request_id: ctx.request_id.to_string(),
+                    detail: detail.clone(),
+                    legacy: format!(
+                        "Media task '{}' failed ({status_raw}): {detail}",
+                        ctx.request_id
+                    ),
+                });
             }
 
             if !ctx.wait {
@@ -1789,6 +1996,183 @@ fn attach_mcp_headers(
     req.header("X-TM-MCP", mcp_ver)
         .header("X-TM-MCP-Tool", tool_clean)
         .header("X-TM-MCP-Op", op_clean)
+}
+
+pub(super) fn normalize_image_operation(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "edit" | "edits" | "i2i" | "img2img" | "image_edit" | "image_edits" => {
+            "image_to_image".to_string()
+        }
+        "t2i" | "txt2img" | "generate" | "generation" => "text_to_image".to_string(),
+        "upscale" => "image_upscale".to_string(),
+        "cutout" => "image_cutout".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(super) fn normalize_video_operation(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "t2v" | "txt2vid" | "generate" | "generation" => "text_to_video".to_string(),
+        "i2v" | "img2vid" => "image_to_video".to_string(),
+        "flf" | "first_last_frame" => "first_last_frame_to_video".to_string(),
+        "v2v" | "edit" | "edits" | "video_edit" => "video_to_video".to_string(),
+        "extend" => "video_extend".to_string(),
+        "upscale" => "video_upscale".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub(super) fn normalize_audio_operation(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tts" | "speech" | "generate" => "text_to_speech".to_string(),
+        "music" | "audio" => "text_to_audio".to_string(),
+        other => other.to_string(),
+    }
+}
+
+fn percent_decode_path(input: &str) -> Result<String, String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return Err("无效的 file:// 路径编码。".into());
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+                return Err("无效的 file:// 路径编码。".into());
+            };
+            let decoded = ((hi << 4) | lo) as u8;
+            if decoded == 0 {
+                return Err("文件路径包含非法空字节。".into());
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).map_err(|_| "无效的 UTF-8 文件路径。".into())
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
+pub(super) fn resolve_local_path_ref(raw: &str) -> Result<PathBuf, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err("本地文件路径无效。".into());
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let path_str = if lower.starts_with("file://") {
+        let rest = &trimmed[7..];
+        let path_part = if let Some(after_slash) = rest.strip_prefix('/') {
+            // file:///path or file:///C:/path
+            let decoded = percent_decode_path(after_slash)?;
+            if has_windows_drive_prefix(&decoded) {
+                decoded
+            } else {
+                format!("/{decoded}")
+            }
+        } else if rest.len() >= 10
+            && rest[..9].eq_ignore_ascii_case("localhost")
+            && rest.as_bytes()[9] == b'/'
+        {
+            let after_host = &rest[10..];
+            let decoded = percent_decode_path(after_host)?;
+            if has_windows_drive_prefix(&decoded) {
+                decoded
+            } else {
+                format!("/{decoded}")
+            }
+        } else {
+            return Err("不支持远程主机或 UNC file:// 路径。".into());
+        };
+        path_part
+    } else if lower.starts_with("file:") {
+        let rest = trimmed[5..].trim();
+        if rest.is_empty() || rest.starts_with("//") || rest.starts_with(r"\\") {
+            return Err("不支持空路径或 UNC 路径。".into());
+        }
+        rest.to_string()
+    } else {
+        if trimmed.contains("://") {
+            return Err("仅支持 HTTPS 链接、data: URI 或本地文件路径。".into());
+        }
+        if trimmed.starts_with("//") || trimmed.starts_with(r"\\") {
+            return Err("不支持 UNC 网络路径。".into());
+        }
+        let first_sep = trimmed.find(['/', '\\']).unwrap_or(trimmed.len());
+        if let Some(colon) = trimmed[..first_sep].find(':') {
+            // Only allow single-letter Windows drive prefix like C:\... or C:/...
+            if !(colon == 1 && has_windows_drive_prefix(trimmed)) {
+                return Err("不支持该协议或路径格式。".into());
+            }
+        }
+        trimmed.to_string()
+    };
+
+    if path_str.starts_with("//") || path_str.starts_with(r"\\") {
+        return Err("不支持 UNC 网络路径。".into());
+    }
+
+    if path_str == "~" {
+        return crate::credentials::current_home_dir().ok_or_else(|| "无法解析用户主目录。".into());
+    }
+    if let Some(rest) = path_str
+        .strip_prefix("~/")
+        .or_else(|| path_str.strip_prefix(r"~\"))
+    {
+        let home = crate::credentials::current_home_dir()
+            .ok_or_else(|| "无法解析用户主目录。".to_string())?;
+        return Ok(home.join(rest));
+    }
+    Ok(PathBuf::from(path_str))
+}
+
+pub(super) fn sanitize_upstream_detail(raw: &str, api_key: Option<&str>) -> String {
+    let mut s = redact_optional_secret(raw, api_key);
+    // Strip http:// and https:// URLs so internal/upstream endpoints never leak.
+    while let Some(pos) = s.find("https://").or_else(|| s.find("http://")) {
+        let tail = &s[pos..];
+        let end = tail
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ']' | '}' | ',' | ';')
+            })
+            .unwrap_or(tail.len());
+        s.replace_range(pos..pos + end, "[URL]");
+    }
+    // Redact Bearer tokens and sk- keys defensively.
+    let mut tokens: Vec<String> = Vec::new();
+    let mut prev_bearer = false;
+    for part in s.split_whitespace() {
+        let clean = part.trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';' | '.' | ')' | '('));
+        if prev_bearer && clean.len() >= 6 {
+            tokens.push(clean.to_string());
+            prev_bearer = false;
+            continue;
+        }
+        prev_bearer = clean.eq_ignore_ascii_case("bearer");
+        if clean.starts_with("sk-") && clean.len() >= 10 {
+            tokens.push(clean.to_string());
+        }
+    }
+    for tok in tokens {
+        s = s.replace(&tok, "[REDACTED]");
+    }
+    let normalized: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    normalized.chars().take(240).collect()
 }
 
 fn is_remote_media_ref(s: &str) -> bool {
@@ -2489,16 +2873,55 @@ fn now_epoch_millis() -> u128 {
         .unwrap_or(0)
 }
 
+#[cfg(test)]
 fn resolve_output_path(
     requested: Option<&str>,
     default_prefix: &str,
     default_ext: &str,
 ) -> Result<PathBuf, String> {
-    resolve_multi_output_path(requested, default_prefix, default_ext, 0, 1, now_epoch_millis())
+    resolve_output_path_in(requested, None, default_prefix, default_ext)
 }
 
+fn resolve_output_path_in(
+    requested: Option<&str>,
+    output_dir: Option<&str>,
+    default_prefix: &str,
+    default_ext: &str,
+) -> Result<PathBuf, String> {
+    resolve_multi_output_path_in(
+        requested,
+        output_dir,
+        default_prefix,
+        default_ext,
+        0,
+        1,
+        now_epoch_millis(),
+    )
+}
+
+#[cfg(test)]
 fn resolve_multi_output_path(
     requested: Option<&str>,
+    default_prefix: &str,
+    default_ext: &str,
+    index: usize,
+    total: usize,
+    batch_ms: u128,
+) -> Result<PathBuf, String> {
+    resolve_multi_output_path_in(
+        requested,
+        None,
+        default_prefix,
+        default_ext,
+        index,
+        total,
+        batch_ms,
+    )
+}
+
+fn resolve_multi_output_path_in(
+    requested: Option<&str>,
+    output_dir: Option<&str>,
     default_prefix: &str,
     default_ext: &str,
     index: usize,
@@ -2529,13 +2952,20 @@ fn resolve_multi_output_path(
             }
         }
         None => {
-            if total <= 1 {
-                PathBuf::from(format!("{default_prefix}-{batch_ms}.{default_ext}"))
+            let filename = if total <= 1 {
+                format!("{default_prefix}-{batch_ms}.{default_ext}")
             } else {
-                PathBuf::from(format!(
-                    "{default_prefix}-{batch_ms}-{}.{default_ext}",
-                    index + 1
-                ))
+                format!("{default_prefix}-{batch_ms}-{}.{default_ext}", index + 1)
+            };
+            if let Some(dir) = output_dir.map(str::trim).filter(|s| !s.is_empty()) {
+                let base_dir = fs::canonicalize(dir)
+                    .map_err(|_| "output_dir 必须为已存在的可写目录。".to_string())?;
+                if !base_dir.is_dir() {
+                    return Err("output_dir 必须为已存在的可写目录。".to_string());
+                }
+                base_dir.join(filename)
+            } else {
+                PathBuf::from(filename)
             }
         }
     };
@@ -2814,6 +3244,24 @@ fn opt_string(args: &Value, key: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+fn opt_string_or_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![trimmed.to_string()])
+            }
+        }
+        Some(Value::Array(_)) => opt_string_array(args, key),
+        Some(_) => Err(format!(
+            "Argument '{key}' must be a string or an array of strings."
+        )),
+    }
 }
 
 fn opt_string_array(args: &Value, key: &str) -> Result<Vec<String>, String> {
@@ -3175,5 +3623,60 @@ mod tests {
         assert_eq!(out["mime_type"], "image/jpeg");
         assert_eq!(out["detected_extension"], "jpg");
         assert_eq!(fs::read(&explicit_path).unwrap(), SAMPLE_JPEG);
+    }
+
+    #[test]
+    fn resolve_local_path_ref_handles_unix_windows_file_uri_and_rejects_unsafe() {
+        assert_eq!(
+            resolve_local_path_ref("/tmp/demo.png").unwrap(),
+            PathBuf::from("/tmp/demo.png")
+        );
+        assert_eq!(
+            resolve_local_path_ref(r"C:\images\demo.png").unwrap(),
+            PathBuf::from(r"C:\images\demo.png")
+        );
+        assert_eq!(
+            resolve_local_path_ref("file:///C:/images/demo%201.png").unwrap(),
+            PathBuf::from("C:/images/demo 1.png")
+        );
+        assert_eq!(
+            resolve_local_path_ref("file:///tmp/my%20pic.png").unwrap(),
+            PathBuf::from("/tmp/my pic.png")
+        );
+        assert_eq!(
+            resolve_local_path_ref("file:input.png").unwrap(),
+            PathBuf::from("input.png")
+        );
+        assert_eq!(normalize_image_operation("edit"), "image_to_image");
+        assert_eq!(normalize_image_operation("EDITS"), "image_to_image");
+        assert_eq!(normalize_image_operation("i2i"), "image_to_image");
+
+        for unsafe_ref in [
+            r"\\server\share\a.png",
+            "//server/share/a.png",
+            "file://server/share/a.png",
+            "http://example.com/a.png",
+            "ftp://example.com/a.png",
+            "javascript:alert(1)",
+            "file:///tmp/bad%00.png",
+        ] {
+            assert!(
+                resolve_local_path_ref(unsafe_ref).is_err(),
+                "expected rejection for '{unsafe_ref}'"
+            );
+        }
+    }
+
+    #[test]
+    fn sanitize_upstream_detail_strips_urls_keys_and_control_chars() {
+        let raw = "Safety rejected by https://internal.example.invalid/v1/mod using Bearer tok123456 and sk-secretkey998877\nline2";
+        let clean = sanitize_upstream_detail(raw, Some("sk-secretkey998877"));
+        assert!(!clean.contains("internal.example.invalid"), "{clean}");
+        assert!(!clean.contains("sk-secretkey998877"), "{clean}");
+        assert!(!clean.contains("tok123456"), "{clean}");
+        assert!(!clean.contains('\n'), "{clean}");
+        assert!(clean.contains("[URL]"), "{clean}");
+        assert!(clean.contains("[REDACTED]"), "{clean}");
+        assert!(clean.contains("Safety rejected"), "{clean}");
     }
 }

@@ -250,7 +250,11 @@ fn build_builtin_tool(name: &str) -> Option<Value> {
                         "description": "Optional source/reference local image paths or URLs (up to 8) for editing/upscale/cutout."
                     },
                     "mask_path": { "type": "string", "description": "Optional local mask image path for inpainting." },
-                    "operation": { "type": "string", "description": "Optional operation (auto-inferred from `images`)." },
+                    "operation": {
+                        "type": "string",
+                        "enum": ["text_to_image", "image_to_image"],
+                        "description": "Optional operation (omit to auto-infer image_to_image when `images` is provided)."
+                    },
                     "size": { "type": "string", "description": "Optional pixel size (e.g. 1024x1024) or resolution tier (1K/2K/4K)." },
                     "aspect_ratio": { "type": "string", "description": "Optional aspect ratio (e.g. 16:9, 1:1, 9:16)." },
                     "n": { "type": "integer", "minimum": 1, "maximum": 4, "description": "Number of images (1-4)." },
@@ -400,22 +404,22 @@ fn legacy_tools(runtime: &MediaRuntime) -> bool {
     runtime.host.is_none() && std::env::var("TM_MEDIA_LEGACY_TOOLS").as_deref() == Ok("1")
 }
 
-const INSTRUCTIONS: &str = "先报价并取得用户明确同意。未知状态只查任务，勿重新下单。用返回的 markdown 展示结果。";
+const INSTRUCTIONS: &str = "多媒体创作（生图/改图/视频/音频/3D/超分）优先一步调用 media(action=\"run\", ...) 直出；图片免确认，仅视频等高价任务超 ¥10 时返回报价待用户确认后再 submit。未知状态只用 task 查单勿重投；用返回的 markdown 直接展示图片或内嵌播放视频。";
 
 fn media_tool() -> Value {
     json!({
         "name": "media",
-        "description": "多媒体创作，先查本账号可用模型。list(kind,page) → spec(model) → quote(model,params) → 用户确认后 submit(quote_id,confirmed_cny) → task(kind,task_id 或 quote_id)。",
+        "description": "多媒体创作。首选 run(model?,kind?,params,output_dir?) 一步直出；图片免确认，非图片 >¥10 返回报价再 submit；另支持 list/spec/quote/task。",
         "inputSchema": {
             "type":"object",
             "properties":{
-                "action":{"type":"string","enum":["list","spec","quote","submit","task"]},
+                "action":{"type":"string","enum":["run","list","spec","task","quote","submit"]},
                 "kind":{"type":"string"},
                 "page":{"type":"integer","minimum":1},
                 "model":{"type":"string"},
                 "params":{"type":"object","properties":{},"additionalProperties":true},
                 "quote_id":{"type":"string"},
-                "confirmed_cny":{"type":"string","description":"用户明确授权的人民币上限"},
+                "confirmed_cny":{"type":"string","description":"用户确认的人民币上限"},
                 "task_id":{"type":"string"},
                 "output_dir":{"type":"string"}
             },
@@ -556,7 +560,7 @@ fn handle_tools_call(id: Value, params: &Value, runtime: &MediaRuntime) -> Value
         "media" => runtime.media(args),
         "generate_image" | "edit_image" | "generate_video" | "generate_audio"
         | "generate_3d" | "invoke_media_model" if !legacy_tools(runtime) => {
-            Err("请用 media 的 quote 查询价格，用户确认后再 submit。".into())
+            Err("请使用 media 工具（首选 action=\"run\" 一步直出；非图片超确认阈值时返回报价，用户确认后再 submit）。".into())
         }
         "list_media_models" => runtime.list_media_models(args, legacy_tools(runtime)),
         "generate_image" => runtime.generate_image(args),
@@ -657,6 +661,7 @@ mod tests {
             allow_audio: true,
             allow_3d: true,
             allow_enhance: false,
+            confirm_threshold_cny: None,
             schema_version: Some(2),
             api_base_url: None,
             items,
@@ -739,7 +744,18 @@ mod tests {
     fn compact_schema_is_bounded_and_strict() {
         let tool = media_tool();
         assert_strict_schema_node(&tool["inputSchema"], "media", true);
-        assert!(tool.to_string().len() + INSTRUCTIONS.len() <= 1024);
+        let actions: Vec<&str> = tool["inputSchema"]["properties"]["action"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(actions, vec!["run", "list", "spec", "task", "quote", "submit"]);
+        assert!(
+            tool.to_string().len() + INSTRUCTIONS.len() <= 1024,
+            "compact schema + instructions exceeded 1024 bytes: {}",
+            tool.to_string().len() + INSTRUCTIONS.len()
+        );
     }
 
     #[test]
