@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { createBlockContext, resolvePathTemplate } from "./real-device/blocks/paths.mjs";
+import { paginationMatches } from "./real-device/blocks/media-pagination.mjs";
 import { runBlock } from "./real-device/blocks/registry.mjs";
 import {
   copyDirWithRetry,
@@ -2227,6 +2228,28 @@ test("Grok Build 积木全链路：grokbuild 指针、grokConfigDir、带点引�
     assert.equal(probeCheck.ok, true, probeCheck.detail);
 
     await runBlock("cleanup", { block: "restore_home_snapshot" }, ctx);
+  } finally {
+    await cleanup();
+  }
+});
+
+test("媒体分页验收必须提示重查并保证重查后无重漏", async () => {
+  const ids = Array.from({ length: 9 }, (_, i) => ["xj-test-" + i]);
+  const first = { models: ids.slice(0, 8), count: 9, next_page: 2 };
+  const again = { models: [["classic"], ...ids.slice(0, 7)], count: 10, next_page: 2 };
+  const last = { models: ids.slice(7), count: 10 };
+  const replies = (changed: boolean, end = last) => [first, last, again, end].map((data, id) => {
+    const isError = changed && id === 1;
+    const text = isError ? "请从第 1 页重新 list。" : JSON.stringify(data);
+    return JSON.stringify({ id, result: { isError, content: [{ text }] } });
+  }).join("\n");
+  assert.equal(paginationMatches(replies(true)), true);
+  assert.equal(paginationMatches(replies(false)), false);
+  assert.equal(paginationMatches(replies(true, { ...last, models: ids.slice(6, 8) })), false);
+  const { ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    const missing = await runBlock("verifyAuto", { block: "media_pagination_assert" }, ctx);
+    assert.equal(missing.ok, false);
   } finally {
     await cleanup();
   }

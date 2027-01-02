@@ -8,7 +8,14 @@
   "platforms": ["windows", "macos", "linux"],
   "alwaysRunOnRelease": false,
   "cloudAuto": true,
+  "fromFeedback": {
+    "date": "2027-01-02",
+    "os": "all",
+    "symptom": "本地联调复现：官网经典目录从不可用恢复后，下一页包含上一页已出现的模型。",
+    "rootCause": "跨页合并的目录变化，旧页码仍按原偏移继续取数。"
+  },
   "watchPaths": [
+    "tests/real-device/blocks/media-pagination.mjs",
     "src-tauri/src/installer/ccswitch.rs",
     "src-tauri/src/installer/cli.rs",
     "src-tauri/src/installer/tm_media.rs",
@@ -54,12 +61,14 @@
     "steps": [
       "在 ~/.grok/config.toml 预置用户自定义 [ui] 与 [model.\"my-local\"] 表段，并在 CC Switch DB 种入 grokbuild 官方空卡片 xai-official",
       "自动完成 Grok Build 安装、静默落盘、统一媒体 MCP 工具 tm-media 注册、探针验收与往返切换（Token Matrix -> xAI Official -> Token Matrix）",
+      "用独立的本地模拟网关验证 tm-media 跨页恢复时要求重查，随后按顺序完整返回",
       "验证 Grok 模型显示名为 Grok 4.7、tm-media MCP 已自动注册、用户自定义配置段完好保留、~/.grok/bin/grok 版本正常且 cc-switch.db 中 app_type=grokbuild 与 currentProviderGrokbuild 一致"
     ]
   },
   "verifyAuto": [
     { "block": "cli_version_ok", "binary": "grok" },
     { "block": "cli_version_ok", "binary": "tm-media", "expectContains": "tm-media " },
+    { "block": "media_pagination_assert" },
     { "block": "file_exists", "path": "~/.cc-switch/matrix-setup-backups/grok-config.toml.orig" },
     {
       "block": "toml_assert",

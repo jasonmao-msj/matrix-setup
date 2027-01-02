@@ -839,3 +839,109 @@ fn current_gateway_rates_and_stale_quote_require_new_confirmation() {
     );
     assert_eq!(submissions.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn compact_pagination_rechecks_both_sources_and_restarts_on_drift() {
+    let phase = Arc::new(AtomicUsize::new(0));
+    let state = phase.clone();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let account_reads = hits.clone();
+    let server = spawn_mock_server(move |method, path, headers, _| {
+        assert_eq!(method, "GET");
+        let phase = state.load(Ordering::SeqCst);
+        if path == "/api/media-pricing" {
+            assert!(!headers.contains_key("authorization"));
+            if matches!(phase, 0 | 5) {
+                return (503, "text/plain".into(), b"never-expose".to_vec());
+            }
+            let count = if phase == 3 { 10 } else { 4 };
+            let rows: Vec<_> = (0..count)
+                .map(|i| json!({"kind":"image","model":format!("classic-{i}")}))
+                .collect();
+            return ok(json!({"items":rows}));
+        }
+        assert_eq!(path, "/api/v1/media/models");
+        assert!(headers.contains_key("authorization"));
+        account_reads.fetch_add(1, Ordering::SeqCst);
+        if matches!(phase, 3 | 5) {
+            return (403, "text/plain".into(), b"never-expose".to_vec());
+        }
+        let mut rows: Vec<_> = (0..53)
+            .map(|i| {
+                let mut entry = item("image", "images");
+                entry["id"] = json!(format!("xj-test-{i}"));
+                entry
+            })
+            .collect();
+        if phase == 2 {
+            rows.swap(3, 4);
+        }
+        ok(json!({"data":rows}))
+    });
+    let tmp = TempDir::new().unwrap();
+    let mut client = Session::start(tmp.path(), &server);
+    let first = json!({"action":"list"});
+    let next = json!({"action":"list","page":2});
+    let restart = |c: &mut Session, args| {
+        let (err, text) = call_tool(&mut c.input, &mut c.output, 3, "media", args);
+        assert!(err && text.contains("第 1 页"), "{text}");
+        for secret in [TEST_SECRET, "never-expose", "xj-test-", "classic-"] {
+            assert!(!text.contains(secret));
+        }
+    };
+
+    // The public feed recovered between pages: the original offset is invalid.
+    assert_eq!(client.call(first.clone())["count"], 53);
+    phase.store(1, Ordering::SeqCst);
+    restart(&mut client, next.clone());
+    restart(&mut client, next.clone());
+    let mut ids = Vec::new();
+    let before = hits.load(Ordering::SeqCst);
+    for page in 1..=8 {
+        let result = client.call(json!({"action":"list","page":page}));
+        assert_eq!(result["count"], 57);
+        assert_eq!(result["next_page"].as_u64(), (page < 8).then_some(page + 1));
+        for row in result["models"].as_array().unwrap() {
+            ids.push(row[0].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(hits.load(Ordering::SeqCst) - before, 8);
+    let expected: Vec<_> = (0..4)
+        .map(|i| format!("classic-{i}"))
+        .chain((0..53).map(|i| format!("xj-test-{i}")))
+        .collect();
+    assert_eq!(ids, expected);
+
+    // Same count, different order. Same rows, different filter or owner.
+    phase.store(2, Ordering::SeqCst);
+    restart(&mut client, next.clone());
+    client.call(first.clone());
+    restart(
+        &mut client,
+        json!({"action":"list","kind":"image","page":2}),
+    );
+    client.call(first.clone());
+    let cfg = tmp.path().join(".grok/config.toml");
+    fs::write(
+        &cfg,
+        fs::read_to_string(&cfg)
+            .unwrap()
+            .replace(TEST_SECRET, "fixture-other-user"),
+    )
+    .unwrap();
+    restart(&mut client, next.clone());
+
+    // Account access was revoked, recovered, then both sources failed.
+    client.call(first.clone());
+    phase.store(3, Ordering::SeqCst);
+    restart(&mut client, next.clone());
+    assert_eq!(client.call(first.clone())["count"], 10);
+    assert_eq!(client.call(next.clone())["models"][0][0], "classic-8");
+    phase.store(1, Ordering::SeqCst);
+    restart(&mut client, next.clone());
+    client.call(first);
+    phase.store(5, Ordering::SeqCst);
+    restart(&mut client, next.clone());
+    phase.store(1, Ordering::SeqCst);
+    restart(&mut client, next);
+}
