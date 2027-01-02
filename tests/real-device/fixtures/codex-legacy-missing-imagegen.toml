@@ -3,7 +3,7 @@ model = "gpt-5.2-codex"
 
 [model_providers.OpenAI]
 name = "OpenAI"
-base_url = "https://token-matrix.com"
+base_url = "$GATEWAY_URL"
 wire_api = "responses"
 requires_openai_auth = false
 experimental_bearer_token = "mock-legacy-bearer-token"
