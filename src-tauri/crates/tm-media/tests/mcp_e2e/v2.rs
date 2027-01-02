@@ -232,6 +232,13 @@ fn v2_default_tools_list_strict_schema_budget_and_version() {
     let init = client.rpc(1, "initialize", json!({"protocolVersion": "2025-06-18"}));
     assert_eq!(init["result"]["serverInfo"]["version"], "0.7.0");
     let instructions = init["result"]["instructions"].as_str().unwrap();
+    assert!(instructions.contains("严禁自行尝试网页抓取"));
+    assert!(instructions.contains("本地 API Key"));
+    assert!(instructions.contains("user_message"));
+    assert!(instructions.contains("billing_note"));
+    assert!(instructions.contains("suggested_action"));
+    assert!(instructions.contains("fallback_models"));
+    assert!(instructions.contains("不得臆测或编造原因"));
 
     let list = client.rpc(2, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().unwrap();
@@ -1158,7 +1165,7 @@ fn v2_hidden_media_alias_confirmation_cancel_and_warm_errors() {
     assert!(!err_c2, "{text_c2}");
     assert!(text_c2.contains("canceled"));
 
-    // 5. Warm self-healing error propagates billing_note, user_message, suggested_action, fallback_models, #short_ref
+    // 5. Warm self-healing error propagates ok=false, error.{...}, fallback_models, #short_ref, and agent_directive
     let (_, err_w, text_w) = client.call_tool_raw(
         7,
         "media_generate",
@@ -1167,9 +1174,160 @@ fn v2_hidden_media_alias_confirmation_cancel_and_warm_errors() {
     );
     assert!(err_w);
     let w: Value = serde_json::from_str(&text_w).unwrap();
-    assert_eq!(w["error_code"], "model_busy_or_unavailable");
-    assert_eq!(w["short_ref"], "#E7R8R9");
-    assert!(w["billing_note"].as_str().unwrap().contains("全额退还"));
-    assert_eq!(w["fallback_models"][0]["model"], "demo-video-fast");
+    assert_eq!(w["ok"], false);
+    assert_eq!(w["error"]["code"], "model_busy_or_unavailable");
+    assert_eq!(w["error"]["http_status"], 503);
+    assert_eq!(w["error"]["short_ref"], "#E7R8R9");
+    assert!(w["error"]["billing_note"].as_str().unwrap().contains("全额退还"));
+    assert_eq!(w["error"]["fallback_models"][0]["model"], "demo-video-fast");
+    assert!(w["agent_directive"].as_str().unwrap().contains("【强制要求】"));
+    assert!(w["agent_directive"].as_str().unwrap().contains("严禁尝试打开网页端"));
     assert!(!text_w.contains("¥50") && !text_w.contains("7天"));
+}
+
+#[test]
+fn v2_error_matrix_400_401_402_403_408_422_503_and_local_errors_emit_agent_directive() {
+    let gw = spawn_header_mock_server(move |method, path, _headers, body| {
+        if method == "POST" && path == "/v2/media/jobs" {
+            let req: Value = serde_json::from_slice(body).unwrap();
+            let prompt = req["input"]["prompt"].as_str().unwrap_or("");
+            return match prompt {
+                "case-400" => HttpReply::json(
+                    400,
+                    json!({
+                        "error": {
+                            "code": "invalid_spec_or_input",
+                            "user_message": "不支持 99 秒视频时长，该模型仅支持 5 或 10 秒。",
+                            "billing_note": "本次未扣费。",
+                            "suggested_action": "请将 duration_sec 改为 5 或 10 后重试。"
+                        }
+                    }),
+                ),
+                "case-401" => HttpReply::bytes(401, "text/plain", b"unauthorized"),
+                "case-402" => HttpReply::json(
+                    402,
+                    json!({
+                        "error": {
+                            "code": "insufficient_balance",
+                            "user_message": "模型钱包余额不足（当前 ¥0.05，本次需 ¥1.60）。",
+                            "billing_note": "本次未扣费。",
+                            "fallback_models": [
+                                { "model": "demo-video-lite", "display_name": "Demo Video Lite", "from_cny": "0.6000" }
+                            ]
+                        }
+                    }),
+                ),
+                "case-403" => HttpReply::json(
+                    403,
+                    json!({
+                        "error": {
+                            "code": "channel_unavailable",
+                            "user_message": "该视频模型通道正在维护升级，暂时关闭。",
+                            "billing_note": "本次未扣费。",
+                            "short_ref": "C403AA",
+                            "fallback_models": [
+                                { "model": "demo-video-alt", "display_name": "Demo Video Alt", "from_cny": "1.1000" }
+                            ]
+                        }
+                    }),
+                ),
+                "case-408" => HttpReply::bytes(408, "text/plain", b""),
+                "case-422" => HttpReply::json(
+                    422,
+                    json!({
+                        "error": {
+                            "code": "content_policy_blocked",
+                            "error_class": "SAFETY_REJECTED",
+                            "user_message": "提示词触发内容安全审核策略，已被拒绝生成。",
+                            "billing_note": "已收取 ¥0.10 内容安全审核处理费。",
+                            "suggested_action": "请修改提示词避开敏感词、受限人物或品牌后重试。",
+                            "short_ref": "S422BB"
+                        }
+                    }),
+                ),
+                "case-503" => HttpReply::json(
+                    503,
+                    json!({
+                        "error": {
+                            "code": "model_busy_or_unavailable",
+                            "user_message": "当前模型通道临时拥堵，生成未能完成。",
+                            "billing_note": "本次未扣费，预占资金 ¥1.6000 已全额退还至您的模型钱包。",
+                            "short_ref": "B503CC",
+                            "fallback_models": [
+                                { "model": "demo-video-fast", "display_name": "Demo Video Fast", "from_cny": "1.2000" }
+                            ]
+                        }
+                    }),
+                ),
+                _ => HttpReply::json(500, json!({})),
+            };
+        }
+        HttpReply::json(404, json!({}))
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut client = V2SessionClient::start(tmp.path(), &gw.base_url, &[]);
+
+    let cases: &[(&str, u16, &str, &str, &str, bool)] = &[
+        ("case-400", 400, "99 秒", "未扣费", "5 或 10", false),
+        ("case-401", 401, "凭证", "未扣费", "无需配置任何第三方独立 API Key", false),
+        ("case-402", 402, "余额不足", "未扣费", "充值", true),
+        ("case-403", 403, "维护升级", "未扣费", "平替", true),
+        ("case-408", 408, "并非平台永久不可用", "不会扣费", "media_status", false),
+        ("case-422", 422, "内容安全", "¥0.10", "提示词", false),
+        ("case-503", 503, "拥堵", "全额退还", "平替", true),
+    ];
+
+    for (idx, &(prompt, expected_status, msg_sub, bill_sub, act_sub, expect_fallbacks)) in
+        cases.iter().enumerate()
+    {
+        let (_, is_err, text) = client.call_tool_raw(
+            (idx + 1) as u64,
+            "media_generate",
+            json!({ "model": "demo-video-cinema", "prompt": prompt }),
+            None,
+        );
+        assert!(is_err, "case {prompt} must be error");
+        let parsed: Value = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("case {prompt} returned non-JSON error ({e}): {text}"));
+        assert_eq!(parsed["ok"], false, "case {prompt}");
+        assert_eq!(parsed["error"]["http_status"], expected_status, "case {prompt}");
+        let umsg = parsed["error"]["user_message"].as_str().unwrap_or("");
+        let bnote = parsed["error"]["billing_note"].as_str().unwrap_or("");
+        let sact = parsed["error"]["suggested_action"].as_str().unwrap_or("");
+        let dir = parsed["agent_directive"].as_str().unwrap_or("");
+        let summary = parsed["summary"].as_str().unwrap_or("");
+        assert!(umsg.contains(msg_sub), "case {prompt} user_message={umsg}");
+        assert!(bnote.contains(bill_sub), "case {prompt} billing_note={bnote}");
+        assert!(sact.contains(act_sub), "case {prompt} suggested_action={sact}");
+        assert!(
+            dir.contains("【强制要求】")
+                && dir.contains("严禁尝试打开网页端")
+                && dir.contains("绝不允许自行猜测或编造原因"),
+            "case {prompt} agent_directive={dir}"
+        );
+        assert!(
+            summary.contains("原因：") && summary.contains("扣费：") && summary.contains("建议："),
+            "case {prompt} summary={summary}"
+        );
+        let fbs = parsed["error"]["fallback_models"].as_array().unwrap();
+        if expect_fallbacks {
+            assert!(!fbs.is_empty(), "case {prompt} expected non-empty fallback_models");
+            assert!(summary.contains("备选模型："), "case {prompt} summary missing fallback models");
+        }
+    }
+
+    // Also verify local UNC validation error gets wrapped with ok=false + agent_directive
+    let (_, is_err_unc, text_unc) = client.call_tool_raw(
+        100,
+        "media_generate",
+        json!({ "prompt": "local unc", "input_files": [r"\\server\share\x.png"] }),
+        None,
+    );
+    assert!(is_err_unc);
+    let unc_v: Value = serde_json::from_str(&text_unc).unwrap();
+    assert_eq!(unc_v["ok"], false);
+    assert!(unc_v["error"]["user_message"].as_str().unwrap().contains("UNC"));
+    assert!(unc_v["error"]["billing_note"].as_str().unwrap().contains("未扣费"));
+    assert!(unc_v["agent_directive"].as_str().unwrap().contains("【强制要求】"));
 }

@@ -48,6 +48,9 @@ const ASR_INLINE_MAX_BYTES: usize = 2048;
 const ASR_PREVIEW_MAX_CHARS: usize = 800;
 const PENDING_QUOTE_TTL: Duration = Duration::from_secs(300);
 
+/// 注入到每一条工具报错中的强制 Agent 行为指令，彻底杜绝主模型越权抓网页、查本地 Key 或自行编造原因。
+pub const AGENT_ERROR_DIRECTIVE: &str = "【强制要求】请立即停止重试或绕路（严禁尝试打开网页端、执行 curl/脚本或检查/要求用户配置本地或第三方 API Key）。请直接将上述 error.user_message（真实原因）、error.billing_note（扣费说明）、error.suggested_action（建议下一步）及 fallback_models（如有）如实转告用户，并附上查询短码 short_ref（如有）；信息不足时如实说明，绝不允许自行猜测或编造原因。";
+
 /// MCP 进度回调载荷（对应 `notifications/progress`）。
 pub struct ProgressUpdate<'a> {
     pub progress: u64,
@@ -463,7 +466,7 @@ impl V2Gateway {
         edge_client
             .get(target.clone())
             .send()
-            .map_err(|e| format!("从边缘存储下载成品失败：{e}"))
+            .map_err(|e| format_v2_transport_error(&e, "从边缘存储下载成品"))
     }
 }
 
@@ -484,8 +487,221 @@ fn header_str(resp: &Response, name: &str) -> Option<String> {
         .map(ToString::to_string)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_error_envelope(
+    code: &str,
+    http_status: Option<u16>,
+    error_class: &str,
+    user_message: &str,
+    billing_note: &str,
+    suggested_action: &str,
+    fallback_models: Vec<Value>,
+    short_ref: Option<&str>,
+    retryable: bool,
+    trace_id: Option<&str>,
+    retry_after: Option<&str>,
+) -> String {
+    let mut summary_lines = vec![
+        format!("原因：{user_message}"),
+        format!("扣费：{billing_note}"),
+        format!("建议：{suggested_action}"),
+    ];
+    if !fallback_models.is_empty() {
+        let alts: Vec<String> = fallback_models
+            .iter()
+            .filter_map(|m| {
+                let id = m["model"].as_str()?;
+                let dn = m.get("display_name").and_then(Value::as_str);
+                let price = m.get("from_cny").and_then(Value::as_str);
+                Some(match (dn, price) {
+                    (Some(name), Some(p)) if !name.eq_ignore_ascii_case(id) => {
+                        format!("{name} (`{id}`, ¥{p}起)")
+                    }
+                    (_, Some(p)) => format!("`{id}` (¥{p}起)"),
+                    (Some(name), None) if !name.eq_ignore_ascii_case(id) => {
+                        format!("{name} (`{id}`)")
+                    }
+                    _ => format!("`{id}`"),
+                })
+            })
+            .collect();
+        if !alts.is_empty() {
+            summary_lines.push(format!("备选模型：{}", alts.join(" / ")));
+        }
+    }
+    if let Some(sr) = short_ref {
+        summary_lines.push(format!("查询短码：{sr}"));
+    }
+    summary_lines.push(format!("约束：{AGENT_ERROR_DIRECTIVE}"));
+
+    let mut error_obj = json!({
+        "code": code,
+        "http_status": http_status,
+        "error_class": error_class,
+        "user_message": user_message,
+        "billing_note": billing_note,
+        "suggested_action": suggested_action,
+        "fallback_models": fallback_models,
+        "short_ref": short_ref,
+        "retryable": retryable,
+    });
+    if let Some(tid) = trace_id {
+        error_obj["trace_id"] = json!(tid);
+    }
+    if let Some(ra) = retry_after {
+        error_obj["retry_after_sec"] = json!(ra);
+    }
+
+    json!({
+        "ok": false,
+        "error": error_obj,
+        "agent_directive": AGENT_ERROR_DIRECTIVE,
+        "summary": summary_lines.join("\n"),
+    })
+    .to_string()
+}
+
+/// 标准化网络传输错误（本地超时 vs 网络中断），输出统一结构化报错与 `agent_directive`。
+fn format_v2_transport_error(err: &reqwest::Error, op_label: &str) -> String {
+    if err.is_timeout() {
+        build_error_envelope(
+            "request_timeout",
+            None,
+            "timeout",
+            &format!("{op_label}时等待响应超时（并非平台永久不可用）。"),
+            "若服务端尚未成功出片则不会扣费；可先用 media_status 确认是否已生成完成。",
+            "请直接调用 media_status() 查询最近任务或稍后重试，勿盲目重复下单，也无需排查网页端或本地 API Key。",
+            Vec::new(),
+            None,
+            true,
+            None,
+            None,
+        )
+    } else {
+        build_error_envelope(
+            "network_error",
+            None,
+            "network_error",
+            &format!("{op_label}时网络连接中断或无法连接到 Token Matrix 网关（并非缺少第三方 API Key）。"),
+            "若请求未送达或服务端尚未成功出片则不会扣费；如已提交生成任务可先用 media_status() 核实。",
+            "请先调用 media_status() 检查最近任务状态，或确认本机网络通畅后稍后重试。",
+            Vec::new(),
+            None,
+            true,
+            None,
+            None,
+        )
+    }
+}
+
+/// 确保任何工具错误（包含本地参数/素材校验失败、缺失凭证、老版 v1 报错、未知工具等）均封装为统一结构化报错并注入 `agent_directive`。
+pub fn ensure_structured_error_envelope(raw_err: &str) -> String {
+    if let Ok(v) = serde_json::from_str::<Value>(raw_err)
+        && v.get("ok") == Some(&Value::Bool(false))
+        && v.get("error").is_some_and(Value::is_object)
+        && v.get("agent_directive").is_some_and(Value::is_string)
+    {
+        return raw_err.to_string();
+    }
+
+    let trimmed = raw_err.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let (code, http_status, error_class, billing_note, suggested_action, retryable) = if lower
+        .contains("no token matrix api key")
+        || lower.contains("http 401")
+        || trimmed.contains("认证失败")
+    {
+        (
+            "unauthorized",
+            if lower.contains("http 401") {
+                Some(401)
+            } else {
+                None
+            },
+            "auth_error",
+            "本次未扣费。",
+            "请通过 Token Matrix 安装助手刷新登录或检查 Token Matrix 控制台密钥，无需配置任何第三方独立 API Key。",
+            false,
+        )
+    } else if trimmed.contains("结果未确认") {
+        (
+            "uncertain_state",
+            None,
+            "timeout",
+            "受理状态尚未确认，若服务端未成功出片则不会扣费；请先查单核实，切勿盲目重复提交。",
+            "请按提示查单确认原任务状态，勿重复下单，也无需排查网页端或本地 API Key。",
+            true,
+        )
+    } else if trimmed.contains("超时") || lower.contains("timeout") {
+        (
+            "request_timeout",
+            if lower.contains("http 408") {
+                Some(408)
+            } else {
+                None
+            },
+            "timeout",
+            "若服务端尚未成功出片则不会扣费；可先用 media_status 确认是否已生成完成。",
+            "请直接调用 media_status() 查询最近任务或稍后重试。",
+            true,
+        )
+    } else if trimmed.contains("余额不足") || lower.contains("http 402") {
+        (
+            "insufficient_balance",
+            if lower.contains("http 402") {
+                Some(402)
+            } else {
+                None
+            },
+            "billing_error",
+            "本次未扣费。",
+            "请前往 Token Matrix 充值模型钱包，或改用更低价的平替模型重试。",
+            false,
+        )
+    } else if lower.starts_with("unknown tool:") {
+        (
+            "unknown_tool",
+            None,
+            "client_4xx",
+            "本次未扣费。",
+            "请仅调用 tools/list 返回的工具（media_catalog / media_generate / media_status / media_cancel）。",
+            false,
+        )
+    } else {
+        (
+            "local_validation_error",
+            None,
+            "local_error",
+            "本次未扣费。",
+            "请按上述原因调整输入参数或本地素材后重试。",
+            false,
+        )
+    };
+
+    let user_message = if trimmed.is_empty() {
+        "多模态工具执行未能完成。".to_string()
+    } else {
+        trimmed.to_string()
+    };
+
+    build_error_envelope(
+        code,
+        http_status,
+        error_class,
+        &user_message,
+        billing_note,
+        suggested_action,
+        Vec::new(),
+        None,
+        retryable,
+        None,
+        None,
+    )
+}
+
 /// 标准化 7 类有温度可自救报错格式化：
-/// - 透传 `billing_note`、`user_message`、`suggested_action`、`fallback_models` 与 `#short_ref`；
+/// - 统一封装 `ok: false`、`error: { code, http_status, error_class, user_message, billing_note, suggested_action, fallback_models, short_ref, retryable }` 与 `agent_directive`；
+/// - 透传服务端 `billing_note`、`user_message`、`suggested_action`、`fallback_models` 与 `#short_ref`；
 /// - 绝不透传上游供应商 URL 或密钥；
 /// - 遵循 PRD v1.5 零门槛规范（无 ¥50/7天门槛文案）。
 pub(super) fn format_v2_structured_error(
@@ -508,31 +724,49 @@ pub(super) fn format_v2_structured_error(
             Some(400) => "invalid_spec_or_input",
             Some(401) => "unauthorized",
             Some(402) => "insufficient_balance",
-            Some(403) => "safety_banned",
+            Some(403) => "channel_unavailable",
             Some(404) => "not_found",
+            Some(408) => "request_timeout",
             Some(409) => "conflict",
+            Some(413) => "payload_too_large",
             Some(422) => "content_policy_blocked",
             Some(429) => "rate_limited",
-            Some(503) => "model_busy_or_unavailable",
+            Some(500 | 502 | 503) => "model_busy_or_unavailable",
+            Some(504) => "request_timeout",
             _ => "gateway_error",
         });
 
     let error_class = err_obj
         .and_then(|e| e.get("error_class").and_then(Value::as_str))
         .map(str::trim)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| match (code, http_status) {
+            ("unauthorized", _) | (_, Some(401)) => "auth_error",
+            ("insufficient_balance", _) | (_, Some(402)) => "billing_error",
+            ("content_policy_blocked", _) | (_, Some(422)) => "safety_rejected",
+            ("request_timeout", _) | (_, Some(408 | 504)) => "timeout",
+            ("concurrency_limited" | "rate_limited", _) | (_, Some(429)) => "rate_limit",
+            ("safety_banned" | "channel_unavailable", _) | (_, Some(403)) => "permission_or_channel",
+            ("invalid_spec_or_input" | "payload_too_large" | "not_found", _)
+            | (_, Some(400 | 404 | 409 | 413)) => "client_4xx",
+            _ => "upstream_5xx",
+        });
 
     let raw_billing = err_obj
         .and_then(|e| e.get("billing_note").and_then(Value::as_str))
         .map(|s| sanitize_upstream_detail(s, api_key))
         .filter(|s| !s.is_empty());
 
-    let billing_note = raw_billing.unwrap_or_else(|| match code {
-        "model_busy_or_unavailable" | "artifact_verification_failed" => {
+    let billing_note = raw_billing.unwrap_or_else(|| match (code, http_status) {
+        ("request_timeout", _) | (_, Some(408 | 504)) => {
+            "若服务端尚未成功出片则不会扣费；可先用 media_status 确认是否已生成完成。".to_string()
+        }
+        ("model_busy_or_unavailable" | "artifact_verification_failed", _)
+        | (_, Some(500 | 502 | 503)) => {
             "本次未扣费，如有预占资金已全额退还至您的模型钱包。".to_string()
         }
-        "content_policy_blocked" => {
-            "本次任务未通过安全校验（请以实际账单提示为准）。".to_string()
+        ("content_policy_blocked", _) | (_, Some(422)) => {
+            "本次任务未通过内容安全审核（是否收取 ¥0.10 审核处理费或按实扣以服务端账单为准）。".to_string()
         }
         _ => "本次未扣费。".to_string(),
     });
@@ -546,18 +780,42 @@ pub(super) fn format_v2_structured_error(
         .map(|s| sanitize_upstream_detail(s, api_key))
         .filter(|s| !s.is_empty());
 
-    let user_message = raw_user_msg.unwrap_or_else(|| match code {
-        "content_policy_blocked" => "请求内容未通过安全策略审核，生成未能完成。".to_string(),
-        "invalid_spec_or_input" => "输入参数或素材规格不符合该模型要求。".to_string(),
-        "insufficient_balance" => "模型钱包余额不足以启动本次创作。".to_string(),
-        "concurrency_limited" | "rate_limited" => "当前请求较频繁或并发已达上限，请稍后再试。".to_string(),
-        "safety_banned" => "当前账号多模态能力处于临时冷却或受限状态。".to_string(),
-        "model_busy_or_unavailable" => "当前模型通道临时拥堵，生成未能完成。".to_string(),
-        "artifact_verification_failed" => "成品校验未通过，系统已自动中止交付。".to_string(),
-        "unauthorized" => "登录凭据无效或已过期，请重新检查安装助手授权。".to_string(),
+    let user_message = raw_user_msg.unwrap_or_else(|| match (code, http_status) {
+        ("request_timeout", _) | (_, Some(408 | 504)) => {
+            "本次请求等待响应超时（并非平台永久不可用）。".to_string()
+        }
+        ("unauthorized", _) | (_, Some(401)) => "Token Matrix 凭证未生效或已失效。".to_string(),
+        ("insufficient_balance", _) | (_, Some(402)) => {
+            "模型钱包余额不足以启动本次创作。".to_string()
+        }
+        ("content_policy_blocked", _) | (_, Some(422)) => {
+            "请求内容未通过内容安全策略审核，生成未能完成。".to_string()
+        }
+        ("invalid_spec_or_input", _) | (_, Some(400)) => {
+            "输入参数或参考素材不符合该模型规格要求。".to_string()
+        }
+        ("payload_too_large", _) | (_, Some(413)) => {
+            "上传素材体积超过限制，请压缩素材或减少输入文件数量。".to_string()
+        }
+        ("concurrency_limited" | "rate_limited", _) | (_, Some(429)) => {
+            "当前请求较频繁或并发已达上限，请稍后再试。".to_string()
+        }
+        ("safety_banned", _) => "当前账号多模态能力处于临时冷却或受限状态。".to_string(),
+        ("channel_unavailable", _) | (_, Some(403)) => {
+            "该模型或功能通道当前暂不可用（已临时关闭或当前账号无权限）。".to_string()
+        }
+        ("model_busy_or_unavailable", _) | (_, Some(500 | 502 | 503)) => {
+            "当前模型通道临时拥堵或暂不可用，生成未能完成。".to_string()
+        }
+        ("artifact_verification_failed", _) => {
+            "成品校验未通过，系统已自动中止交付。".to_string()
+        }
+        ("not_found", _) | (_, Some(404)) => {
+            "未找到对应模型或任务记录，请确认模型 ID 或任务编号是否正确。".to_string()
+        }
         _ => match http_status {
-            Some(st) => format!("请求未能完成（HTTP {st}）。"),
-            None => "任务执行失败。".to_string(),
+            Some(st) => format!("网关返回错误（HTTP {st}），请求未能完成。"),
+            None => "多模态任务执行失败。".to_string(),
         },
     });
 
@@ -565,15 +823,33 @@ pub(super) fn format_v2_structured_error(
         .and_then(|e| e.get("suggested_action").and_then(Value::as_str))
         .map(|s| sanitize_upstream_detail(s, api_key))
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| match code {
-            "content_policy_blocked" => "请调整提示词或参考素材（避开敏感内容）后重试。".to_string(),
-            "invalid_spec_or_input" => "请调用 media_catalog 查看该模型支持的分辨率、时长或素材限制后重试。".to_string(),
-            "insufficient_balance" => "请充值模型钱包，或改用下方更低价的平替模型。".to_string(),
-            "concurrency_limited" | "rate_limited" => "请等待数秒后重试，无需重新上传本地素材。".to_string(),
-            "model_busy_or_unavailable" | "artifact_verification_failed" => {
-                "可直接改用下方同档畅通平替模型重试，无需重新上传素材。".to_string()
+        .unwrap_or_else(|| match (code, http_status) {
+            ("request_timeout", _) | (_, Some(408 | 504)) => {
+                "直接调用 media_status() 查询最近任务确认是否已生成完成，或稍后重试。".to_string()
             }
-            _ => "请根据提示调整参数后重试，如需客服协助可提供参考码。".to_string(),
+            ("unauthorized", _) | (_, Some(401)) => {
+                "请通过 Token Matrix 安装助手刷新登录或检查 Token Matrix 控制台密钥，无需配置任何第三方独立 API Key。".to_string()
+            }
+            ("insufficient_balance", _) | (_, Some(402)) => {
+                "请充值模型钱包，或改用下方更低价的平替模型重试。".to_string()
+            }
+            ("content_policy_blocked", _) | (_, Some(422)) => {
+                "请调整提示词或参考素材（避开敏感词、受限人物或品牌标识）后重试。".to_string()
+            }
+            ("invalid_spec_or_input", _) | (_, Some(400)) => {
+                "请按要求调整参数或素材，或调用 media_catalog 查看该模型支持的分辨率、时长与素材限制后重试。".to_string()
+            }
+            ("concurrency_limited" | "rate_limited", _) | (_, Some(429)) => {
+                "请等待数秒后重试，无需重新上传本地素材。".to_string()
+            }
+            ("channel_unavailable", _) | (_, Some(403)) => {
+                "请询问用户是否切换下方备选平替模型，或调用 media_catalog 查看当前可用模型。".to_string()
+            }
+            ("model_busy_or_unavailable" | "artifact_verification_failed", _)
+            | (_, Some(500 | 502 | 503)) => {
+                "可询问用户是否切换下方同档畅通平替模型重试（无需重新上传素材），或稍后再试。".to_string()
+            }
+            _ => "请根据上述提示调整参数后重试，如需客服协助可提供查询短码。".to_string(),
         });
 
     let retryable = err_obj
@@ -581,11 +857,12 @@ pub(super) fn format_v2_structured_error(
         .unwrap_or_else(|| {
             matches!(
                 code,
-                "concurrency_limited"
+                "request_timeout"
+                    | "concurrency_limited"
                     | "rate_limited"
                     | "model_busy_or_unavailable"
                     | "artifact_verification_failed"
-            )
+            ) || matches!(http_status, Some(408 | 429 | 500 | 502 | 503 | 504))
         });
 
     let short_ref_raw = err_obj
@@ -629,51 +906,19 @@ pub(super) fn format_v2_structured_error(
         })
         .unwrap_or_default();
 
-    let mut summary = format!("{billing_note} {user_message} 建议：{suggested_action}");
-    if let Some(ref sr) = short_ref_display {
-        summary.push_str(&format!("（参考码 {sr}）"));
-    }
-    if !fallback_models.is_empty() {
-        let alts: Vec<String> = fallback_models
-            .iter()
-            .filter_map(|m| {
-                let id = m["model"].as_str()?;
-                let price = m.get("from_cny").and_then(Value::as_str);
-                Some(match price {
-                    Some(p) => format!("{id}(¥{p}起)"),
-                    None => id.to_string(),
-                })
-            })
-            .collect();
-        if !alts.is_empty() {
-            summary.push_str(&format!(" 可选平替：{}", alts.join(" / ")));
-        }
-    }
-
-    let mut payload = json!({
-        "error_code": code,
-        "billing_note": billing_note,
-        "user_message": user_message,
-        "suggested_action": suggested_action,
-        "retryable": retryable,
-        "summary": summary,
-    });
-    if let Some(ec) = error_class {
-        payload["error_class"] = json!(ec);
-    }
-    if let Some(sr) = short_ref_display {
-        payload["short_ref"] = json!(sr);
-    }
-    if let Some(tid) = trace_id {
-        payload["trace_id"] = json!(tid);
-    }
-    if let Some(ra) = retry_after {
-        payload["retry_after_sec"] = json!(ra);
-    }
-    if !fallback_models.is_empty() {
-        payload["fallback_models"] = Value::Array(fallback_models);
-    }
-    payload.to_string()
+    build_error_envelope(
+        code,
+        http_status,
+        error_class,
+        &user_message,
+        &billing_note,
+        &suggested_action,
+        fallback_models,
+        short_ref_display.as_deref(),
+        retryable,
+        trace_id,
+        retry_after,
+    )
 }
 
 fn sanitize_filename_segment(raw: &str, fallback: &str, max_len: usize) -> String {
@@ -988,26 +1233,27 @@ impl super::MediaRuntime {
         let resp = gw
             .request(reqwest::Method::GET, &endpoint, "media_catalog", "catalog")?
             .send()
-            .map_err(|e| format!("查询多模态目录失败：{e}"))?;
+            .map_err(|e| format_v2_transport_error(&e, "查询多模态目录"))?;
 
         let status = resp.status().as_u16();
         let short_ref = header_str(&resp, "X-TM-Short-Ref");
         let trace_id = header_str(&resp, "X-TM-Trace-Id");
         let retry_after = header_str(&resp, "Retry-After");
         let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| format!("多模态目录响应格式无效（HTTP {status}）。"))?;
+        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
 
         if !(200..300).contains(&status) {
             return Err(format_v2_structured_error(
                 Some(status),
-                Some(&parsed),
+                parsed_opt.as_ref(),
                 short_ref.as_deref(),
                 trace_id.as_deref(),
                 retry_after.as_deref(),
                 gw.creds.api_key.as_deref(),
             ));
         }
+        let parsed = parsed_opt
+            .ok_or_else(|| format!("多模态目录响应格式无效（HTTP {status}）。"))?;
 
         if let Some(target_model) = voices_for {
             if let Some(voices) = parsed.get("voices") {
@@ -1122,31 +1368,26 @@ impl super::MediaRuntime {
             .header("Prefer", format!("wait={wait_secs}"))
             .body(canonical_body)
             .send()
-            .map_err(|e| {
-                if e.is_timeout() {
-                    "提交多模态任务超时，请先调用 media_status()（省略 job_id）检查最近任务，勿重复下单。".to_string()
-                } else {
-                    format!("提交多模态任务失败：{e}")
-                }
-            })?;
+            .map_err(|e| format_v2_transport_error(&e, "提交多模态任务"))?;
 
         let status = resp.status().as_u16();
         let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
         let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
         let retry_after = header_str(&resp, "Retry-After");
         let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| format!("多模态网关返回数据无效（HTTP {status}）。"))?;
+        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
 
         // 处理 409 price_confirmation_required / price_exceeded（遵循 v1.5 确认规则，无 ¥50/7天门槛文案）
-        if status == 409 {
+        if status == 409
+            && let Some(parsed) = parsed_opt.as_ref()
+        {
             let err_code = parsed
                 .pointer("/error/code")
                 .or_else(|| parsed.get("code"))
                 .and_then(Value::as_str)
                 .unwrap_or("");
             if matches!(err_code, "price_confirmation_required" | "price_exceeded") {
-                let err_node = parsed.get("error").unwrap_or(&parsed);
+                let err_node = parsed.get("error").unwrap_or(parsed);
                 let qid = err_node
                     .get("quote_id")
                     .or_else(|| parsed.get("quote_id"))
@@ -1209,13 +1450,16 @@ impl super::MediaRuntime {
         if !(200..300).contains(&status) {
             return Err(format_v2_structured_error(
                 Some(status),
-                Some(&parsed),
+                parsed_opt.as_ref(),
                 hdr_short_ref.as_deref(),
                 hdr_trace_id.as_deref(),
                 retry_after.as_deref(),
                 gw.creds.api_key.as_deref(),
             ));
         }
+
+        let parsed = parsed_opt
+            .ok_or_else(|| format!("多模态网关返回数据无效（HTTP {status}）。"))?;
 
         if let Some(qid) = quote_id_opt.as_deref() {
             self.v2.forget_quote(qid);
@@ -1384,26 +1628,27 @@ impl super::MediaRuntime {
             )?
             .json(&req_body)
             .send()
-            .map_err(|e| format!("申请素材上传预签名地址失败：{e}"))?;
+            .map_err(|e| format_v2_transport_error(&e, "申请素材上传预签名地址"))?;
 
         let status = resp.status().as_u16();
         let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
         let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
         let retry_after = header_str(&resp, "Retry-After");
         let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| format!("上传预签名响应格式无效（HTTP {status}）。"))?;
+        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
 
         if !(200..300).contains(&status) {
             return Err(format_v2_structured_error(
                 Some(status),
-                Some(&parsed),
+                parsed_opt.as_ref(),
                 hdr_short_ref.as_deref(),
                 hdr_trace_id.as_deref(),
                 retry_after.as_deref(),
                 gw.creds.api_key.as_deref(),
             ));
         }
+        let parsed = parsed_opt
+            .ok_or_else(|| format!("上传预签名响应格式无效（HTTP {status}）。"))?;
 
         let asset_id = parsed["asset_id"]
             .as_str()
@@ -1509,24 +1754,25 @@ impl super::MediaRuntime {
         let resp = gw
             .request(reqwest::Method::GET, &endpoint, "media_status", "list_jobs")?
             .send()
-            .map_err(|e| format!("查询最近多模态任务列表失败：{e}"))?;
+            .map_err(|e| format_v2_transport_error(&e, "查询最近多模态任务列表"))?;
         let status = resp.status().as_u16();
         let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
         let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
         let retry_after = header_str(&resp, "Retry-After");
         let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| format!("任务列表响应格式无效（HTTP {status}）。"))?;
+        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
         if !(200..300).contains(&status) {
             return Err(format_v2_structured_error(
                 Some(status),
-                Some(&parsed),
+                parsed_opt.as_ref(),
                 hdr_short_ref.as_deref(),
                 hdr_trace_id.as_deref(),
                 retry_after.as_deref(),
                 gw.creds.api_key.as_deref(),
             ));
         }
+        let parsed = parsed_opt
+            .ok_or_else(|| format!("任务列表响应格式无效（HTTP {status}）。"))?;
         let jobs = parsed
             .get("jobs")
             .or_else(|| parsed.get("data"))
@@ -2141,7 +2387,7 @@ impl super::MediaRuntime {
             .download_request(endpoint)?
             .timeout(timeout)
             .send()
-            .map_err(|e| format!("请求成品下载接口失败：{e}"))?;
+            .map_err(|e| format_v2_transport_error(&e, "请求成品下载"))?;
 
         let mut final_resp = if resp1.status().is_redirection() {
             let location = resp1
@@ -2263,24 +2509,25 @@ impl super::MediaRuntime {
         let resp = gw
             .request(reqwest::Method::POST, &endpoint, "media_cancel", "cancel")?
             .send()
-            .map_err(|e| format!("取消多模态任务失败：{e}"))?;
+            .map_err(|e| format_v2_transport_error(&e, "取消多模态任务"))?;
         let status = resp.status().as_u16();
         let hdr_sr = header_str(&resp, "X-TM-Short-Ref");
         let hdr_tid = header_str(&resp, "X-TM-Trace-Id");
         let retry_after = header_str(&resp, "Retry-After");
         let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed: Value = serde_json::from_slice(&bytes)
-            .map_err(|_| format!("取消任务响应格式无效（HTTP {status}）。"))?;
+        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
         if !(200..300).contains(&status) {
             return Err(format_v2_structured_error(
                 Some(status),
-                Some(&parsed),
+                parsed_opt.as_ref(),
                 hdr_sr.as_deref(),
                 hdr_tid.as_deref(),
                 retry_after.as_deref(),
                 gw.creds.api_key.as_deref(),
             ));
         }
+        let parsed = parsed_opt
+            .ok_or_else(|| format!("取消任务响应格式无效（HTTP {status}）。"))?;
         Ok(parsed)
     }
 
@@ -2386,25 +2633,24 @@ fn fetch_v2_job(gw: &V2Gateway, job_id: &str, wait_secs: u64) -> Result<Value, S
     }
     let resp = req
         .send()
-        .map_err(|e| format!("查询多模态任务状态失败：{e}"))?;
+        .map_err(|e| format_v2_transport_error(&e, "查询多模态任务状态"))?;
     let status = resp.status().as_u16();
     let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
     let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
     let retry_after = header_str(&resp, "Retry-After");
     let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-    let parsed: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| format!("任务状态响应格式无效（HTTP {status}）。"))?;
+    let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
     if !(200..300).contains(&status) {
         return Err(format_v2_structured_error(
             Some(status),
-            Some(&parsed),
+            parsed_opt.as_ref(),
             hdr_short_ref.as_deref(),
             hdr_trace_id.as_deref(),
             retry_after.as_deref(),
             gw.creds.api_key.as_deref(),
         ));
     }
-    Ok(parsed)
+    parsed_opt.ok_or_else(|| format!("任务状态响应格式无效（HTTP {status}）。"))
 }
 
 fn extract_music_metadata(art: &Value, job: &Value) -> Option<Value> {
@@ -2614,7 +2860,7 @@ mod tests {
     }
 
     #[test]
-    fn structured_error_propagates_warm_fields_and_has_no_legacy_trust_gate_copy() {
+    fn structured_error_propagates_warm_fields_directive_and_all_status_classes() {
         let raw = json!({
             "error": {
                 "code": "model_busy_or_unavailable",
@@ -2639,19 +2885,90 @@ mod tests {
             Some("fixture-secret-key"),
         );
         let parsed: Value = serde_json::from_str(&formatted).unwrap();
-        assert_eq!(parsed["error_code"], "model_busy_or_unavailable");
-        assert_eq!(parsed["short_ref"], "#M8A2F9");
-        assert_eq!(parsed["retryable"], true);
-        assert_eq!(parsed["fallback_models"][0]["model"], "demo-alt-video");
+        assert_eq!(parsed["ok"], false);
+        assert_eq!(parsed["error"]["code"], "model_busy_or_unavailable");
+        assert_eq!(parsed["error"]["http_status"], 503);
+        assert_eq!(parsed["error"]["short_ref"], "#M8A2F9");
+        assert_eq!(parsed["error"]["retryable"], true);
+        assert_eq!(parsed["error"]["fallback_models"][0]["model"], "demo-alt-video");
         assert!(
-            parsed["billing_note"]
+            parsed["error"]["billing_note"]
                 .as_str()
                 .unwrap()
                 .contains("全额退还")
         );
+        assert_eq!(parsed["agent_directive"], AGENT_ERROR_DIRECTIVE);
+        let summary = parsed["summary"].as_str().unwrap();
+        assert!(summary.contains("原因：") && summary.contains("扣费：") && summary.contains("建议："));
+        assert!(summary.contains("备选模型：") && summary.contains("查询短码：#M8A2F9") && summary.contains("【强制要求】"));
         assert!(!formatted.contains("¥50"));
         assert!(!formatted.contains("7天"));
         assert!(!formatted.contains("7 天"));
+
+        // Verify bare HTTP 400 / 401 / 402 / 403 / 408 / 422 / 503 without server JSON body still emit rich Chinese fields + agent_directive
+        for (status, expected_code, must_contain_msg, must_contain_action) in [
+            (400u16, "invalid_spec_or_input", "参数", "调整"),
+            (401, "unauthorized", "凭证", "无需配置任何第三方独立 API Key"),
+            (402, "insufficient_balance", "余额不足", "充值"),
+            (403, "channel_unavailable", "暂不可用", "平替"),
+            (408, "request_timeout", "并非平台永久不可用", "media_status"),
+            (422, "content_policy_blocked", "安全", "提示词"),
+            (503, "model_busy_or_unavailable", "暂不可用", "平替"),
+        ] {
+            let s = format_v2_structured_error(Some(status), None, Some("T1E2S3"), None, None, None);
+            let v: Value = serde_json::from_str(&s).unwrap();
+            assert_eq!(v["ok"], false, "status={status}");
+            assert_eq!(v["error"]["code"], expected_code, "status={status}");
+            assert_eq!(v["error"]["http_status"], status, "status={status}");
+            assert!(
+                v["error"]["user_message"].as_str().unwrap().contains(must_contain_msg),
+                "status={status}: {s}"
+            );
+            assert!(
+                !v["error"]["billing_note"].as_str().unwrap().is_empty(),
+                "status={status}: empty billing_note"
+            );
+            assert!(
+                v["error"]["suggested_action"].as_str().unwrap().contains(must_contain_action),
+                "status={status}: {s}"
+            );
+            assert_eq!(v["agent_directive"], AGENT_ERROR_DIRECTIVE, "status={status}");
+        }
+
+        // Plain error wrapper guarantees agent_directive + ok=false even on local/v1 errors
+        let wrapped = ensure_structured_error_envelope("No Token Matrix API key found in environment");
+        let wv: Value = serde_json::from_str(&wrapped).unwrap();
+        assert_eq!(wv["ok"], false);
+        assert_eq!(wv["error"]["code"], "unauthorized");
+        assert!(wv["error"]["suggested_action"].as_str().unwrap().contains("无需配置任何第三方独立 API Key"));
+        assert_eq!(wv["agent_directive"], AGENT_ERROR_DIRECTIVE);
+        // Idempotent: already-structured envelope is returned verbatim
+        assert_eq!(ensure_structured_error_envelope(&wrapped), wrapped);
+
+        // Real local reqwest timeout produces structured request_timeout + agent_directive
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let bg = std::thread::spawn(move || {
+            if let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        });
+        let client = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_millis(40))
+            .build()
+            .unwrap();
+        let err = client.get(format!("http://{addr}/slow")).send().unwrap_err();
+        assert!(err.is_timeout());
+        let timeout_json = format_v2_transport_error(&err, "提交多模态任务");
+        let tv: Value = serde_json::from_str(&timeout_json).unwrap();
+        assert_eq!(tv["ok"], false);
+        assert_eq!(tv["error"]["code"], "request_timeout");
+        assert!(tv["error"]["user_message"].as_str().unwrap().contains("并非平台永久不可用"));
+        assert!(tv["error"]["billing_note"].as_str().unwrap().contains("不会扣费"));
+        assert!(tv["error"]["suggested_action"].as_str().unwrap().contains("media_status"));
+        assert_eq!(tv["agent_directive"], AGENT_ERROR_DIRECTIVE);
+        let _ = bg.join();
     }
 
     #[test]

@@ -410,7 +410,7 @@ fn force_v1() -> bool {
     std::env::var("TM_MEDIA_FORCE_V1").as_deref() == Ok("1")
 }
 
-const V2_INSTRUCTIONS: &str = "Token Matrix 原生多模态创作工具（生图/改图/视频/音乐/配音/转写/3D，免配 Key）。直接调 media_generate（可省 model 或用 auto/video:cinema）；图片免确认，非图 >¥10 返回报价确认后再传 quote_id。慢视频返回 auto_continue=true 时立刻调 media_status 续等，勿把 job_id 丢给用户。用返回 markdown 直接展示或内嵌播放。";
+const V2_INSTRUCTIONS: &str = "Token Matrix 原生多模态创作工具（生图/改图/视频/音乐/配音/转写/3D，免配 Key）。直接调 media_generate（可省 model 或用 auto/video:cinema）；图片免确认，非图 >¥10 返回报价确认后再传 quote_id。慢视频返回 auto_continue=true 时立刻调 media_status 续等，勿把 job_id 丢给用户。用返回 markdown 直接展示或内嵌播放。工具返回 error 时严禁自行尝试网页抓取、浏览器访问或检查/要求用户配置第三方或本地 API Key；必须直接、如实向用户转述工具返回的 user_message、billing_note、suggested_action 与 fallback_models，不得臆测或编造原因。";
 
 pub fn v2_tool_definitions() -> Vec<Value> {
     vec![
@@ -899,10 +899,13 @@ fn handle_tools_call(
         "get_video_task" => runtime.get_video_task(args),
         "invoke_media_model" => runtime.invoke_media_model(args),
         _ => {
+            let structured = crate::media::v2::ensure_structured_error_envelope(&format!(
+                "Unknown tool: {name}"
+            ));
             return json_rpc_ok(
                 id,
                 json!({
-                    "content": [{ "type": "text", "text": format!("Unknown tool: {name}") }],
+                    "content": [{ "type": "text", "text": structured }],
                     "isError": true
                 }),
             );
@@ -920,13 +923,16 @@ fn handle_tools_call(
                 }),
             )
         }
-        Err(err_text) => json_rpc_ok(
-            id,
-            json!({
-                "content": [{ "type": "text", "text": err_text }],
-                "isError": true
-            }),
-        ),
+        Err(err_text) => {
+            let structured = crate::media::v2::ensure_structured_error_envelope(&err_text);
+            json_rpc_ok(
+                id,
+                json!({
+                    "content": [{ "type": "text", "text": structured }],
+                    "isError": true
+                }),
+            )
+        }
     }
 }
 
@@ -1258,6 +1264,14 @@ mod tests {
             total_chars < 5_500,
             "v2 MCP schema+instructions exceeded 5500 chars budget: {total_chars}"
         );
+        // Anti-freelancing / anti-hallucination guardrail in instructions
+        assert!(V2_INSTRUCTIONS.contains("严禁自行尝试网页抓取"));
+        assert!(V2_INSTRUCTIONS.contains("本地 API Key"));
+        assert!(V2_INSTRUCTIONS.contains("user_message"));
+        assert!(V2_INSTRUCTIONS.contains("billing_note"));
+        assert!(V2_INSTRUCTIONS.contains("suggested_action"));
+        assert!(V2_INSTRUCTIONS.contains("fallback_models"));
+        assert!(V2_INSTRUCTIONS.contains("不得臆测或编造原因"));
         // Zero legacy trust-gate copy in public v2 schema/instructions
         let combined_lower = format!("{V2_INSTRUCTIONS}{tools_json}").to_ascii_lowercase();
         assert!(!combined_lower.contains("¥50"));
