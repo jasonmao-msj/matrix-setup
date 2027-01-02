@@ -255,6 +255,109 @@ fn progress_max_wait() -> Duration {
     Duration::from_secs(secs)
 }
 
+fn gateway_retry_base_ms() -> u64 {
+    std::env::var("TM_MEDIA_GATEWAY_RETRY_BASE_MS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .unwrap_or(1_000)
+}
+
+fn parse_short_retry_after_ms(resp: &Response) -> Option<u64> {
+    let secs = header_str(resp, "Retry-After")?.parse::<u64>().ok()?;
+    (1..=5).contains(&secs).then_some(secs * 1_000)
+}
+
+struct ReadGatewayResponse {
+    status: u16,
+    short_ref: Option<String>,
+    trace_id: Option<String>,
+    retry_after: Option<String>,
+    bytes: Vec<u8>,
+}
+
+/// 后端发版 2-3 秒容器重启期间零抖动重试：
+/// - 仅针对瞬态 502/503/504 与非超时网络断连/EOF；
+/// - 退避 1s -> 2s -> 4s（尊重 <=5s 的服务端 Retry-After）；
+/// - `POST /v2/media/jobs` 携带确定性 Idempotency-Key，仅在非业务 502/503/504 或断连时重试 1 次。
+fn send_with_restart_retry<F>(
+    max_retries: usize,
+    retry_structured_503: bool,
+    op_label: &str,
+    mut build_req: F,
+) -> Result<ReadGatewayResponse, String>
+where
+    F: FnMut() -> Result<RequestBuilder, String>,
+{
+    let base_ms = gateway_retry_base_ms();
+    for attempt in 0..=max_retries {
+        let req = build_req()?;
+        match req.send() {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                let short_ref = header_str(&resp, "X-TM-Short-Ref");
+                let trace_id = header_str(&resp, "X-TM-Trace-Id");
+                let retry_after = header_str(&resp, "Retry-After");
+                let retry_after_ms = parse_short_retry_after_ms(&resp);
+                let bytes = match read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES) {
+                    Ok(b) => b,
+                    Err(read_err) => {
+                        if attempt < max_retries {
+                            let delay = base_ms.saturating_mul(1u64 << attempt);
+                            std::thread::sleep(Duration::from_millis(delay));
+                            continue;
+                        }
+                        return Err(read_err);
+                    }
+                };
+                let is_transient_http = match status {
+                    502 | 504 => true,
+                    503 => {
+                        if retry_structured_503 {
+                            true
+                        } else {
+                            serde_json::from_slice::<Value>(&bytes)
+                                .ok()
+                                .and_then(|v| {
+                                    v.pointer("/error/code")
+                                        .and_then(Value::as_str)
+                                        .map(|s| !s.trim().is_empty())
+                                })
+                                != Some(true)
+                        }
+                    }
+                    _ => false,
+                };
+                if is_transient_http && attempt < max_retries {
+                    let default_delay = base_ms.saturating_mul(1u64 << attempt);
+                    let delay = if base_ms >= 1_000 {
+                        retry_after_ms.unwrap_or(default_delay)
+                    } else {
+                        default_delay
+                    };
+                    std::thread::sleep(Duration::from_millis(delay));
+                    continue;
+                }
+                return Ok(ReadGatewayResponse {
+                    status,
+                    short_ref,
+                    trace_id,
+                    retry_after,
+                    bytes,
+                });
+            }
+            Err(err) => {
+                if !err.is_timeout() && attempt < max_retries {
+                    let delay = base_ms.saturating_mul(1u64 << attempt);
+                    std::thread::sleep(Duration::from_millis(delay));
+                    continue;
+                }
+                return Err(format_v2_transport_error(&err, op_label));
+            }
+        }
+    }
+    unreachable!()
+}
+
 /// 校验 302 边缘下载重定向目标：
 /// - 默认仅放行 `https://media.token-matrix.com`（端口 443）；
 /// - 支持环境变量 `TM_MEDIA_ALLOWED_DOWNLOAD_HOST` 逗号分隔白名单（如 `media-staging.token-matrix.com` 或本地测试 `127.0.0.1:45678`）；
@@ -1230,25 +1333,19 @@ impl super::MediaRuntime {
             format!("/v2/media/catalog?{}", qs.join("&"))
         };
 
-        let resp = gw
-            .request(reqwest::Method::GET, &endpoint, "media_catalog", "catalog")?
-            .send()
-            .map_err(|e| format_v2_transport_error(&e, "查询多模态目录"))?;
-
-        let status = resp.status().as_u16();
-        let short_ref = header_str(&resp, "X-TM-Short-Ref");
-        let trace_id = header_str(&resp, "X-TM-Trace-Id");
-        let retry_after = header_str(&resp, "Retry-After");
-        let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
+        let res = send_with_restart_retry(3, true, "查询多模态目录", || {
+            gw.request(reqwest::Method::GET, &endpoint, "media_catalog", "catalog")
+        })?;
+        let status = res.status;
+        let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
 
         if !(200..300).contains(&status) {
             return Err(format_v2_structured_error(
                 Some(status),
                 parsed_opt.as_ref(),
-                short_ref.as_deref(),
-                trace_id.as_deref(),
-                retry_after.as_deref(),
+                res.short_ref.as_deref(),
+                res.trace_id.as_deref(),
+                res.retry_after.as_deref(),
                 gw.creds.api_key.as_deref(),
             ));
         }
@@ -1360,22 +1457,21 @@ impl super::MediaRuntime {
 
         let req_timeout = Duration::from_secs(wait_secs.saturating_add(5).min(45));
         let started = Instant::now();
-        let resp = gw
-            .request(reqwest::Method::POST, "/v2/media/jobs", "media_generate", "generate")?
-            .timeout(req_timeout)
-            .header("Content-Type", "application/json")
-            .header("Idempotency-Key", &idempotency_key)
-            .header("Prefer", format!("wait={wait_secs}"))
-            .body(canonical_body)
-            .send()
-            .map_err(|e| format_v2_transport_error(&e, "提交多模态任务"))?;
+        let res = send_with_restart_retry(1, false, "提交多模态任务", || {
+            Ok(gw
+                .request(reqwest::Method::POST, "/v2/media/jobs", "media_generate", "generate")?
+                .timeout(req_timeout)
+                .header("Content-Type", "application/json")
+                .header("Idempotency-Key", &idempotency_key)
+                .header("Prefer", format!("wait={wait_secs}"))
+                .body(canonical_body.clone()))
+        })?;
 
-        let status = resp.status().as_u16();
-        let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
-        let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
-        let retry_after = header_str(&resp, "Retry-After");
-        let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
+        let status = res.status;
+        let hdr_short_ref = res.short_ref;
+        let hdr_trace_id = res.trace_id;
+        let retry_after = res.retry_after;
+        let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
 
         // 处理 409 price_confirmation_required / price_exceeded（遵循 v1.5 确认规则，无 ¥50/7天门槛文案）
         if status == 409
@@ -1751,23 +1847,18 @@ impl super::MediaRuntime {
 
     fn fetch_v2_jobs_list(&self, gw: &V2Gateway, limit: u32) -> Result<Vec<Value>, String> {
         let endpoint = format!("/v2/media/jobs?limit={limit}");
-        let resp = gw
-            .request(reqwest::Method::GET, &endpoint, "media_status", "list_jobs")?
-            .send()
-            .map_err(|e| format_v2_transport_error(&e, "查询最近多模态任务列表"))?;
-        let status = resp.status().as_u16();
-        let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
-        let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
-        let retry_after = header_str(&resp, "Retry-After");
-        let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-        let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
+        let res = send_with_restart_retry(3, true, "查询最近多模态任务列表", || {
+            gw.request(reqwest::Method::GET, &endpoint, "media_status", "list_jobs")
+        })?;
+        let status = res.status;
+        let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
         if !(200..300).contains(&status) {
             return Err(format_v2_structured_error(
                 Some(status),
                 parsed_opt.as_ref(),
-                hdr_short_ref.as_deref(),
-                hdr_trace_id.as_deref(),
-                retry_after.as_deref(),
+                res.short_ref.as_deref(),
+                res.trace_id.as_deref(),
+                res.retry_after.as_deref(),
                 gw.creds.api_key.as_deref(),
             ));
         }
@@ -2625,28 +2716,24 @@ fn fetch_v2_job(gw: &V2Gateway, job_id: &str, wait_secs: u64) -> Result<Value, S
     } else {
         format!("/v2/media/jobs/{}", encode_path_segment(job_id))
     };
-    let mut req = gw.request(reqwest::Method::GET, &endpoint, "media_status", "poll")?;
-    if wait_secs > 0 {
-        req = req
-            .header("Prefer", format!("wait={wait_secs}"))
-            .timeout(Duration::from_secs(wait_secs.saturating_add(5).min(45)));
-    }
-    let resp = req
-        .send()
-        .map_err(|e| format_v2_transport_error(&e, "查询多模态任务状态"))?;
-    let status = resp.status().as_u16();
-    let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
-    let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
-    let retry_after = header_str(&resp, "Retry-After");
-    let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
-    let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
+    let res = send_with_restart_retry(3, true, "查询多模态任务状态", || {
+        let mut req = gw.request(reqwest::Method::GET, &endpoint, "media_status", "poll")?;
+        if wait_secs > 0 {
+            req = req
+                .header("Prefer", format!("wait={wait_secs}"))
+                .timeout(Duration::from_secs(wait_secs.saturating_add(5).min(45)));
+        }
+        Ok(req)
+    })?;
+    let status = res.status;
+    let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
     if !(200..300).contains(&status) {
         return Err(format_v2_structured_error(
             Some(status),
             parsed_opt.as_ref(),
-            hdr_short_ref.as_deref(),
-            hdr_trace_id.as_deref(),
-            retry_after.as_deref(),
+            res.short_ref.as_deref(),
+            res.trace_id.as_deref(),
+            res.retry_after.as_deref(),
             gw.creds.api_key.as_deref(),
         ));
     }

@@ -126,6 +126,7 @@ impl V2SessionClient {
             .env("TM_MEDIA_PROGRESS_INTERVAL_MS", "35")
             .env("TM_MEDIA_MAX_WAIT_SECS", "5")
             .env("TM_MEDIA_UPLOAD_RETRY_BASE_MS", "15")
+            .env("TM_MEDIA_GATEWAY_RETRY_BASE_MS", "15")
             .env_remove("TM_MEDIA_LEGACY_TOOLS")
             .env_remove("TM_MEDIA_FORCE_V1")
             .env_remove("TM_MEDIA_GATEWAY_URL")
@@ -1330,4 +1331,110 @@ fn v2_error_matrix_400_401_402_403_408_422_503_and_local_errors_emit_agent_direc
     assert!(unc_v["error"]["user_message"].as_str().unwrap().contains("UNC"));
     assert!(unc_v["error"]["billing_note"].as_str().unwrap().contains("未扣费"));
     assert!(unc_v["agent_directive"].as_str().unwrap().contains("【强制要求】"));
+}
+
+#[test]
+fn v2_zero_jitter_retry_survives_backend_deploy_502_503_on_status_and_post() {
+    let status_attempts = Arc::new(AtomicUsize::new(0));
+    let post_attempts = Arc::new(AtomicUsize::new(0));
+    let post_idemp_keys = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let st_get = status_attempts.clone();
+    let st_post = post_attempts.clone();
+    let st_keys = post_idemp_keys.clone();
+
+    let gw = spawn_header_mock_server(move |method, path, headers, _body| {
+        if method == "GET" && path == "/v2/media/jobs/mj_01DEPLOY/artifacts/0" {
+            return HttpReply::bytes(200, "video/mp4", FAKE_MP4);
+        }
+        if method == "GET" && path.starts_with("/v2/media/jobs/mj_01DEPLOY") {
+            let n = st_get.fetch_add(1, Ordering::SeqCst) + 1;
+            return match n {
+                1 => HttpReply::bytes(502, "text/html", b"502 Bad Gateway"),
+                2 => HttpReply::bytes(503, "text/plain", b"503 Service Unavailable"),
+                _ => HttpReply::json(
+                    200,
+                    json!({
+                        "job_id": "mj_01DEPLOY",
+                        "short_ref": "D2E3P4",
+                        "model": "demo-video-cinema",
+                        "modality": "video",
+                        "status": "succeeded",
+                        "progress": 100,
+                        "artifacts": [{
+                            "index": 0,
+                            "role": "primary",
+                            "modality": "video",
+                            "mime_type": "video/mp4",
+                            "download_url": "/v2/media/jobs/mj_01DEPLOY/artifacts/0"
+                        }],
+                        "billing": { "currency": "CNY", "charged_cny": "1.6000" }
+                    }),
+                ),
+            };
+        }
+        if method == "POST" && path == "/v2/media/jobs" {
+            st_keys
+                .lock()
+                .unwrap()
+                .push(headers.get("idempotency-key").cloned().unwrap_or_default());
+            let n = st_post.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 {
+                return HttpReply::bytes(502, "text/html", b"502 container restarting");
+            }
+            return HttpReply::json(
+                200,
+                json!({
+                    "job_id": "mj_01POSTRETRY",
+                    "short_ref": "P5R6T7",
+                    "model": "demo-image-pro",
+                    "modality": "image",
+                    "status": "succeeded",
+                    "artifacts": [{
+                        "index": 0,
+                        "role": "primary",
+                        "modality": "image",
+                        "mime_type": "image/png",
+                        "download_url": "/v2/media/jobs/mj_01POSTRETRY/artifacts/0"
+                    }],
+                    "billing": { "currency": "CNY", "charged_cny": "0.1000" }
+                }),
+            );
+        }
+        if method == "GET" && path == "/v2/media/jobs/mj_01POSTRETRY/artifacts/0" {
+            return HttpReply::bytes(200, "image/png", TINY_PNG);
+        }
+        HttpReply::json(404, json!({}))
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let mut client = V2SessionClient::start(tmp.path(), &gw.base_url, &[]);
+
+    // 1. media_status survives 502 -> 503 -> 200 transparently and saves .mp4
+    let (_, is_err, text) = client.call_tool_raw(
+        1,
+        "media_status",
+        json!({ "job_id": "mj_01DEPLOY", "wait": true }),
+        None,
+    );
+    assert!(!is_err, "{text}");
+    assert_eq!(status_attempts.load(Ordering::SeqCst), 3);
+    let out: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(out["status"], "succeeded");
+    assert_eq!(out["short_ref"], "#D2E3P4");
+    assert_eq!(fs::read(out["output_path"].as_str().unwrap()).unwrap(), FAKE_MP4);
+
+    // 2. POST /v2/media/jobs survives transient 502 with 1 retry carrying identical Idempotency-Key
+    let (_, is_err2, text2) = client.call_tool_raw(
+        2,
+        "media_generate",
+        json!({ "prompt": "deploy resilient" }),
+        None,
+    );
+    assert!(!is_err2, "{text2}");
+    assert_eq!(post_attempts.load(Ordering::SeqCst), 2);
+    let keys = post_idemp_keys.lock().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0], keys[1], "POST retry MUST reuse exact same Idempotency-Key");
+    assert!(keys[0].starts_with("tm-g-"));
 }
