@@ -28,12 +28,13 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.codex", "~/.claude", "~/.gemini", "~/.cc-switch", "$MANAGED_BIN_DIR"]
+      "paths": ["~/.codex", "~/.claude", "~/.gemini", "~/.grok", "~/.cc-switch", "$MANAGED_BIN_DIR"]
     },
     {
       "block": "write_file",
       "path": "~/.codex/config.toml",
-      "fixture": "codex-legacy-missing-imagegen.toml"
+      "fixture": "codex-legacy-missing-imagegen.toml",
+      "expandGatewayUrl": true
     },
     {
       "block": "seed_ccswitch_db",

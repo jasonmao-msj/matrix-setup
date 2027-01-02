@@ -2254,3 +2254,79 @@ test("媒体分页验收必须提示重查并保证重查后无重漏", async ()
     await cleanup();
   }
 });
+
+test("write_file expandGatewayUrl 在云端 Mock 网关下展开为回环地址且真机默认回退主站", async () => {
+  const { ctx, cleanup } = await makeIsolatedCtx();
+  try {
+    const defaultWrite = await runBlock(
+      "setup",
+      {
+        block: "write_file",
+        path: "~/.codex/config.toml",
+        fixture: "codex-legacy-missing-imagegen.toml",
+        expandGatewayUrl: true,
+      },
+      ctx
+    );
+    assert.equal(defaultWrite.ok, true, defaultWrite.detail);
+    const defaultToml = await fs.readFile(path.join(ctx.homeDir, ".codex", "config.toml"), "utf8");
+    assert.ok(
+      defaultToml.includes('base_url = "https://token-matrix.com"'),
+      `无 Mock 网关时应回退官方主站地址，实际:\n${defaultToml}`
+    );
+
+    let observedToml = "";
+    let observedGateway = "";
+    const report = await executeSingleCase(
+      {
+        schemaVersion: 1,
+        id: "T-b22-expand-gateway",
+        title: "cloud-auto Mock 网关先于 setup 展开夹具网关地址",
+        scene: "B-老用户脏电脑",
+        tier: "device-core",
+        status: "active",
+        platforms: ["windows", "macos", "linux"],
+        cloudAuto: true,
+        setup: [
+          { block: "snapshot_home_paths", paths: ["~/.codex"] },
+          {
+            block: "write_file",
+            path: "~/.codex/config.toml",
+            fixture: "codex-legacy-missing-imagegen.toml",
+            expandGatewayUrl: true,
+          },
+        ],
+        action: { mode: "autorun", steps: ["mock action"] },
+        verifyAuto: [],
+        cleanup: [{ block: "restore_home_snapshot" }],
+      },
+      {
+        cloudMode: true,
+        contextOptions: {
+          homeDir: ctx.homeDir,
+          managedBinDir: ctx.managedBinDir,
+          appLogFile: ctx.appLogFile,
+          componentCacheDir: ctx.componentCacheDir,
+          tmpDir: ctx.tmpDir,
+        },
+        actionRunner: async (_caseData, caseCtx) => {
+          observedGateway = String(caseCtx.childEnv.TOKEN_MATRIX_GATEWAY_URL || "");
+          observedToml = await fs.readFile(
+            path.join(caseCtx.homeDir, ".codex", "config.toml"),
+            "utf8"
+          );
+          return { ok: true, detail: "ok" };
+        },
+        logger: () => {},
+      }
+    );
+    assert.equal(report.status, "PASS", JSON.stringify(report));
+    assert.match(observedGateway, /^http:\/\/127\.0\.0\.1:\d+$/);
+    assert.ok(
+      observedToml.includes(`base_url = "${observedGateway}"`),
+      `cloud-auto Mock 网关应早于 setup 写入夹具，期望 ${observedGateway}，实际:\n${observedToml}`
+    );
+  } finally {
+    await cleanup();
+  }
+});

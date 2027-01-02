@@ -27,7 +27,7 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["~/.gemini", "~/.cc-switch"]
+      "paths": ["~/.claude", "~/.codex", "~/.gemini", "~/.grok", "~/.cc-switch"]
     },
     {
       "block": "write_file",

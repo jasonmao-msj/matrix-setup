@@ -453,6 +453,7 @@ export async function executeSingleCase(
             "~/.claude",
             "~/.codex",
             "~/.gemini",
+            "~/.grok",
             "~/.cc-switch",
             "$MANAGED_BIN_DIR",
             "$CODEX_BIN_DIR",
@@ -466,17 +467,10 @@ export async function executeSingleCase(
       }
     }
 
-    for (const call of setupList) {
-      const res = await runBlock("setup", call, ctx);
-      setupResults.push({ block: call.block, ...res });
-      if (!res.ok) {
-        throw new Error(`setup 积木 ${call.block} 失败: ${res.detail}`);
-      }
-    }
-
-    // In --cloud mode, automatically supply 0-cost local Mock gateway/site & local thin components origin
-    // for cases that do not declare their own mock servers (unless --live-gateway or live AI is requested)
-    if (cloudMode && !liveGateway && caseData.aiMode !== "live") {
+    // In --cloud mode, start 0-cost local Mock gateway before setup blocks when the case does not
+    // declare its own gateway, so fixtures referencing $GATEWAY_URL resolve to the active Mock URL.
+    const autoCloudMock = cloudMode && !liveGateway && caseData.aiMode !== "live";
+    if (autoCloudMock) {
       const hasExplicitGateway = setupList.some((s) => s.block === "start_mock_gateway");
       if (!hasExplicitGateway) {
         const gwRes = await runBlock(
@@ -494,7 +488,17 @@ export async function executeSingleCase(
           throw new Error(`云端自动 Mock 网关启动失败: ${gwRes.detail}`);
         }
       }
+    }
 
+    for (const call of setupList) {
+      const res = await runBlock("setup", call, ctx);
+      setupResults.push({ block: call.block, ...res });
+      if (!res.ok) {
+        throw new Error(`setup 积木 ${call.block} 失败: ${res.detail}`);
+      }
+    }
+
+    if (autoCloudMock) {
       const effectiveComponentsDir = componentsDir || process.env.TM_THIN_COMPONENTS_DIR || "";
       const hasExplicitDownload = setupList.some(
         (s) => s.block === "start_mock_download_origin"

@@ -41,6 +41,12 @@ export const writeFileBlock = {
     if (params.executable !== undefined && typeof params.executable !== "boolean") {
       errors.push("executable 必须为布尔值");
     }
+    if (
+      params.expandGatewayUrl !== undefined &&
+      typeof params.expandGatewayUrl !== "boolean"
+    ) {
+      errors.push("expandGatewayUrl 必须为布尔值");
+    }
     const sourceCount = Number(hasFixture) + Number(hasContent) + Number(hasCopyNode);
     if (sourceCount !== 1) {
       errors.push("fixture、content 与 copyNodeExecutable 必须且只能提供其一");
@@ -63,26 +69,41 @@ export const writeFileBlock = {
       };
     }
 
+    const expandGatewayUrl = params.expandGatewayUrl === true;
+    const gatewayUrl = expandGatewayUrl
+      ? String(ctx.childEnv?.TOKEN_MATRIX_GATEWAY_URL || "https://token-matrix.com")
+          .trim()
+          .replace(/\/+$/, "")
+      : "";
+
     if (params.fixture) {
       const fixturePath = resolveFixturePath(params.fixture, ctx);
-      const bytes = fs.readFileSync(fixturePath);
-      fs.writeFileSync(targetPath, bytes);
+      if (expandGatewayUrl) {
+        const text = fs.readFileSync(fixturePath, "utf8").replaceAll("$GATEWAY_URL", gatewayUrl);
+        fs.writeFileSync(targetPath, text, "utf8");
+      } else {
+        const bytes = fs.readFileSync(fixturePath);
+        fs.writeFileSync(targetPath, bytes);
+      }
       if (params.executable && !ctx.isWindows) {
         fs.chmodSync(targetPath, 0o755);
       }
       return {
         ok: true,
-        detail: `已将夹具 ${params.fixture} (${bytes.length}B) 写入 ${targetPath}`,
+        detail: `已将夹具 ${params.fixture} 写入 ${targetPath}${expandGatewayUrl ? ` (gateway=${gatewayUrl})` : ""}`,
       };
     }
 
-    fs.writeFileSync(targetPath, params.content, "utf8");
+    const content = expandGatewayUrl
+      ? params.content.replaceAll("$GATEWAY_URL", gatewayUrl)
+      : params.content;
+    fs.writeFileSync(targetPath, content, "utf8");
     if (params.executable && !ctx.isWindows) {
       fs.chmodSync(targetPath, 0o755);
     }
     return {
       ok: true,
-      detail: `已写入文件 ${targetPath} (${Buffer.byteLength(params.content, "utf8")}B)`,
+      detail: `已写入文件 ${targetPath} (${Buffer.byteLength(content, "utf8")}B)`,
     };
   },
 };

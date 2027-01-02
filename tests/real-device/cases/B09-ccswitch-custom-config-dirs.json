@@ -19,6 +19,10 @@
     {
       "block": "snapshot_home_paths",
       "paths": [
+        "~/.claude",
+        "~/.codex",
+        "~/.gemini",
+        "~/.grok",
         "~/.cc-switch",
         "~/.tm-custom-claude",
         "~/.tm-custom-codex",

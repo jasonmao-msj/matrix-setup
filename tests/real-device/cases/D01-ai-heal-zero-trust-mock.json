@@ -21,7 +21,7 @@
   "setup": [
     {
       "block": "snapshot_home_paths",
-      "paths": ["$MANAGED_BIN_DIR", "~/.claude"]
+      "paths": ["$MANAGED_BIN_DIR", "~/.claude", "~/.codex", "~/.gemini", "~/.grok", "~/.cc-switch"]
     },
     {
       "block": "start_mock_gateway",
