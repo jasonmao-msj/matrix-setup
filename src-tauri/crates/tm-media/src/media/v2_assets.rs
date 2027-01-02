@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::blocking::{Body, Client};
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,8 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use super::{
     detect_media_format, has_windows_drive_prefix, percent_decode_path, write_atomic,
 };
-use crate::credentials::{current_home_dir, is_loopback_url};
+use crate::blackbox::{self, AssetMeta, BlackboxEvent, extract_safe_ext_hint};
+use crate::credentials::{Host, current_home_dir, is_loopback_url};
 
 pub(super) const MAX_UPLOAD_BYTES: u64 = 100 * 1024 * 1024; // 100 MiB
 pub(super) const IMAGE_RESIZE_MAX_BYTES: u64 = 8 * 1024 * 1024; // 8 MiB
@@ -34,9 +35,25 @@ pub(super) struct PreparedLocalAsset {
     pub(super) effective_path: PathBuf,
     pub(super) _temp_guard: Option<tempfile::NamedTempFile>,
     pub(super) ext: String,
+    pub(super) orig_ext: String,
+    pub(super) converted: bool,
     pub(super) mime_type: String,
     pub(super) size_bytes: u64,
     pub(super) sha256: String,
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct AssetFailureInfo {
+    pub(super) stage: &'static str,
+    pub(super) http_status: Option<u16>,
+    pub(super) cf_ray: Option<String>,
+    pub(super) error_class: &'static str,
+    pub(super) error_code: &'static str,
+    pub(super) local_err: String,
+    pub(super) ext_hint: Option<String>,
+    pub(super) total_bytes: u64,
+    pub(super) converted: bool,
+    pub(super) message: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -199,29 +216,87 @@ pub(super) fn clean_and_resolve_local_path(raw: &str) -> Result<PathBuf, String>
 }
 
 /// 校验路径指向可读普通文件（允许指向普通文件的符号链接，拒绝目录、空文件、超大文件与 UNC 目标）。
+#[cfg(test)]
 fn validate_regular_local_file(path: &Path) -> Result<(PathBuf, u64), String> {
+    validate_regular_local_file_detailed(path).map_err(|(msg, _, _, _, _)| msg)
+}
+
+fn validate_regular_local_file_detailed(
+    path: &Path,
+) -> Result<(PathBuf, u64), (String, &'static str, &'static str, &'static str, u64)> {
     if is_unc_path_str(&path.to_string_lossy()) {
-        return Err("安全策略拦截：不支持 UNC 网络共享路径。".into());
-    }
-    let meta = fs::metadata(path)
-        .map_err(|e| format!("无法访问本地素材 '{}'：{e}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("本地素材 '{}' 不是普通文件。", path.display()));
-    }
-    if meta.len() == 0 {
-        return Err(format!("本地素材 '{}' 为空文件（0 字节）。", path.display()));
-    }
-    if meta.len() > MAX_UPLOAD_BYTES {
-        return Err(format!(
-            "本地素材 '{}' 超过单文件 100 MiB 上限（当前 {:.1} MiB）。",
-            path.display(),
-            meta.len() as f64 / (1024.0 * 1024.0)
+        return Err((
+            "安全策略拦截：不支持 UNC 网络共享路径。".into(),
+            "security_blocked",
+            "UNC_PATH_BLOCKED",
+            "unc_path_blocked",
+            0,
         ));
     }
-    let canonical = fs::canonicalize(path)
-        .map_err(|e| format!("解析本地素材路径 '{}' 失败：{e}", path.display()))?;
+    let meta = fs::metadata(path).map_err(|e| {
+        let (cls, code, local) = match e.kind() {
+            std::io::ErrorKind::NotFound => ("local_error", "ASSET_NOT_FOUND", "file_not_found"),
+            std::io::ErrorKind::PermissionDenied => {
+                ("local_error", "ASSET_PERMISSION_DENIED", "permission_denied")
+            }
+            _ => ("io_error", "ASSET_STAT_FAILED", "stat_failed"),
+        };
+        (
+            format!("无法访问本地素材 '{}'：{e}", path.display()),
+            cls,
+            code,
+            local,
+            0,
+        )
+    })?;
+    if !meta.is_file() {
+        return Err((
+            format!("本地素材 '{}' 不是普通文件。", path.display()),
+            "local_error",
+            "ASSET_NOT_REGULAR_FILE",
+            "not_regular_file",
+            meta.len(),
+        ));
+    }
+    if meta.len() == 0 {
+        return Err((
+            format!("本地素材 '{}' 为空文件（0 字节）。", path.display()),
+            "local_error",
+            "ASSET_EMPTY",
+            "empty_file",
+            0,
+        ));
+    }
+    if meta.len() > MAX_UPLOAD_BYTES {
+        return Err((
+            format!(
+                "本地素材 '{}' 超过单文件 100 MiB 上限（当前 {:.1} MiB）。",
+                path.display(),
+                meta.len() as f64 / (1024.0 * 1024.0)
+            ),
+            "local_error",
+            "ASSET_TOO_LARGE",
+            "file_too_large",
+            meta.len(),
+        ));
+    }
+    let canonical = fs::canonicalize(path).map_err(|e| {
+        (
+            format!("解析本地素材路径 '{}' 失败：{e}", path.display()),
+            "io_error",
+            "ASSET_CANONICALIZE_FAILED",
+            "canonicalize_failed",
+            meta.len(),
+        )
+    })?;
     if is_unc_path_str(&canonical.to_string_lossy()) {
-        return Err("安全策略拦截：符号链接指向 UNC 网络路径，已拒绝读取。".into());
+        return Err((
+            "安全策略拦截：符号链接指向 UNC 网络路径，已拒绝读取。".into(),
+            "security_blocked",
+            "UNC_PATH_BLOCKED",
+            "unc_symlink_blocked",
+            meta.len(),
+        ));
     }
     Ok((canonical, meta.len()))
 }
@@ -473,31 +548,264 @@ fn is_supported_upload_ext(ext: &str) -> bool {
     )
 }
 
+fn classify_clean_path_error(err: &str) -> (&'static str, &'static str, &'static str) {
+    if err.contains("UNC") {
+        ("security_blocked", "UNC_PATH_BLOCKED", "unc_path_blocked")
+    } else if err.contains("协议") {
+        ("security_blocked", "UNSUPPORTED_SCHEME", "unsupported_scheme")
+    } else {
+        ("local_error", "INVALID_LOCAL_PATH", "invalid_local_path")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_asset_blackbox(
+    host: Option<Host>,
+    op: &str,
+    stage: &str,
+    ok: bool,
+    http_status: Option<u16>,
+    cf_ray: Option<&str>,
+    error_class: Option<&str>,
+    error_code: Option<&str>,
+    elapsed_ms: u64,
+    ext_hint: Option<&str>,
+    converted: bool,
+    total_bytes: u64,
+    local_err: Option<&str>,
+) {
+    let mut ev = BlackboxEvent::new(host, "media_generate", stage, ok);
+    ev.op = Some(op.to_string());
+    ev.http_status = http_status;
+    ev.cf_ray = cf_ray.map(ToString::to_string);
+    ev.error_class = error_class.map(ToString::to_string);
+    ev.error_code = error_code.map(ToString::to_string);
+    ev.elapsed_ms = elapsed_ms;
+    ev.asset_meta = Some(AssetMeta {
+        count: 1,
+        exts: ext_hint.map(|e| vec![e.to_string()]).unwrap_or_default(),
+        converted,
+        total_bytes,
+        local_err: local_err.map(ToString::to_string),
+    });
+    blackbox::record(ev);
+}
+
 /// 清洗路径 + 预处理（HEIC 转 JPEG / 超大图片缩放）+ 64KB 流式 SHA-256。
+#[cfg(test)]
 pub(super) fn prepare_local_asset(raw: &str) -> Result<PreparedLocalAsset, String> {
-    let resolved = clean_and_resolve_local_path(raw)?;
-    let (canonical, orig_size) = validate_regular_local_file(&resolved)?;
-    let header = read_header_sample(&canonical)?;
+    prepare_local_asset_with_host(raw, None).map_err(|e| e.message)
+}
+
+pub(super) fn prepare_local_asset_with_host(
+    raw: &str,
+    host: Option<Host>,
+) -> Result<PreparedLocalAsset, AssetFailureInfo> {
+    let started = Instant::now();
+    let raw_ext_hint = extract_safe_ext_hint(raw);
+
+    let resolved = match clean_and_resolve_local_path(raw) {
+        Ok(p) => p,
+        Err(msg) => {
+            let (cls, code, local) = classify_clean_path_error(&msg);
+            emit_asset_blackbox(
+                host,
+                "asset_prepare",
+                "asset_path_clean",
+                false,
+                None,
+                None,
+                Some(cls),
+                Some(code),
+                started.elapsed().as_millis() as u64,
+                raw_ext_hint.as_deref(),
+                false,
+                0,
+                Some(local),
+            );
+            return Err(AssetFailureInfo {
+                stage: "asset_path_clean",
+                http_status: None,
+                cf_ray: None,
+                error_class: cls,
+                error_code: code,
+                local_err: local.to_string(),
+                ext_hint: raw_ext_hint,
+                total_bytes: 0,
+                converted: false,
+                message: msg,
+            });
+        }
+    };
+
+    let (canonical, orig_size) = match validate_regular_local_file_detailed(&resolved) {
+        Ok(pair) => pair,
+        Err((msg, cls, code, local, observed_bytes)) => {
+            emit_asset_blackbox(
+                host,
+                "asset_prepare",
+                "asset_validate",
+                false,
+                None,
+                None,
+                Some(cls),
+                Some(code),
+                started.elapsed().as_millis() as u64,
+                raw_ext_hint.as_deref(),
+                false,
+                observed_bytes,
+                Some(local),
+            );
+            return Err(AssetFailureInfo {
+                stage: "asset_validate",
+                http_status: None,
+                cf_ray: None,
+                error_class: cls,
+                error_code: code,
+                local_err: local.to_string(),
+                ext_hint: raw_ext_hint,
+                total_bytes: observed_bytes,
+                converted: false,
+                message: msg,
+            });
+        }
+    };
+
+    let header = match read_header_sample(&canonical) {
+        Ok(h) => h,
+        Err(msg) => {
+            emit_asset_blackbox(
+                host,
+                "asset_prepare",
+                "asset_validate",
+                false,
+                None,
+                None,
+                Some("io_error"),
+                Some("ASSET_READ_FAILED"),
+                started.elapsed().as_millis() as u64,
+                raw_ext_hint.as_deref(),
+                false,
+                orig_size,
+                Some("read_failed"),
+            );
+            return Err(AssetFailureInfo {
+                stage: "asset_validate",
+                http_status: None,
+                cf_ray: None,
+                error_class: "io_error",
+                error_code: "ASSET_READ_FAILED",
+                local_err: "read_failed".to_string(),
+                ext_hint: raw_ext_hint,
+                total_bytes: orig_size,
+                converted: false,
+                message: msg,
+            });
+        }
+    };
 
     let mut effective_path = canonical.clone();
     let mut temp_guard: Option<tempfile::NamedTempFile> = None;
+    let mut converted = false;
+    let mut orig_ext = raw_ext_hint.clone();
 
     if is_heic_file(&canonical, &header) {
+        orig_ext = Some("heic".to_string());
+        let heic_started = Instant::now();
         #[cfg(target_os = "macos")]
         {
-            let tmp = run_macos_sips_to_jpeg(&canonical, IMAGE_RESIZE_MAX_DIM, 88)?;
-            effective_path = tmp.path().to_path_buf();
-            temp_guard = Some(tmp);
+            match run_macos_sips_to_jpeg(&canonical, IMAGE_RESIZE_MAX_DIM, 88) {
+                Ok(tmp) => {
+                    let out_bytes = fs::metadata(tmp.path()).map(|m| m.len()).unwrap_or(orig_size);
+                    converted = true;
+                    effective_path = tmp.path().to_path_buf();
+                    temp_guard = Some(tmp);
+                    emit_asset_blackbox(
+                        host,
+                        "asset_heic_convert",
+                        "asset_heic_convert",
+                        true,
+                        None,
+                        None,
+                        None,
+                        None,
+                        heic_started.elapsed().as_millis() as u64,
+                        Some("heic"),
+                        true,
+                        out_bytes,
+                        None,
+                    );
+                }
+                Err(msg) => {
+                    emit_asset_blackbox(
+                        host,
+                        "asset_heic_convert",
+                        "asset_heic_convert",
+                        false,
+                        None,
+                        None,
+                        Some("local_error"),
+                        Some("HEIC_CONVERT_FAILED"),
+                        heic_started.elapsed().as_millis() as u64,
+                        Some("heic"),
+                        false,
+                        orig_size,
+                        Some("heic_convert_failed"),
+                    );
+                    return Err(AssetFailureInfo {
+                        stage: "asset_heic_convert",
+                        http_status: None,
+                        cf_ray: None,
+                        error_class: "local_error",
+                        error_code: "HEIC_CONVERT_FAILED",
+                        local_err: "heic_convert_failed".to_string(),
+                        ext_hint: Some("heic".to_string()),
+                        total_bytes: orig_size,
+                        converted: false,
+                        message: msg,
+                    });
+                }
+            }
         }
         #[cfg(not(target_os = "macos"))]
         {
-            return Err(
-                "当前系统暂不支持直接转码 HEIC/HEIF 图片，请先转为 JPG 或 PNG 后再上传。".into(),
+            let msg =
+                "当前系统暂不支持直接转码 HEIC/HEIF 图片，请先转为 JPG 或 PNG 后再上传。"
+                    .to_string();
+            emit_asset_blackbox(
+                host,
+                "asset_heic_convert",
+                "asset_heic_convert",
+                false,
+                None,
+                None,
+                Some("local_error"),
+                Some("HEIC_UNSUPPORTED_OS"),
+                heic_started.elapsed().as_millis() as u64,
+                Some("heic"),
+                false,
+                orig_size,
+                Some("heic_unsupported_os"),
             );
+            return Err(AssetFailureInfo {
+                stage: "asset_heic_convert",
+                http_status: None,
+                cf_ray: None,
+                error_class: "local_error",
+                error_code: "HEIC_UNSUPPORTED_OS",
+                local_err: "heic_unsupported_os".to_string(),
+                ext_hint: Some("heic".to_string()),
+                total_bytes: orig_size,
+                converted: false,
+                message: msg,
+            });
         }
     } else {
         let ext_hint = canonical.extension().and_then(|e| e.to_str());
         let (ext, _) = detect_media_format(&header, None, None, None, ext_hint);
+        if orig_ext.is_none() {
+            orig_ext = Some(ext.to_string());
+        }
         let is_image = matches!(ext, "png" | "jpg" | "webp" | "gif");
         if is_image {
             let dims = sniff_image_dimensions(&canonical, &header);
@@ -519,12 +827,14 @@ pub(super) fn prepare_local_asset(raw: &str) -> Result<PreparedLocalAsset, Strin
                         }
                         effective_path = tmp.path().to_path_buf();
                         temp_guard = Some(tmp);
+                        converted = true;
                     } else if ext == "png"
                         && let Ok(tmp) =
                             resize_png_with_image_crate(&canonical, IMAGE_RESIZE_MAX_DIM)
                     {
                         effective_path = tmp.path().to_path_buf();
                         temp_guard = Some(tmp);
+                        converted = true;
                     }
                 }
                 #[cfg(not(target_os = "macos"))]
@@ -535,29 +845,148 @@ pub(super) fn prepare_local_asset(raw: &str) -> Result<PreparedLocalAsset, Strin
                     {
                         effective_path = tmp.path().to_path_buf();
                         temp_guard = Some(tmp);
+                        converted = true;
                     }
                 }
             }
         }
     }
 
-    let final_header = read_header_sample(&effective_path)?;
+    let final_header = match read_header_sample(&effective_path) {
+        Ok(h) => h,
+        Err(msg) => {
+            emit_asset_blackbox(
+                host,
+                "asset_prepare",
+                "asset_validate",
+                false,
+                None,
+                None,
+                Some("io_error"),
+                Some("ASSET_READ_FAILED"),
+                started.elapsed().as_millis() as u64,
+                orig_ext.as_deref(),
+                converted,
+                orig_size,
+                Some("read_failed"),
+            );
+            return Err(AssetFailureInfo {
+                stage: "asset_validate",
+                http_status: None,
+                cf_ray: None,
+                error_class: "io_error",
+                error_code: "ASSET_READ_FAILED",
+                local_err: "read_failed".to_string(),
+                ext_hint: orig_ext,
+                total_bytes: orig_size,
+                converted,
+                message: msg,
+            });
+        }
+    };
     let ext_hint = effective_path.extension().and_then(|e| e.to_str());
     let (ext, mime_type) = detect_media_format(&final_header, None, None, None, ext_hint);
     if !is_supported_upload_ext(ext) {
-        return Err(format!(
+        let msg = format!(
             "不支持的素材文件类型（检测到 .{ext} / {mime_type}），请传入常见图片、视频或音频文件。"
-        ));
+        );
+        emit_asset_blackbox(
+            host,
+            "asset_prepare",
+            "asset_validate",
+            false,
+            None,
+            None,
+            Some("local_error"),
+            Some("ASSET_UNSUPPORTED_TYPE"),
+            started.elapsed().as_millis() as u64,
+            orig_ext.as_deref().or(Some(ext)),
+            converted,
+            orig_size,
+            Some("unsupported_ext"),
+        );
+        return Err(AssetFailureInfo {
+            stage: "asset_validate",
+            http_status: None,
+            cf_ray: None,
+            error_class: "local_error",
+            error_code: "ASSET_UNSUPPORTED_TYPE",
+            local_err: "unsupported_ext".to_string(),
+            ext_hint: orig_ext.or_else(|| Some(ext.to_string())),
+            total_bytes: orig_size,
+            converted,
+            message: msg,
+        });
     }
-    let (sha256, size_bytes) = streaming_sha256_file(&effective_path)?;
+    let (sha256, size_bytes) = match streaming_sha256_file(&effective_path) {
+        Ok(pair) => pair,
+        Err(msg) => {
+            emit_asset_blackbox(
+                host,
+                "asset_prepare",
+                "asset_validate",
+                false,
+                None,
+                None,
+                Some("io_error"),
+                Some("ASSET_HASH_FAILED"),
+                started.elapsed().as_millis() as u64,
+                orig_ext.as_deref().or(Some(ext)),
+                converted,
+                orig_size,
+                Some("hash_failed"),
+            );
+            return Err(AssetFailureInfo {
+                stage: "asset_validate",
+                http_status: None,
+                cf_ray: None,
+                error_class: "io_error",
+                error_code: "ASSET_HASH_FAILED",
+                local_err: "hash_failed".to_string(),
+                ext_hint: orig_ext.or_else(|| Some(ext.to_string())),
+                total_bytes: orig_size,
+                converted,
+                message: msg,
+            });
+        }
+    };
     if size_bytes == 0 || size_bytes > MAX_UPLOAD_BYTES {
-        return Err("预处理后的素材大小超出允许范围（0 ~ 100 MiB）。".into());
+        let msg = "预处理后的素材大小超出允许范围（0 ~ 100 MiB）。".to_string();
+        emit_asset_blackbox(
+            host,
+            "asset_prepare",
+            "asset_validate",
+            false,
+            None,
+            None,
+            Some("local_error"),
+            Some("ASSET_TOO_LARGE"),
+            started.elapsed().as_millis() as u64,
+            orig_ext.as_deref().or(Some(ext)),
+            converted,
+            size_bytes,
+            Some("file_too_large"),
+        );
+        return Err(AssetFailureInfo {
+            stage: "asset_validate",
+            http_status: None,
+            cf_ray: None,
+            error_class: "local_error",
+            error_code: "ASSET_TOO_LARGE",
+            local_err: "file_too_large".to_string(),
+            ext_hint: orig_ext.or_else(|| Some(ext.to_string())),
+            total_bytes: size_bytes,
+            converted,
+            message: msg,
+        });
     }
 
     Ok(PreparedLocalAsset {
         effective_path,
         _temp_guard: temp_guard,
         ext: ext.to_string(),
+        orig_ext: orig_ext.unwrap_or_else(|| ext.to_string()),
+        converted,
         mime_type: mime_type.to_string(),
         size_bytes,
         sha256,
@@ -655,15 +1084,63 @@ fn is_forbidden_r2_header(name: &str) -> bool {
 /// - 300s 超时、`redirect::Policy::none()`；
 /// - 精准 `Content-Length` 与 `Content-Type`；
 /// - 绝不发送 `Authorization`、`X-Api-Key` 或任何 `X-TM-*` 请求头；
-/// - 瞬态失败 3× 指数退避重试。
-pub(super) fn stream_put_to_presigned_url(
+/// - 瞬态失败 3× 指数退避重试；失败时写入脱敏黑匣子。
+pub(super) fn stream_put_to_presigned_url_with_context(
     upload_url: &str,
-    file_path: &Path,
-    size_bytes: u64,
-    mime_type: &str,
+    asset: &PreparedLocalAsset,
     extra_headers: Option<&serde_json::Map<String, Value>>,
-) -> Result<(), String> {
-    let parsed_url = validate_presigned_upload_url(upload_url)?;
+    host: Option<Host>,
+) -> Result<(), AssetFailureInfo> {
+    let started = Instant::now();
+    let make_err = |http_status: Option<u16>,
+                    cf_ray: Option<String>,
+                    error_class: &'static str,
+                    error_code: &'static str,
+                    local_err: String,
+                    message: String|
+     -> AssetFailureInfo {
+        emit_asset_blackbox(
+            host,
+            "asset_r2_put",
+            "asset_r2_put",
+            false,
+            http_status,
+            cf_ray.as_deref(),
+            Some(error_class),
+            Some(error_code),
+            started.elapsed().as_millis() as u64,
+            Some(&asset.orig_ext),
+            asset.converted,
+            asset.size_bytes,
+            Some(&local_err),
+        );
+        AssetFailureInfo {
+            stage: "asset_r2_put",
+            http_status,
+            cf_ray,
+            error_class,
+            error_code,
+            local_err,
+            ext_hint: Some(asset.orig_ext.clone()),
+            total_bytes: asset.size_bytes,
+            converted: asset.converted,
+            message,
+        }
+    };
+
+    let parsed_url = match validate_presigned_upload_url(upload_url) {
+        Ok(u) => u,
+        Err(msg) => {
+            return Err(make_err(
+                None,
+                None,
+                "security_blocked",
+                "PRESIGNED_URL_INVALID",
+                "presigned_url_invalid".to_string(),
+                msg,
+            ));
+        }
+    };
     let mut builder = Client::builder()
         .user_agent(format!("tm-media/{}", env!("CARGO_PKG_VERSION")))
         .redirect(reqwest::redirect::Policy::none())
@@ -671,16 +1148,42 @@ pub(super) fn stream_put_to_presigned_url(
     if is_loopback_url(upload_url) {
         builder = builder.no_proxy();
     }
-    let client = builder
-        .build()
-        .map_err(|e| format!("初始化上传客户端失败：{e}"))?;
+    let client = match builder.build() {
+        Ok(c) => c,
+        Err(e) => {
+            return Err(make_err(
+                None,
+                None,
+                "local_error",
+                "R2_CLIENT_INIT_FAILED",
+                "client_init_failed".to_string(),
+                format!("初始化上传客户端失败：{e}"),
+            ));
+        }
+    };
 
     let base_delay_ms = upload_retry_base_ms();
     let mut last_err = String::new();
+    let mut last_status: Option<u16> = None;
+    let mut last_cf_ray: Option<String> = None;
+    let mut last_cls: &'static str = "network_error";
+    let mut last_code: &'static str = "R2_PUT_FAILED";
+    let mut last_local_err = "r2_put_failed".to_string();
 
     for attempt in 0..MAX_UPLOAD_ATTEMPTS {
-        let file = File::open(file_path)
-            .map_err(|e| format!("重新打开待上传素材失败：{e}"))?;
+        let file = match File::open(&asset.effective_path) {
+            Ok(f) => f,
+            Err(e) => {
+                return Err(make_err(
+                    None,
+                    None,
+                    "io_error",
+                    "ASSET_REOPEN_FAILED",
+                    "reopen_failed".to_string(),
+                    format!("重新打开待上传素材失败：{e}"),
+                ));
+            }
+        };
         let effective_ct = extra_headers
             .and_then(|hdrs| {
                 hdrs.iter()
@@ -689,12 +1192,12 @@ pub(super) fn stream_put_to_presigned_url(
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
             })
-            .unwrap_or(mime_type);
+            .unwrap_or(&asset.mime_type);
         let mut req = client
             .put(parsed_url.clone())
-            .header("Content-Length", size_bytes.to_string())
+            .header("Content-Length", asset.size_bytes.to_string())
             .header("Content-Type", effective_ct)
-            .body(Body::sized(file, size_bytes));
+            .body(Body::sized(file, asset.size_bytes));
 
         if let Some(hdrs) = extra_headers {
             for (k, v) in hdrs {
@@ -714,20 +1217,58 @@ pub(super) fn stream_put_to_presigned_url(
             Ok(resp) if resp.status().is_success() => return Ok(()),
             Ok(resp) => {
                 let code = resp.status().as_u16();
+                last_status = Some(code);
+                last_cf_ray = resp
+                    .headers()
+                    .get("CF-Ray")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                last_cls = match code {
+                    408 | 504 => "timeout",
+                    429 => "rate_limit",
+                    400..=499 => "client_4xx",
+                    _ => "upstream_5xx",
+                };
+                last_code = "R2_PUT_HTTP_ERROR";
+                last_local_err = format!("r2_put_http_{code}");
                 last_err = format!("对象存储直传失败（HTTP {code}）");
                 let retryable = code == 408 || code == 429 || (500..600).contains(&code);
                 if !retryable || attempt + 1 >= MAX_UPLOAD_ATTEMPTS {
-                    return Err(format!("{last_err}，请检查网络后重试。"));
+                    return Err(make_err(
+                        last_status,
+                        last_cf_ray,
+                        last_cls,
+                        last_code,
+                        last_local_err,
+                        format!("{last_err}，请检查网络后重试。"),
+                    ));
                 }
             }
             Err(err) => {
-                last_err = if err.is_timeout() {
-                    "素材上传超时（300s）".to_string()
+                last_status = None;
+                last_cf_ray = None;
+                if err.is_timeout() {
+                    last_cls = "timeout";
+                    last_code = "R2_PUT_TIMEOUT";
+                    last_local_err = "r2_put_timeout".to_string();
+                    last_err = "素材上传超时（300s）".to_string();
                 } else {
-                    "素材上传时网络连接中断".to_string()
-                };
+                    last_cls = "network_error";
+                    last_code = "R2_PUT_NETWORK_ERROR";
+                    last_local_err = "r2_put_network".to_string();
+                    last_err = "素材上传时网络连接中断".to_string();
+                }
                 if attempt + 1 >= MAX_UPLOAD_ATTEMPTS {
-                    return Err(format!("{last_err}，请检查网络后重试。"));
+                    return Err(make_err(
+                        last_status,
+                        last_cf_ray,
+                        last_cls,
+                        last_code,
+                        last_local_err,
+                        format!("{last_err}，请检查网络后重试。"),
+                    ));
                 }
             }
         }
@@ -736,7 +1277,14 @@ pub(super) fn stream_put_to_presigned_url(
         std::thread::sleep(Duration::from_millis(backoff_ms));
     }
 
-    Err(format!("{last_err}，请检查网络后重试。"))
+    Err(make_err(
+        last_status,
+        last_cf_ray,
+        last_cls,
+        last_code,
+        last_local_err,
+        format!("{last_err}，请检查网络后重试。"),
+    ))
 }
 
 /// 构造 `POST /v2/media/uploads/presign` 请求体。

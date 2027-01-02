@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { createBlockContext, resolvePathTemplate } from "./real-device/blocks/paths.mjs";
 import { paginationMatches } from "./real-device/blocks/media-pagination.mjs";
-import { v2McpFlowMatches } from "./real-device/blocks/media-v2.mjs";
+import { v2BlackboxMatches, v2McpFlowMatches } from "./real-device/blocks/media-v2.mjs";
 import { runBlock } from "./real-device/blocks/registry.mjs";
 import {
   copyDirWithRetry,
@@ -2287,6 +2287,32 @@ test("tm-media v0.7.0 积木校验 3 工具 Schema 预算、隐藏别名与默�
       ["media_catalog", "media_generate", "media_status"],
       "/tmp/wrong-dir/a.png",
     )),
+    false,
+  );
+
+  const validNdjson = [
+    JSON.stringify({ v: 1, ts: "2027-01-02T11:20:00.000Z", tool: "media_catalog", ok: true, stage: "completed" }),
+    JSON.stringify({ v: 1, ts: "2027-01-02T11:20:01.000Z", tool: "media_generate", ok: true, stage: "completed", short_ref: "M8A2F9", download_host: "127.0.0.1:45678" }),
+  ].join("\n");
+  assert.equal(v2BlackboxMatches(validNdjson, "M8A2F9", "127.0.0.1:45678", ["lantern", "fixture-only"]), true);
+  assert.equal(
+    v2BlackboxMatches(
+      validNdjson.replace("completed", "lantern"),
+      "M8A2F9",
+      "127.0.0.1:45678",
+      ["lantern"],
+    ),
+    false,
+  );
+  assert.equal(
+    v2BlackboxMatches(
+      [
+        JSON.stringify({ v: 1, ts: "2027-01-02T11:20:00.000Z", tool: "media_catalog", ok: true }),
+        JSON.stringify({ v: 1, ts: "2027-01-02T11:20:01.000Z", tool: "media_generate", ok: true, short_ref: "M8A2F9", download_host: "127.0.0.1:45678", prompt: "must-forbid" }),
+      ].join("\n"),
+      "M8A2F9",
+      "127.0.0.1:45678",
+    ),
     false,
   );
 

@@ -1,3 +1,4 @@
+mod blackbox;
 mod catalog;
 mod credentials;
 mod mcp;
@@ -5,6 +6,18 @@ mod media;
 
 use std::io::{self, BufReader};
 use std::process::ExitCode;
+use std::time::Instant;
+
+fn classify_stdio_error_code(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::BrokenPipe => "STDIO_BROKEN_PIPE",
+        io::ErrorKind::UnexpectedEof => "STDIO_UNEXPECTED_EOF",
+        io::ErrorKind::InvalidData => "STDIO_INVALID_DATA",
+        io::ErrorKind::PermissionDenied => "STDIO_PERMISSION_DENIED",
+        io::ErrorKind::Interrupted => "STDIO_INTERRUPTED",
+        _ => "STDIO_IO_ERROR",
+    }
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,9 +37,17 @@ fn main() -> ExitCode {
     };
     match args.first().map(String::as_str) {
         None | Some("serve") => {
+            let init_started = Instant::now();
             let runtime = match media::MediaRuntime::new(host) {
                 Ok(rt) => rt,
                 Err(e) => {
+                    let mut ev =
+                        blackbox::BlackboxEvent::new(host, "startup", "startup_init", false);
+                    ev.op = Some("startup".to_string());
+                    ev.error_class = Some("local_error".to_string());
+                    ev.error_code = Some("RUNTIME_INIT_FAILED".to_string());
+                    ev.elapsed_ms = init_started.elapsed().as_millis() as u64;
+                    blackbox::record(ev);
                     eprintln!("tm-media: failed to initialize runtime: {e}");
                     return ExitCode::from(1);
                 }
@@ -34,7 +55,14 @@ fn main() -> ExitCode {
             let stdin = io::stdin();
             let stdout = io::stdout();
             let reader = BufReader::new(stdin.lock());
+            let stdio_started = Instant::now();
             if let Err(e) = mcp::run_stdio_server(reader, stdout.lock(), &runtime) {
+                let mut ev = blackbox::BlackboxEvent::new(host, "stdio", "stdio_fatal", false);
+                ev.op = Some("stdio".to_string());
+                ev.error_class = Some("io_error".to_string());
+                ev.error_code = Some(classify_stdio_error_code(e.kind()).to_string());
+                ev.elapsed_ms = stdio_started.elapsed().as_millis() as u64;
+                blackbox::record(ev);
                 eprintln!("tm-media: stdio server error: {e}");
                 return ExitCode::from(1);
             }

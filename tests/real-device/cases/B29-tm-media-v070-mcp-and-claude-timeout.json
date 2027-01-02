@@ -18,6 +18,7 @@
     "tests/real-device/blocks/media-v2.mjs",
     "src-tauri/src/installer/tm_media.rs",
     "src-tauri/crates/tm-media/Cargo.toml",
+    "src-tauri/crates/tm-media/src/blackbox.rs",
     "src-tauri/crates/tm-media/src/main.rs",
     "src-tauri/crates/tm-media/src/mcp.rs",
     "src-tauri/crates/tm-media/src/media.rs",
