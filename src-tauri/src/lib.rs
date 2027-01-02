@@ -259,28 +259,40 @@ fn try_ingest_deeplink_urls<I, S>(
     S: AsRef<str>,
 {
     let mut imported = false;
+    let mut should_focus = false;
     for raw in urls {
         if let Ok(parsed) = reqwest::Url::parse(raw.as_ref()) {
-            if parsed.scheme() == "tokenmatrix" && parsed.host_str() == Some("connect") {
-                if let Some((_, key)) = parsed.query_pairs().find(|(k, _)| k == "key") {
-                    if credential::save_api_key(&key).is_ok() {
-                        credential::delete_account_email();
-                        coord
-                            .log
-                            .record("已通过 tokenmatrix:// 唤起链接自动导入凭据", Some(&key));
-                        imported = true;
+            if parsed.scheme() == "tokenmatrix" {
+                match parsed.host_str() {
+                    Some("connect") => {
+                        should_focus = true;
+                        if let Some((_, key)) = parsed.query_pairs().find(|(k, _)| k == "key") {
+                            if credential::save_api_key(&key).is_ok() {
+                                credential::delete_account_email();
+                                coord
+                                    .log
+                                    .record("已通过 tokenmatrix:// 唤起链接自动导入凭据", Some(&key));
+                                imported = true;
+                            }
+                        }
                     }
+                    Some("open") | Some("repair") | None => {
+                        should_focus = true;
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    if imported {
+    if should_focus {
         if let Some(handle) = app_handle {
             if let Some(window) = handle.get_webview_window("main") {
                 let _ = window.unminimize();
                 let _ = window.set_focus();
             }
         }
+    }
+    if imported {
         let coord_bg = Arc::clone(coord);
         tauri::async_runtime::spawn(async move {
             coord_bg.refresh_stored_key_plan().await;

@@ -44,6 +44,33 @@ export function v2McpFlowMatches(output) {
   return typeof genData.markdown === "string" && genData.markdown.includes("file://");
 }
 
+export function v2BlackboxMatches(ndjsonText, expectedShortRef, expectedDownloadHost, forbiddenTokens = []) {
+  if (typeof ndjsonText !== "string" || !ndjsonText.trim()) return false;
+  for (const token of forbiddenTokens) {
+    if (token && ndjsonText.includes(token)) return false;
+  }
+  const lines = ndjsonText.trim().split("\n").filter(Boolean);
+  if (lines.length < 2) return false;
+  const events = [];
+  for (const line of lines) {
+    try {
+      const ev = JSON.parse(line);
+      if (ev.v !== 1 || typeof ev.ts !== "string" || typeof ev.tool !== "string") return false;
+      if ("prompt" in ev || "text" in ev || "negative_prompt" in ev) return false;
+      events.push(ev);
+    } catch {
+      return false;
+    }
+  }
+  return events.some(
+    (e) =>
+      e.tool === "media_generate" &&
+      e.ok === true &&
+      e.short_ref === expectedShortRef &&
+      e.download_host === expectedDownloadHost
+  );
+}
+
 export const mediaV2Block = {
   name: "media_v2_mcp_assert",
   phases: ["verifyAuto"],
@@ -155,12 +182,21 @@ export const mediaV2Block = {
         fileOk = savedBuf.equals(TINY_PNG);
       }
 
-      const ok = !unexpected && sawIdempotencyKey && edgeHits === 1 && !edgeLeakedHeader && parsedOk && fileOk;
+      const blackboxPath = path.join(home, ".token-matrix", "blackbox", "tm-media.ndjson");
+      let blackboxOk = false;
+      try {
+        const bbRaw = await readFile(blackboxPath, "utf8");
+        blackboxOk = v2BlackboxMatches(bbRaw, "M8A2F9", edgeHost, ["lantern", "fixture-only", home]);
+      } catch {
+        blackboxOk = false;
+      }
+
+      const ok = !unexpected && sawIdempotencyKey && edgeHits === 1 && !edgeLeakedHeader && parsedOk && fileOk && blackboxOk;
       return {
         ok,
         detail: ok
-          ? "tm-media v0.7.0 3 工具 Schema、隐藏 media 别名、Idempotency-Key 与零泄漏 302 边缘落盘全部通过"
-          : `tm-media v2 验收失败 (unexpected=${unexpected}, idemp=${sawIdempotencyKey}, edgeHits=${edgeHits}, leaked=${edgeLeakedHeader}, parsedOk=${parsedOk}, fileOk=${fileOk})`,
+          ? "tm-media v0.7.0 3 工具 Schema、隐藏 media 别名、Idempotency-Key、零泄漏 302 边缘落盘与脱敏黑匣子全部通过"
+          : `tm-media v2 验收失败 (unexpected=${unexpected}, idemp=${sawIdempotencyKey}, edgeHits=${edgeHits}, leaked=${edgeLeakedHeader}, parsedOk=${parsedOk}, fileOk=${fileOk}, blackboxOk=${blackboxOk})`,
       };
     } catch {
       return { ok: false, detail: "本地 v2 多模态模拟或 tm-media MCP 进程运行失败" };

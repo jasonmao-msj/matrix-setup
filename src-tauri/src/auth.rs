@@ -993,11 +993,13 @@ mod tests {
         let endpoint = format!("{root}/v1/feedback");
         let server = tokio::spawn(async move {
             // 普通登录、密码错误、两步码失效、无 Key、重新核验成功。不得读取旧凭据代发。
+            // 统一反馈接口返回 404 时无缝回退至 /v1/feedback，且两路均不得附带网页 Cookie 或明文密钥。
             for (step, expected_path) in [
                 "/api/auth/login", "/api/console/home", "/api/console/model-wallet", "/api/auth/logout",
                 "/api/auth/login", "/api/auth/login",
                 "/api/auth/login", "/api/console/home", "/api/auth/logout",
                 "/api/auth/login", "/api/console/home", "/api/console/key/reveal", "/api/auth/logout",
+                "/api/installer/feedback",
                 "/v1/feedback",
             ].iter().enumerate() {
                 let (mut socket, _) = listener.accept().await.unwrap();
@@ -1020,6 +1022,15 @@ mod tests {
                     }
                     let session = format!("session=fixture{step}; Path=/; HttpOnly");
                     write_http_json(&mut socket, 200, &[("Set-Cookie", &session)], "{}").await;
+                } else if path == "/api/installer/feedback" {
+                    assert!(!headers.contains("cookie:"));
+                    assert!(headers.lines().any(|l| {
+                        l.starts_with("authorization:") && l.ends_with("fixture-only-current")
+                    }));
+                    for secret in ["fixture-only-current", "fixture-only-other", "pass-for-test", "123456", "session=", "@"] {
+                        assert!(!body.contains(secret));
+                    }
+                    write_http_json(&mut socket, 404, &[], r#"{"error":"not_found"}"#).await;
                 } else if path == "/v1/feedback" {
                     assert!(!headers.contains("cookie:"));
                     assert!(headers.lines().any(|l| {

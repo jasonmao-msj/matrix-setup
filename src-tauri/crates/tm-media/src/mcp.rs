@@ -620,6 +620,16 @@ pub fn handle_raw_message_with_notify(
     let msg: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {
+            let mut ev = crate::blackbox::BlackboxEvent::new(
+                runtime.host,
+                "stdio",
+                "stdio_parse_error",
+                false,
+            );
+            ev.op = Some("stdio".to_string());
+            ev.error_class = Some("protocol_error".to_string());
+            ev.error_code = Some("JSONRPC_PARSE_ERROR".to_string());
+            crate::blackbox::record(ev);
             return Some(json_rpc_error(
                 Value::Null,
                 -32700,

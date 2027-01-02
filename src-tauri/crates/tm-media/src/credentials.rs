@@ -156,6 +156,15 @@ impl Host {
         }
     }
 
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Grok => "grok",
+            Self::Codex => "codex",
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+        }
+    }
+
     fn selected(self, dirs: ConfigDirs) -> Option<(&'static str, String, String)> {
         type Reader = fn(&Path) -> Option<(String, String)>;
         let (source, dir, file, reader): (_, _, _, Reader) = match self {

@@ -24,17 +24,19 @@ use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 
 use super::v2_assets::{
-    clean_and_resolve_local_path, lookup_cached_asset_id, prepare_local_asset,
-    presign_request_body, remember_cached_asset_id, stream_put_to_presigned_url, v2_cache_dir,
+    AssetFailureInfo, PreparedLocalAsset, clean_and_resolve_local_path, lookup_cached_asset_id,
+    prepare_local_asset_with_host, presign_request_body, remember_cached_asset_id,
+    stream_put_to_presigned_url_with_context, v2_cache_dir,
 };
 use super::{
     attach_mcp_headers, detect_media_format, encode_path_segment, now_epoch_millis, opt_bool,
     opt_object, opt_string, opt_string_array, opt_u64, path_to_file_url, sanitize_upstream_detail,
     write_atomic,
 };
+use crate::blackbox::{self, AssetMeta, BlackboxEvent, extract_safe_host};
 use crate::credentials::{
-    ResolvedCredentials, current_home_dir, is_loopback_host, is_loopback_url, media_credentials,
-    redact_optional_secret,
+    Host, ResolvedCredentials, current_home_dir, is_loopback_host, is_loopback_url,
+    media_credentials, redact_optional_secret,
 };
 
 const DEFAULT_ALLOWED_DOWNLOAD_HOST: &str = "media.token-matrix.com";
@@ -271,8 +273,191 @@ struct ReadGatewayResponse {
     status: u16,
     short_ref: Option<String>,
     trace_id: Option<String>,
+    cf_ray: Option<String>,
     retry_after: Option<String>,
     bytes: Vec<u8>,
+}
+
+struct V2ToolTrace {
+    started: Instant,
+    model: Option<String>,
+    modality: Option<String>,
+    op: Option<String>,
+    stage: Option<String>,
+    http_status: Option<u16>,
+    error_class: Option<String>,
+    error_code: Option<String>,
+    short_ref: Option<String>,
+    job_id: Option<String>,
+    trace_id: Option<String>,
+    cf_ray: Option<String>,
+    auto_continue: u32,
+    asset_meta: Option<AssetMeta>,
+    download_host: Option<String>,
+}
+
+impl V2ToolTrace {
+    fn new(op: Option<&str>) -> Self {
+        Self {
+            started: Instant::now(),
+            model: None,
+            modality: None,
+            op: op.map(ToString::to_string),
+            stage: None,
+            http_status: None,
+            error_class: None,
+            error_code: None,
+            short_ref: None,
+            job_id: None,
+            trace_id: None,
+            cf_ray: None,
+            auto_continue: 0,
+            asset_meta: None,
+            download_host: None,
+        }
+    }
+
+    fn absorb_headers(
+        &mut self,
+        status: Option<u16>,
+        short_ref: Option<&str>,
+        trace_id: Option<&str>,
+        cf_ray: Option<&str>,
+    ) {
+        if let Some(st) = status {
+            self.http_status = Some(st);
+        }
+        if let Some(sr) = short_ref.filter(|s| !s.trim().is_empty()) {
+            self.short_ref = Some(sr.trim().trim_start_matches('#').to_string());
+        }
+        if let Some(tid) = trace_id.filter(|s| !s.trim().is_empty()) {
+            self.trace_id = Some(tid.trim().to_string());
+        }
+        if let Some(ray) = cf_ray.filter(|s| !s.trim().is_empty()) {
+            self.cf_ray = Some(ray.trim().to_string());
+        }
+    }
+
+    fn record_prepared_asset(&mut self, prepared: &PreparedLocalAsset) {
+        let meta = self.asset_meta.get_or_insert_with(AssetMeta::default);
+        meta.count = meta.count.saturating_add(1);
+        meta.exts.push(prepared.orig_ext.clone());
+        meta.converted = meta.converted || prepared.converted;
+        meta.total_bytes = meta.total_bytes.saturating_add(prepared.size_bytes);
+    }
+
+    fn apply_asset_failure(&mut self, info: &AssetFailureInfo) {
+        self.stage = Some(info.stage.to_string());
+        if let Some(st) = info.http_status {
+            self.http_status = Some(st);
+        }
+        if let Some(ray) = info.cf_ray.as_deref() {
+            self.cf_ray = Some(ray.to_string());
+        }
+        self.error_class = Some(info.error_class.to_string());
+        self.error_code = Some(info.error_code.to_string());
+        let meta = self.asset_meta.get_or_insert_with(AssetMeta::default);
+        if info.stage != "asset_r2_put" {
+            meta.count = meta.count.saturating_add(1);
+            if let Some(ext) = info.ext_hint.as_deref() {
+                meta.exts.push(ext.to_string());
+            }
+            meta.converted = meta.converted || info.converted;
+            meta.total_bytes = meta.total_bytes.saturating_add(info.total_bytes);
+        }
+        meta.local_err = Some(info.local_err.clone());
+    }
+
+    fn absorb_job_json(&mut self, job: &Value) {
+        if let Some(jid) = job["job_id"].as_str().filter(|s| !s.trim().is_empty()) {
+            self.job_id = Some(jid.trim().to_string());
+        }
+        if let Some(sr) = job["short_ref"].as_str().filter(|s| !s.trim().is_empty()) {
+            self.short_ref = Some(sr.trim().trim_start_matches('#').to_string());
+        }
+        if let Some(m) = job["model"]
+            .as_str()
+            .or_else(|| job["requested_model"].as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            self.model = Some(m.trim().to_string());
+        }
+        if let Some(mod_) = job["modality"].as_str().filter(|s| !s.trim().is_empty()) {
+            self.modality = Some(mod_.trim().to_ascii_lowercase());
+        }
+    }
+
+    fn apply_structured_error(&mut self, raw_err: &str) {
+        let structured = ensure_structured_error_envelope(raw_err);
+        if let Ok(v) = serde_json::from_str::<Value>(&structured)
+            && let Some(err) = v.get("error").and_then(Value::as_object)
+        {
+            if self.error_code.is_none()
+                && let Some(code) = err.get("code").and_then(Value::as_str)
+            {
+                self.error_code = Some(code.to_string());
+            }
+            if self.error_class.is_none()
+                && let Some(cls) = err.get("error_class").and_then(Value::as_str)
+            {
+                self.error_class = Some(cls.to_string());
+            }
+            if self.http_status.is_none()
+                && let Some(st) = err.get("http_status").and_then(Value::as_u64)
+                && let Ok(code16) = u16::try_from(st)
+            {
+                self.http_status = Some(code16);
+            }
+            if self.short_ref.is_none()
+                && let Some(sr) = err.get("short_ref").and_then(Value::as_str)
+            {
+                self.short_ref = Some(sr.trim().trim_start_matches('#').to_string());
+            }
+            if self.trace_id.is_none()
+                && let Some(tid) = err.get("trace_id").and_then(Value::as_str)
+            {
+                self.trace_id = Some(tid.trim().to_string());
+            }
+        }
+        if self.stage.is_none() {
+            self.stage = Some(if self.http_status.is_some() {
+                "gateway_http".to_string()
+            } else if matches!(
+                self.error_class.as_deref(),
+                Some("timeout" | "network_error")
+            ) {
+                "gateway_transport".to_string()
+            } else {
+                "local_error".to_string()
+            });
+        }
+    }
+
+    fn finish(self, host: Option<Host>, tool: &str, ok: bool) {
+        let stage = self.stage.unwrap_or_else(|| {
+            if ok {
+                "completed".to_string()
+            } else {
+                "failed".to_string()
+            }
+        });
+        let mut ev = BlackboxEvent::new(host, tool, stage, ok);
+        ev.model = self.model;
+        ev.modality = self.modality;
+        ev.op = self.op;
+        ev.http_status = self.http_status;
+        ev.error_class = self.error_class;
+        ev.error_code = self.error_code;
+        ev.short_ref = self.short_ref;
+        ev.job_id = self.job_id;
+        ev.trace_id = self.trace_id;
+        ev.cf_ray = self.cf_ray;
+        ev.elapsed_ms = self.started.elapsed().as_millis() as u64;
+        ev.auto_continue = self.auto_continue;
+        ev.asset_meta = self.asset_meta;
+        ev.download_host = self.download_host;
+        blackbox::record(ev);
+    }
 }
 
 /// 后端发版 2-3 秒容器重启期间零抖动重试：
@@ -296,6 +481,7 @@ where
                 let status = resp.status().as_u16();
                 let short_ref = header_str(&resp, "X-TM-Short-Ref");
                 let trace_id = header_str(&resp, "X-TM-Trace-Id");
+                let cf_ray = header_str(&resp, "CF-Ray");
                 let retry_after = header_str(&resp, "Retry-After");
                 let retry_after_ms = parse_short_retry_after_ms(&resp);
                 let bytes = match read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES) {
@@ -341,6 +527,7 @@ where
                     status,
                     short_ref,
                     trace_id,
+                    cf_ray,
                     retry_after,
                     bytes,
                 });
@@ -553,7 +740,7 @@ impl V2Gateway {
         ))
     }
 
-    fn send_edge_download_hop2(&self, target: &Url, timeout: Duration) -> Result<Response, String> {
+    fn send_edge_download_hop2(&self, target: &Url, timeout: Duration) -> Result<Response, (String, &'static str, &'static str)> {
         let ua = format!("tm-media/{}", env!("CARGO_PKG_VERSION"));
         let mut builder = Client::builder()
             .user_agent(ua)
@@ -562,14 +749,24 @@ impl V2Gateway {
         if is_loopback_url(target.as_str()) {
             builder = builder.no_proxy();
         }
-        let edge_client = builder
-            .build()
-            .map_err(|e| format!("初始化边缘下载客户端失败：{e}"))?;
+        let edge_client = builder.build().map_err(|e| {
+            (
+                format!("初始化边缘下载客户端失败：{e}"),
+                "local_error",
+                "EDGE_CLIENT_INIT_FAILED",
+            )
+        })?;
         // 严格构造干净请求：绝不附带 Authorization、X-Api-Key 或任何 X-TM-* 头！
-        edge_client
-            .get(target.clone())
-            .send()
-            .map_err(|e| format_v2_transport_error(&e, "从边缘存储下载成品"))
+        edge_client.get(target.clone()).send().map_err(|e| {
+            let (cls, code) = if e.is_timeout() {
+                ("timeout", "EDGE_DOWNLOAD_TIMEOUT")
+            } else if e.is_redirect() {
+                ("security_blocked", "EDGE_REDIRECT_LIMIT")
+            } else {
+                ("network_error", "EDGE_DOWNLOAD_NETWORK_ERROR")
+            };
+            (format_v2_transport_error(&e, "从边缘存储下载成品"), cls, code)
+        })
     }
 }
 
@@ -1354,14 +1551,47 @@ fn infer_modality_and_operation(
 impl super::MediaRuntime {
     /// `media_catalog` 工具：查询 `/v2/media/catalog`（支持按模态、关键词、全量与 TTS 音色查询）。
     pub fn v2_catalog(&self, args: &Value) -> Result<Value, String> {
+        let mut trace = V2ToolTrace::new(Some("catalog"));
+        trace.modality = opt_string(args, "modality")
+            .map(|s| s.to_ascii_lowercase())
+            .filter(|s| s != "all");
+        trace.model = opt_string(args, "voices_for_model");
+
         let creds = media_credentials(self.host);
         let api_key_opt = creds.api_key.clone();
-        let gw = V2Gateway::new(creds)?;
-        let res = self.v2_catalog_inner(&gw, args);
-        res.map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()))
+        let gw = match V2Gateway::new(creds) {
+            Ok(gw) => gw,
+            Err(e) => {
+                let redacted = redact_optional_secret(&e, api_key_opt.as_deref());
+                trace.apply_structured_error(&redacted);
+                trace.finish(self.host, "media_catalog", false);
+                return Err(redacted);
+            }
+        };
+        let res = self
+            .v2_catalog_inner(&gw, args, &mut trace)
+            .map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()));
+        match &res {
+            Ok(_) => {
+                if trace.stage.is_none() {
+                    trace.stage = Some("completed".to_string());
+                }
+                trace.finish(self.host, "media_catalog", true);
+            }
+            Err(err) => {
+                trace.apply_structured_error(err);
+                trace.finish(self.host, "media_catalog", false);
+            }
+        }
+        res
     }
 
-    fn v2_catalog_inner(&self, gw: &V2Gateway, args: &Value) -> Result<Value, String> {
+    fn v2_catalog_inner(
+        &self,
+        gw: &V2Gateway,
+        args: &Value,
+        trace: &mut V2ToolTrace,
+    ) -> Result<Value, String> {
         let modality = opt_string(args, "modality")
             .map(|s| s.to_ascii_lowercase())
             .filter(|s| s != "all");
@@ -1396,9 +1626,16 @@ impl super::MediaRuntime {
             gw.request(reqwest::Method::GET, &endpoint, "media_catalog", "catalog")
         })?;
         let status = res.status;
+        trace.absorb_headers(
+            Some(status),
+            res.short_ref.as_deref(),
+            res.trace_id.as_deref(),
+            res.cf_ray.as_deref(),
+        );
         let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
 
         if !(200..300).contains(&status) {
+            trace.stage = Some("gateway_http".to_string());
             return Err(format_v2_structured_error(
                 Some(status),
                 parsed_opt.as_ref(),
@@ -1453,11 +1690,44 @@ impl super::MediaRuntime {
         args: &Value,
         progress: Option<ProgressCallback<'_>>,
     ) -> Result<Value, String> {
+        let mut trace = V2ToolTrace::new(None);
+        trace.model = opt_string(args, "model");
+        trace.modality = opt_string(args, "modality").map(|s| s.to_ascii_lowercase());
+        trace.op = opt_string(args, "operation");
+
         let creds = media_credentials(self.host);
         let api_key_opt = creds.api_key.clone();
-        let gw = V2Gateway::new(creds)?;
-        let res = self.v2_generate_inner(&gw, args, progress);
-        res.map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()))
+        let gw = match V2Gateway::new(creds) {
+            Ok(gw) => gw,
+            Err(e) => {
+                let redacted = redact_optional_secret(&e, api_key_opt.as_deref());
+                trace.apply_structured_error(&redacted);
+                trace.finish(self.host, "media_generate", false);
+                return Err(redacted);
+            }
+        };
+        let res = self
+            .v2_generate_inner(&gw, args, progress, &mut trace)
+            .map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()));
+        match &res {
+            Ok(val) => {
+                if val.get("needs_confirmation").and_then(Value::as_bool) == Some(true) {
+                    trace.stage = Some("needs_confirmation".to_string());
+                } else if val.get("auto_continue").and_then(Value::as_bool) == Some(true) {
+                    trace.auto_continue = trace.auto_continue.saturating_add(1).max(1);
+                    trace.stage = Some("auto_continue".to_string());
+                } else if trace.stage.is_none() {
+                    trace.stage = Some("completed".to_string());
+                }
+                trace.absorb_job_json(val);
+                trace.finish(self.host, "media_generate", true);
+            }
+            Err(err) => {
+                trace.apply_structured_error(err);
+                trace.finish(self.host, "media_generate", false);
+            }
+        }
+        res
     }
 
     fn v2_generate_inner(
@@ -1465,6 +1735,7 @@ impl super::MediaRuntime {
         gw: &V2Gateway,
         args: &Value,
         progress: Option<ProgressCallback<'_>>,
+        trace: &mut V2ToolTrace,
     ) -> Result<Value, String> {
         let owner = gw.owner()?;
         let extra_opt = opt_object(args, "extra_params")?;
@@ -1496,9 +1767,15 @@ impl super::MediaRuntime {
             if let Some(max_p) = max_price_opt {
                 cached_payload["execution"]["max_price_cny"] = json!(max_p);
             }
+            if let Some(m) = cached_payload["model"].as_str() {
+                trace.model = Some(m.to_string());
+            }
+            if let Some(op) = cached_payload["operation"].as_str() {
+                trace.op = Some(op.to_string());
+            }
             (cached_payload, output_dir_opt.or(cached_dir))
         } else {
-            let built = self.build_v2_job_payload(gw, args)?;
+            let built = self.build_v2_job_payload(gw, args, trace)?;
             (built, output_dir_opt)
         };
 
@@ -1532,7 +1809,14 @@ impl super::MediaRuntime {
         let status = res.status;
         let hdr_short_ref = res.short_ref;
         let hdr_trace_id = res.trace_id;
+        let hdr_cf_ray = res.cf_ray;
         let retry_after = res.retry_after;
+        trace.absorb_headers(
+            Some(status),
+            hdr_short_ref.as_deref(),
+            hdr_trace_id.as_deref(),
+            hdr_cf_ray.as_deref(),
+        );
         let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
 
         // 处理 409 price_confirmation_required / price_exceeded（遵循 v1.5 确认规则，无 ¥50/7天门槛文案）
@@ -1606,6 +1890,7 @@ impl super::MediaRuntime {
         }
 
         if !(200..300).contains(&status) {
+            trace.stage = Some("gateway_http".to_string());
             return Err(format_v2_structured_error(
                 Some(status),
                 parsed_opt.as_ref(),
@@ -1623,7 +1908,8 @@ impl super::MediaRuntime {
             self.v2.forget_quote(qid);
         }
 
-        let job = self.resolve_job_progress(gw, parsed, started, true, progress)?;
+        let job = self.resolve_job_progress(gw, parsed, started, true, progress, trace)?;
+        trace.absorb_job_json(&job);
 
         let job_status = job["status"].as_str().unwrap_or("");
         if matches!(job_status, "succeeded" | "canceled") {
@@ -1637,10 +1923,16 @@ impl super::MediaRuntime {
             hdr_trace_id.as_deref(),
             effective_output_dir.as_deref(),
             true,
+            trace,
         )
     }
 
-    fn build_v2_job_payload(&self, gw: &V2Gateway, args: &Value) -> Result<Value, String> {
+    fn build_v2_job_payload(
+        &self,
+        gw: &V2Gateway,
+        args: &Value,
+        trace: &mut V2ToolTrace,
+    ) -> Result<Value, String> {
         let extra = opt_object(args, "extra_params")?;
         let input_files = opt_string_array(args, "input_files")?;
         let input_job_id = opt_string(args, "input_job_id");
@@ -1652,6 +1944,9 @@ impl super::MediaRuntime {
             "image" => "auto".to_string(),
             other => format!("{other}:auto"),
         });
+        trace.model = Some(model.clone());
+        trace.modality = Some(modality.clone());
+        trace.op = Some(operation.clone());
 
         let mut assets = Vec::new();
         let mut inferred_parent_job_id: Option<String> = None;
@@ -1683,8 +1978,12 @@ impl super::MediaRuntime {
                     "url": trimmed,
                 }));
             } else {
-                let prepared = prepare_local_asset(trimmed)?;
-                let asset_id = self.upload_or_dedup_asset(gw, &prepared, &operation)?;
+                let prepared = prepare_local_asset_with_host(trimmed, self.host).map_err(|info| {
+                    trace.apply_asset_failure(&info);
+                    info.message
+                })?;
+                trace.record_prepared_asset(&prepared);
+                let asset_id = self.upload_or_dedup_asset(gw, &prepared, &operation, trace)?;
                 assets.push(json!({
                     "role": infer_asset_role(&modality, &operation, &prepared.ext, idx),
                     "asset_id": asset_id,
@@ -1810,8 +2109,9 @@ impl super::MediaRuntime {
     fn upload_or_dedup_asset(
         &self,
         gw: &V2Gateway,
-        prepared: &super::v2_assets::PreparedLocalAsset,
+        prepared: &PreparedLocalAsset,
         purpose: &str,
+        trace: &mut V2ToolTrace,
     ) -> Result<String, String> {
         let owner_tag = gw.owner_tag()?;
         if let Some(cached_id) = lookup_cached_asset_id(&owner_tag, &prepared.sha256) {
@@ -1828,16 +2128,27 @@ impl super::MediaRuntime {
             )?
             .json(&req_body)
             .send()
-            .map_err(|e| format_v2_transport_error(&e, "申请素材上传预签名地址"))?;
+            .map_err(|e| {
+                trace.stage = Some("asset_presign".to_string());
+                format_v2_transport_error(&e, "申请素材上传预签名地址")
+            })?;
 
         let status = resp.status().as_u16();
         let hdr_short_ref = header_str(&resp, "X-TM-Short-Ref");
         let hdr_trace_id = header_str(&resp, "X-TM-Trace-Id");
+        let hdr_cf_ray = header_str(&resp, "CF-Ray");
         let retry_after = header_str(&resp, "Retry-After");
+        trace.absorb_headers(
+            Some(status),
+            hdr_short_ref.as_deref(),
+            hdr_trace_id.as_deref(),
+            hdr_cf_ray.as_deref(),
+        );
         let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
         let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
 
         if !(200..300).contains(&status) {
+            trace.stage = Some("asset_presign".to_string());
             return Err(format_v2_structured_error(
                 Some(status),
                 parsed_opt.as_ref(),
@@ -1870,13 +2181,16 @@ impl super::MediaRuntime {
                 .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| "网关预签名响应缺少 upload.url。".to_string())?;
             let upload_headers = upload.get("headers").and_then(Value::as_object);
-            stream_put_to_presigned_url(
+            stream_put_to_presigned_url_with_context(
                 upload_url,
-                &prepared.effective_path,
-                prepared.size_bytes,
-                &prepared.mime_type,
+                prepared,
                 upload_headers,
-            )?;
+                self.host,
+            )
+            .map_err(|info| {
+                trace.apply_asset_failure(&info);
+                info.message
+            })?;
         }
 
         remember_cached_asset_id(&owner_tag, &prepared.sha256, &asset_id, server_expires);
@@ -1889,11 +2203,47 @@ impl super::MediaRuntime {
         args: &Value,
         progress: Option<ProgressCallback<'_>>,
     ) -> Result<Value, String> {
+        let mut trace = V2ToolTrace::new(Some("status"));
+        if let Some(raw_id) = opt_string(args, "job_id") {
+            let clean = raw_id.trim().trim_start_matches('#');
+            if clean.starts_with("mj_") {
+                trace.job_id = Some(clean.to_string());
+            } else if !clean.is_empty() {
+                trace.short_ref = Some(clean.to_string());
+            }
+        }
+
         let creds = media_credentials(self.host);
         let api_key_opt = creds.api_key.clone();
-        let gw = V2Gateway::new(creds)?;
-        let res = self.v2_status_inner(&gw, args, progress);
-        res.map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()))
+        let gw = match V2Gateway::new(creds) {
+            Ok(gw) => gw,
+            Err(e) => {
+                let redacted = redact_optional_secret(&e, api_key_opt.as_deref());
+                trace.apply_structured_error(&redacted);
+                trace.finish(self.host, "media_status", false);
+                return Err(redacted);
+            }
+        };
+        let res = self
+            .v2_status_inner(&gw, args, progress, &mut trace)
+            .map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()));
+        match &res {
+            Ok(val) => {
+                if val.get("auto_continue").and_then(Value::as_bool) == Some(true) {
+                    trace.auto_continue = trace.auto_continue.saturating_add(1).max(1);
+                    trace.stage = Some("auto_continue".to_string());
+                } else if trace.stage.is_none() {
+                    trace.stage = Some("completed".to_string());
+                }
+                trace.absorb_job_json(val);
+                trace.finish(self.host, "media_status", true);
+            }
+            Err(err) => {
+                trace.apply_structured_error(err);
+                trace.finish(self.host, "media_status", false);
+            }
+        }
+        res
     }
 
     fn v2_status_inner(
@@ -1901,9 +2251,11 @@ impl super::MediaRuntime {
         gw: &V2Gateway,
         args: &Value,
         progress: Option<ProgressCallback<'_>>,
+        trace: &mut V2ToolTrace,
     ) -> Result<Value, String> {
         if opt_bool(args, "cancel").unwrap_or(false) {
-            return self.v2_cancel_inner(gw, args);
+            trace.op = Some("cancel".to_string());
+            return self.v2_cancel_inner(gw, args, trace);
         }
 
         let raw_job_id = opt_string(args, "job_id");
@@ -1911,10 +2263,12 @@ impl super::MediaRuntime {
         let output_dir_opt = opt_string(args, "output_dir");
 
         let Some(id_or_ref) = raw_job_id else {
-            return self.recover_recent_jobs(gw, output_dir_opt.as_deref());
+            trace.op = Some("recover_recent".to_string());
+            return self.recover_recent_jobs(gw, output_dir_opt.as_deref(), trace);
         };
 
-        let resolved_job_id = self.resolve_job_id_or_short_ref(gw, &id_or_ref)?;
+        let resolved_job_id = self.resolve_job_id_or_short_ref(gw, &id_or_ref, trace)?;
+        trace.job_id = Some(resolved_job_id.clone());
         let wait_secs = if !wait {
             0
         } else if progress.is_some() {
@@ -1924,23 +2278,29 @@ impl super::MediaRuntime {
         };
 
         let started = Instant::now();
-        let initial = fetch_v2_job(gw, &resolved_job_id, wait_secs)?;
+        let initial = fetch_v2_job(gw, &resolved_job_id, wait_secs, Some(trace))?;
         let job = if wait {
-            self.resolve_job_progress(gw, initial, started, true, progress)?
+            self.resolve_job_progress(gw, initial, started, true, progress, trace)?
         } else {
             initial
         };
+        trace.absorb_job_json(&job);
 
-        self.finalize_job_result(gw, &job, None, None, output_dir_opt.as_deref(), wait)
+        self.finalize_job_result(gw, &job, None, None, output_dir_opt.as_deref(), wait, trace)
     }
 
-    fn resolve_job_id_or_short_ref(&self, gw: &V2Gateway, raw: &str) -> Result<String, String> {
+    fn resolve_job_id_or_short_ref(
+        &self,
+        gw: &V2Gateway,
+        raw: &str,
+        trace: &mut V2ToolTrace,
+    ) -> Result<String, String> {
         let trimmed = raw.trim().trim_start_matches('#');
         if trimmed.starts_with("mj_") {
             return Ok(trimmed.to_string());
         }
         // 可能是 6 位短码：查最近 20 条匹配 short_ref
-        let list = self.fetch_v2_jobs_list(gw, 20)?;
+        let list = self.fetch_v2_jobs_list(gw, 20, trace)?;
         for job in &list {
             if job["short_ref"]
                 .as_str()
@@ -1953,14 +2313,26 @@ impl super::MediaRuntime {
         Ok(trimmed.to_string())
     }
 
-    fn fetch_v2_jobs_list(&self, gw: &V2Gateway, limit: u32) -> Result<Vec<Value>, String> {
+    fn fetch_v2_jobs_list(
+        &self,
+        gw: &V2Gateway,
+        limit: u32,
+        trace: &mut V2ToolTrace,
+    ) -> Result<Vec<Value>, String> {
         let endpoint = format!("/v2/media/jobs?limit={limit}");
         let res = send_with_restart_retry(3, true, "查询最近多模态任务列表", || {
             gw.request(reqwest::Method::GET, &endpoint, "media_status", "list_jobs")
         })?;
         let status = res.status;
+        trace.absorb_headers(
+            Some(status),
+            res.short_ref.as_deref(),
+            res.trace_id.as_deref(),
+            res.cf_ray.as_deref(),
+        );
         let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
         if !(200..300).contains(&status) {
+            trace.stage = Some("gateway_http".to_string());
             return Err(format_v2_structured_error(
                 Some(status),
                 parsed_opt.as_ref(),
@@ -1986,8 +2358,9 @@ impl super::MediaRuntime {
         &self,
         gw: &V2Gateway,
         output_dir: Option<&str>,
+        trace: &mut V2ToolTrace,
     ) -> Result<Value, String> {
-        let jobs = self.fetch_v2_jobs_list(gw, 10)?;
+        let jobs = self.fetch_v2_jobs_list(gw, 10, trace)?;
         let mut recovered = Vec::new();
         let mut running = Vec::new();
         let mut summaries = Vec::new();
@@ -2039,15 +2412,32 @@ impl super::MediaRuntime {
                     {
                         job.clone()
                     } else {
-                        fetch_v2_job(gw, &job_id, 0).unwrap_or_else(|_| job.clone())
+                        fetch_v2_job(gw, &job_id, 0, None).unwrap_or_else(|_| job.clone())
                     };
-                    if let Ok(done) =
-                        self.finalize_job_result(gw, &full_job, None, None, output_dir, false)
-                    {
-                        if let Some(md) = done["markdown"].as_str() {
-                            markdown_parts.push(md.to_string());
+                    let mut job_trace = V2ToolTrace::new(Some("recover_download"));
+                    job_trace.absorb_job_json(&full_job);
+                    match self.finalize_job_result(
+                        gw,
+                        &full_job,
+                        None,
+                        None,
+                        output_dir,
+                        false,
+                        &mut job_trace,
+                    ) {
+                        Ok(done) => {
+                            if trace.download_host.is_none() {
+                                trace.download_host = job_trace.download_host.clone();
+                            }
+                            if let Some(md) = done["markdown"].as_str() {
+                                markdown_parts.push(md.to_string());
+                            }
+                            recovered.push(done);
                         }
-                        recovered.push(done);
+                        Err(err) => {
+                            job_trace.apply_structured_error(&err);
+                            job_trace.finish(self.host, "media_status", false);
+                        }
                     }
                 }
             }
@@ -2093,6 +2483,7 @@ impl super::MediaRuntime {
         started: Instant,
         wait: bool,
         mut progress: Option<ProgressCallback<'_>>,
+        trace: &mut V2ToolTrace,
     ) -> Result<Value, String> {
         let mut job = initial_job;
         let status = job["status"].as_str().unwrap_or("");
@@ -2133,7 +2524,7 @@ impl super::MediaRuntime {
             let poll_result = std::thread::scope(|scope| {
                 let (tx, rx) = mpsc::channel();
                 scope.spawn(move || {
-                    let res = fetch_v2_job(gw, &poll_job_id, this_wait);
+                    let res = fetch_v2_job_raw(gw, &poll_job_id, this_wait);
                     let _ = tx.send(res);
                 });
 
@@ -2154,13 +2545,25 @@ impl super::MediaRuntime {
                             });
                         }
                         Err(mpsc::RecvTimeoutError::Disconnected) => {
-                            break Err("轮询线程意外中断。".to_string());
+                            break Err(("轮询线程意外中断。".to_string(), None, None, None, None));
                         }
                     }
                 }
-            })?;
+            });
 
-            job = poll_result;
+            match poll_result {
+                Ok((polled_job, st, sr, tid, ray)) => {
+                    trace.absorb_headers(Some(st), sr.as_deref(), tid.as_deref(), ray.as_deref());
+                    job = polled_job;
+                }
+                Err((err, st, sr, tid, ray)) => {
+                    trace.absorb_headers(st, sr.as_deref(), tid.as_deref(), ray.as_deref());
+                    if st.is_some() {
+                        trace.stage = Some("gateway_http".to_string());
+                    }
+                    return Err(err);
+                }
+            }
             let st = job["status"].as_str().unwrap_or("");
             if !is_active_job_status(st) {
                 if st == "succeeded" {
@@ -2188,6 +2591,7 @@ impl super::MediaRuntime {
         Ok(job)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_job_result(
         &self,
         gw: &V2Gateway,
@@ -2196,6 +2600,7 @@ impl super::MediaRuntime {
         hdr_trace_id: Option<&str>,
         output_dir: Option<&str>,
         allow_auto_continue: bool,
+        trace: &mut V2ToolTrace,
     ) -> Result<Value, String> {
         let status = job["status"].as_str().unwrap_or("unknown");
         let job_id = job["job_id"].as_str().unwrap_or("").to_string();
@@ -2209,8 +2614,10 @@ impl super::MediaRuntime {
             .unwrap_or("media")
             .to_string();
         let modality = job["modality"].as_str().unwrap_or("image").to_ascii_lowercase();
+        trace.absorb_job_json(job);
 
         if status == "failed" {
+            trace.stage = Some("job_failed".to_string());
             return Err(format_v2_structured_error(
                 None,
                 Some(job),
@@ -2274,10 +2681,24 @@ impl super::MediaRuntime {
             .unwrap_or_default();
 
         if modality == "transcribe" {
-            return self.finalize_asr_result(gw, job, &job_id, &short_ref, &model, &raw_artifacts, output_dir);
+            return self.finalize_asr_result(
+                gw,
+                job,
+                &job_id,
+                &short_ref,
+                &model,
+                &raw_artifacts,
+                output_dir,
+                trace,
+            );
         }
 
-        let save_dir = resolve_v2_output_dir(output_dir)?;
+        let save_dir = resolve_v2_output_dir(output_dir).map_err(|e| {
+            trace.stage = Some("artifact_write".to_string());
+            trace.error_class = Some("io_error".to_string());
+            trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+            e
+        })?;
 
         // 3D 专项：预览图优先下载并排在 .glb 前面展示
         let mut ordered_artifacts = raw_artifacts;
@@ -2323,6 +2744,7 @@ impl super::MediaRuntime {
                 role_suffix,
                 art["mime_type"].as_str(),
                 &art_modality,
+                trace,
             )?;
 
             let (abs_path, file_url) = path_to_file_url(&downloaded.saved_path);
@@ -2419,6 +2841,7 @@ impl super::MediaRuntime {
         Ok(out)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finalize_asr_result(
         &self,
         gw: &V2Gateway,
@@ -2428,6 +2851,7 @@ impl super::MediaRuntime {
         model: &str,
         artifacts: &[Value],
         output_dir: Option<&str>,
+        trace: &mut V2ToolTrace,
     ) -> Result<Value, String> {
         let primary = artifacts.first();
         let inline_text = primary
@@ -2475,7 +2899,12 @@ impl super::MediaRuntime {
         }
 
         // > 2048 字节或服务端已截断：完整落盘 .txt/.srt，仅内联前 800 字符预览防爆主模型上下文
-        let save_dir = resolve_v2_output_dir(output_dir)?;
+        let save_dir = resolve_v2_output_dir(output_dir).map_err(|e| {
+            trace.stage = Some("artifact_write".to_string());
+            trace.error_class = Some("io_error".to_string());
+            trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+            e
+        })?;
         let ext = if mime_hint.is_some_and(|m| m.contains("subrip") || m.contains("srt")) {
             "srt"
         } else {
@@ -2496,17 +2925,27 @@ impl super::MediaRuntime {
                     "text/plain"
                 }),
                 "transcribe",
+                trace,
             )?;
             let mut preview_buf = vec![0u8; 8192];
-            let mut f = File::open(&downloaded.saved_path)
-                .map_err(|e| format!("读取已保存转写文本失败：{e}"))?;
+            let mut f = File::open(&downloaded.saved_path).map_err(|e| {
+                trace.stage = Some("artifact_write".to_string());
+                trace.error_class = Some("io_error".to_string());
+                trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+                format!("读取已保存转写文本失败：{e}")
+            })?;
             let n = f.read(&mut preview_buf).unwrap_or(0);
             let sample = String::from_utf8_lossy(&preview_buf[..n]).into_owned();
             (downloaded.saved_path, sample, downloaded.size_bytes as usize)
         } else {
             let full = inline_text.unwrap_or_default();
             let dest = build_unique_artifact_path(&save_dir, model, short_ref, None, ext);
-            write_atomic(&dest, full.as_bytes())?;
+            write_atomic(&dest, full.as_bytes()).map_err(|e| {
+                trace.stage = Some("artifact_write".to_string());
+                trace.error_class = Some("io_error".to_string());
+                trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+                e
+            })?;
             let total = full.len();
             (dest, full, total)
         };
@@ -2576,6 +3015,7 @@ impl super::MediaRuntime {
         role_suffix: Option<&str>,
         mime_hint: Option<&str>,
         modality_hint: &str,
+        trace: &mut V2ToolTrace,
     ) -> Result<DownloadedArtifact, String> {
         let timeout = Duration::from_secs(if matches!(modality_hint, "video" | "3d" | "music" | "audio") {
             240
@@ -2586,7 +3026,28 @@ impl super::MediaRuntime {
             .download_request(endpoint)?
             .timeout(timeout)
             .send()
-            .map_err(|e| format_v2_transport_error(&e, "请求成品下载"))?;
+            .map_err(|e| {
+                trace.stage = Some("edge_302_download".to_string());
+                trace.download_host = extract_safe_host(&gw.gateway_url);
+                if e.is_timeout() {
+                    trace.error_class = Some("timeout".to_string());
+                    trace.error_code = Some("EDGE_HOP1_TIMEOUT".to_string());
+                } else {
+                    trace.error_class = Some("network_error".to_string());
+                    trace.error_code = Some("EDGE_HOP1_NETWORK_ERROR".to_string());
+                }
+                format_v2_transport_error(&e, "请求成品下载")
+            })?;
+
+        let hop1_cf_ray = header_str(&resp1, "CF-Ray");
+        let hop1_sr = header_str(&resp1, "X-TM-Short-Ref");
+        let hop1_tid = header_str(&resp1, "X-TM-Trace-Id");
+        trace.absorb_headers(
+            None,
+            hop1_sr.as_deref(),
+            hop1_tid.as_deref(),
+            hop1_cf_ray.as_deref(),
+        );
 
         let mut final_resp = if resp1.status().is_redirection() {
             let location = resp1
@@ -2595,26 +3056,59 @@ impl super::MediaRuntime {
                 .and_then(|v| v.to_str().ok())
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .ok_or_else(|| "成品下载重定向缺少 Location 头。".to_string())?;
-            let hop1_url = gw
-                .gateway_url
-                .join(endpoint)
-                .map_err(|_| "成品下载路径无效。".to_string())?;
-            let target_url = hop1_url
-                .join(location)
-                .map_err(|_| "成品下载重定向地址无效。".to_string())?;
+                .ok_or_else(|| {
+                    trace.stage = Some("edge_302_redirect".to_string());
+                    trace.error_class = Some("upstream_5xx".to_string());
+                    trace.error_code = Some("EDGE_REDIRECT_MISSING_LOCATION".to_string());
+                    "成品下载重定向缺少 Location 头。".to_string()
+                })?;
+            let hop1_url = gw.gateway_url.join(endpoint).map_err(|_| {
+                trace.stage = Some("edge_302_redirect".to_string());
+                trace.error_class = Some("local_error".to_string());
+                trace.error_code = Some("EDGE_REDIRECT_INVALID".to_string());
+                "成品下载路径无效。".to_string()
+            })?;
+            let target_url = hop1_url.join(location).map_err(|_| {
+                trace.stage = Some("edge_302_redirect".to_string());
+                trace.error_class = Some("upstream_5xx".to_string());
+                trace.error_code = Some("EDGE_REDIRECT_INVALID".to_string());
+                "成品下载重定向地址无效。".to_string()
+            })?;
+            trace.download_host = extract_safe_host(&target_url);
             let allowed_env = std::env::var("TM_MEDIA_ALLOWED_DOWNLOAD_HOST").ok();
-            validate_download_redirect_target(&target_url, allowed_env.as_deref())?;
+            validate_download_redirect_target(&target_url, allowed_env.as_deref()).map_err(
+                |msg| {
+                    trace.stage = Some("edge_302_host_blocked".to_string());
+                    trace.error_class = Some("security_blocked".to_string());
+                    trace.error_code = Some("DOWNLOAD_HOST_BLOCKED".to_string());
+                    msg
+                },
+            )?;
             // 显式执行第 2 跳（最多 1 跳），绝不携带 Authorization / X-Api-Key / X-TM-* 头！
-            gw.send_edge_download_hop2(&target_url, timeout)?
+            gw.send_edge_download_hop2(&target_url, timeout)
+                .map_err(|(msg, cls, code)| {
+                    trace.stage = Some("edge_302_download".to_string());
+                    trace.error_class = Some(cls.to_string());
+                    trace.error_code = Some(code.to_string());
+                    msg
+                })?
         } else {
+            trace.download_host = extract_safe_host(&gw.gateway_url);
             resp1
         };
 
         let status = final_resp.status().as_u16();
+        let final_cf_ray = header_str(&final_resp, "CF-Ray");
+        let hdr_sr = header_str(&final_resp, "X-TM-Short-Ref");
+        let hdr_tid = header_str(&final_resp, "X-TM-Trace-Id");
+        trace.absorb_headers(
+            Some(status),
+            hdr_sr.as_deref(),
+            hdr_tid.as_deref(),
+            final_cf_ray.as_deref(),
+        );
         if !(200..300).contains(&status) {
-            let hdr_sr = header_str(&final_resp, "X-TM-Short-Ref");
-            let hdr_tid = header_str(&final_resp, "X-TM-Trace-Id");
+            trace.stage = Some("edge_302_download".to_string());
             let retry_after = header_str(&final_resp, "Retry-After");
             let err_bytes = read_response_bytes_limited(final_resp, 64 * 1024).unwrap_or_default();
             let err_json = serde_json::from_slice::<Value>(&err_bytes).ok();
@@ -2632,20 +3126,39 @@ impl super::MediaRuntime {
             .content_length()
             .is_some_and(|len| len == 0 || len > MAX_DOWNLOAD_BYTES)
         {
+            trace.stage = Some("edge_302_download".to_string());
+            trace.error_class = Some("upstream_5xx".to_string());
+            trace.error_code = Some("EDGE_INVALID_ARTIFACT".to_string());
             return Err("成品文件大小无效或超过 512 MiB 限制。".into());
         }
 
         let resp_ct = header_str(&final_resp, "Content-Type");
-        let mut temp = tempfile::NamedTempFile::new_in(save_dir)
-            .map_err(|e| format!("在保存目录创建临时文件失败：{e}"))?;
+        let mut temp = tempfile::NamedTempFile::new_in(save_dir).map_err(|e| {
+            trace.stage = Some("artifact_write".to_string());
+            trace.error_class = Some("io_error".to_string());
+            trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+            format!("在保存目录创建临时文件失败：{e}")
+        })?;
         let written = std::io::copy(&mut final_resp.by_ref().take(MAX_DOWNLOAD_BYTES + 1), &mut temp)
-            .map_err(|e| format!("流式写入成品文件失败：{e}"))?;
+            .map_err(|e| {
+                trace.stage = Some("artifact_write".to_string());
+                trace.error_class = Some("io_error".to_string());
+                trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+                format!("流式写入成品文件失败：{e}")
+            })?;
         if written == 0 || written > MAX_DOWNLOAD_BYTES {
+            trace.stage = Some("edge_302_download".to_string());
+            trace.error_class = Some("upstream_5xx".to_string());
+            trace.error_code = Some("EDGE_INVALID_ARTIFACT".to_string());
             return Err("成品文件为空或超过 512 MiB 限制。".into());
         }
 
-        temp.rewind()
-            .map_err(|e| format!("重置成品临时文件游标失败：{e}"))?;
+        temp.rewind().map_err(|e| {
+            trace.stage = Some("artifact_write".to_string());
+            trace.error_class = Some("io_error".to_string());
+            trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+            format!("重置成品临时文件游标失败：{e}")
+        })?;
         let mut header = [0u8; 64];
         let n = temp.read(&mut header).unwrap_or(0);
 
@@ -2674,6 +3187,9 @@ impl super::MediaRuntime {
                 || head_trimmed.starts_with("<html")
                 || (ct_lower.starts_with("text/") && head_trimmed.starts_with('{'))
             {
+                trace.stage = Some("edge_302_download".to_string());
+                trace.error_class = Some("upstream_5xx".to_string());
+                trace.error_code = Some("EDGE_INVALID_ARTIFACT".to_string());
                 return Err("成品下载返回了非媒体内容（JSON/HTML），已中止保存。".into());
             }
             let ct = resp_ct.as_deref().or(mime_hint);
@@ -2681,8 +3197,12 @@ impl super::MediaRuntime {
         };
 
         let dest = build_unique_artifact_path(save_dir, model, short_ref, role_suffix, ext);
-        temp.persist_noclobber(&dest)
-            .map_err(|e| format!("保存成品至 '{}' 失败：{e}", dest.display()))?;
+        temp.persist_noclobber(&dest).map_err(|e| {
+            trace.stage = Some("artifact_write".to_string());
+            trace.error_class = Some("io_error".to_string());
+            trace.error_code = Some("ARTIFACT_WRITE_FAILED".to_string());
+            format!("保存成品至 '{}' 失败：{e}", dest.display())
+        })?;
 
         Ok(DownloadedArtifact {
             saved_path: dest,
@@ -2693,17 +3213,56 @@ impl super::MediaRuntime {
 
     /// `media_cancel` 工具：取消排队中或进行中的任务并退还预占资金。
     pub fn v2_cancel(&self, args: &Value) -> Result<Value, String> {
+        let mut trace = V2ToolTrace::new(Some("cancel"));
+        if let Some(raw_id) = opt_string(args, "job_id") {
+            let clean = raw_id.trim().trim_start_matches('#');
+            if clean.starts_with("mj_") {
+                trace.job_id = Some(clean.to_string());
+            } else if !clean.is_empty() {
+                trace.short_ref = Some(clean.to_string());
+            }
+        }
+
         let creds = media_credentials(self.host);
         let api_key_opt = creds.api_key.clone();
-        let gw = V2Gateway::new(creds)?;
-        let res = self.v2_cancel_inner(&gw, args);
-        res.map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()))
+        let gw = match V2Gateway::new(creds) {
+            Ok(gw) => gw,
+            Err(e) => {
+                let redacted = redact_optional_secret(&e, api_key_opt.as_deref());
+                trace.apply_structured_error(&redacted);
+                trace.finish(self.host, "media_cancel", false);
+                return Err(redacted);
+            }
+        };
+        let res = self
+            .v2_cancel_inner(&gw, args, &mut trace)
+            .map_err(|e| redact_optional_secret(&e, api_key_opt.as_deref()));
+        match &res {
+            Ok(val) => {
+                trace.absorb_job_json(val);
+                if trace.stage.is_none() {
+                    trace.stage = Some("completed".to_string());
+                }
+                trace.finish(self.host, "media_cancel", true);
+            }
+            Err(err) => {
+                trace.apply_structured_error(err);
+                trace.finish(self.host, "media_cancel", false);
+            }
+        }
+        res
     }
 
-    fn v2_cancel_inner(&self, gw: &V2Gateway, args: &Value) -> Result<Value, String> {
+    fn v2_cancel_inner(
+        &self,
+        gw: &V2Gateway,
+        args: &Value,
+        trace: &mut V2ToolTrace,
+    ) -> Result<Value, String> {
         let raw_id = opt_string(args, "job_id")
             .ok_or_else(|| "缺少必需参数 'job_id'。".to_string())?;
-        let job_id = self.resolve_job_id_or_short_ref(gw, &raw_id)?;
+        let job_id = self.resolve_job_id_or_short_ref(gw, &raw_id, trace)?;
+        trace.job_id = Some(job_id.clone());
         let endpoint = format!("/v2/media/jobs/{}/cancel", encode_path_segment(&job_id));
         let resp = gw
             .request(reqwest::Method::POST, &endpoint, "media_cancel", "cancel")?
@@ -2712,10 +3271,18 @@ impl super::MediaRuntime {
         let status = resp.status().as_u16();
         let hdr_sr = header_str(&resp, "X-TM-Short-Ref");
         let hdr_tid = header_str(&resp, "X-TM-Trace-Id");
+        let hdr_cf_ray = header_str(&resp, "CF-Ray");
         let retry_after = header_str(&resp, "Retry-After");
+        trace.absorb_headers(
+            Some(status),
+            hdr_sr.as_deref(),
+            hdr_tid.as_deref(),
+            hdr_cf_ray.as_deref(),
+        );
         let bytes = read_response_bytes_limited(resp, MAX_JSON_RESP_BYTES)?;
         let parsed_opt = serde_json::from_slice::<Value>(&bytes).ok();
         if !(200..300).contains(&status) {
+            trace.stage = Some("gateway_http".to_string());
             return Err(format_v2_structured_error(
                 Some(status),
                 parsed_opt.as_ref(),
@@ -2818,7 +3385,37 @@ struct DownloadedArtifact {
     size_bytes: u64,
 }
 
-fn fetch_v2_job(gw: &V2Gateway, job_id: &str, wait_secs: u64) -> Result<Value, String> {
+type FetchJobRawResult = Result<
+    (Value, u16, Option<String>, Option<String>, Option<String>),
+    (String, Option<u16>, Option<String>, Option<String>, Option<String>),
+>;
+
+fn fetch_v2_job(
+    gw: &V2Gateway,
+    job_id: &str,
+    wait_secs: u64,
+    trace: Option<&mut V2ToolTrace>,
+) -> Result<Value, String> {
+    match fetch_v2_job_raw(gw, job_id, wait_secs) {
+        Ok((val, status, sr, tid, ray)) => {
+            if let Some(t) = trace {
+                t.absorb_headers(Some(status), sr.as_deref(), tid.as_deref(), ray.as_deref());
+            }
+            Ok(val)
+        }
+        Err((err, status, sr, tid, ray)) => {
+            if let Some(t) = trace {
+                t.absorb_headers(status, sr.as_deref(), tid.as_deref(), ray.as_deref());
+                if status.is_some() {
+                    t.stage = Some("gateway_http".to_string());
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
+fn fetch_v2_job_raw(gw: &V2Gateway, job_id: &str, wait_secs: u64) -> FetchJobRawResult {
     let endpoint = if wait_secs > 0 {
         format!("/v2/media/jobs/{}?wait={wait_secs}", encode_path_segment(job_id))
     } else {
@@ -2832,20 +3429,32 @@ fn fetch_v2_job(gw: &V2Gateway, job_id: &str, wait_secs: u64) -> Result<Value, S
                 .timeout(Duration::from_secs(wait_secs.saturating_add(5).min(45)));
         }
         Ok(req)
-    })?;
+    })
+    .map_err(|e| (e, None, None, None, None))?;
     let status = res.status;
     let parsed_opt = serde_json::from_slice::<Value>(&res.bytes).ok();
     if !(200..300).contains(&status) {
-        return Err(format_v2_structured_error(
+        let err = format_v2_structured_error(
             Some(status),
             parsed_opt.as_ref(),
             res.short_ref.as_deref(),
             res.trace_id.as_deref(),
             res.retry_after.as_deref(),
             gw.creds.api_key.as_deref(),
-        ));
+        );
+        return Err((err, Some(status), res.short_ref, res.trace_id, res.cf_ray));
     }
-    parsed_opt.ok_or_else(|| format!("任务状态响应格式无效（HTTP {status}）。"))
+    let val = parsed_opt
+        .ok_or_else(|| {
+            (
+                format!("任务状态响应格式无效（HTTP {status}）。"),
+                Some(status),
+                res.short_ref.clone(),
+                res.trace_id.clone(),
+                res.cf_ray.clone(),
+            )
+        })?;
+    Ok((val, status, res.short_ref, res.trace_id, res.cf_ray))
 }
 
 fn extract_music_metadata(art: &Value, job: &Value) -> Option<Value> {

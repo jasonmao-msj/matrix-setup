@@ -1616,3 +1616,338 @@ fn v2_slim_three_tool_mappings_chain_ref_tts_prompt_lyrics_extra_params_and_stat
     assert!(!err6, "{text6}");
     assert_eq!(cancel_hits.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn v2_blackbox_records_all_four_hooks_with_zero_secret_prompt_or_path_leak() {
+    let tmp = TempDir::new().unwrap();
+    let bb_dir = tmp.path().join("bb-isolated");
+
+    let edge_mode = Arc::new(AtomicUsize::new(0)); // 0=200 ok, 1=502 fail
+    let edge_mode_srv = edge_mode.clone();
+    let edge = spawn_header_mock_server(move |method, path, _headers, _body| {
+        if method == "PUT" && path == "/upload/fail-r2" {
+            let mut reply = HttpReply::bytes(403, "application/xml", b"<Error>AccessDenied</Error>");
+            reply.extra_headers.push(("CF-Ray".into(), "9a8b7c6d-R2PUT".into()));
+            return reply;
+        }
+        if method == "GET" && path.starts_with("/out/ok.png") {
+            let mut reply = HttpReply::bytes(200, "image/png", TINY_PNG);
+            reply.extra_headers.push(("CF-Ray".into(), "8f1a0001-EDGEOK".into()));
+            return reply;
+        }
+        if method == "GET" && path.starts_with("/out/fail502.png") {
+            let _ = edge_mode_srv.load(Ordering::SeqCst);
+            let mut reply = HttpReply::bytes(502, "text/plain", b"Bad Gateway");
+            reply.extra_headers.push(("CF-Ray".into(), "8f1a0502-EDGE502".into()));
+            return reply;
+        }
+        HttpReply::json(404, json!({}))
+    });
+    let edge_host = edge.base_url.trim_start_matches("http://").to_string();
+    let edge_base = edge.base_url.clone();
+
+    let gw = spawn_header_mock_server(move |method, path, _headers, body| {
+        if method == "GET" && path.starts_with("/v2/media/catalog") {
+            let mut reply = HttpReply::json(
+                200,
+                json!({
+                    "schema_version": "2.0",
+                    "models": [{ "model": "demo-image-pro", "modality": "image" }]
+                }),
+            );
+            reply.extra_headers.push(("X-TM-Trace-Id".into(), "tr_cat_01".into()));
+            reply.extra_headers.push(("CF-Ray".into(), "8f1a-CAT01".into()));
+            return reply;
+        }
+        if method == "POST" && path == "/v2/media/uploads/presign" {
+            let mut reply = HttpReply::json(
+                200,
+                json!({
+                    "asset_id": "ast_r2fail",
+                    "dedup_hit": false,
+                    "upload": {
+                        "url": format!("{edge_base}/upload/fail-r2"),
+                        "headers": { "Content-Type": "image/png" }
+                    }
+                }),
+            );
+            reply.extra_headers.push(("X-TM-Trace-Id".into(), "tr_pre_01".into()));
+            reply.extra_headers.push(("CF-Ray".into(), "8f1a-PRE01".into()));
+            return reply;
+        }
+        if method == "POST" && path == "/v2/media/jobs" {
+            let req: Value = serde_json::from_slice(body).unwrap_or_default();
+            let prompt = req["input"]["prompt"].as_str().unwrap_or("");
+            if prompt.contains("TRIGGER_BLOCKED_HOST") {
+                let mut reply = HttpReply::json(
+                    200,
+                    json!({
+                        "job_id": "mj_01BLKHOST",
+                        "short_ref": "B1L2K3",
+                        "model": "demo-image-pro",
+                        "modality": "image",
+                        "status": "succeeded",
+                        "artifacts": [{
+                            "index": 0, "role": "primary", "modality": "image",
+                            "mime_type": "image/png",
+                            "download_url": "/v2/media/jobs/mj_01BLKHOST/artifacts/0"
+                        }]
+                    }),
+                );
+                reply.extra_headers.push(("X-TM-Short-Ref".into(), "B1L2K3".into()));
+                reply.extra_headers.push(("X-TM-Trace-Id".into(), "tr_blk_01".into()));
+                return reply;
+            }
+            if prompt.contains("TRIGGER_EDGE_502") {
+                let mut reply = HttpReply::json(
+                    200,
+                    json!({
+                        "job_id": "mj_01EDGE502",
+                        "short_ref": "E5D0G2",
+                        "model": "demo-image-pro",
+                        "modality": "image",
+                        "status": "succeeded",
+                        "artifacts": [{
+                            "index": 0, "role": "primary", "modality": "image",
+                            "mime_type": "image/png",
+                            "download_url": "/v2/media/jobs/mj_01EDGE502/artifacts/0"
+                        }]
+                    }),
+                );
+                reply.extra_headers.push(("X-TM-Short-Ref".into(), "E5D0G2".into()));
+                reply.extra_headers.push(("X-TM-Trace-Id".into(), "tr_e502_01".into()));
+                return reply;
+            }
+            let mut reply = HttpReply::json(
+                200,
+                json!({
+                    "job_id": "mj_01BBOK",
+                    "short_ref": "B8B9K0",
+                    "model": "demo-image-pro",
+                    "modality": "image",
+                    "status": "succeeded",
+                    "artifacts": [{
+                        "index": 0, "role": "primary", "modality": "image",
+                        "mime_type": "image/png",
+                        "download_url": "/v2/media/jobs/mj_01BBOK/artifacts/0"
+                    }],
+                    "billing": { "currency": "CNY", "charged_cny": "0.1000" }
+                }),
+            );
+            reply.extra_headers.push(("X-TM-Short-Ref".into(), "B8B9K0".into()));
+            reply.extra_headers.push(("X-TM-Trace-Id".into(), "tr_ok_01".into()));
+            reply.extra_headers.push(("CF-Ray".into(), "8f1a-JOBOK".into()));
+            return reply;
+        }
+        if method == "GET" && path == "/v2/media/jobs/mj_01BBOK/artifacts/0" {
+            return HttpReply::redirect(&format!("{edge_base}/out/ok.png?sig=secret"));
+        }
+        if method == "GET" && path == "/v2/media/jobs/mj_01BLKHOST/artifacts/0" {
+            return HttpReply::redirect("https://untrusted-host.example.invalid/out.png");
+        }
+        if method == "GET" && path == "/v2/media/jobs/mj_01EDGE502/artifacts/0" {
+            return HttpReply::redirect(&format!("{edge_base}/out/fail502.png"));
+        }
+        if method == "POST" && path == "/v2/media/jobs/mj_01CANCEL/cancel" {
+            let mut reply = HttpReply::json(
+                200,
+                json!({ "job_id": "mj_01CANCEL", "short_ref": "C9N8C7", "status": "canceled" }),
+            );
+            reply.extra_headers.push(("X-TM-Short-Ref".into(), "C9N8C7".into()));
+            reply.extra_headers.push(("X-TM-Trace-Id".into(), "tr_can_01".into()));
+            reply.extra_headers.push(("CF-Ray".into(), "8f1a-CAN01".into()));
+            return reply;
+        }
+        if method == "GET" && path.starts_with("/v2/media/jobs/mj_01RUNNING") {
+            let mut reply = HttpReply::json(
+                200,
+                json!({
+                    "job_id": "mj_01RUNNING",
+                    "short_ref": "R7U8N9",
+                    "model": "demo-video-cinema",
+                    "modality": "video",
+                    "status": "running",
+                    "progress": 45,
+                    "elapsed_sec": 35,
+                    "typical_eta_sec": 90
+                }),
+            );
+            reply.extra_headers.push(("X-TM-Short-Ref".into(), "R7U8N9".into()));
+            reply.extra_headers.push(("X-TM-Trace-Id".into(), "tr_run_01".into()));
+            reply.extra_headers.push(("CF-Ray".into(), "8f1a-RUN01".into()));
+            return reply;
+        }
+        HttpReply::json(404, json!({}))
+    });
+
+    let bb_dir_str = bb_dir.to_string_lossy().to_string();
+    let mut client = V2SessionClient::start(
+        tmp.path(),
+        &gw.base_url,
+        &[
+            ("TM_MEDIA_ALLOWED_DOWNLOAD_HOST", &edge_host),
+            ("TM_MEDIA_BLACKBOX_DIR", &bb_dir_str),
+        ],
+    );
+
+    // 1. media_catalog success (records X-TM-Trace-Id + CF-Ray)
+    let (_, is_err, _) = client.call_tool_raw(1, "media_catalog", json!({ "modality": "image" }), None);
+    assert!(!is_err);
+
+    // 2. media_generate success with sensitive prompt (must NEVER appear in blackbox!)
+    let secret_prompt = "TOP_SECRET_USER_PROMPT_NEVER_LOG_ME_998877";
+    let (_, is_err, _) = client.call_tool_raw(
+        2,
+        "media_generate",
+        json!({ "prompt": secret_prompt, "model": "demo-image-pro" }),
+        None,
+    );
+    assert!(!is_err);
+
+    // 3. Hook 1a: UNC path blocked in v2_assets.rs
+    let (_, is_err, _) = client.call_tool_raw(
+        3,
+        "media_generate",
+        json!({ "prompt": secret_prompt, "input_files": [r"\\corp-fileserver\private\secret_photo.png"] }),
+        None,
+    );
+    assert!(is_err);
+
+    // 4. Hook 1b: R2 presigned PUT HTTP 403 with CF-Ray
+    let local_img = tmp.path().join("private_upload_name.png");
+    fs::write(&local_img, TINY_PNG).unwrap();
+    let (_, is_err, _) = client.call_tool_raw(
+        4,
+        "media_generate",
+        json!({ "prompt": secret_prompt, "input_files": [local_img.to_str().unwrap()] }),
+        None,
+    );
+    assert!(is_err);
+
+    // 5. Hook 3a: 302 download host blocked
+    let (_, is_err, _) = client.call_tool_raw(
+        5,
+        "media_generate",
+        json!({ "prompt": "TRIGGER_BLOCKED_HOST" }),
+        None,
+    );
+    assert!(is_err);
+
+    // 6. Hook 3b: 302 edge 502 download error with CF-Ray
+    let (_, is_err, _) = client.call_tool_raw(
+        6,
+        "media_generate",
+        json!({ "prompt": "TRIGGER_EDGE_502" }),
+        None,
+    );
+    assert!(is_err);
+
+    // 7. Hook 3c: local disk write failure (output_dir is an existing regular file)
+    let blocker_file = tmp.path().join("not_a_directory_blocker");
+    fs::write(&blocker_file, b"x").unwrap();
+    let (_, is_err, _) = client.call_tool_raw(
+        7,
+        "media_generate",
+        json!({ "prompt": "write fail", "output_dir": blocker_file.to_str().unwrap() }),
+        None,
+    );
+    assert!(is_err);
+
+    // 8. Hook 2: media_cancel & media_status (auto_continue=1 & cancel=true) with headers
+    let (_, is_err, _) = client.call_tool_raw(
+        8,
+        "media_cancel",
+        json!({ "job_id": "mj_01CANCEL" }),
+        None,
+    );
+    assert!(!is_err);
+
+    let (_, is_err, _) = client.call_tool_raw(
+        9,
+        "media_status",
+        json!({ "job_id": "mj_01RUNNING", "wait": true }),
+        None,
+    );
+    assert!(!is_err);
+
+    // 9. Hook 1c: nonexistent local file + HEIC conversion failure/attempt
+    let missing_file = tmp.path().join("definitely_missing_secret_image.png");
+    let (_, is_err, _) = client.call_tool_raw(
+        10,
+        "media_generate",
+        json!({ "prompt": secret_prompt, "input_files": [missing_file.to_str().unwrap()] }),
+        None,
+    );
+    assert!(is_err);
+
+    let fake_heic = tmp.path().join("private_iphone_shot.heic");
+    fs::write(&fake_heic, b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00invalid_body").unwrap();
+    let (_, is_err, _) = client.call_tool_raw(
+        11,
+        "media_generate",
+        json!({ "prompt": secret_prompt, "input_files": [fake_heic.to_str().unwrap()] }),
+        None,
+    );
+    assert!(is_err);
+
+    // 10. Hook 4: malformed JSON-RPC line triggers stdio_parse_error without leaking raw payload
+    let fake_raw_token = ["sk", "fixture", "noleak12345"].join("-");
+    writeln!(client.input, "{{broken_json_payload_with_{fake_raw_token}").unwrap();
+    client.input.flush().unwrap();
+    let mut parse_err_line = String::new();
+    client.output.read_line(&mut parse_err_line).unwrap();
+    assert!(parse_err_line.contains("-32700"));
+
+    // Inspect blackbox NDJSON
+    let bb_file = bb_dir.join("tm-media.ndjson");
+    let raw = fs::read_to_string(&bb_file).expect("blackbox file must exist");
+    for forbidden in [
+        TEST_SECRET,
+        secret_prompt,
+        "corp-fileserver",
+        "secret_photo",
+        "private_upload_name",
+        "definitely_missing_secret_image",
+        "private_iphone_shot",
+        "not_a_directory_blocker",
+        fake_raw_token.as_str(),
+        "sig=secret",
+    ] {
+        assert!(
+            !raw.contains(forbidden),
+            "blackbox leaked forbidden string '{forbidden}':\n{raw}"
+        );
+    }
+
+    let events: Vec<Value> = raw
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("valid NDJSON line"))
+        .collect();
+    assert!(events.len() >= 12, "expected >= 12 blackbox events, got {}", events.len());
+
+    assert!(events.iter().any(|e| e["tool"] == "media_catalog" && e["ok"] == true && e["trace_id"] == "tr_cat_01" && e["cf_ray"] == "8f1a-CAT01"));
+    assert!(events.iter().any(|e| e["tool"] == "media_generate" && e["ok"] == true && e["short_ref"] == "B8B9K0" && e["job_id"] == "mj_01BBOK" && e["download_host"] == edge_host));
+    assert!(events.iter().any(|e| e["stage"] == "asset_path_clean" && e["ok"] == false && e["error_code"] == "UNC_PATH_BLOCKED"));
+    assert!(events.iter().any(|e| e["stage"] == "asset_validate" && e["ok"] == false && e["error_code"] == "ASSET_NOT_FOUND"));
+    assert!(events.iter().any(|e| e["stage"] == "asset_heic_convert" && e["ok"] == false && e["asset_meta"]["exts"] == json!(["heic"])));
+    assert!(events.iter().any(|e| e["stage"] == "asset_r2_put" && e["ok"] == false && e["http_status"] == 403 && e["cf_ray"] == "9a8b7c6d-R2PUT"));
+    assert!(events.iter().any(|e| e["stage"] == "edge_302_host_blocked" && e["ok"] == false && e["error_code"] == "DOWNLOAD_HOST_BLOCKED" && e["download_host"] == "untrusted-host.example.invalid"));
+    assert!(events.iter().any(|e| e["stage"] == "edge_302_download" && e["ok"] == false && e["http_status"] == 502 && e["cf_ray"] == "8f1a0502-EDGE502" && e["short_ref"] == "E5D0G2"));
+    assert!(events.iter().any(|e| e["stage"] == "artifact_write" && e["ok"] == false && e["error_code"] == "ARTIFACT_WRITE_FAILED"));
+    assert!(events.iter().any(|e| e["tool"] == "media_cancel" && e["ok"] == true && e["short_ref"] == "C9N8C7" && e["cf_ray"] == "8f1a-CAN01"));
+    assert!(events.iter().any(|e| e["tool"] == "media_status" && e["ok"] == true && e["stage"] == "auto_continue" && e["auto_continue"] == 1 && e["short_ref"] == "R7U8N9" && e["cf_ray"] == "8f1a-RUN01"));
+    assert!(events.iter().any(|e| e["tool"] == "stdio" && e["stage"] == "stdio_parse_error" && e["ok"] == false));
+
+    // Also verify unwritable TM_MEDIA_BLACKBOX_DIR silently degrades without blocking MCP tools
+    let blocker_bb = tmp.path().join("bb-file-blocker");
+    fs::write(&blocker_bb, b"not-a-dir").unwrap();
+    let blocker_bb_str = blocker_bb.to_string_lossy().to_string();
+    let mut client2 = V2SessionClient::start(
+        tmp.path(),
+        &gw.base_url,
+        &[("TM_MEDIA_BLACKBOX_DIR", &blocker_bb_str)],
+    );
+    let (_, is_err_ro, text_ro) =
+        client2.call_tool_raw(1, "media_catalog", json!({ "modality": "image" }), None);
+    assert!(!is_err_ro, "unwritable blackbox must never block MCP tool: {text_ro}");
+}
