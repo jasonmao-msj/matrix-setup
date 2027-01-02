@@ -3,7 +3,7 @@ use super::*;
 use reqwest::blocking::{RequestBuilder, Response};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::io::{Read, Seek};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
@@ -44,7 +44,10 @@ enum Action {
 }
 
 #[derive(Default)]
-pub(super) struct Session(RefCell<VecDeque<Quote>>);
+pub(super) struct Session {
+    quotes: RefCell<VecDeque<Quote>>,
+    listing: Cell<Option<[u8; 32]>>,
+}
 
 struct Quote {
     id: String,
@@ -58,7 +61,7 @@ struct Quote {
 
 impl Session {
     fn remember(&self, quote: Quote) {
-        let mut quotes = self.0.borrow_mut();
+        let mut quotes = self.quotes.borrow_mut();
         quotes.retain(|q| q.id != quote.id);
         while quotes.len() >= 4
             || quotes.iter().map(|q| q.body.len()).sum::<usize>() + quote.body.len() > MAX_SESSION
@@ -181,17 +184,40 @@ fn listed<'a>(catalog: &'a MediaCatalog, id: &str) -> Result<&'a MediaModelItem,
         .ok_or_else(|| NOT_LISTED.into())
 }
 
-fn list(catalog: &MediaCatalog, kind: Option<String>, page: u32) -> Result<Value, String> {
+fn list(g: &Gateway, session: &Session, kind: Option<String>, page: u32) -> Result<Value, String> {
     const PAGE: usize = 8;
     if let Some(k) = &kind {
         route(k)?;
     }
     let start = page.checked_sub(1).ok_or("页码从 1 开始。")? as usize;
+    // 每次都重新鉴权和合并。仅保留当前分页的摘要，读取失败或列表变化即作废。
+    let previous = session.listing.take();
+    let catalog = g
+        .list_catalog()
+        .map_err(|_| "目录不可用，请稍后从第 1 页重新 list。")?;
     let models: Vec<_> = catalog
         .items
         .iter()
-        .filter(|m| kind.as_ref().is_none_or(|k| *k == m.kind) && visible(catalog, m))
+        .filter(|m| kind.as_ref().is_none_or(|k| *k == m.kind) && visible(&catalog, m))
         .collect();
+    let mut digest = Sha256::new().chain_update(g.owner().unwrap_or_default());
+    let context = [
+        g.creds.gateway_base_url.as_str(),
+        g.creds.site_url.as_str(),
+        kind.as_deref().unwrap_or_default(),
+    ];
+    let ordered = models
+        .iter()
+        .flat_map(|m| [m.model.as_str(), m.kind.as_str()]);
+    for field in context.into_iter().chain(ordered) {
+        digest.update((field.len() as u64).to_le_bytes());
+        digest.update(field.as_bytes());
+    }
+    let current = digest.finalize().into();
+    if page > 1 && previous != Some(current) {
+        return Err("目录、账号或筛选条件已变化，或尚未查询首页。请从第 1 页重新 list。".into());
+    }
+    session.listing.set(Some(current));
     let rows: Vec<_> = models
         .iter()
         .skip(start.saturating_mul(PAGE))
@@ -582,7 +608,7 @@ impl MediaRuntime {
         let gateway = Gateway::new(&creds)?;
         let owner = gateway.owner().ok();
         self.compact
-            .0
+            .quotes
             .borrow_mut()
             .retain(|q| q.expires > Instant::now() && Some(q.owner) == owner);
         self.perform(&gateway, action)
@@ -591,7 +617,7 @@ impl MediaRuntime {
 
     fn perform(&self, g: &Gateway, action: Action) -> Result<Value, String> {
         match action {
-            Action::List { kind, page } => list(&g.list_catalog()?, kind, page.unwrap_or(1)),
+            Action::List { kind, page } => list(g, &self.compact, kind, page.unwrap_or(1)),
             Action::Spec { model } => Ok(spec(listed(&g.catalog_for(&model)?, &model)?)),
             Action::Quote { model, params } => {
                 let owner = g.owner()?;
@@ -654,7 +680,7 @@ impl MediaRuntime {
                 confirmed_cny,
             } => {
                 let approved = price_e4(&confirmed_cny)?;
-                let mut cache = self.compact.0.borrow_mut();
+                let mut cache = self.compact.quotes.borrow_mut();
                 let index = cache.iter().position(|q| q.id == quote_id).ok_or(
                     "本会话没有该有效报价。若已提交，仅用 task(quote_id) 查单，勿重新下单。",
                 )?;
