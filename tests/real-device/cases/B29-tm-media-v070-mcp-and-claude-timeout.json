@@ -1,0 +1,115 @@
+{
+  "schemaVersion": 1,
+  "id": "B29-tm-media-v070-mcp-and-claude-timeout",
+  "title": "tm-media v0.7.0 严格 4 工具与 Claude Code 300s MCP 超时无损合并",
+  "scene": "B-老用户脏电脑",
+  "tier": "device-core",
+  "status": "active",
+  "platforms": ["windows", "macos", "linux"],
+  "alwaysRunOnRelease": false,
+  "cloudAuto": true,
+  "fromFeedback": {
+    "date": "2027-01-02",
+    "os": "all",
+    "symptom": "Claude Code 默认 60 秒 MCP 工具超时导致慢视频生成被中断，且旧版多模态工具默认落盘在当前工作目录。",
+    "rootCause": "安装助手未在 ~/.claude/settings.json 合并 env.MCP_TOOL_TIMEOUT=300000，且旧版 tm-media 缺少 40 秒接力切片与安全 302 边缘落盘。"
+  },
+  "watchPaths": [
+    "tests/real-device/blocks/media-v2.mjs",
+    "src-tauri/src/installer/tm_media.rs",
+    "src-tauri/crates/tm-media/Cargo.toml",
+    "src-tauri/crates/tm-media/src/main.rs",
+    "src-tauri/crates/tm-media/src/mcp.rs",
+    "src-tauri/crates/tm-media/src/media.rs",
+    "src-tauri/crates/tm-media/src/media/v2.rs",
+    "src-tauri/crates/tm-media/src/media/v2_assets.rs"
+  ],
+  "tags": ["claude", "codex", "grok", "mcp", "upgrade"],
+  "accountProfile": "full",
+  "setup": [
+    {
+      "block": "snapshot_home_paths",
+      "paths": [
+        "~/.claude",
+        "~/.claude.json",
+        "~/.codex",
+        "~/.gemini",
+        "~/.grok",
+        "~/.cc-switch",
+        "$MANAGED_BIN_DIR"
+      ]
+    },
+    {
+      "block": "write_file",
+      "path": "~/.claude/settings.json",
+      "content": "{\n  \"theme\": \"dark\",\n  \"env\": {\n    \"USER_KEEP_FLAG\": \"1\"\n  }\n}\n"
+    }
+  ],
+  "action": {
+    "mode": "autorun",
+    "steps": [
+      "在 ~/.claude/settings.json 预置用户自定义 theme 与 env.USER_KEEP_FLAG 字段",
+      "自动执行一键安装，部署 tm-media v0.7.0 并同步四端 MCP 注册与 Claude Code 300s 超时配置",
+      "用 0 元本地模拟 v2 网关与边缘下载端验证 4 工具 Schema、隐藏 media 别名、Idempotency-Key 与跨 Host 剥离鉴权的 302 边缘落盘"
+    ]
+  },
+  "verifyAuto": [
+    { "block": "cli_version_ok", "binary": "tm-media", "expectContains": "tm-media 0.7.0" },
+    { "block": "media_v2_mcp_assert" },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude/settings.json",
+      "keys": [
+        "theme",
+        "env.USER_KEEP_FLAG",
+        "env.MCP_TOOL_TIMEOUT",
+        "env.ANTHROPIC_AUTH_TOKEN",
+        "env.ANTHROPIC_BASE_URL"
+      ],
+      "equals": {
+        "theme": "dark",
+        "env.USER_KEEP_FLAG": "1",
+        "env.MCP_TOOL_TIMEOUT": "300000"
+      }
+    },
+    {
+      "block": "json_keys_present",
+      "path": "~/.claude.json",
+      "keys": [
+        "mcpServers.tm-media.command",
+        "mcpServers.tm-media.args"
+      ],
+      "equals": {
+        "mcpServers.tm-media.args": ["serve", "--host", "claude"]
+      }
+    },
+    {
+      "block": "toml_assert",
+      "path": "~/.codex/config.toml",
+      "presentKeys": [
+        "mcp_servers.tm-media.command",
+        "mcp_servers.tm-media.tool_timeout_sec"
+      ],
+      "equals": {
+        "mcp_servers.tm-media.tool_timeout_sec": 300
+      }
+    },
+    {
+      "block": "autorun_result_assert",
+      "expectOutcome": "ready",
+      "expectComponents": {
+        "claude": "ready",
+        "codex": "ready"
+      },
+      "expectMinProbes": 4
+    },
+    { "block": "log_no_secret_leak" }
+  ],
+  "verifyManual": [
+    "在 Orca 中使用 Claude Code 调用 media_generate 生成图片，确认直接内嵌展示且文件永久落盘于 ~/TokenMatrix/media/YYYY-MM-DD/"
+  ],
+  "cleanup": [
+    { "block": "restore_home_snapshot" }
+  ],
+  "timeoutSeconds": 300
+}

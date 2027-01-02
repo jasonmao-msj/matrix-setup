@@ -1,4 +1,6 @@
 mod compact;
+pub mod v2;
+mod v2_assets;
 
 use std::fs::{self, File};
 use std::io::Write;
@@ -110,6 +112,7 @@ pub struct MediaRuntime {
     loopback_client: Client,
     catalog_cache: CatalogCache,
     compact: compact::Session,
+    v2: v2::V2Session,
 }
 
 impl MediaRuntime {
@@ -130,6 +133,7 @@ impl MediaRuntime {
             loopback_client,
             catalog_cache: CatalogCache::default(),
             compact: compact::Session::default(),
+            v2: v2::V2Session::default(),
         })
     }
 

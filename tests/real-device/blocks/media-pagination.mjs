@@ -59,6 +59,7 @@ export const mediaPaginationBlock = {
         env: {
           SystemRoot: process.env.SystemRoot, TM_MEDIA_HOME: home, HOME: home, USERPROFILE: home,
           TM_MEDIA_GATEWAY_URL: url, TM_MEDIA_SITE_URL: url, TM_MEDIA_API_KEY: "fixture-only",
+          TM_MEDIA_FORCE_V1: "1",
         },
       });
       proc.child.stdin.on("error", () => {}); // 启动失败由 execFile 报告

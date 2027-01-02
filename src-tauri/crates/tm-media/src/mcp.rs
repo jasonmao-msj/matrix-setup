@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 
 use crate::catalog::{McpCatalogMetadata, MediaCatalog};
 use crate::media::MediaRuntime;
+use crate::media::v2::ProgressUpdate;
 
 const DEFAULT_PROTOCOL_VERSION: &str = "2024-11-05";
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05", "2025-03-26", "2025-06-18"];
@@ -404,6 +405,199 @@ fn legacy_tools(runtime: &MediaRuntime) -> bool {
     runtime.host.is_none() && std::env::var("TM_MEDIA_LEGACY_TOOLS").as_deref() == Ok("1")
 }
 
+// 紧急逃生回退开关：TM_MEDIA_FORCE_V1=1 时切回 v1 协议路径。
+fn force_v1() -> bool {
+    std::env::var("TM_MEDIA_FORCE_V1").as_deref() == Ok("1")
+}
+
+const V2_INSTRUCTIONS: &str = "Token Matrix 原生多模态创作工具（生图/改图/视频/音乐/配音/转写/3D，免配 Key）。直接调 media_generate（可省 model 或用 auto/video:cinema）；图片免确认，非图 >¥10 返回报价确认后再传 quote_id。慢视频返回 auto_continue=true 时立刻调 media_status 续等，勿把 job_id 丢给用户。用返回 markdown 直接展示或内嵌播放。";
+
+pub fn v2_tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "media_catalog",
+            "description": "查询可用多模态模型、白话导购标签、实测耗时与实时人民币价格；支持按模态/关键词筛选或查模型音色列表。",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "modality": {
+                        "type": "string",
+                        "enum": ["all", "image", "video", "audio", "music", "transcribe", "3d", "enhance"],
+                        "description": "模态筛选，默认 all"
+                    },
+                    "query": {
+                        "type": "string",
+                        "description": "按模型名或中文俗称搜索（如 可灵/即梦/配音/音乐）"
+                    },
+                    "all": {
+                        "type": "boolean",
+                        "description": "默认 false 仅返回精选推荐；true 返回全量目录"
+                    },
+                    "voices_for_model": {
+                        "type": "string",
+                        "description": "传入 TTS 模型 ID 查询可用音色列表与中文风格标签"
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "media_generate",
+            "description": "统一多模态生成/编辑/配音/音乐/转写/3D。可省略 model 或传预设(auto/video:cinema/video:i2v/image:zh-text)；本地文件路径自动流式直传；图片免确认，非图 >¥10 先返报价，用户确认后传 quote_id 提交。",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": false,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "model": {
+                        "type": "string",
+                        "description": "模型 ID 或语义预设（auto/image:flagship/video:cinema/video:i2v/music:vocal/tts:zh-female/asr:zh）"
+                    },
+                    "modality": {
+                        "type": "string",
+                        "enum": ["image", "video", "audio", "music", "transcribe", "3d", "enhance"],
+                        "description": "省略 model 时的目标模态，默认 image"
+                    },
+                    "operation": {
+                        "type": "string",
+                        "description": "可选动作，如 image.generate/video.image_to_video/audio.tts/audio.stt（默认自动推断）"
+                    },
+                    "prompt": {
+                        "type": "string",
+                        "description": "画面/视频/音乐/3D 提示词"
+                    },
+                    "text": {
+                        "type": "string",
+                        "description": "TTS 朗读文本或音乐歌词"
+                    },
+                    "input_files": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "本地素材路径或已有 ast_... 资产 ID（图/视频/音频，自动去引号与 HEIC/4K 预处理）"
+                    },
+                    "input_job_id": {
+                        "type": "string",
+                        "description": "链式复用上一步成品的 job_id（云端零拷贝 Output-as-Input）"
+                    },
+                    "input_artifact_index": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "链式复用的成品序号，默认 0"
+                    },
+                    "resolution": {
+                        "type": "string",
+                        "description": "分辨率或画质档位（如 1K/2K/720p/1080p）"
+                    },
+                    "aspect_ratio": {
+                        "type": "string",
+                        "description": "画面比例（如 16:9/9:16/1:1）"
+                    },
+                    "duration_sec": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "视频/音频时长（秒）"
+                    },
+                    "count": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 4,
+                        "description": "输出数量（1-4）"
+                    },
+                    "voice_id": {
+                        "type": "string",
+                        "description": "TTS 音色 ID"
+                    },
+                    "with_audio": {
+                        "type": "boolean",
+                        "description": "视频是否生成同步音效/人声"
+                    },
+                    "max_price_cny": {
+                        "type": "string",
+                        "description": "单笔人民币封顶价（如 10.00），超限不扣费并返回报价"
+                    },
+                    "quote_id": {
+                        "type": "string",
+                        "description": "用户确认报价后回传的 mq_... 报价 ID"
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "自定义保存目录；省略默认存 ~/TokenMatrix/media/YYYY-MM-DD/"
+                    },
+                    "extra_params": {
+                        "type": "object",
+                        "properties": {},
+                        "additionalProperties": true,
+                        "description": "模型专属扩展参数（如 camera_control/instrumental）"
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "media_status",
+            "description": "查询任务进度并自动落盘成品。省略 job_id 自动找回最近已完成但未下载的成品；收到 auto_continue=true 时立刻续调 wait=true。",
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "任务 ID（mj_...）或 6 位短码；省略则返回最近任务并自动下载已完成成品"
+                    },
+                    "wait": {
+                        "type": "boolean",
+                        "description": "是否长轮询等待完成（单次最长 40s，默认 true）"
+                    },
+                    "output_dir": {
+                        "type": "string",
+                        "description": "自定义落盘目录"
+                    }
+                },
+                "required": [],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "media_cancel",
+            "description": "取消排队中或进行中的创作任务并退还预占资金。",
+            "annotations": {
+                "readOnlyHint": false,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            },
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "job_id": {
+                        "type": "string",
+                        "description": "要取消的任务 ID（mj_...）"
+                    }
+                },
+                "required": ["job_id"],
+                "additionalProperties": false
+            }
+        }),
+    ]
+}
+
 const INSTRUCTIONS: &str = "多媒体创作（生图/改图/视频/音频/3D/超分）优先一步调用 media(action=\"run\", ...) 直出；图片免确认，仅视频等高价任务超 ¥10 时返回报价待用户确认后再 submit。未知状态只用 task 查单勿重投；用返回的 markdown 直接展示图片或内嵌播放视频。";
 
 fn media_tool() -> Value {
@@ -439,7 +633,16 @@ pub fn run_stdio_server<R: BufRead, W: Write>(
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(response) = handle_raw_message(trimmed, runtime) {
+        let mut emit_notification = |notif: Value| {
+            if let Ok(encoded) = serde_json::to_string(&notif) {
+                let _ = writer.write_all(encoded.as_bytes());
+                let _ = writer.write_all(b"\n");
+                let _ = writer.flush();
+            }
+        };
+        if let Some(response) =
+            handle_raw_message_with_notify(trimmed, runtime, Some(&mut emit_notification))
+        {
             let encoded = serde_json::to_string(&response)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             writer.write_all(encoded.as_bytes())?;
@@ -450,7 +653,16 @@ pub fn run_stdio_server<R: BufRead, W: Write>(
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn handle_raw_message(raw: &str, runtime: &MediaRuntime) -> Option<Value> {
+    handle_raw_message_with_notify(raw, runtime, None)
+}
+
+pub fn handle_raw_message_with_notify(
+    raw: &str,
+    runtime: &MediaRuntime,
+    notify: Option<&mut dyn FnMut(Value)>,
+) -> Option<Value> {
     let msg: Value = match serde_json::from_str(raw) {
         Ok(v) => v,
         Err(e) => {
@@ -461,10 +673,19 @@ pub fn handle_raw_message(raw: &str, runtime: &MediaRuntime) -> Option<Value> {
             ));
         }
     };
-    handle_message(&msg, runtime)
+    handle_message_with_notify(&msg, runtime, notify)
 }
 
+#[allow(dead_code)]
 pub fn handle_message(msg: &Value, runtime: &MediaRuntime) -> Option<Value> {
+    handle_message_with_notify(msg, runtime, None)
+}
+
+pub fn handle_message_with_notify(
+    msg: &Value,
+    runtime: &MediaRuntime,
+    notify: Option<&mut dyn FnMut(Value)>,
+) -> Option<Value> {
     let Some(obj) = msg.as_object() else {
         return Some(json_rpc_error(Value::Null, -32600, "Invalid Request"));
     };
@@ -498,8 +719,10 @@ pub fn handle_message(msg: &Value, runtime: &MediaRuntime) -> Option<Value> {
             };
             let instructions = if legacy_tools(runtime) {
                 server_instructions_for_catalog(runtime.catalog_for_discovery().as_ref())
-            } else {
+            } else if force_v1() {
                 INSTRUCTIONS.into()
+            } else {
+                V2_INSTRUCTIONS.into()
             };
             Some(json_rpc_ok(
                 id,
@@ -522,14 +745,16 @@ pub fn handle_message(msg: &Value, runtime: &MediaRuntime) -> Option<Value> {
         "tools/list" => {
             let tools = if legacy_tools(runtime) {
                 tool_definitions_for_catalog(runtime.catalog_for_discovery().as_ref())
-            } else {
+            } else if force_v1() {
                 vec![media_tool()]
+            } else {
+                v2_tool_definitions()
             };
             Some(json_rpc_ok(id, json!({ "tools": tools })))
         }
         "resources/list" => Some(json_rpc_ok(id, json!({ "resources": [] }))),
         "prompts/list" => Some(json_rpc_ok(id, json!({ "prompts": [] }))),
-        "tools/call" => Some(handle_tools_call(id, params, runtime)),
+        "tools/call" => Some(handle_tools_call(id, params, runtime, notify)),
         _ => Some(json_rpc_error(
             id,
             -32601,
@@ -538,7 +763,12 @@ pub fn handle_message(msg: &Value, runtime: &MediaRuntime) -> Option<Value> {
     }
 }
 
-fn handle_tools_call(id: Value, params: &Value, runtime: &MediaRuntime) -> Value {
+fn handle_tools_call(
+    id: Value,
+    params: &Value,
+    runtime: &MediaRuntime,
+    mut notify: Option<&mut dyn FnMut(Value)>,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return json_rpc_error(id, -32602, "Invalid params: missing tool name");
     };
@@ -548,19 +778,116 @@ fn handle_tools_call(id: Value, params: &Value, runtime: &MediaRuntime) -> Value
         return json_rpc_error(id, -32602, "Invalid params: arguments must be an object");
     }
 
+    let progress_token = params
+        .get("_meta")
+        .and_then(|m| m.get("progressToken"))
+        .filter(|v| v.is_string() || v.is_number())
+        .cloned();
+
+    let mut progress_adapter = |update: ProgressUpdate<'_>| {
+        if let (Some(tok), Some(emit)) = (progress_token.as_ref(), notify.as_deref_mut()) {
+            let mut p = json!({
+                "progressToken": tok,
+                "progress": update.progress,
+                "message": update.message,
+            });
+            if let Some(total) = update.total {
+                p["total"] = json!(total);
+            }
+            emit(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/progress",
+                "params": p
+            }));
+        }
+    };
+    let has_progress = progress_token.is_some();
+
+    let v1_forced = force_v1();
+
     // 非默认兼容模式仍接收旧工具名。默认模式不允许绕过报价直接请求付费接口。
-    let reserved = [args, &args["payload"], &args["extra_params"]].iter()
+    let reserved = [args, &args["payload"], &args["extra_params"]]
+        .iter()
         .filter_map(|v| v["model"].as_str())
         .any(crate::catalog::reserved_model)
-        || ["request_id", "task_id"].iter().any(|k| {
-            args[*k].as_str().is_some_and(|v| v.starts_with("mt_"))
-        });
+        || ["request_id", "task_id"]
+            .iter()
+            .any(|k| args[*k].as_str().is_some_and(|v| v.starts_with("mt_")));
+
     let outcome = match name {
-        _ if reserved && name != "media" => Err("模型未上架或目录不可用。".into()),
-        "media" => runtime.media(args),
-        "generate_image" | "edit_image" | "generate_video" | "generate_audio"
-        | "generate_3d" | "invoke_media_model" if !legacy_tools(runtime) => {
-            Err("请使用 media 工具（首选 action=\"run\" 一步直出；非图片超确认阈值时返回报价，用户确认后再 submit）。".into())
+        "media_catalog" => {
+            if v1_forced {
+                let mut v1_args = json!({ "action": "list" });
+                if let Some(m) = args.get("modality").and_then(Value::as_str).filter(|s| *s != "all")
+                {
+                    v1_args["kind"] = json!(m);
+                }
+                runtime.media(&v1_args)
+            } else {
+                runtime.v2_catalog(args)
+            }
+        }
+        "media_generate" => {
+            if v1_forced {
+                let mut v1_args = json!({ "action": "run", "params": args });
+                if let Some(m) = args.get("model") {
+                    v1_args["model"] = m.clone();
+                }
+                if let Some(k) = args.get("modality") {
+                    v1_args["kind"] = k.clone();
+                }
+                if let Some(dir) = args.get("output_dir") {
+                    v1_args["output_dir"] = dir.clone();
+                }
+                runtime.media(&v1_args)
+            } else if has_progress {
+                runtime.v2_generate(args, Some(&mut progress_adapter))
+            } else {
+                runtime.v2_generate(args, None)
+            }
+        }
+        "media_status" => {
+            if v1_forced {
+                let mut v1_args = json!({ "action": "task" });
+                if let Some(jid) = args.get("job_id") {
+                    v1_args["task_id"] = jid.clone();
+                }
+                if let Some(dir) = args.get("output_dir") {
+                    v1_args["output_dir"] = dir.clone();
+                }
+                runtime.media(&v1_args)
+            } else if has_progress {
+                runtime.v2_status(args, Some(&mut progress_adapter))
+            } else {
+                runtime.v2_status(args, None)
+            }
+        }
+        "media_cancel" => {
+            if v1_forced {
+                Err("当前处于 v1 回退模式，暂不支持取消任务。".into())
+            } else {
+                runtime.v2_cancel(args)
+            }
+        }
+        "media" => {
+            if v1_forced {
+                runtime.media(args)
+            } else if has_progress {
+                runtime.v2_media_alias(args, Some(&mut progress_adapter))
+            } else {
+                runtime.v2_media_alias(args, None)
+            }
+        }
+        _ if reserved && v1_forced => Err("模型未上架或目录不可用。".into()),
+        "generate_image" | "edit_image" | "generate_video" | "generate_audio" | "generate_3d"
+        | "invoke_media_model"
+            if !legacy_tools(runtime) =>
+        {
+            if v1_forced {
+                Err("请使用 media 工具（首选 action=\"run\" 一步直出；非图片超确认阈值时返回报价，用户确认后再 submit）。".into())
+            } else {
+                Err("请使用新版多模态工具 media_generate（查询模型用 media_catalog，查询进度用 media_status）。".into())
+            }
         }
         "list_media_models" => runtime.list_media_models(args, legacy_tools(runtime)),
         "generate_image" => runtime.generate_image(args),
@@ -899,5 +1226,41 @@ mod tests {
             tools[1]["description"].as_str().unwrap(),
             "[PRIMARY] Hot-updated image description"
         );
+    }
+
+    #[test]
+    fn v2_four_tool_schema_is_strict_under_budget_and_clean() {
+        let tools = v2_tool_definitions();
+        let names: Vec<&str> = tools
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(
+            names,
+            vec!["media_catalog", "media_generate", "media_status", "media_cancel"]
+        );
+
+        for tool in &tools {
+            let name = tool["name"].as_str().unwrap();
+            assert_strict_schema_node(&tool["inputSchema"], name, true);
+            let ann = tool["annotations"].as_object().unwrap();
+            let is_ro = matches!(name, "media_catalog" | "media_status");
+            let is_idem = matches!(name, "media_catalog" | "media_status" | "media_cancel");
+            assert_eq!(ann.get("readOnlyHint"), Some(&Value::Bool(is_ro)));
+            assert_eq!(ann.get("destructiveHint"), Some(&Value::Bool(false)));
+            assert_eq!(ann.get("idempotentHint"), Some(&Value::Bool(is_idem)));
+            assert_eq!(ann.get("openWorldHint"), Some(&Value::Bool(true)));
+        }
+
+        let tools_json = serde_json::to_string(&tools).unwrap();
+        let total_chars = V2_INSTRUCTIONS.chars().count() + tools_json.chars().count();
+        assert!(
+            total_chars < 5_500,
+            "v2 MCP schema+instructions exceeded 5500 chars budget: {total_chars}"
+        );
+        // Zero legacy trust-gate copy in public v2 schema/instructions
+        let combined_lower = format!("{V2_INSTRUCTIONS}{tools_json}").to_ascii_lowercase();
+        assert!(!combined_lower.contains("¥50"));
+        assert!(!combined_lower.contains("7天"));
     }
 }

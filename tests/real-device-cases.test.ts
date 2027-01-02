@@ -60,7 +60,7 @@ test("真机案例库：发版必跑数量与真实 AI 精选数量严格满足�
 
   // Ensure every registered block has required shape
   const blocks = listBlocks();
-  assert.equal(blocks.length, 33, `预期注册 33 块标准积木，实际 ${blocks.length} 块`);
+  assert.equal(blocks.length, 34, `预期注册 34 块标准积木，实际 ${blocks.length} 块`);
 });
 
 test("公开仓防泄露门禁：fixtures/ 文本夹具绝不含真实密钥、邮箱或个人本机路径", async () => {
@@ -193,6 +193,7 @@ test("点将台筛选引擎：按改动文件精准点将、按平台过滤、�
   assert.ok(cloudIds.has("B21-gateway-catalog-uncurated-safe-degrade"));
   assert.ok(cloudIds.has("B22-codex-imagegen-guard-and-legacy-card-cleanup"));
   assert.ok(cloudIds.has("B23-grok-build-install-upgrade-and-switch"));
+  assert.ok(cloudIds.has("B29-tm-media-v070-mcp-and-claude-timeout"));
   assert.ok(cloudIds.has("C05-thin-cos-fallback-and-cache-integrity"));
   assert.ok(cloudIds.has("C08-windows-orca-nsis-no-pipe-hang-and-version-settle"));
   assert.ok(cloudIds.has("D01-ai-heal-zero-trust-mock"));
